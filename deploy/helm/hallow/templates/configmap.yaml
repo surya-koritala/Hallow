@@ -46,20 +46,25 @@ data:
     [cold_tap]
     enabled = {{ .Values.config.coldTap.enabled }}
     destination = "{{ .Values.config.coldTap.destination }}"
-    node_id = "k8s-hallow"
     region = "{{ .Values.config.coldTap.region }}"
     zstd_level = {{ .Values.config.coldTap.zstdLevel }}
     max_rows = {{ .Values.config.coldTap.maxRows }}
     max_bytes = "{{ .Values.config.coldTap.maxBytes }}"
     flush_interval = "{{ .Values.config.coldTap.flushInterval }}"
+    {{- if include "hallow.hasSpool" . }}
+    spool_dir = "/var/lib/hallow/archive"
+    spool_max_bytes = "{{ .Values.config.coldTap.spool.maxBytes }}"
+    {{- end }}
     {{- if or .Values.leader.enabled .Values.worker.controlPlane.enabled }}
 
     [control_plane]
     enabled = true
     leader_url = "{{ include "hallow.leaderUrl" . }}"
     worker_group = "{{ .Values.worker.controlPlane.workerGroup }}"
-    worker_id = "{{ .Values.worker.controlPlane.workerId }}"
-    {{- if or .Values.worker.authTokenSecret .Values.leader.existingSecret }}
+    {{- with .Values.worker.controlPlane.workerId }}
+    worker_id = "{{ . }}"
+    {{- end }}
+    {{- if or .Values.worker.authTokenSecret .Values.leader.existingSecret .Values.leader.enabled }}
     auth_token_env = "HALLOW_LEADER_TOKEN"
     signing_secret_env = "HALLOW_BUNDLE_SIGNING_SECRET"
     {{- end }}

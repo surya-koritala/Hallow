@@ -107,7 +107,7 @@ export const LIVE_E2E_ROWS: LiveE2eRow[] = [
   {
     category: 'Resilience',
     stack: 'ClickHouse 25.1 Outage + kill -9 SIGKILL',
-    protocol: 'Persistent FIFO Disk Buffer (wal_mode=on_backpressure, fsync)',
+    protocol: 'Disk buffer (wal_mode=on_backpressure, fsync)',
     measured: '100,000 / 100,000 distinct SQL rows recovered across 140 WAL batches (0 lost)',
   },
   {

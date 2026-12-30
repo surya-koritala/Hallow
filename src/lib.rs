@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agents;
 pub mod arena;
 pub mod async_enrich;
 pub mod avro;
@@ -20,18 +21,19 @@ pub mod doctor;
 pub mod enterprise;
 pub mod exporter;
 pub mod expr;
-mod fold;
 pub mod framer;
 pub mod io_uring_transport;
 pub mod k8s_enrich;
 pub mod kafka;
 pub mod kafka_auth;
+pub mod log_types;
 pub mod logs;
 pub mod lookup;
 pub mod metric_transforms;
 pub mod migrate;
 pub mod obslog;
 pub mod otlp_json;
+mod patterns;
 pub mod pii;
 pub mod pipeline;
 pub mod pipeline_test;
@@ -51,6 +53,7 @@ pub mod word_index;
 
 use clap::{Args, Parser, Subcommand};
 use config::HallowConfig;
+use control::secrets::SecretsConfig;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
@@ -156,11 +159,21 @@ struct LeaderCliArgs {
     #[arg(long)]
     data_dir: Option<PathBuf>,
     /// Shared HMAC-SHA256 signing secret for cryptographic bundle verification.
-    #[arg(long)]
+    #[arg(long, env = "HALLOW_BUNDLE_SIGNING_SECRET", hide_env_values = true)]
     signing_secret: Option<String>,
-    /// Optional bootstrap Admin Bearer token (enables RBAC enforcement immediately).
-    #[arg(long)]
+    /// Access token with the role admin, for scripts. People sign in with a name and password.
+    #[arg(long, env = "HALLOW_LEADER_ADMIN_TOKEN", hide_env_values = true)]
     admin_token: Option<String>,
+    /// Key that machines use to report in and get their settings. More keys can be made in the
+    /// console.
+    #[arg(long, env = "HALLOW_MACHINE_KEY", hide_env_values = true)]
+    machine_key: Option<String>,
+    /// Give the account `admin` a new password and print it.
+    #[arg(long)]
+    reset_admin: bool,
+    /// No sign-in: everyone who can reach the leader is an admin. For tests on one computer.
+    #[arg(long)]
+    no_sign_in: bool,
     /// Optional object-store URI (`s3://...`, `file://...`) enabling Active-Standby HA Leader election.
     #[arg(long)]
     ha_store_uri: Option<String>,
@@ -318,13 +331,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Convert a Vector TOML, `OpenTelemetry` Collector YAML, Fluent Bit INI, or Cribl Stream YAML config into validated `hallow.toml`.
+    /// Convert the settings of Vector, the `OpenTelemetry` Collector, Fluent Bit or Cribl Stream into a validated `hallow.toml`.
     Migrate {
         /// Source format (`vector`, `otel`, `fluent-bit`, or `cribl`).
         #[arg(long)]
         from: String,
-        /// Input configuration file path.
-        input: PathBuf,
+        /// The settings: one file, several files, or a folder.
+        #[arg(required = true)]
+        input: Vec<PathBuf>,
         /// Optional output file path (writes generated TOML to stdout if omitted).
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -336,6 +350,8 @@ enum Command {
     Search(Box<SearchCliArgs>),
     /// Stream and filter archived Parquet/NDJSON telemetry from cold storage into a live destination.
     Replay(Box<ReplayCliArgs>),
+    /// Print the licenses of the open source definitions that are in this program.
+    Licenses,
     /// Print Hallow version information.
     Version,
 }
@@ -448,6 +464,16 @@ fn run_leader_cli<W: Write, E: Write>(
             ..Default::default()
         });
     }
+    if let Some(key) = args.machine_key {
+        cfg.auth.tokens.push(enterprise::auth::TokenRule {
+            subject: "machines".to_owned(),
+            token: key,
+            role: enterprise::auth::Role::Machine,
+            ..Default::default()
+        });
+    }
+    cfg.reset_admin = args.reset_admin;
+    cfg.auth.open |= args.no_sign_in;
     if let Some(store_uri) = args.ha_store_uri {
         cfg.ha.enabled = true;
         cfg.ha.store_uri = store_uri;
@@ -465,7 +491,11 @@ fn run_leader_cli<W: Write, E: Write>(
         let _ = writeln!(stderr, "failed to initialize async runtime");
         return ExitCode::FAILURE;
     };
-    match rt.block_on(enterprise::fleet::run_leader_until_signal(cfg, stdout)) {
+    match rt.block_on(enterprise::fleet::run_leader_until_signal(
+        cfg,
+        args.config.as_deref(),
+        stdout,
+    )) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(stderr, "leader error: {err}");
@@ -734,7 +764,7 @@ fn run_test_cli<W: Write, E: Write>(
 
 fn run_migrate_cli<W: Write, E: Write>(
     from: &str,
-    input: &std::path::Path,
+    input: &[PathBuf],
     output: Option<&PathBuf>,
     json: bool,
     stdout: &mut W,
@@ -747,14 +777,14 @@ fn run_migrate_cli<W: Write, E: Write>(
         );
         return ExitCode::from(2);
     };
-    let raw = match std::fs::read_to_string(input) {
-        Ok(s) => s,
+    let files = match migrate::read_files(source, input) {
+        Ok(files) => files,
         Err(err) => {
-            let _ = writeln!(stderr, "failed to read '{}': {err}", input.display());
+            let _ = writeln!(stderr, "{err}");
             return ExitCode::from(2);
         }
     };
-    let report = match migrate::migrate_config(source, &raw) {
+    let report = match migrate::migrate_files(source, &files) {
         Ok(r) => r,
         Err(err) => {
             let _ = writeln!(stderr, "migration failed: {err}");
@@ -821,6 +851,13 @@ where
             }
             ExitCode::SUCCESS
         }
+        Command::Licenses => {
+            let notices = include_str!("../THIRD_PARTY_NOTICES.md");
+            if stdout.write_all(notices.as_bytes()).is_err() {
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
         Command::Validate { config } => match HallowConfig::from_file(&config) {
             Ok(cfg) => {
                 if writeln!(
@@ -833,6 +870,9 @@ where
                 .is_err()
                 {
                     return ExitCode::FAILURE;
+                }
+                for warning in cfg.warnings() {
+                    let _ = writeln!(stderr, "warning: {warning}");
                 }
                 ExitCode::SUCCESS
             }
@@ -857,67 +897,59 @@ where
         Command::Replay(args) => run_replay_cli(*args, stdout, stderr),
         Command::Leader(args) => run_leader_cli(*args, stdout, stderr),
         Command::Operator(args) => run_operator_cli(*args, stdout, stderr),
-        Command::Run { config, profile } => {
-            let is_edge = match profile.trim().to_ascii_lowercase().as_str() {
-                "" | "default" => false,
-                "edge" => true,
-                other => {
-                    let _ = writeln!(
-                        stderr,
-                        "unsupported --profile '{other}' (expected 'default' or 'edge')"
-                    );
-                    return ExitCode::from(2);
-                }
-            };
-            let loaded = if let Some(ref path) = config {
-                match std::fs::read_to_string(path) {
-                    Ok(raw) => match toml::from_str::<HallowConfig>(&raw) {
-                        Ok(mut cfg) => {
-                            if is_edge {
-                                cfg.apply_edge_profile();
-                            }
-                            cfg.validate().map(|()| cfg)
-                        }
-                        Err(e) => Err(config::ConfigError::Parse(e.to_string())),
-                    },
-                    Err(e) => Err(config::ConfigError::Io {
-                        path: path.display().to_string(),
-                        message: e.to_string(),
-                    }),
-                }
-            } else {
-                let mut cfg = HallowConfig::default();
-                if is_edge {
-                    cfg.apply_edge_profile();
-                }
-                cfg.validate().map(|()| cfg)
-            };
-            let cfg = match loaded {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    let _ = writeln!(stderr, "{err}");
-                    return ExitCode::from(2);
-                }
-            };
-            let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
-            rt_builder.enable_all();
-            if is_edge {
-                // Keep Tokio thread pool + mimalloc thread-local segments lean in edge mode (<35 MiB RSS).
-                rt_builder.worker_threads(2);
+        Command::Run { config, profile } => match run_server(config, &profile, stdout) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err((error, code)) => {
+                let _ = writeln!(stderr, "{error}");
+                control::upgrade::stopped(&error);
+                code
             }
-            let Ok(rt) = rt_builder.build() else {
-                let _ = writeln!(stderr, "failed to initialize async runtime");
-                return ExitCode::FAILURE;
-            };
-            match rt.block_on(server::run_until_signal_with_path(cfg, config, stdout)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    let _ = writeln!(stderr, "server error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        },
     }
+}
+
+fn run_server<W: Write>(
+    config: Option<PathBuf>,
+    profile: &str,
+    stdout: &mut W,
+) -> Result<(), (String, ExitCode)> {
+    let is_edge = match profile.trim().to_ascii_lowercase().as_str() {
+        "" | "default" => false,
+        "edge" => true,
+        other => {
+            let error = format!("unsupported --profile '{other}' (expected 'default' or 'edge')");
+            return Err((error, ExitCode::from(2)));
+        }
+    };
+    let loaded = match config {
+        Some(ref path) => std::fs::read_to_string(path)
+            .map_err(|e| config::ConfigError::Io {
+                path: path.display().to_string(),
+                message: e.to_string(),
+            })
+            .and_then(|raw| HallowConfig::with_secrets(&raw, &SecretsConfig::default())),
+        None => Ok(HallowConfig::default()),
+    };
+    let cfg = loaded
+        .and_then(|mut cfg| {
+            if is_edge {
+                cfg.apply_edge_profile();
+            }
+            cfg.validate().map(|()| cfg)
+        })
+        .map_err(|e| (e.to_string(), ExitCode::from(2)))?;
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.enable_all();
+    if is_edge {
+        // Keep Tokio thread pool + mimalloc thread-local segments lean in edge mode (<35 MiB RSS).
+        rt_builder.worker_threads(2);
+    }
+    let failed = |what: &str, e: std::io::Error| (format!("{what}: {e}"), ExitCode::FAILURE);
+    let rt = rt_builder
+        .build()
+        .map_err(|e| failed("failed to initialize async runtime", e))?;
+    rt.block_on(server::run_until_signal_with_path(cfg, config, stdout))
+        .map_err(|e| failed("server error", e))
 }
 
 #[cfg(test)]

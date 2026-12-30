@@ -1,0 +1,907 @@
+{
+  "id": "intercom",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "intercom/assets/logs/intercom_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"data\" : {\n    \"item\" : {\n      \"read\" : true,\n      \"topics\" : {\n        \"total_count\" : 0,\n        \"type\" : \"topic.list\"\n      },\n      \"created_at\" : 1726135184,\n      \"conversation_parts\" : {\n        \"total_count\" : 1,\n        \"conversation_parts\" : [ {\n          \"updated_at\" : 1726135185,\n          \"redacted\" : false,\n          \"author\" : {\n            \"name\" : \"Fin\",\n            \"id\" : \"1234567\",\n            \"type\" : \"bot\",\n            \"email\" : \"operator+abcdefgh@intercom.io\"\n          },\n          \"created_at\" : 1726135185,\n          \"part_type\" : \"language_detection_details\",\n          \"id\" : \"123\",\n          \"notified_at\" : 1726135185,\n          \"type\" : \"conversation_part\"\n        } ],\n        \"type\" : \"conversation_part.list\"\n      },\n      \"waiting_since\" : 1726135184,\n      \"source\" : {\n        \"redacted\" : false,\n        \"subject\" : \"\",\n        \"author\" : {\n          \"id\" : \"a3f9de4278b2c016e5d4f309\",\n          \"type\" : \"lead\",\n          \"email\" : \"\"\n        },\n        \"id\" : \"1234567890\",\n        \"type\" : \"conversation\",\n        \"body\" : \"<p>Hello</p>\",\n        \"delivered_as\" : \"customer_initiated\",\n        \"url\" : \"http://localhost:3001/\"\n      },\n      \"type\" : \"conversation\",\n      \"priority\" : \"not_priority\",\n      \"tags\" : {\n        \"type\" : \"tag.list\"\n      },\n      \"custom_attributes\" : {\n        \"Copilot used\" : false\n      },\n      \"teammates\" : {\n        \"type\" : \"admin.list\"\n      },\n      \"updated_at\" : 1726135185,\n      \"ai_agent_participated\" : false,\n      \"first_contact_reply\" : {\n        \"created_at\" : 1726135184,\n        \"type\" : \"conversation\",\n        \"url\" : \"http://localhost:3001/\"\n      },\n      \"id\" : \"73\",\n      \"state\" : \"open\",\n      \"linked_objects\" : {\n        \"total_count\" : 0,\n        \"has_more\" : false,\n        \"type\" : \"list\"\n      },\n      \"contacts\" : {\n        \"type\" : \"contact.list\",\n        \"contacts\" : [ {\n          \"external_id\" : \"7a8e4d1b-9c23-4f8d-91b2-e3c4d5678f90\",\n          \"id\" : \"a3f9de4278b2c016e5d4f309\",\n          \"type\" : \"contact\"\n        } ]\n      },\n      \"open\" : true,\n      \"statistics\" : {\n        \"last_contact_reply_at\" : \"2024-09-12T09:59:44.000Z\",\n        \"count_assignments\" : 0,\n        \"count_conversation_parts\" : 2,\n        \"first_contact_reply_at\" : \"2024-09-12T09:59:44.000Z\",\n        \"type\" : \"conversation_statistics\",\n        \"count_reopens\" : 0\n      }\n    },\n    \"type\" : \"notification_event_data\"\n  },\n  \"delivery_attempts\" : 1,\n  \"first_sent_at\" : 1726135186,\n  \"topic\" : \"conversation.user.created\",\n  \"created_at\" : 1726135186,\n  \"id\" : \"notif_7b3e81c1-6f92-4c8d-b345-9f5a2c1d8e12\",\n  \"type\" : \"notification_event\",\n  \"app_id\" : \"abcdefgh\",\n  \"delivered_at\" : 0,\n  \"delivery_status\" : \"pending\"\n}",
+      "input_service": "conversation",
+      "expected_custom": {
+        "app_id": "abcdefgh",
+        "created_at": 1726135186,
+        "data": {
+          "item": {
+            "ai_agent_participated": false,
+            "contacts": {
+              "contacts": [
+                {
+                  "external_id": "7a8e4d1b-9c23-4f8d-91b2-e3c4d5678f90",
+                  "id": "a3f9de4278b2c016e5d4f309",
+                  "type": "contact"
+                }
+              ],
+              "type": "contact.list"
+            },
+            "conversation_parts": {
+              "conversation_parts": [
+                {
+                  "author": {
+                    "email": "operator+abcdefgh@intercom.io",
+                    "id": "1234567",
+                    "name": "Fin",
+                    "type": "bot"
+                  },
+                  "created_at": 1726135185,
+                  "id": "123",
+                  "notified_at": 1726135185,
+                  "part_type": "language_detection_details",
+                  "redacted": false,
+                  "type": "conversation_part",
+                  "updated_at": 1726135185
+                }
+              ],
+              "total_count": 1,
+              "type": "conversation_part.list"
+            },
+            "created_at": 1726135184,
+            "custom_attributes": {
+              "copilot_used": false
+            },
+            "first_contact_reply": {
+              "created_at": 1726135184,
+              "type": "conversation",
+              "url": "http://localhost:3001/"
+            },
+            "id": "73",
+            "linked_objects": {
+              "has_more": false,
+              "total_count": 0,
+              "type": "list"
+            },
+            "open": true,
+            "priority": "not_priority",
+            "read": true,
+            "source": {
+              "author": {
+                "email": "",
+                "id": "a3f9de4278b2c016e5d4f309",
+                "type": "lead"
+              },
+              "body": "<p>Hello</p>",
+              "delivered_as": "customer_initiated",
+              "id": "1234567890",
+              "redacted": false,
+              "subject": "",
+              "type": "conversation",
+              "url": "http://localhost:3001/"
+            },
+            "state": "open",
+            "statistics": {
+              "count_assignments": 0,
+              "count_conversation_parts": 2,
+              "count_reopens": 0,
+              "first_contact_reply_at": "2024-09-12T09:59:44.000Z",
+              "last_contact_reply_at": "2024-09-12T09:59:44.000Z",
+              "type": "conversation_statistics"
+            },
+            "tags": {
+              "type": "tag.list"
+            },
+            "teammates": {
+              "type": "admin.list"
+            },
+            "topics": {
+              "total_count": 0,
+              "type": "topic.list"
+            },
+            "type": "conversation",
+            "updated_at": 1726135185,
+            "waiting_since": 1726135184
+          },
+          "type": "notification_event_data"
+        },
+        "delivered_at": 0,
+        "delivery_attempts": 1,
+        "delivery_status": "pending",
+        "first_sent_at": 1726135186,
+        "id": "notif_7b3e81c1-6f92-4c8d-b345-9f5a2c1d8e12",
+        "service": "conversation",
+        "topic": "conversation.user.created",
+        "type": "notification_event",
+        "updated_at_ms": 1726135185000.0,
+        "usr": {
+          "email": "",
+          "id": "a3f9de4278b2c016e5d4f309"
+        }
+      },
+      "expected_message": "{\n  \"data\" : {\n    \"item\" : {\n      \"read\" : true,\n      \"topics\" : {\n        \"total_count\" : 0,\n        \"type\" : \"topic.list\"\n      },\n      \"created_at\" : 1726135184,\n      \"conversation_parts\" : {\n        \"total_count\" : 1,\n        \"conversation_parts\" : [ {\n          \"updated_at\" : 1726135185,\n          \"redacted\" : false,\n          \"author\" : {\n            \"name\" : \"Fin\",\n            \"id\" : \"1234567\",\n            \"type\" : \"bot\",\n            \"email\" : \"operator+abcdefgh@intercom.io\"\n          },\n          \"created_at\" : 1726135185,\n          \"part_type\" : \"language_detection_details\",\n          \"id\" : \"123\",\n          \"notified_at\" : 1726135185,\n          \"type\" : \"conversation_part\"\n        } ],\n        \"type\" : \"conversation_part.list\"\n      },\n      \"waiting_since\" : 1726135184,\n      \"source\" : {\n        \"redacted\" : false,\n        \"subject\" : \"\",\n        \"author\" : {\n          \"id\" : \"a3f9de4278b2c016e5d4f309\",\n          \"type\" : \"lead\",\n          \"email\" : \"\"\n        },\n        \"id\" : \"1234567890\",\n        \"type\" : \"conversation\",\n        \"body\" : \"<p>Hello</p>\",\n        \"delivered_as\" : \"customer_initiated\",\n        \"url\" : \"http://localhost:3001/\"\n      },\n      \"type\" : \"conversation\",\n      \"priority\" : \"not_priority\",\n      \"tags\" : {\n        \"type\" : \"tag.list\"\n      },\n      \"custom_attributes\" : {\n        \"Copilot used\" : false\n      },\n      \"teammates\" : {\n        \"type\" : \"admin.list\"\n      },\n      \"updated_at\" : 1726135185,\n      \"ai_agent_participated\" : false,\n      \"first_contact_reply\" : {\n        \"created_at\" : 1726135184,\n        \"type\" : \"conversation\",\n        \"url\" : \"http://localhost:3001/\"\n      },\n      \"id\" : \"73\",\n      \"state\" : \"open\",\n      \"linked_objects\" : {\n        \"total_count\" : 0,\n        \"has_more\" : false,\n        \"type\" : \"list\"\n      },\n      \"contacts\" : {\n        \"type\" : \"contact.list\",\n        \"contacts\" : [ {\n          \"external_id\" : \"7a8e4d1b-9c23-4f8d-91b2-e3c4d5678f90\",\n          \"id\" : \"a3f9de4278b2c016e5d4f309\",\n          \"type\" : \"contact\"\n        } ]\n      },\n      \"open\" : true,\n      \"statistics\" : {\n        \"last_contact_reply_at\" : \"2024-09-12T09:59:44.000Z\",\n        \"count_assignments\" : 0,\n        \"count_conversation_parts\" : 2,\n        \"first_contact_reply_at\" : \"2024-09-12T09:59:44.000Z\",\n        \"type\" : \"conversation_statistics\",\n        \"count_reopens\" : 0\n      }\n    },\n    \"type\" : \"notification_event_data\"\n  },\n  \"delivery_attempts\" : 1,\n  \"first_sent_at\" : 1726135186,\n  \"topic\" : \"conversation.user.created\",\n  \"created_at\" : 1726135186,\n  \"id\" : \"notif_7b3e81c1-6f92-4c8d-b345-9f5a2c1d8e12\",\n  \"type\" : \"notification_event\",\n  \"app_id\" : \"abcdefgh\",\n  \"delivered_at\" : 0,\n  \"delivery_status\" : \"pending\"\n}",
+      "expected_status": null,
+      "expected_service": "conversation",
+      "expected_timestamp": 1726135185000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"data\" : {\n    \"item\" : {\n      \"metadata\" : {\n        \"update_by_name\" : \"ABC\",\n        \"auto_changed\" : false,\n        \"reassign_conversations\" : false,\n        \"away_mode\" : false,\n        \"source\" : \"admin update from web - Admin id: 1234567\",\n        \"update_by\" : 1234567\n      },\n      \"performed_by\" : {\n        \"ip\" : \"185.64.148.0\",\n        \"id\" : \"1234567\",\n        \"type\" : \"admin\",\n        \"email\" : \"abc@xyz.com\"\n      },\n      \"activity_type\" : \"admin_away_mode_change\",\n      \"created_at\" : 1726135744,\n      \"activity_description\" : \"ABC turned their away mode off and did not reassign their conversations.\",\n      \"id\" : \"a1b2c3d4-e5f6-7890-abcd-ef1234567890\",\n      \"type\" : \"admin_activity_log_event\"\n    },\n    \"type\" : \"notification_event_data\"\n  },\n  \"delivery_attempts\" : 1,\n  \"first_sent_at\" : 1726135744,\n  \"topic\" : \"admin.activity_log_event.created\",\n  \"created_at\" : 1726135744,\n  \"threat_intel\" : {\n    \"indicators_matched\" : [ \"IP\" ],\n    \"results\" : [ {\n      \"indicator\" : \"185.64.148.0\",\n      \"additional_data\" : {\n        \"tunnels\" : [ {\n          \"anonymous\" : false,\n          \"type\" : \"PROXY\",\n          \"operator\" : \"XYZ_PROXY\"\n        } ],\n        \"as\" : {\n          \"number\" : 55256,\n          \"organization\" : \"XYZ Inc\"\n        },\n        \"risks\" : [ \"CALLBACK_PROXY\" ],\n        \"infrastructure\" : \"DATACENTER\",\n        \"organization\" : \"XYZ Inc.\",\n        \"client\" : {\n          \"types\" : [ \"MOBILE\", \"DESKTOP\" ],\n          \"count\" : 4,\n          \"concentration\" : {\n            \"country\" : \"IN\",\n            \"density\" : 1,\n            \"city\" : \"Gurgaon\",\n            \"geohash\" : \"ttnccg\",\n            \"state\" : \"Haryana\",\n            \"skew\" : 28\n          },\n          \"proxies\" : [ \"LUMINATI_PROXY\" ],\n          \"countries\" : 1\n        },\n        \"location\" : {\n          \"country\" : \"IN\",\n          \"city\" : \"Delhi\",\n          \"state\" : \"National Capital Territory of Delhi\"\n        }\n      },\n      \"source\" : {\n        \"name\" : \"spur\",\n        \"url\" : \"https://spur.us\"\n      },\n      \"type\" : \"IP\",\n      \"category\" : \"corp_vpn\",\n      \"intention\" : \"benign\"\n    } ]\n  },\n  \"id\" : \"notif_3a7c4d12-56e7-4b8d-9f4c-d8e6f1234567\",\n  \"type\" : \"notification_event\",\n  \"app_id\" : \"abcdefgh\",\n  \"delivered_at\" : 0,\n  \"delivery_status\" : \"pending\",\n  \"network\" : {\n    \"ip\" : {\n      \"attributes\" : [ {\n        \"ip\" : \"185.64.148.0\",\n        \"source\" : [ \"@data.item.performed_by.ip\" ]\n      } ],\n      \"list\" : [ \"185.64.148.0\" ]\n    }\n  }\n}",
+      "input_service": "activity",
+      "expected_custom": {
+        "app_id": "abcdefgh",
+        "created_at": 1726135744,
+        "created_at_ms": 1726135744000.0,
+        "data": {
+          "item": {
+            "activity_description": "ABC turned their away mode off and did not reassign their conversations.",
+            "activity_type": "admin_away_mode_change",
+            "created_at": 1726135744,
+            "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+            "metadata": {
+              "auto_changed": false,
+              "away_mode": false,
+              "reassign_conversations": false,
+              "source": "admin update from web - Admin id: 1234567",
+              "update_by": 1234567,
+              "update_by_name": "ABC"
+            },
+            "performed_by": {
+              "email": "abc@xyz.com",
+              "id": "1234567",
+              "ip": "185.64.148.0",
+              "type": "admin"
+            },
+            "type": "admin_activity_log_event"
+          },
+          "type": "notification_event_data"
+        },
+        "delivered_at": 0,
+        "delivery_attempts": 1,
+        "delivery_status": "pending",
+        "first_sent_at": 1726135744,
+        "id": "notif_3a7c4d12-56e7-4b8d-9f4c-d8e6f1234567",
+        "network": {
+          "client": {
+            "geoip": {
+              "city": {
+                "name": "Paris"
+              },
+              "continent": {
+                "code": "EU",
+                "name": "Europe"
+              },
+              "country": {
+                "iso_code": "FR",
+                "name": "France"
+              },
+              "ipAddress": "185.64.148.0",
+              "location": {
+                "latitude": 48.90654,
+                "longitude": 2.33339
+              },
+              "subdivision": {
+                "iso_code": "FR-IDF",
+                "name": "Île-de-France"
+              },
+              "timezone": "Europe/Paris"
+            },
+            "ip": "185.64.148.0"
+          },
+          "ip": {
+            "attributes": [
+              {
+                "ip": "185.64.148.0",
+                "source": [
+                  "@data.item.performed_by.ip"
+                ]
+              }
+            ],
+            "list": [
+              "185.64.148.0"
+            ]
+          }
+        },
+        "service": "activity",
+        "threat_intel": {
+          "indicators_matched": [
+            "IP"
+          ],
+          "results": [
+            {
+              "additional_data": {
+                "as": {
+                  "number": 55256,
+                  "organization": "XYZ Inc"
+                },
+                "client": {
+                  "concentration": {
+                    "city": "Gurgaon",
+                    "country": "IN",
+                    "density": 1,
+                    "geohash": "ttnccg",
+                    "skew": 28,
+                    "state": "Haryana"
+                  },
+                  "count": 4,
+                  "countries": 1,
+                  "proxies": [
+                    "LUMINATI_PROXY"
+                  ],
+                  "types": [
+                    "MOBILE",
+                    "DESKTOP"
+                  ]
+                },
+                "infrastructure": "DATACENTER",
+                "location": {
+                  "city": "Delhi",
+                  "country": "IN",
+                  "state": "National Capital Territory of Delhi"
+                },
+                "organization": "XYZ Inc.",
+                "risks": [
+                  "CALLBACK_PROXY"
+                ],
+                "tunnels": [
+                  {
+                    "anonymous": false,
+                    "operator": "XYZ_PROXY",
+                    "type": "PROXY"
+                  }
+                ]
+              },
+              "category": "corp_vpn",
+              "indicator": "185.64.148.0",
+              "intention": "benign",
+              "source": {
+                "name": "spur",
+                "url": "https://spur.us"
+              },
+              "type": "IP"
+            }
+          ]
+        },
+        "topic": "admin.activity_log_event.created",
+        "type": "notification_event",
+        "usr": {
+          "email": "abc@xyz.com",
+          "id": "1234567"
+        }
+      },
+      "expected_message": "{\n  \"data\" : {\n    \"item\" : {\n      \"metadata\" : {\n        \"update_by_name\" : \"ABC\",\n        \"auto_changed\" : false,\n        \"reassign_conversations\" : false,\n        \"away_mode\" : false,\n        \"source\" : \"admin update from web - Admin id: 1234567\",\n        \"update_by\" : 1234567\n      },\n      \"performed_by\" : {\n        \"ip\" : \"185.64.148.0\",\n        \"id\" : \"1234567\",\n        \"type\" : \"admin\",\n        \"email\" : \"abc@xyz.com\"\n      },\n      \"activity_type\" : \"admin_away_mode_change\",\n      \"created_at\" : 1726135744,\n      \"activity_description\" : \"ABC turned their away mode off and did not reassign their conversations.\",\n      \"id\" : \"a1b2c3d4-e5f6-7890-abcd-ef1234567890\",\n      \"type\" : \"admin_activity_log_event\"\n    },\n    \"type\" : \"notification_event_data\"\n  },\n  \"delivery_attempts\" : 1,\n  \"first_sent_at\" : 1726135744,\n  \"topic\" : \"admin.activity_log_event.created\",\n  \"created_at\" : 1726135744,\n  \"threat_intel\" : {\n    \"indicators_matched\" : [ \"IP\" ],\n    \"results\" : [ {\n      \"indicator\" : \"185.64.148.0\",\n      \"additional_data\" : {\n        \"tunnels\" : [ {\n          \"anonymous\" : false,\n          \"type\" : \"PROXY\",\n          \"operator\" : \"XYZ_PROXY\"\n        } ],\n        \"as\" : {\n          \"number\" : 55256,\n          \"organization\" : \"XYZ Inc\"\n        },\n        \"risks\" : [ \"CALLBACK_PROXY\" ],\n        \"infrastructure\" : \"DATACENTER\",\n        \"organization\" : \"XYZ Inc.\",\n        \"client\" : {\n          \"types\" : [ \"MOBILE\", \"DESKTOP\" ],\n          \"count\" : 4,\n          \"concentration\" : {\n            \"country\" : \"IN\",\n            \"density\" : 1,\n            \"city\" : \"Gurgaon\",\n            \"geohash\" : \"ttnccg\",\n            \"state\" : \"Haryana\",\n            \"skew\" : 28\n          },\n          \"proxies\" : [ \"LUMINATI_PROXY\" ],\n          \"countries\" : 1\n        },\n        \"location\" : {\n          \"country\" : \"IN\",\n          \"city\" : \"Delhi\",\n          \"state\" : \"National Capital Territory of Delhi\"\n        }\n      },\n      \"source\" : {\n        \"name\" : \"spur\",\n        \"url\" : \"https://spur.us\"\n      },\n      \"type\" : \"IP\",\n      \"category\" : \"corp_vpn\",\n      \"intention\" : \"benign\"\n    } ]\n  },\n  \"id\" : \"notif_3a7c4d12-56e7-4b8d-9f4c-d8e6f1234567\",\n  \"type\" : \"notification_event\",\n  \"app_id\" : \"abcdefgh\",\n  \"delivered_at\" : 0,\n  \"delivery_status\" : \"pending\",\n  \"network\" : {\n    \"ip\" : {\n      \"attributes\" : [ {\n        \"ip\" : \"185.64.148.0\",\n        \"source\" : [ \"@data.item.performed_by.ip\" ]\n      } ],\n      \"list\" : [ \"185.64.148.0\" ]\n    }\n  }\n}",
+      "expected_status": null,
+      "expected_service": "activity",
+      "expected_timestamp": 1726135744000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"data\" : {\n    \"item\" : {\n      \"contact\" : {\n        \"role\" : \"lead\",\n        \"notes\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\",\n          \"url\" : \"/contacts/a3f9de4278b2c016e5d4f309/notes\"\n        },\n        \"created_at\" : \"2024-09-12T09:59:31.936+00:00\",\n        \"external_id\" : \"7a8e4d1b-9c23-4f8d-91b2-e3c4d5678f90\",\n        \"type\" : \"contact\",\n        \"workspace_id\" : \"abcdefgh\",\n        \"companies\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\",\n          \"url\" : \"/contacts/a3f9de4278b2c016e5d4f309/companies\"\n        },\n        \"unsubscribed_from_emails\" : false,\n        \"updated_at\" : \"2024-09-12T09:59:51.852+00:00\",\n        \"last_replied_at\" : \"2024-09-12T09:59:44.000+00:00\",\n        \"browser\" : \"chrome\",\n        \"id\" : \"a3f9de4278b2c016e5d4f309\",\n        \"browser_version\" : \"128.0.0.0\",\n        \"browser_language\" : \"en\",\n        \"email\" : \"\",\n        \"opted_out_subscription_types\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\",\n          \"url\" : \"/contacts/a3f9de4278b2c016e5d4f309/subscriptions\"\n        },\n        \"has_hard_bounced\" : false,\n        \"os\" : \"Windows 10\",\n        \"unsubscribed_from_sms\" : false,\n        \"last_contacted_at\" : \"2024-09-12T09:59:50.000+00:00\",\n        \"avatar\" : \"https://static.intercomassets.com/app/pseudonym_avatars_2019/yellow-windmill.png\",\n        \"tags\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\",\n          \"url\" : \"/contacts/a3f9de4278b2c016e5d4f309/tags\"\n        },\n        \"sms_consent\" : false,\n        \"social_profiles\" : {\n          \"type\" : \"list\"\n        },\n        \"marked_email_as_spam\" : false,\n        \"location\" : {\n          \"country\" : \"India\",\n          \"country_code\" : \"IND\",\n          \"city\" : \"Delhi\",\n          \"continent_code\" : \"AS\",\n          \"type\" : \"location\",\n          \"region\" : \"National Capital Territory of Delhi\"\n        },\n        \"last_seen_at\" : \"2024-09-12T09:59:43.853+00:00\",\n        \"opted_in_subscription_types\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\",\n          \"url\" : \"/contacts/a3f9de4278b2c016e5d4f309/subscriptions\"\n        }\n      },\n      \"created_at\" : \"2024-09-12T10:11:27.000Z\",\n      \"type\" : \"content_stat.news_item\",\n      \"content_stat\" : {\n        \"content_title\" : \"Demo\",\n        \"stat_type\" : \"reaction\",\n        \"content_type\" : \"news_item\",\n        \"content_id\" : 12345,\n        \"ruleset_id\" : 12345678,\n        \"ruleset_version_id\" : -1,\n        \"receipt_id\" : 70,\n        \"id\" : 123456789,\n        \"tags\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\"\n        }\n      }\n    },\n    \"type\" : \"notification_event_data\"\n  },\n  \"delivery_attempts\" : 1,\n  \"first_sent_at\" : 1726135905,\n  \"topic\" : \"content_stat.news_item\",\n  \"created_at\" : 1726135905,\n  \"id\" : \"notif_8d2a1e3f-4b67-4c89-a0cd-ff65e2b9a7c4\",\n  \"type\" : \"notification_event\",\n  \"app_id\" : \"abcdefgh\",\n  \"delivered_at\" : 0,\n  \"delivery_status\" : \"pending\"\n}",
+      "input_service": "news_item",
+      "expected_custom": {
+        "app_id": "abcdefgh",
+        "created_at": 1726135905,
+        "data": {
+          "item": {
+            "contact": {
+              "avatar": "https://static.intercomassets.com/app/pseudonym_avatars_2019/yellow-windmill.png",
+              "browser": "chrome",
+              "browser_language": "en",
+              "browser_version": "128.0.0.0",
+              "companies": {
+                "has_more": false,
+                "total_count": 0,
+                "type": "list",
+                "url": "/contacts/a3f9de4278b2c016e5d4f309/companies"
+              },
+              "created_at": "2024-09-12T09:59:31.936+00:00",
+              "email": "",
+              "external_id": "7a8e4d1b-9c23-4f8d-91b2-e3c4d5678f90",
+              "has_hard_bounced": false,
+              "id": "a3f9de4278b2c016e5d4f309",
+              "last_contacted_at": "2024-09-12T09:59:50.000+00:00",
+              "last_replied_at": "2024-09-12T09:59:44.000+00:00",
+              "last_seen_at": "2024-09-12T09:59:43.853+00:00",
+              "location": {
+                "city": "Delhi",
+                "continent_code": "AS",
+                "country": "India",
+                "country_code": "IND",
+                "region": "National Capital Territory of Delhi",
+                "type": "location"
+              },
+              "marked_email_as_spam": false,
+              "notes": {
+                "has_more": false,
+                "total_count": 0,
+                "type": "list",
+                "url": "/contacts/a3f9de4278b2c016e5d4f309/notes"
+              },
+              "opted_in_subscription_types": {
+                "has_more": false,
+                "total_count": 0,
+                "type": "list",
+                "url": "/contacts/a3f9de4278b2c016e5d4f309/subscriptions"
+              },
+              "opted_out_subscription_types": {
+                "has_more": false,
+                "total_count": 0,
+                "type": "list",
+                "url": "/contacts/a3f9de4278b2c016e5d4f309/subscriptions"
+              },
+              "os": "Windows 10",
+              "role": "lead",
+              "sms_consent": false,
+              "social_profiles": {
+                "type": "list"
+              },
+              "tags": {
+                "has_more": false,
+                "total_count": 0,
+                "type": "list",
+                "url": "/contacts/a3f9de4278b2c016e5d4f309/tags"
+              },
+              "type": "contact",
+              "unsubscribed_from_emails": false,
+              "unsubscribed_from_sms": false,
+              "updated_at": "2024-09-12T09:59:51.852+00:00",
+              "workspace_id": "abcdefgh"
+            },
+            "content_stat": {
+              "content_id": 12345,
+              "content_title": "Demo",
+              "content_type": "news_item",
+              "id": 123456789,
+              "receipt_id": 70,
+              "ruleset_id": 12345678,
+              "ruleset_version_id": -1,
+              "stat_type": "reaction",
+              "tags": {
+                "has_more": false,
+                "total_count": 0,
+                "type": "list"
+              }
+            },
+            "created_at": "2024-09-12T10:11:27.000Z",
+            "type": "content_stat.news_item"
+          },
+          "type": "notification_event_data"
+        },
+        "delivered_at": 0,
+        "delivery_attempts": 1,
+        "delivery_status": "pending",
+        "first_sent_at": 1726135905,
+        "id": "notif_8d2a1e3f-4b67-4c89-a0cd-ff65e2b9a7c4",
+        "service": "news_item",
+        "topic": "content_stat.news_item",
+        "type": "notification_event",
+        "usr": {
+          "id": "a3f9de4278b2c016e5d4f309"
+        }
+      },
+      "expected_message": "{\n  \"data\" : {\n    \"item\" : {\n      \"contact\" : {\n        \"role\" : \"lead\",\n        \"notes\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\",\n          \"url\" : \"/contacts/a3f9de4278b2c016e5d4f309/notes\"\n        },\n        \"created_at\" : \"2024-09-12T09:59:31.936+00:00\",\n        \"external_id\" : \"7a8e4d1b-9c23-4f8d-91b2-e3c4d5678f90\",\n        \"type\" : \"contact\",\n        \"workspace_id\" : \"abcdefgh\",\n        \"companies\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\",\n          \"url\" : \"/contacts/a3f9de4278b2c016e5d4f309/companies\"\n        },\n        \"unsubscribed_from_emails\" : false,\n        \"updated_at\" : \"2024-09-12T09:59:51.852+00:00\",\n        \"last_replied_at\" : \"2024-09-12T09:59:44.000+00:00\",\n        \"browser\" : \"chrome\",\n        \"id\" : \"a3f9de4278b2c016e5d4f309\",\n        \"browser_version\" : \"128.0.0.0\",\n        \"browser_language\" : \"en\",\n        \"email\" : \"\",\n        \"opted_out_subscription_types\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\",\n          \"url\" : \"/contacts/a3f9de4278b2c016e5d4f309/subscriptions\"\n        },\n        \"has_hard_bounced\" : false,\n        \"os\" : \"Windows 10\",\n        \"unsubscribed_from_sms\" : false,\n        \"last_contacted_at\" : \"2024-09-12T09:59:50.000+00:00\",\n        \"avatar\" : \"https://static.intercomassets.com/app/pseudonym_avatars_2019/yellow-windmill.png\",\n        \"tags\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\",\n          \"url\" : \"/contacts/a3f9de4278b2c016e5d4f309/tags\"\n        },\n        \"sms_consent\" : false,\n        \"social_profiles\" : {\n          \"type\" : \"list\"\n        },\n        \"marked_email_as_spam\" : false,\n        \"location\" : {\n          \"country\" : \"India\",\n          \"country_code\" : \"IND\",\n          \"city\" : \"Delhi\",\n          \"continent_code\" : \"AS\",\n          \"type\" : \"location\",\n          \"region\" : \"National Capital Territory of Delhi\"\n        },\n        \"last_seen_at\" : \"2024-09-12T09:59:43.853+00:00\",\n        \"opted_in_subscription_types\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\",\n          \"url\" : \"/contacts/a3f9de4278b2c016e5d4f309/subscriptions\"\n        }\n      },\n      \"created_at\" : \"2024-09-12T10:11:27.000Z\",\n      \"type\" : \"content_stat.news_item\",\n      \"content_stat\" : {\n        \"content_title\" : \"Demo\",\n        \"stat_type\" : \"reaction\",\n        \"content_type\" : \"news_item\",\n        \"content_id\" : 12345,\n        \"ruleset_id\" : 12345678,\n        \"ruleset_version_id\" : -1,\n        \"receipt_id\" : 70,\n        \"id\" : 123456789,\n        \"tags\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\"\n        }\n      }\n    },\n    \"type\" : \"notification_event_data\"\n  },\n  \"delivery_attempts\" : 1,\n  \"first_sent_at\" : 1726135905,\n  \"topic\" : \"content_stat.news_item\",\n  \"created_at\" : 1726135905,\n  \"id\" : \"notif_8d2a1e3f-4b67-4c89-a0cd-ff65e2b9a7c4\",\n  \"type\" : \"notification_event\",\n  \"app_id\" : \"abcdefgh\",\n  \"delivered_at\" : 0,\n  \"delivery_status\" : \"pending\"\n}",
+      "expected_status": null,
+      "expected_service": "news_item",
+      "expected_timestamp": 1726135191852,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n\t\"data\" : {\n    \"item\" : {\n      \"metadata\" : {\n        \"description\" : \"Plan purchased successfully\"\n      },\n      \"user_id\" : \"123123\",\n      \"event_name\" : \"updated-plan\",\n      \"created_at\" : 1726136086,\n      \"intercom_user_id\" : \"4b2d8f15a1c7e92d30f4b6c1\",\n      \"id\" : \"b7f9c2d3-81af-21bf-c5d6-7e8f9a1b2c3d\",\n      \"type\" : \"event\",\n      \"email\" : \"demo@abc.in\"\n    },\n    \"type\" : \"notification_event_data\"\n  },\n  \"delivery_attempts\" : 1,\n  \"first_sent_at\" : 1726136103,\n  \"topic\" : \"event.created\",\n  \"created_at\" : 1726136103,\n  \"id\" : \"notif_7a2e8f3d-bc9c-4a7e-9bcd-6f1d2e8b3a4f\",\n  \"type\" : \"notification_event\",\n  \"app_id\" : \"abcdefgh\",\n  \"delivered_at\" : 0,\n  \"delivery_status\" : \"pending\"\n}",
+      "input_service": "data_event",
+      "expected_custom": {
+        "app_id": "abcdefgh",
+        "created_at": 1726136103,
+        "created_at_ms": 1726136086000.0,
+        "data": {
+          "item": {
+            "created_at": 1726136086,
+            "email": "demo@abc.in",
+            "event_name": "updated-plan",
+            "id": "b7f9c2d3-81af-21bf-c5d6-7e8f9a1b2c3d",
+            "intercom_user_id": "4b2d8f15a1c7e92d30f4b6c1",
+            "metadata": {
+              "description": "Plan purchased successfully"
+            },
+            "type": "event",
+            "user_id": "123123"
+          },
+          "type": "notification_event_data"
+        },
+        "delivered_at": 0,
+        "delivery_attempts": 1,
+        "delivery_status": "pending",
+        "first_sent_at": 1726136103,
+        "id": "notif_7a2e8f3d-bc9c-4a7e-9bcd-6f1d2e8b3a4f",
+        "service": "data_event",
+        "topic": "event.created",
+        "type": "notification_event",
+        "usr": {
+          "email": "demo@abc.in",
+          "id": "4b2d8f15a1c7e92d30f4b6c1"
+        }
+      },
+      "expected_message": "{\n  \"data\" : {\n    \"item\" : {\n      \"metadata\" : {\n        \"description\" : \"Plan purchased successfully\"\n      },\n      \"user_id\" : \"123123\",\n      \"event_name\" : \"updated-plan\",\n      \"created_at\" : 1726136086,\n      \"intercom_user_id\" : \"4b2d8f15a1c7e92d30f4b6c1\",\n      \"id\" : \"b7f9c2d3-81af-21bf-c5d6-7e8f9a1b2c3d\",\n      \"type\" : \"event\",\n      \"email\" : \"demo@abc.in\"\n    },\n    \"type\" : \"notification_event_data\"\n  },\n  \"delivery_attempts\" : 1,\n  \"first_sent_at\" : 1726136103,\n  \"topic\" : \"event.created\",\n  \"created_at\" : 1726136103,\n  \"id\" : \"notif_7a2e8f3d-bc9c-4a7e-9bcd-6f1d2e8b3a4f\",\n  \"type\" : \"notification_event\",\n  \"app_id\" : \"abcdefgh\",\n  \"delivered_at\" : 0,\n  \"delivery_status\" : \"pending\"\n}",
+      "expected_status": null,
+      "expected_service": "data_event",
+      "expected_timestamp": 1726136086000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n\t\"data\" : {\n    \"item\" : {\n      \"ticket_state\" : \"submitted\",\n      \"ticket_type\" : {\n        \"workspace_id\" : \"abcdefgh\",\n        \"archived\" : false,\n        \"is_internal\" : false,\n        \"updated_at\" : 1724911006,\n        \"ticket_type_attributes\" : {\n          \"data\" : [ {\n            \"input_options\" : {\n              \"multiline\" : false\n            },\n            \"description\" : \"\",\n            \"created_at\" : 1724911006,\n            \"type\" : \"ticket_type_attribute\",\n            \"visible_on_create\" : true,\n            \"workspace_id\" : \"abcdefgh\",\n            \"visible_to_contacts\" : true,\n            \"archived\" : false,\n            \"default\" : true,\n            \"ticket_type_id\" : 1,\n            \"updated_at\" : 1724911006,\n            \"name\" : \"_default_title_\",\n            \"data_type\" : \"string\",\n            \"required_to_create_for_contacts\" : false,\n            \"id\" : \"1234567\",\n            \"required_to_create\" : false,\n            \"order\" : 0\n          }, {\n            \"input_options\" : {\n              \"multiline\" : true\n            },\n            \"description\" : \"\",\n            \"created_at\" : 1724911006,\n            \"type\" : \"ticket_type_attribute\",\n            \"visible_on_create\" : true,\n            \"workspace_id\" : \"abcdefgh\",\n            \"visible_to_contacts\" : true,\n            \"archived\" : false,\n            \"default\" : true,\n            \"ticket_type_id\" : 1,\n            \"updated_at\" : 1724911006,\n            \"name\" : \"_default_description_\",\n            \"data_type\" : \"string\",\n            \"required_to_create_for_contacts\" : false,\n            \"id\" : \"1234567\",\n            \"required_to_create\" : false,\n            \"order\" : 1\n          }, {\n            \"input_options\" : {\n              \"multiline\" : false\n            },\n            \"description\" : \"\",\n            \"created_at\" : 1724911006,\n            \"type\" : \"ticket_type_attribute\",\n            \"visible_on_create\" : true,\n            \"workspace_id\" : \"abcdefgh\",\n            \"visible_to_contacts\" : true,\n            \"archived\" : false,\n            \"default\" : false,\n            \"ticket_type_id\" : 1,\n            \"updated_at\" : 1724911006,\n            \"name\" : \"Platforms\",\n            \"data_type\" : \"string\",\n            \"required_to_create_for_contacts\" : false,\n            \"id\" : \"1234567\",\n            \"required_to_create\" : false,\n            \"order\" : 2\n          }, {\n            \"input_options\" : {\n              \"multiline\" : false\n            },\n            \"description\" : \"\",\n            \"created_at\" : 1724911006,\n            \"type\" : \"ticket_type_attribute\",\n            \"visible_on_create\" : true,\n            \"workspace_id\" : \"abcdefgh\",\n            \"visible_to_contacts\" : true,\n            \"archived\" : false,\n            \"default\" : false,\n            \"ticket_type_id\" : 1,\n            \"updated_at\" : 1724911006,\n            \"name\" : \"Root cause\",\n            \"data_type\" : \"string\",\n            \"required_to_create_for_contacts\" : false,\n            \"id\" : \"1234567\",\n            \"required_to_create\" : false,\n            \"order\" : 3\n          } ],\n          \"type\" : \"list\"\n        },\n        \"name\" : \"Support Request\",\n        \"icon\" : \"🎟\",\n        \"description\" : \"When a customer query can't be instantly resolved, convert to support request ticket to ensure the right details are captured and allow customers to keep track of progress.\",\n        \"created_at\" : 1724911006,\n        \"id\" : \"1\",\n        \"type\" : \"ticket_type\",\n        \"category\" : \"Customer\"\n      },\n      \"ticket_parts\" : {\n        \"ticket_parts\" : [ {\n          \"updated_at\" : 1725600373,\n          \"redacted\" : false,\n          \"author\" : {\n            \"name\" : \"Fin\",\n            \"id\" : \"1234567\",\n            \"type\" : \"bot\",\n            \"email\" : \"operator+abcdefgh@intercom.io\"\n          },\n          \"created_at\" : 1725600373,\n          \"part_type\" : \"language_detection_details\",\n          \"id\" : \"324\",\n          \"type\" : \"ticket_part\"\n        }, {\n          \"updated_at\" : 1725600378,\n          \"redacted\" : false,\n          \"author\" : {\n            \"name\" : \"Fin\",\n            \"id\" : \"1234567\",\n            \"type\" : \"bot\",\n            \"email\" : \"operator+abcdefgh@intercom.io\"\n          },\n          \"created_at\" : 1725600378,\n          \"part_type\" : \"comment\",\n          \"id\" : \"325\",\n          \"type\" : \"ticket_part\",\n          \"body\" : \"<p>Hi there! How can I assist you today?</p>\"\n        }, {\n          \"updated_at\" : 1725600405,\n          \"redacted\" : false,\n          \"author\" : {\n            \"name\" : \"ABC\",\n            \"id\" : \"1234567\",\n            \"type\" : \"admin\",\n            \"email\" : \"abc@xyz.com\"\n          },\n          \"created_at\" : 1725600405,\n          \"part_type\" : \"assignment\",\n          \"id\" : \"326\",\n          \"type\" : \"ticket_part\",\n          \"body\" : \"<p class=\\\"no-margin\\\">Two</p>\",\n          \"assigned_to\" : {\n            \"id\" : \"1234567\",\n            \"type\" : \"admin\"\n          }\n        }, {\n          \"ticket_state\" : \"submitted\",\n          \"previous_ticket_state\" : \"submitted\",\n          \"updated_at\" : 1726136230,\n          \"redacted\" : false,\n          \"author\" : {\n            \"name\" : \"ABC\",\n            \"id\" : \"1234567\",\n            \"type\" : \"admin\",\n            \"email\" : \"abc@xyz.com\"\n          },\n          \"created_at\" : 1726136230,\n          \"part_type\" : \"ticket_state_updated_by_admin\",\n          \"id\" : \"561\",\n          \"type\" : \"ticket_part\"\n        } ],\n        \"total_count\" : 4,\n        \"type\" : \"ticket_part.list\"\n      },\n      \"created_at\" : 1725600372,\n      \"type\" : \"ticket\",\n      \"ticket_id\" : \"14\",\n      \"ticket_state_external_label\" : \"Submitted\",\n      \"admin_assignee_id\" : \"1234567\",\n      \"team_assignee_id\" : \"0\",\n      \"updated_at\" : 1726136230,\n      \"is_shared\" : true,\n      \"ticket_state_internal_label\" : \"Submitted\",\n      \"id\" : \"20\",\n      \"ticket_attributes\" : {\n        \"_default_description_\" : \"Support request for assistance with customer interaction. Limited information provided, further details needed to proceed with ticket resolution.\",\n        \"_default_title_\" : \"Assistance Request for Customer Interaction\"\n      },\n      \"linked_objects\" : {\n        \"total_count\" : 0,\n        \"has_more\" : false,\n        \"type\" : \"list\"\n      },\n      \"category\" : \"Customer\",\n      \"contacts\" : {\n        \"type\" : \"contact.list\",\n        \"contacts\" : [ {\n          \"external_id\" : \"f7a1b9c2-8d34-4e5f-91a6-3d9e7b8c6f2d\",\n          \"id\" : \"4b3c7a9d8e1f4b3d6a7c9e0f\",\n          \"type\" : \"contact\"\n        } ]\n      },\n      \"open\" : true\n    },\n    \"type\" : \"notification_event_data\"\n  },\n  \"delivery_attempts\" : 1,\n  \"first_sent_at\" : 1726136231,\n  \"topic\" : \"ticket.created\",\n  \"created_at\" : 1726136231,\n  \"id\" : \"notif_7b4d1c3e-2f8a-49c7-bd5e-6e9f2a8c1b3d\",\n  \"type\" : \"notification_event\",\n  \"app_id\" : \"abcdefgh\",\n  \"delivered_at\" : 0,\n  \"delivery_status\" : \"pending\"\n}",
+      "input_service": "ticket",
+      "expected_custom": {
+        "app_id": "abcdefgh",
+        "created_at": 1726136231,
+        "data": {
+          "item": {
+            "admin_assignee_id": "1234567",
+            "category": "Customer",
+            "contacts": {
+              "contacts": [
+                {
+                  "external_id": "f7a1b9c2-8d34-4e5f-91a6-3d9e7b8c6f2d",
+                  "id": "4b3c7a9d8e1f4b3d6a7c9e0f",
+                  "type": "contact"
+                }
+              ],
+              "type": "contact.list"
+            },
+            "created_at": 1725600372,
+            "id": "20",
+            "is_shared": true,
+            "linked_objects": {
+              "has_more": false,
+              "total_count": 0,
+              "type": "list"
+            },
+            "open": true,
+            "team_assignee_id": "0",
+            "ticket_attributes": {
+              "_default_description_": "Support request for assistance with customer interaction. Limited information provided, further details needed to proceed with ticket resolution.",
+              "_default_title_": "Assistance Request for Customer Interaction"
+            },
+            "ticket_id": "14",
+            "ticket_parts": {
+              "ticket_parts": [
+                {
+                  "author": {
+                    "email": "operator+abcdefgh@intercom.io",
+                    "id": "1234567",
+                    "name": "Fin",
+                    "type": "bot"
+                  },
+                  "created_at": 1725600373,
+                  "id": "324",
+                  "part_type": "language_detection_details",
+                  "redacted": false,
+                  "type": "ticket_part",
+                  "updated_at": 1725600373
+                },
+                {
+                  "author": {
+                    "email": "operator+abcdefgh@intercom.io",
+                    "id": "1234567",
+                    "name": "Fin",
+                    "type": "bot"
+                  },
+                  "body": "<p>Hi there! How can I assist you today?</p>",
+                  "created_at": 1725600378,
+                  "id": "325",
+                  "part_type": "comment",
+                  "redacted": false,
+                  "type": "ticket_part",
+                  "updated_at": 1725600378
+                },
+                {
+                  "assigned_to": {
+                    "id": "1234567",
+                    "type": "admin"
+                  },
+                  "author": {
+                    "email": "abc@xyz.com",
+                    "id": "1234567",
+                    "name": "ABC",
+                    "type": "admin"
+                  },
+                  "body": "<p class=\"no-margin\">Two</p>",
+                  "created_at": 1725600405,
+                  "id": "326",
+                  "part_type": "assignment",
+                  "redacted": false,
+                  "type": "ticket_part",
+                  "updated_at": 1725600405
+                },
+                {
+                  "author": {
+                    "email": "abc@xyz.com",
+                    "id": "1234567",
+                    "name": "ABC",
+                    "type": "admin"
+                  },
+                  "created_at": 1726136230,
+                  "id": "561",
+                  "part_type": "ticket_state_updated_by_admin",
+                  "previous_ticket_state": "submitted",
+                  "redacted": false,
+                  "ticket_state": "submitted",
+                  "type": "ticket_part",
+                  "updated_at": 1726136230
+                }
+              ],
+              "total_count": 4,
+              "type": "ticket_part.list"
+            },
+            "ticket_state": "submitted",
+            "ticket_state_external_label": "Submitted",
+            "ticket_state_internal_label": "Submitted",
+            "ticket_type": {
+              "archived": false,
+              "category": "Customer",
+              "created_at": 1724911006,
+              "description": "When a customer query can't be instantly resolved, convert to support request ticket to ensure the right details are captured and allow customers to keep track of progress.",
+              "icon": "🎟",
+              "id": "1",
+              "is_internal": false,
+              "name": "Support Request",
+              "ticket_type_attributes": {
+                "data": [
+                  {
+                    "archived": false,
+                    "created_at": 1724911006,
+                    "data_type": "string",
+                    "default": true,
+                    "description": "",
+                    "id": "1234567",
+                    "input_options": {
+                      "multiline": false
+                    },
+                    "name": "_default_title_",
+                    "order": 0,
+                    "required_to_create": false,
+                    "required_to_create_for_contacts": false,
+                    "ticket_type_id": 1,
+                    "type": "ticket_type_attribute",
+                    "updated_at": 1724911006,
+                    "visible_on_create": true,
+                    "visible_to_contacts": true,
+                    "workspace_id": "abcdefgh"
+                  },
+                  {
+                    "archived": false,
+                    "created_at": 1724911006,
+                    "data_type": "string",
+                    "default": true,
+                    "description": "",
+                    "id": "1234567",
+                    "input_options": {
+                      "multiline": true
+                    },
+                    "name": "_default_description_",
+                    "order": 1,
+                    "required_to_create": false,
+                    "required_to_create_for_contacts": false,
+                    "ticket_type_id": 1,
+                    "type": "ticket_type_attribute",
+                    "updated_at": 1724911006,
+                    "visible_on_create": true,
+                    "visible_to_contacts": true,
+                    "workspace_id": "abcdefgh"
+                  },
+                  {
+                    "archived": false,
+                    "created_at": 1724911006,
+                    "data_type": "string",
+                    "default": false,
+                    "description": "",
+                    "id": "1234567",
+                    "input_options": {
+                      "multiline": false
+                    },
+                    "name": "Platforms",
+                    "order": 2,
+                    "required_to_create": false,
+                    "required_to_create_for_contacts": false,
+                    "ticket_type_id": 1,
+                    "type": "ticket_type_attribute",
+                    "updated_at": 1724911006,
+                    "visible_on_create": true,
+                    "visible_to_contacts": true,
+                    "workspace_id": "abcdefgh"
+                  },
+                  {
+                    "archived": false,
+                    "created_at": 1724911006,
+                    "data_type": "string",
+                    "default": false,
+                    "description": "",
+                    "id": "1234567",
+                    "input_options": {
+                      "multiline": false
+                    },
+                    "name": "Root cause",
+                    "order": 3,
+                    "required_to_create": false,
+                    "required_to_create_for_contacts": false,
+                    "ticket_type_id": 1,
+                    "type": "ticket_type_attribute",
+                    "updated_at": 1724911006,
+                    "visible_on_create": true,
+                    "visible_to_contacts": true,
+                    "workspace_id": "abcdefgh"
+                  }
+                ],
+                "type": "list"
+              },
+              "type": "ticket_type",
+              "updated_at": 1724911006,
+              "workspace_id": "abcdefgh"
+            },
+            "type": "ticket",
+            "updated_at": 1726136230
+          },
+          "type": "notification_event_data"
+        },
+        "delivered_at": 0,
+        "delivery_attempts": 1,
+        "delivery_status": "pending",
+        "first_sent_at": 1726136231,
+        "id": "notif_7b4d1c3e-2f8a-49c7-bd5e-6e9f2a8c1b3d",
+        "service": "ticket",
+        "topic": "ticket.created",
+        "type": "notification_event",
+        "updated_at_ms": 1726136230000.0,
+        "usr": {
+          "id": "1234567"
+        }
+      },
+      "expected_message": "{\n  \"data\" : {\n    \"item\" : {\n      \"ticket_state\" : \"submitted\",\n      \"ticket_type\" : {\n        \"workspace_id\" : \"abcdefgh\",\n        \"archived\" : false,\n        \"is_internal\" : false,\n        \"updated_at\" : 1724911006,\n        \"ticket_type_attributes\" : {\n          \"data\" : [ {\n            \"input_options\" : {\n              \"multiline\" : false\n            },\n            \"description\" : \"\",\n            \"created_at\" : 1724911006,\n            \"type\" : \"ticket_type_attribute\",\n            \"visible_on_create\" : true,\n            \"workspace_id\" : \"abcdefgh\",\n            \"visible_to_contacts\" : true,\n            \"archived\" : false,\n            \"default\" : true,\n            \"ticket_type_id\" : 1,\n            \"updated_at\" : 1724911006,\n            \"name\" : \"_default_title_\",\n            \"data_type\" : \"string\",\n            \"required_to_create_for_contacts\" : false,\n            \"id\" : \"1234567\",\n            \"required_to_create\" : false,\n            \"order\" : 0\n          }, {\n            \"input_options\" : {\n              \"multiline\" : true\n            },\n            \"description\" : \"\",\n            \"created_at\" : 1724911006,\n            \"type\" : \"ticket_type_attribute\",\n            \"visible_on_create\" : true,\n            \"workspace_id\" : \"abcdefgh\",\n            \"visible_to_contacts\" : true,\n            \"archived\" : false,\n            \"default\" : true,\n            \"ticket_type_id\" : 1,\n            \"updated_at\" : 1724911006,\n            \"name\" : \"_default_description_\",\n            \"data_type\" : \"string\",\n            \"required_to_create_for_contacts\" : false,\n            \"id\" : \"1234567\",\n            \"required_to_create\" : false,\n            \"order\" : 1\n          }, {\n            \"input_options\" : {\n              \"multiline\" : false\n            },\n            \"description\" : \"\",\n            \"created_at\" : 1724911006,\n            \"type\" : \"ticket_type_attribute\",\n            \"visible_on_create\" : true,\n            \"workspace_id\" : \"abcdefgh\",\n            \"visible_to_contacts\" : true,\n            \"archived\" : false,\n            \"default\" : false,\n            \"ticket_type_id\" : 1,\n            \"updated_at\" : 1724911006,\n            \"name\" : \"Platforms\",\n            \"data_type\" : \"string\",\n            \"required_to_create_for_contacts\" : false,\n            \"id\" : \"1234567\",\n            \"required_to_create\" : false,\n            \"order\" : 2\n          }, {\n            \"input_options\" : {\n              \"multiline\" : false\n            },\n            \"description\" : \"\",\n            \"created_at\" : 1724911006,\n            \"type\" : \"ticket_type_attribute\",\n            \"visible_on_create\" : true,\n            \"workspace_id\" : \"abcdefgh\",\n            \"visible_to_contacts\" : true,\n            \"archived\" : false,\n            \"default\" : false,\n            \"ticket_type_id\" : 1,\n            \"updated_at\" : 1724911006,\n            \"name\" : \"Root cause\",\n            \"data_type\" : \"string\",\n            \"required_to_create_for_contacts\" : false,\n            \"id\" : \"1234567\",\n            \"required_to_create\" : false,\n            \"order\" : 3\n          } ],\n          \"type\" : \"list\"\n        },\n        \"name\" : \"Support Request\",\n        \"icon\" : \"🎟\",\n        \"description\" : \"When a customer query can't be instantly resolved, convert to support request ticket to ensure the right details are captured and allow customers to keep track of progress.\",\n        \"created_at\" : 1724911006,\n        \"id\" : \"1\",\n        \"type\" : \"ticket_type\",\n        \"category\" : \"Customer\"\n      },\n      \"ticket_parts\" : {\n        \"ticket_parts\" : [ {\n          \"updated_at\" : 1725600373,\n          \"redacted\" : false,\n          \"author\" : {\n            \"name\" : \"Fin\",\n            \"id\" : \"1234567\",\n            \"type\" : \"bot\",\n            \"email\" : \"operator+abcdefgh@intercom.io\"\n          },\n          \"created_at\" : 1725600373,\n          \"part_type\" : \"language_detection_details\",\n          \"id\" : \"324\",\n          \"type\" : \"ticket_part\"\n        }, {\n          \"updated_at\" : 1725600378,\n          \"redacted\" : false,\n          \"author\" : {\n            \"name\" : \"Fin\",\n            \"id\" : \"1234567\",\n            \"type\" : \"bot\",\n            \"email\" : \"operator+abcdefgh@intercom.io\"\n          },\n          \"created_at\" : 1725600378,\n          \"part_type\" : \"comment\",\n          \"id\" : \"325\",\n          \"type\" : \"ticket_part\",\n          \"body\" : \"<p>Hi there! How can I assist you today?</p>\"\n        }, {\n          \"updated_at\" : 1725600405,\n          \"redacted\" : false,\n          \"author\" : {\n            \"name\" : \"ABC\",\n            \"id\" : \"1234567\",\n            \"type\" : \"admin\",\n            \"email\" : \"abc@xyz.com\"\n          },\n          \"created_at\" : 1725600405,\n          \"part_type\" : \"assignment\",\n          \"id\" : \"326\",\n          \"type\" : \"ticket_part\",\n          \"body\" : \"<p class=\\\"no-margin\\\">Two</p>\",\n          \"assigned_to\" : {\n            \"id\" : \"1234567\",\n            \"type\" : \"admin\"\n          }\n        }, {\n          \"ticket_state\" : \"submitted\",\n          \"previous_ticket_state\" : \"submitted\",\n          \"updated_at\" : 1726136230,\n          \"redacted\" : false,\n          \"author\" : {\n            \"name\" : \"ABC\",\n            \"id\" : \"1234567\",\n            \"type\" : \"admin\",\n            \"email\" : \"abc@xyz.com\"\n          },\n          \"created_at\" : 1726136230,\n          \"part_type\" : \"ticket_state_updated_by_admin\",\n          \"id\" : \"561\",\n          \"type\" : \"ticket_part\"\n        } ],\n        \"total_count\" : 4,\n        \"type\" : \"ticket_part.list\"\n      },\n      \"created_at\" : 1725600372,\n      \"type\" : \"ticket\",\n      \"ticket_id\" : \"14\",\n      \"ticket_state_external_label\" : \"Submitted\",\n      \"admin_assignee_id\" : \"1234567\",\n      \"team_assignee_id\" : \"0\",\n      \"updated_at\" : 1726136230,\n      \"is_shared\" : true,\n      \"ticket_state_internal_label\" : \"Submitted\",\n      \"id\" : \"20\",\n      \"ticket_attributes\" : {\n        \"_default_description_\" : \"Support request for assistance with customer interaction. Limited information provided, further details needed to proceed with ticket resolution.\",\n        \"_default_title_\" : \"Assistance Request for Customer Interaction\"\n      },\n      \"linked_objects\" : {\n        \"total_count\" : 0,\n        \"has_more\" : false,\n        \"type\" : \"list\"\n      },\n      \"category\" : \"Customer\",\n      \"contacts\" : {\n        \"type\" : \"contact.list\",\n        \"contacts\" : [ {\n          \"external_id\" : \"f7a1b9c2-8d34-4e5f-91a6-3d9e7b8c6f2d\",\n          \"id\" : \"4b3c7a9d8e1f4b3d6a7c9e0f\",\n          \"type\" : \"contact\"\n        } ]\n      },\n      \"open\" : true\n    },\n    \"type\" : \"notification_event_data\"\n  },\n  \"delivery_attempts\" : 1,\n  \"first_sent_at\" : 1726136231,\n  \"topic\" : \"ticket.created\",\n  \"created_at\" : 1726136231,\n  \"id\" : \"notif_7b4d1c3e-2f8a-49c7-bd5e-6e9f2a8c1b3d\",\n  \"type\" : \"notification_event\",\n  \"app_id\" : \"abcdefgh\",\n  \"delivered_at\" : 0,\n  \"delivery_status\" : \"pending\"\n}",
+      "expected_status": null,
+      "expected_service": "ticket",
+      "expected_timestamp": 1726136230000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n\t\"data\" : {\n    \"item\" : {\n      \"ticket\" : {\n        \"ticket_state\" : \"submitted\",\n        \"ticket_type\" : {\n          \"workspace_id\" : \"fq6rl0h\",\n          \"archived\" : false,\n          \"is_internal\" : false,\n          \"updated_at\" : 1726469971,\n          \"ticket_type_attributes\" : {\n            \"data\" : [ {\n              \"input_options\" : {\n                \"multiline\" : false\n              },\n              \"description\" : \"\",\n              \"created_at\" : 1726469971,\n              \"type\" : \"ticket_type_attribute\",\n              \"visible_on_create\" : true,\n              \"workspace_id\" : \"fq6rl0h\",\n              \"visible_to_contacts\" : true,\n              \"archived\" : false,\n              \"default\" : true,\n              \"ticket_type_id\" : 5,\n              \"updated_at\" : 1726469971,\n              \"name\" : \"_default_title_\",\n              \"data_type\" : \"string\",\n              \"required_to_create_for_contacts\" : false,\n              \"id\" : \"5181691\",\n              \"required_to_create\" : false,\n              \"order\" : 0\n            }, {\n              \"input_options\" : {\n                \"multiline\" : true\n              },\n              \"description\" : \"\",\n              \"created_at\" : 1726469971,\n              \"type\" : \"ticket_type_attribute\",\n              \"visible_on_create\" : true,\n              \"workspace_id\" : \"fq6rl0h\",\n              \"visible_to_contacts\" : true,\n              \"archived\" : false,\n              \"default\" : true,\n              \"ticket_type_id\" : 5,\n              \"updated_at\" : 1726469971,\n              \"name\" : \"_default_description_\",\n              \"data_type\" : \"string\",\n              \"required_to_create_for_contacts\" : false,\n              \"id\" : \"5181692\",\n              \"required_to_create\" : false,\n              \"order\" : 1\n            } ],\n            \"type\" : \"list\"\n          },\n          \"name\" : \"Demo ticket type\",\n          \"icon\" : \"📈\",\n          \"description\" : \"\",\n          \"created_at\" : 1726469971,\n          \"id\" : \"5\",\n          \"type\" : \"ticket_type\",\n          \"category\" : \"Customer\"\n        },\n        \"ticket_parts\" : {\n          \"ticket_parts\" : [ {\n            \"updated_at\" : 1726488973,\n            \"redacted\" : false,\n            \"author\" : {\n              \"name\" : \"Fin\",\n              \"id\" : \"774209\",\n              \"type\" : \"bot\",\n              \"email\" : \"operator+fq6rl0h@intercom.io\"\n            },\n            \"created_at\" : 1726488973,\n            \"part_type\" : \"language_detection_details\",\n            \"id\" : \"142\",\n            \"type\" : \"ticket_part\"\n          }, {\n            \"updated_at\" : 1726488976,\n            \"redacted\" : false,\n            \"author\" : {\n              \"name\" : \"Fin\",\n              \"id\" : \"7742909\",\n              \"type\" : \"bot\",\n              \"email\" : \"operator+fq6rl0h@intercom.io\"\n            },\n            \"created_at\" : 1726488976,\n            \"part_type\" : \"channel_and_reply_time_expectation\",\n            \"id\" : \"143\",\n            \"type\" : \"ticket_part\",\n            \"body\" : \"<p>Crest will be back tomorrow.</p>\"\n          }, {\n            \"updated_at\" : 1726488977,\n            \"redacted\" : false,\n            \"author\" : {\n              \"name\" : \"Fin\",\n              \"id\" : \"774209\",\n              \"type\" : \"bot\",\n              \"email\" : \"operator+fq6rl0h@intercom.io\"\n            },\n            \"created_at\" : 1726488977,\n            \"part_type\" : \"comment\",\n            \"id\" : \"144\",\n            \"type\" : \"ticket_part\",\n            \"body\" : \"<p>Give the team a way to reach you:</p>\"\n          }, {\n            \"updated_at\" : 1726488977,\n            \"redacted\" : false,\n            \"author\" : {\n              \"name\" : \"Fin\",\n              \"id\" : \"7742909\",\n              \"type\" : \"bot\",\n              \"email\" : \"operator+fq6rl0h@intercom.io\"\n            },\n            \"created_at\" : 1726488977,\n            \"part_type\" : \"attribute_collector\",\n            \"id\" : \"145\",\n            \"type\" : \"ticket_part\"\n          }, {\n            \"ticket_state\" : \"submitted\",\n            \"previous_ticket_state\" : \"submitted\",\n            \"updated_at\" : 1726488984,\n            \"redacted\" : false,\n            \"author\" : {\n              \"name\" : \"ABC\",\n              \"id\" : \"772908\",\n              \"type\" : \"admin\",\n              \"email\" : \"abc@xyz.com\"\n            },\n            \"created_at\" : 1726488984,\n            \"part_type\" : \"ticket_state_updated_by_admin\",\n            \"id\" : \"146\",\n            \"type\" : \"ticket_part\"\n          }, {\n            \"updated_at\" : 1726488990,\n            \"redacted\" : false,\n            \"author\" : {\n              \"name\" : \"ABC\",\n              \"id\" : \"774208\",\n              \"type\" : \"admin\",\n              \"email\" : \"abc@xyz.com\"\n            },\n            \"created_at\" : 1726488990,\n            \"part_type\" : \"assignment\",\n            \"id\" : \"147\",\n            \"type\" : \"ticket_part\",\n            \"assigned_to\" : {\n              \"id\" : \"774208\",\n              \"type\" : \"admin\"\n            }\n          } ],\n          \"total_count\" : 6,\n          \"type\" : \"ticket_part.list\"\n        },\n        \"created_at\" : 1726488972,\n        \"type\" : \"ticket\",\n        \"ticket_id\" : \"20\",\n        \"ticket_state_external_label\" : \"Submitted\",\n        \"admin_assignee_id\" : \"774208\",\n        \"team_assignee_id\" : \"0\",\n        \"updated_at\" : 1726488990,\n        \"is_shared\" : true,\n        \"ticket_state_internal_label\" : \"Submitted\",\n        \"id\" : \"21\",\n        \"linked_objects\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\"\n        },\n        \"category\" : \"Customer\",\n        \"contacts\" : {\n          \"type\" : \"contact.list\",\n          \"contacts\" : [ {\n            \"external_id\" : \"b601551-5c33-4ab3-ab1a-3ab383596b13\",\n            \"id\" : \"66e82187d198b34128a84ac\",\n            \"type\" : \"contact\"\n          } ]\n        },\n        \"open\" : true\n      },\n      \"type\" : \"ticket_ticket_part\",\n      \"ticket_part\" : {\n        \"updated_at\" : 1726488990,\n        \"redacted\" : false,\n        \"author\" : {\n          \"name\" : \"ABC\",\n          \"id\" : \"774208\",\n          \"type\" : \"admin\",\n          \"email\" : \"abc@xyz.com\"\n        },\n        \"created_at\" : 1726488990,\n        \"part_type\" : \"assignment\",\n        \"id\" : \"147\",\n        \"type\" : \"ticket_part\",\n        \"assigned_to\" : {\n          \"id\" : \"772908\",\n          \"type\" : \"admin\"\n        }\n      }\n    },\n    \"type\" : \"notification_event_data\"\n  },\n  \"delivery_attempts\" : 1,\n  \"service\" : \"ticket\",\n  \"first_sent_at\" : 1726488992,\n  \"topic\" : \"ticket.admin.assigned\",\n  \"created_at\" : 1726488992,\n  \"id\" : \"notif_6d5cdb7-2613-4dfc-8afb-646d0d79ab72\",\n  \"updated_at_ms\" : 1726488990000,\n  \"type\" : \"notification_event\",\n  \"app_id\" : \"fq6rl0h\",\n  \"delivered_at\" : 0,\n  \"delivery_status\" : \"pending\"\n}",
+      "input_service": "ticket",
+      "expected_custom": {
+        "app_id": "fq6rl0h",
+        "created_at": 1726488992,
+        "data": {
+          "item": {
+            "ticket": {
+              "admin_assignee_id": "774208",
+              "category": "Customer",
+              "contacts": {
+                "contacts": [
+                  {
+                    "external_id": "b601551-5c33-4ab3-ab1a-3ab383596b13",
+                    "id": "66e82187d198b34128a84ac",
+                    "type": "contact"
+                  }
+                ],
+                "type": "contact.list"
+              },
+              "created_at": 1726488972,
+              "id": "21",
+              "is_shared": true,
+              "linked_objects": {
+                "has_more": false,
+                "total_count": 0,
+                "type": "list"
+              },
+              "open": true,
+              "team_assignee_id": "0",
+              "ticket_id": "20",
+              "ticket_parts": {
+                "ticket_parts": [
+                  {
+                    "author": {
+                      "email": "operator+fq6rl0h@intercom.io",
+                      "id": "774209",
+                      "name": "Fin",
+                      "type": "bot"
+                    },
+                    "created_at": 1726488973,
+                    "id": "142",
+                    "part_type": "language_detection_details",
+                    "redacted": false,
+                    "type": "ticket_part",
+                    "updated_at": 1726488973
+                  },
+                  {
+                    "author": {
+                      "email": "operator+fq6rl0h@intercom.io",
+                      "id": "7742909",
+                      "name": "Fin",
+                      "type": "bot"
+                    },
+                    "body": "<p>Crest will be back tomorrow.</p>",
+                    "created_at": 1726488976,
+                    "id": "143",
+                    "part_type": "channel_and_reply_time_expectation",
+                    "redacted": false,
+                    "type": "ticket_part",
+                    "updated_at": 1726488976
+                  },
+                  {
+                    "author": {
+                      "email": "operator+fq6rl0h@intercom.io",
+                      "id": "774209",
+                      "name": "Fin",
+                      "type": "bot"
+                    },
+                    "body": "<p>Give the team a way to reach you:</p>",
+                    "created_at": 1726488977,
+                    "id": "144",
+                    "part_type": "comment",
+                    "redacted": false,
+                    "type": "ticket_part",
+                    "updated_at": 1726488977
+                  },
+                  {
+                    "author": {
+                      "email": "operator+fq6rl0h@intercom.io",
+                      "id": "7742909",
+                      "name": "Fin",
+                      "type": "bot"
+                    },
+                    "created_at": 1726488977,
+                    "id": "145",
+                    "part_type": "attribute_collector",
+                    "redacted": false,
+                    "type": "ticket_part",
+                    "updated_at": 1726488977
+                  },
+                  {
+                    "author": {
+                      "email": "abc@xyz.com",
+                      "id": "772908",
+                      "name": "ABC",
+                      "type": "admin"
+                    },
+                    "created_at": 1726488984,
+                    "id": "146",
+                    "part_type": "ticket_state_updated_by_admin",
+                    "previous_ticket_state": "submitted",
+                    "redacted": false,
+                    "ticket_state": "submitted",
+                    "type": "ticket_part",
+                    "updated_at": 1726488984
+                  },
+                  {
+                    "assigned_to": {
+                      "id": "774208",
+                      "type": "admin"
+                    },
+                    "author": {
+                      "email": "abc@xyz.com",
+                      "id": "774208",
+                      "name": "ABC",
+                      "type": "admin"
+                    },
+                    "created_at": 1726488990,
+                    "id": "147",
+                    "part_type": "assignment",
+                    "redacted": false,
+                    "type": "ticket_part",
+                    "updated_at": 1726488990
+                  }
+                ],
+                "total_count": 6,
+                "type": "ticket_part.list"
+              },
+              "ticket_state": "submitted",
+              "ticket_state_external_label": "Submitted",
+              "ticket_state_internal_label": "Submitted",
+              "ticket_type": {
+                "archived": false,
+                "category": "Customer",
+                "created_at": 1726469971,
+                "description": "",
+                "icon": "📈",
+                "id": "5",
+                "is_internal": false,
+                "name": "Demo ticket type",
+                "ticket_type_attributes": {
+                  "data": [
+                    {
+                      "archived": false,
+                      "created_at": 1726469971,
+                      "data_type": "string",
+                      "default": true,
+                      "description": "",
+                      "id": "5181691",
+                      "input_options": {
+                        "multiline": false
+                      },
+                      "name": "_default_title_",
+                      "order": 0,
+                      "required_to_create": false,
+                      "required_to_create_for_contacts": false,
+                      "ticket_type_id": 5,
+                      "type": "ticket_type_attribute",
+                      "updated_at": 1726469971,
+                      "visible_on_create": true,
+                      "visible_to_contacts": true,
+                      "workspace_id": "fq6rl0h"
+                    },
+                    {
+                      "archived": false,
+                      "created_at": 1726469971,
+                      "data_type": "string",
+                      "default": true,
+                      "description": "",
+                      "id": "5181692",
+                      "input_options": {
+                        "multiline": true
+                      },
+                      "name": "_default_description_",
+                      "order": 1,
+                      "required_to_create": false,
+                      "required_to_create_for_contacts": false,
+                      "ticket_type_id": 5,
+                      "type": "ticket_type_attribute",
+                      "updated_at": 1726469971,
+                      "visible_on_create": true,
+                      "visible_to_contacts": true,
+                      "workspace_id": "fq6rl0h"
+                    }
+                  ],
+                  "type": "list"
+                },
+                "type": "ticket_type",
+                "updated_at": 1726469971,
+                "workspace_id": "fq6rl0h"
+              },
+              "type": "ticket",
+              "updated_at": 1726488990
+            },
+            "ticket_part": {
+              "assigned_to": {
+                "id": "772908",
+                "type": "admin"
+              },
+              "author": {
+                "email": "abc@xyz.com",
+                "id": "774208",
+                "name": "ABC",
+                "type": "admin"
+              },
+              "created_at": 1726488990,
+              "id": "147",
+              "part_type": "assignment",
+              "redacted": false,
+              "type": "ticket_part",
+              "updated_at": 1726488990
+            },
+            "type": "ticket_ticket_part"
+          },
+          "type": "notification_event_data"
+        },
+        "delivered_at": 0,
+        "delivery_attempts": 1,
+        "delivery_status": "pending",
+        "first_sent_at": 1726488992,
+        "id": "notif_6d5cdb7-2613-4dfc-8afb-646d0d79ab72",
+        "service": "ticket",
+        "topic": "ticket.admin.assigned",
+        "type": "notification_event",
+        "updated_at_ms": 1726488990000.0
+      },
+      "expected_message": "{\n  \"data\" : {\n    \"item\" : {\n      \"ticket\" : {\n        \"ticket_state\" : \"submitted\",\n        \"ticket_type\" : {\n          \"workspace_id\" : \"fq6rl0h\",\n          \"archived\" : false,\n          \"is_internal\" : false,\n          \"updated_at\" : 1726469971,\n          \"ticket_type_attributes\" : {\n            \"data\" : [ {\n              \"input_options\" : {\n                \"multiline\" : false\n              },\n              \"description\" : \"\",\n              \"created_at\" : 1726469971,\n              \"type\" : \"ticket_type_attribute\",\n              \"visible_on_create\" : true,\n              \"workspace_id\" : \"fq6rl0h\",\n              \"visible_to_contacts\" : true,\n              \"archived\" : false,\n              \"default\" : true,\n              \"ticket_type_id\" : 5,\n              \"updated_at\" : 1726469971,\n              \"name\" : \"_default_title_\",\n              \"data_type\" : \"string\",\n              \"required_to_create_for_contacts\" : false,\n              \"id\" : \"5181691\",\n              \"required_to_create\" : false,\n              \"order\" : 0\n            }, {\n              \"input_options\" : {\n                \"multiline\" : true\n              },\n              \"description\" : \"\",\n              \"created_at\" : 1726469971,\n              \"type\" : \"ticket_type_attribute\",\n              \"visible_on_create\" : true,\n              \"workspace_id\" : \"fq6rl0h\",\n              \"visible_to_contacts\" : true,\n              \"archived\" : false,\n              \"default\" : true,\n              \"ticket_type_id\" : 5,\n              \"updated_at\" : 1726469971,\n              \"name\" : \"_default_description_\",\n              \"data_type\" : \"string\",\n              \"required_to_create_for_contacts\" : false,\n              \"id\" : \"5181692\",\n              \"required_to_create\" : false,\n              \"order\" : 1\n            } ],\n            \"type\" : \"list\"\n          },\n          \"name\" : \"Demo ticket type\",\n          \"icon\" : \"📈\",\n          \"description\" : \"\",\n          \"created_at\" : 1726469971,\n          \"id\" : \"5\",\n          \"type\" : \"ticket_type\",\n          \"category\" : \"Customer\"\n        },\n        \"ticket_parts\" : {\n          \"ticket_parts\" : [ {\n            \"updated_at\" : 1726488973,\n            \"redacted\" : false,\n            \"author\" : {\n              \"name\" : \"Fin\",\n              \"id\" : \"774209\",\n              \"type\" : \"bot\",\n              \"email\" : \"operator+fq6rl0h@intercom.io\"\n            },\n            \"created_at\" : 1726488973,\n            \"part_type\" : \"language_detection_details\",\n            \"id\" : \"142\",\n            \"type\" : \"ticket_part\"\n          }, {\n            \"updated_at\" : 1726488976,\n            \"redacted\" : false,\n            \"author\" : {\n              \"name\" : \"Fin\",\n              \"id\" : \"7742909\",\n              \"type\" : \"bot\",\n              \"email\" : \"operator+fq6rl0h@intercom.io\"\n            },\n            \"created_at\" : 1726488976,\n            \"part_type\" : \"channel_and_reply_time_expectation\",\n            \"id\" : \"143\",\n            \"type\" : \"ticket_part\",\n            \"body\" : \"<p>Crest will be back tomorrow.</p>\"\n          }, {\n            \"updated_at\" : 1726488977,\n            \"redacted\" : false,\n            \"author\" : {\n              \"name\" : \"Fin\",\n              \"id\" : \"774209\",\n              \"type\" : \"bot\",\n              \"email\" : \"operator+fq6rl0h@intercom.io\"\n            },\n            \"created_at\" : 1726488977,\n            \"part_type\" : \"comment\",\n            \"id\" : \"144\",\n            \"type\" : \"ticket_part\",\n            \"body\" : \"<p>Give the team a way to reach you:</p>\"\n          }, {\n            \"updated_at\" : 1726488977,\n            \"redacted\" : false,\n            \"author\" : {\n              \"name\" : \"Fin\",\n              \"id\" : \"7742909\",\n              \"type\" : \"bot\",\n              \"email\" : \"operator+fq6rl0h@intercom.io\"\n            },\n            \"created_at\" : 1726488977,\n            \"part_type\" : \"attribute_collector\",\n            \"id\" : \"145\",\n            \"type\" : \"ticket_part\"\n          }, {\n            \"ticket_state\" : \"submitted\",\n            \"previous_ticket_state\" : \"submitted\",\n            \"updated_at\" : 1726488984,\n            \"redacted\" : false,\n            \"author\" : {\n              \"name\" : \"ABC\",\n              \"id\" : \"772908\",\n              \"type\" : \"admin\",\n              \"email\" : \"abc@xyz.com\"\n            },\n            \"created_at\" : 1726488984,\n            \"part_type\" : \"ticket_state_updated_by_admin\",\n            \"id\" : \"146\",\n            \"type\" : \"ticket_part\"\n          }, {\n            \"updated_at\" : 1726488990,\n            \"redacted\" : false,\n            \"author\" : {\n              \"name\" : \"ABC\",\n              \"id\" : \"774208\",\n              \"type\" : \"admin\",\n              \"email\" : \"abc@xyz.com\"\n            },\n            \"created_at\" : 1726488990,\n            \"part_type\" : \"assignment\",\n            \"id\" : \"147\",\n            \"type\" : \"ticket_part\",\n            \"assigned_to\" : {\n              \"id\" : \"774208\",\n              \"type\" : \"admin\"\n            }\n          } ],\n          \"total_count\" : 6,\n          \"type\" : \"ticket_part.list\"\n        },\n        \"created_at\" : 1726488972,\n        \"type\" : \"ticket\",\n        \"ticket_id\" : \"20\",\n        \"ticket_state_external_label\" : \"Submitted\",\n        \"admin_assignee_id\" : \"774208\",\n        \"team_assignee_id\" : \"0\",\n        \"updated_at\" : 1726488990,\n        \"is_shared\" : true,\n        \"ticket_state_internal_label\" : \"Submitted\",\n        \"id\" : \"21\",\n        \"linked_objects\" : {\n          \"total_count\" : 0,\n          \"has_more\" : false,\n          \"type\" : \"list\"\n        },\n        \"category\" : \"Customer\",\n        \"contacts\" : {\n          \"type\" : \"contact.list\",\n          \"contacts\" : [ {\n            \"external_id\" : \"b601551-5c33-4ab3-ab1a-3ab383596b13\",\n            \"id\" : \"66e82187d198b34128a84ac\",\n            \"type\" : \"contact\"\n          } ]\n        },\n        \"open\" : true\n      },\n      \"type\" : \"ticket_ticket_part\",\n      \"ticket_part\" : {\n        \"updated_at\" : 1726488990,\n        \"redacted\" : false,\n        \"author\" : {\n          \"name\" : \"ABC\",\n          \"id\" : \"774208\",\n          \"type\" : \"admin\",\n          \"email\" : \"abc@xyz.com\"\n        },\n        \"created_at\" : 1726488990,\n        \"part_type\" : \"assignment\",\n        \"id\" : \"147\",\n        \"type\" : \"ticket_part\",\n        \"assigned_to\" : {\n          \"id\" : \"772908\",\n          \"type\" : \"admin\"\n        }\n      }\n    },\n    \"type\" : \"notification_event_data\"\n  },\n  \"delivery_attempts\" : 1,\n  \"service\" : \"ticket\",\n  \"first_sent_at\" : 1726488992,\n  \"topic\" : \"ticket.admin.assigned\",\n  \"created_at\" : 1726488992,\n  \"id\" : \"notif_6d5cdb7-2613-4dfc-8afb-646d0d79ab72\",\n  \"updated_at_ms\" : 1726488990000,\n  \"type\" : \"notification_event\",\n  \"app_id\" : \"fq6rl0h\",\n  \"delivered_at\" : 0,\n  \"delivery_status\" : \"pending\"\n}",
+      "expected_status": null,
+      "expected_service": "ticket",
+      "expected_timestamp": 1726488990000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

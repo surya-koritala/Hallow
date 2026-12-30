@@ -31,6 +31,12 @@ fn give_back_freed_memory() {
 fn main() -> ExitCode {
     #[cfg(all(feature = "hw-accel", target_os = "linux"))]
     give_back_freed_memory();
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|command| command == "run")
+    {
+        hallow::control::upgrade::start_newest();
+    }
     // Do not hold stdio locks for process lifetime: obslog writes stderr from tokio worker threads.
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();

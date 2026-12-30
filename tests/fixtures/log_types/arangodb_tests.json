@@ -1,0 +1,75 @@
+{
+  "id": "arangodb",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "arangodb/assets/logs/arangodb_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2022-04-25T21:58:51Z [476] WARNING [118b0] {memory} maximum number of memory mappings per process is 262144, which seems too low. it is recommended to set it to at least 320000",
+      "expected_custom": {
+        "level": "WARNING",
+        "log_id": "118b0",
+        "process": {
+          "id": 476
+        },
+        "timestamp": 1650923931000,
+        "topic": "memory"
+      },
+      "expected_message": "maximum number of memory mappings per process is 262144, which seems too low. it is recommended to set it to at least 320000",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1650923931000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2021-06-08T16:09:31Z [1] INFO [prepare@EngineSelectorFeature.cpp:187] [144fe] using storage engine 'rocksdb'",
+      "expected_custom": {
+        "level": "INFO",
+        "log_id": "144fe",
+        "logger": {
+          "file_name": "EngineSelectorFeature.cpp",
+          "line_number": 187.0,
+          "method_name": "prepare"
+        },
+        "process": {
+          "id": 1
+        },
+        "timestamp": 1623168571000
+      },
+      "expected_message": "using storage engine 'rocksdb'",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1623168571000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2021-06-08T16:09:31Z [1] INFO [prepare@AuthenticationFeature.cpp:190] [43396] {authentication} Jwt secret not specified, generating...",
+      "expected_custom": {
+        "level": "INFO",
+        "log_id": "43396",
+        "logger": {
+          "file_name": "AuthenticationFeature.cpp",
+          "line_number": 190.0,
+          "method_name": "prepare"
+        },
+        "process": {
+          "id": 1
+        },
+        "timestamp": 1623168571000,
+        "topic": "authentication"
+      },
+      "expected_message": "Jwt secret not specified, generating...",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1623168571000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

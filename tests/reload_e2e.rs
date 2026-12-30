@@ -233,7 +233,7 @@ fn render_config_toml(
     card_enabled: bool,
     card_cap: u32,
     allow_user_id: bool,
-    logs_enabled: bool,
+    drops_logs: bool,
     max_trace_mem: &str,
 ) -> String {
     let allowlist = if allow_user_id {
@@ -277,10 +277,10 @@ window_interval = "5m"
 action = "rewrite_overflow"
 allowlist_keys = {allowlist}
 
-[logs]
-enabled = {logs_enabled}
-max_templates = 256
-fold_window = "2s"
+[pipelines]
+enabled = {drops_logs}
+routes = [{{ name = "all", filter = "true", pipeline = "drop" }}]
+pipelines = [{{ name = "drop", steps = [{{ type = "drop_event" }}] }}]
 "#
     )
 }
@@ -305,7 +305,7 @@ async fn http_req(
 
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn post_reload_updates_sampling_cardinality_and_logs_live_with_zero_drops() {
+async fn post_reload_updates_sampling_cardinality_and_pipelines_live() {
     let sink = MockHotSink::start().await;
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
 
@@ -319,7 +319,7 @@ async fn post_reload_updates_sampling_cardinality_and_logs_live_with_zero_drops(
         .await
         .unwrap();
 
-    // --- Phase 1: Pre-reload policies (0% healthy traces, strict cap=50, logs folding ON) ---
+    // --- Phase 1: Pre-reload policies (0% healthy traces, strict cap=50, logs dropped) ---
     let (st, _) = http_req(
         &client,
         Method::POST,
@@ -364,11 +364,7 @@ async fn post_reload_updates_sampling_cardinality_and_logs_live_with_zero_drops(
             > 0,
         "cardinality firewall must quarantine 200-tag bomb at cap=50"
     );
-    assert_eq!(
-        srv.metrics.logs_folded_suppressed.load(Ordering::Relaxed),
-        19,
-        "Drain folder must fold 19 of 20 identical storm logs"
-    );
+    assert_eq!(sink.log_records.load(Ordering::Relaxed), 0);
 
     // --- Phase 2: Invalid & immutable reload requests are rejected cleanly without disruption ---
     let (st, _) = http_req(
@@ -503,7 +499,7 @@ async fn post_reload_updates_sampling_cardinality_and_logs_live_with_zero_drops(
     assert_eq!(
         sink.log_records.load(Ordering::Relaxed),
         logs_before + 10,
-        "disabling Drain log folding live must pass all 10 logs straight through"
+        "without the pipeline all 10 logs must arrive"
     );
     assert!(
         sink.metric_batches.lock().unwrap().len() >= 2,

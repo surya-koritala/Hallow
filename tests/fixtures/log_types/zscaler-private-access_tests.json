@@ -1,0 +1,861 @@
+{
+  "id": "zscaler-private-access",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "zscaler_private_access/assets/logs/zscaler-private-access_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"User\" : \"financeadmin@test.com\",\n  \"ClientAuditUpdate\" : \"0\",\n  \"RequestID\" : \"b11bb11b-2233-bbc2-223bc223456b\",\n  \"ObjectID\" : \"98765432100123457\",\n  \"EventType\" : \"audit-logs\",\n  \"AuditOperationType\" : \"Sign In\",\n  \"CustomerID\" : 22345678901234567,\n  \"ModifiedBy\" : 99887766554433221,\n  \"ObjectName\" : \"finance.test.com\",\n  \"ObjectType\" : \"Authentication\",\n  \"ModifiedTime\" : \"2025-08-28T07:02:15.000Z\",\n  \"AuditNewValue\" : \"{\\\"id\\\":\\\"98765432100123457\\\",\\\"name\\\":\\\"finance.test.com\\\",\\\"applicationId\\\":\\\"22312312312312301\\\",\\\"applicationPort\\\":\\\"8443\\\",\\\"applicationProtocol\\\":\\\"HTTPS\\\",\\\"certificateId\\\":\\\"20203040506070810\\\",\\\"domain\\\":\\\"finance.test.com\\\",\\\"enabled\\\":\\\"true\\\",\\\"hidden\\\":\\\"false\\\",\\\"path\\\":\\\"/portal\\\",\\\"portal\\\":\\\"true\\\",\\\"trustUntrustedCert\\\":\\\"false\\\"}\",\n  \"CreationTime\" : \"2025-08-28T07:02:15.000Z\",\n  \"AuditOldValue\" : \"\"\n}",
+      "expected_custom": {
+        "AuditNewValue": "{\"id\":\"98765432100123457\",\"name\":\"finance.test.com\",\"applicationId\":\"22312312312312301\",\"applicationPort\":\"8443\",\"applicationProtocol\":\"HTTPS\",\"certificateId\":\"20203040506070810\",\"domain\":\"finance.test.com\",\"enabled\":\"true\",\"hidden\":\"false\",\"path\":\"/portal\",\"portal\":\"true\",\"trustUntrustedCert\":\"false\"}",
+        "AuditOldValue": "",
+        "AuditOperationType": "Sign In",
+        "ClientAuditUpdate": "0",
+        "CreationTime": "2025-08-28T07:02:15.000Z",
+        "CustomerID": 22345678901234567,
+        "EventType": "audit-logs",
+        "ModifiedBy": 99887766554433221,
+        "ModifiedTime": "2025-08-28T07:02:15.000Z",
+        "ObjectID": "98765432100123457",
+        "ObjectName": "finance.test.com",
+        "ObjectType": "Authentication",
+        "RequestID": "b11bb11b-2233-bbc2-223bc223456b",
+        "User": "financeadmin@test.com",
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Logon",
+          "actor": {
+            "user": {
+              "account": {
+                "uid": "22345678901234567"
+              },
+              "name": "financeadmin@test.com",
+              "uid": "99887766554433221"
+            }
+          },
+          "auth_protocol": "ZPA",
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Authentication",
+          "class_uid": 3002,
+          "dst_endpoint": {
+            "name": "finance.test.com",
+            "uid": "98765432100123457"
+          },
+          "metadata": {
+            "event_code": "Sign In",
+            "original_time": "2025-08-28T07:02:15.000Z",
+            "product": {
+              "name": "Zscaler Private Access",
+              "vendor_name": "Zscaler"
+            },
+            "uid": "b11bb11b-2233-bbc2-223bc223456b",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_detail": "Sign In",
+          "status_id": 1,
+          "time": 1756364535000,
+          "user": {
+            "name": "financeadmin@test.com",
+            "uid": "99887766554433221"
+          }
+        },
+        "timestamp": "2025-08-28T07:02:15.000Z",
+        "usr": {
+          "email": "financeadmin@test.com",
+          "id": 99887766554433221
+        }
+      },
+      "expected_message": "{\n  \"User\" : \"financeadmin@test.com\",\n  \"ClientAuditUpdate\" : \"0\",\n  \"RequestID\" : \"b11bb11b-2233-bbc2-223bc223456b\",\n  \"ObjectID\" : \"98765432100123457\",\n  \"EventType\" : \"audit-logs\",\n  \"AuditOperationType\" : \"Sign In\",\n  \"CustomerID\" : 22345678901234567,\n  \"ModifiedBy\" : 99887766554433221,\n  \"ObjectName\" : \"finance.test.com\",\n  \"ObjectType\" : \"Authentication\",\n  \"ModifiedTime\" : \"2025-08-28T07:02:15.000Z\",\n  \"AuditNewValue\" : \"{\\\"id\\\":\\\"98765432100123457\\\",\\\"name\\\":\\\"finance.test.com\\\",\\\"applicationId\\\":\\\"22312312312312301\\\",\\\"applicationPort\\\":\\\"8443\\\",\\\"applicationProtocol\\\":\\\"HTTPS\\\",\\\"certificateId\\\":\\\"20203040506070810\\\",\\\"domain\\\":\\\"finance.test.com\\\",\\\"enabled\\\":\\\"true\\\",\\\"hidden\\\":\\\"false\\\",\\\"path\\\":\\\"/portal\\\",\\\"portal\\\":\\\"true\\\",\\\"trustUntrustedCert\\\":\\\"false\\\"}\",\n  \"CreationTime\" : \"2025-08-28T07:02:15.000Z\",\n  \"AuditOldValue\" : \"\"\n}",
+      "expected_status": null,
+      "expected_service": "audit-logs",
+      "expected_timestamp": 1756364535000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"Connector\" : \"Seattle App Connector 1\",\n  \"SessionType\" : \"ZPN_ASSISTANT_BROKER_CONTROL\",\n  \"ZEN\" : \"US-NY-8179\",\n  \"TotalBytesRx\" : 10902554,\n  \"Platform\" : \"el7\",\n  \"TotalBytesTx\" : 48931771,\n  \"Customer\" : \"Safe March\",\n  \"PublicIP\" : \"52.224.237.221\",\n  \"EventType\" : \"app-connector-status\",\n  \"MicroTenantID\" : \"145257480799129312\",\n  \"Latitude\" : 47.0,\n  \"TimestampUnAuthentication\" : \"\",\n  \"HostStartTime\" : \"1513229995\",\n  \"ServiceCount\" : 2,\n  \"CPUUtilization\" : 1,\n  \"MemUtilization\" : 20,\n  \"ErrorsRxInterface\" : 0,\n  \"PacketsTxInterface\" : 1797471190,\n  \"Version\" : \"19.20.3\",\n  \"SessionStatus\" : \"ZPN_STATUS_AUTHENTICATED\",\n  \"InterfaceDefRoute\" : \"eth0\",\n  \"DiscardsRxInterface\" : 0,\n  \"CountryCode\" : \"US\",\n  \"PacketsRxInterface\" : 1617569938,\n  \"DefRouteGW\" : \"10.0.0.1\",\n  \"BytesTxInterface\" : 192958782635,\n  \"ErrorsTxInterface\" : 0,\n  \"TimestampAuthentication\" : \"2019-06-27T05:05:23.348Z\",\n  \"PrimaryDNSResolver\" : \"168.63.129.16\",\n  \"NumOfInterfaces\" : 2,\n  \"BytesRxInterface\" : 319831966346,\n  \"Longitude\" : -122.0,\n  \"DiscardsTxInterface\" : 0,\n  \"PrivateIP\" : \"10.0.0.4\",\n  \"ConnectorStartTime\" : \"1555920005\",\n  \"ConnectorGroup\" : \"Azure App Connectors\",\n  \"LogTimestamp\" : \"2025-08-28T08:15:42Z\",\n  \"SessionID\" : \"8A64Qwj9zCkfYDGJVoUZ\"\n}",
+      "expected_custom": {
+        "BytesRxInterface": 319831966346,
+        "BytesTxInterface": 192958782635,
+        "CPUUtilization": 1,
+        "Connector": "Seattle App Connector 1",
+        "ConnectorGroup": "Azure App Connectors",
+        "ConnectorStartTime": "1555920005",
+        "CountryCode": "US",
+        "Customer": "Safe March",
+        "DefRouteGW": "10.0.0.1",
+        "DiscardsRxInterface": 0,
+        "DiscardsTxInterface": 0,
+        "ErrorsRxInterface": 0,
+        "ErrorsTxInterface": 0,
+        "EventType": "app-connector-status",
+        "HostStartTime": "1513229995",
+        "InterfaceDefRoute": "eth0",
+        "Latitude": 47,
+        "LogTimestamp": "2025-08-28T08:15:42Z",
+        "Longitude": -122,
+        "MemUtilization": 20,
+        "MicroTenantID": "145257480799129312",
+        "NumOfInterfaces": 2,
+        "PacketsRxInterface": 1617569938,
+        "PacketsTxInterface": 1797471190,
+        "Platform": "el7",
+        "PrimaryDNSResolver": "168.63.129.16",
+        "PrivateIP": "10.0.0.4",
+        "PublicIP": "52.224.237.221",
+        "ServiceCount": 2,
+        "SessionID": "8A64Qwj9zCkfYDGJVoUZ",
+        "SessionStatus": "ZPN_STATUS_AUTHENTICATED",
+        "SessionType": "ZPN_ASSISTANT_BROKER_CONTROL",
+        "TimestampAuthentication": "2019-06-27T05:05:23.348Z",
+        "TimestampUnAuthentication": "",
+        "TotalBytesRx": 10902554,
+        "TotalBytesTx": 48931771,
+        "Version": "19.20.3",
+        "ZEN": "US-NY-8179",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "52.224.237.221"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Log",
+          "category_name": "Discovery",
+          "category_uid": 5,
+          "class_name": "Device Inventory Info",
+          "class_uid": 5001,
+          "device": {
+            "groups": {
+              "name": "Azure App Connectors"
+            },
+            "ip": "52.224.237.221",
+            "location": {
+              "country": "US"
+            },
+            "name": "Seattle App Connector 1",
+            "os": {
+              "name": "el7",
+              "type": "Linux",
+              "type_id": 200,
+              "version": "19.20.3"
+            },
+            "region": "US-NY-8179",
+            "type": "Server",
+            "type_id": 1,
+            "uid": "8A64Qwj9zCkfYDGJVoUZ"
+          },
+          "metadata": {
+            "event_code": "ZPN_STATUS_AUTHENTICATED",
+            "product": {
+              "name": "Zscaler Private Access",
+              "vendor_name": "Zscaler"
+            },
+            "tenant_uid": "145257480799129312",
+            "uid": "8A64Qwj9zCkfYDGJVoUZ",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_code": "ZPN_STATUS_AUTHENTICATED",
+          "status_detail": "ZPN_STATUS_AUTHENTICATED",
+          "status_id": 1,
+          "time": 1756368942000
+        }
+      },
+      "expected_message": "{\n  \"Connector\" : \"Seattle App Connector 1\",\n  \"SessionType\" : \"ZPN_ASSISTANT_BROKER_CONTROL\",\n  \"ZEN\" : \"US-NY-8179\",\n  \"TotalBytesRx\" : 10902554,\n  \"Platform\" : \"el7\",\n  \"TotalBytesTx\" : 48931771,\n  \"Customer\" : \"Safe March\",\n  \"PublicIP\" : \"52.224.237.221\",\n  \"EventType\" : \"app-connector-status\",\n  \"MicroTenantID\" : \"145257480799129312\",\n  \"Latitude\" : 47.0,\n  \"TimestampUnAuthentication\" : \"\",\n  \"HostStartTime\" : \"1513229995\",\n  \"ServiceCount\" : 2,\n  \"CPUUtilization\" : 1,\n  \"MemUtilization\" : 20,\n  \"ErrorsRxInterface\" : 0,\n  \"PacketsTxInterface\" : 1797471190,\n  \"Version\" : \"19.20.3\",\n  \"SessionStatus\" : \"ZPN_STATUS_AUTHENTICATED\",\n  \"InterfaceDefRoute\" : \"eth0\",\n  \"DiscardsRxInterface\" : 0,\n  \"CountryCode\" : \"US\",\n  \"PacketsRxInterface\" : 1617569938,\n  \"DefRouteGW\" : \"10.0.0.1\",\n  \"BytesTxInterface\" : 192958782635,\n  \"ErrorsTxInterface\" : 0,\n  \"TimestampAuthentication\" : \"2019-06-27T05:05:23.348Z\",\n  \"PrimaryDNSResolver\" : \"168.63.129.16\",\n  \"NumOfInterfaces\" : 2,\n  \"BytesRxInterface\" : 319831966346,\n  \"Longitude\" : -122.0,\n  \"DiscardsTxInterface\" : 0,\n  \"PrivateIP\" : \"10.0.0.4\",\n  \"ConnectorStartTime\" : \"1555920005\",\n  \"ConnectorGroup\" : \"Azure App Connectors\",\n  \"LogTimestamp\" : \"2025-08-28T08:15:42Z\",\n  \"SessionID\" : \"8A64Qwj9zCkfYDGJVoUZ\"\n}",
+      "expected_status": null,
+      "expected_service": "app-connector-status",
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"ZEN\" : \"broker3.eu1\",\n  \"TotalBytesRx\" : 5123432,\n  \"ClientType\" : \"zpn_client_type_zapp\",\n  \"TotalBytesTx\" : 7234321,\n  \"Platform\" : \"windows\",\n  \"Customer\" : \"Contoso Corp\",\n  \"PublicIP\" : \"52.174.23.17\",\n  \"EventType\" : \"user-status\",\n  \"MicroTenantID\" : \"23459872345987\",\n  \"TrustedNetworksNames\" : \"Corp_London\",\n  \"Latitude\" : 51.5074,\n  \"TimestampUnAuthentication\" : \"\",\n  \"TrustedNetworks\" : \"TN2_eu1\",\n  \"Idp\" : \"AzureAD\",\n  \"PosturesHit\" : [ \"vpn-secure,av-installed\" ],\n  \"Version\" : \"20.1.0-12-g5e7d3b9\",\n  \"CertificateCN\" : \"slogger3.eu1.zpa.net\",\n  \"SessionStatus\" : \"ZPN_STATUS_AUTHENTICATED\",\n  \"CountryCode\" : \"GB\",\n  \"ZENLatitude\" : 52.52,\n  \"FQDNRegistered\" : \"1\",\n  \"FQDNRegisteredError\" : \"\",\n  \"SAMLAttributes\" : \"myname:alice,myemail:alice.w@contoso.com\",\n  \"Hostname\" : \"LAPTOP-AW123\",\n  \"PosturesMisses\" : [ \"disk-encryption\", \"firewall-enabled\" ],\n  \"ZENCountryCode\" : \"DE\",\n  \"TimestampAuthentication\" : \"2019-06-03T08:11:40.000Z\",\n  \"City\" : \"London\",\n  \"Longitude\" : -0.1278,\n  \"Username\" : \"alice.w\",\n  \"PrivateIP\" : \"10.0.5.12\",\n  \"ZENLongitude\" : 13.405,\n  \"LogTimestamp\" : \"2025-08-28T08:15:42Z\",\n  \"SessionID\" : \"XyZp98KlMn56\"\n}",
+      "expected_custom": {
+        "CertificateCN": "slogger3.eu1.zpa.net",
+        "City": "London",
+        "ClientType": "zpn_client_type_zapp",
+        "CountryCode": "GB",
+        "Customer": "Contoso Corp",
+        "EventType": "user-status",
+        "FQDNRegistered": "1",
+        "FQDNRegisteredError": "",
+        "Hostname": "LAPTOP-AW123",
+        "Idp": "AzureAD",
+        "Latitude": 51.5074,
+        "LogTimestamp": "2025-08-28T08:15:42Z",
+        "Longitude": -0.1278,
+        "MicroTenantID": "23459872345987",
+        "Platform": "windows",
+        "PosturesHit": [
+          "vpn-secure,av-installed"
+        ],
+        "PosturesHitCount": 1,
+        "PosturesMissCount": 2,
+        "PosturesMisses": [
+          "disk-encryption",
+          "firewall-enabled"
+        ],
+        "PrivateIP": "10.0.5.12",
+        "PublicIP": "52.174.23.17",
+        "SAMLAttributes": "myname:alice,myemail:alice.w@contoso.com",
+        "SessionID": "XyZp98KlMn56",
+        "SessionStatus": "ZPN_STATUS_AUTHENTICATED",
+        "TimestampAuthentication": "2019-06-03T08:11:40.000Z",
+        "TimestampUnAuthentication": "",
+        "TotalBytesRx": 5123432,
+        "TotalBytesTx": 7234321,
+        "TrustedNetworks": "TN2_eu1",
+        "TrustedNetworksNames": "Corp_London",
+        "Username": "alice.w",
+        "Version": "20.1.0-12-g5e7d3b9",
+        "ZEN": "broker3.eu1",
+        "ZENCountryCode": "DE",
+        "ZENLatitude": 52.52,
+        "ZENLongitude": 13.405,
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "52.174.23.17"
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Collect",
+          "category_name": "Discovery",
+          "category_uid": 5,
+          "class_name": "User Inventory Info",
+          "class_uid": 5003,
+          "metadata": {
+            "event_code": "user-status",
+            "logged_time": 1559549500000,
+            "product": {
+              "name": "Zscaler Private Access",
+              "vendor_name": "Zscaler",
+              "version": "20.1.0-12-g5e7d3b9"
+            },
+            "tenant_uid": "23459872345987",
+            "uid": "XyZp98KlMn56",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_detail": "ZPN_STATUS_AUTHENTICATED",
+          "status_id": 1,
+          "time": 1559549500000,
+          "user": {
+            "name": "alice.w",
+            "type": "User",
+            "type_id": 1,
+            "uid": "alice.w"
+          }
+        },
+        "usr": {
+          "name": "alice.w"
+        }
+      },
+      "expected_message": "{\n  \"ZEN\" : \"broker3.eu1\",\n  \"TotalBytesRx\" : 5123432,\n  \"ClientType\" : \"zpn_client_type_zapp\",\n  \"TotalBytesTx\" : 7234321,\n  \"Platform\" : \"windows\",\n  \"Customer\" : \"Contoso Corp\",\n  \"PublicIP\" : \"52.174.23.17\",\n  \"EventType\" : \"user-status\",\n  \"MicroTenantID\" : \"23459872345987\",\n  \"TrustedNetworksNames\" : \"Corp_London\",\n  \"Latitude\" : 51.5074,\n  \"TimestampUnAuthentication\" : \"\",\n  \"TrustedNetworks\" : \"TN2_eu1\",\n  \"Idp\" : \"AzureAD\",\n  \"PosturesHit\" : [ \"vpn-secure,av-installed\" ],\n  \"Version\" : \"20.1.0-12-g5e7d3b9\",\n  \"CertificateCN\" : \"slogger3.eu1.zpa.net\",\n  \"SessionStatus\" : \"ZPN_STATUS_AUTHENTICATED\",\n  \"CountryCode\" : \"GB\",\n  \"ZENLatitude\" : 52.52,\n  \"FQDNRegistered\" : \"1\",\n  \"FQDNRegisteredError\" : \"\",\n  \"SAMLAttributes\" : \"myname:alice,myemail:alice.w@contoso.com\",\n  \"Hostname\" : \"LAPTOP-AW123\",\n  \"PosturesMisses\" : [ \"disk-encryption\", \"firewall-enabled\" ],\n  \"ZENCountryCode\" : \"DE\",\n  \"TimestampAuthentication\" : \"2019-06-03T08:11:40.000Z\",\n  \"City\" : \"London\",\n  \"Longitude\" : -0.1278,\n  \"Username\" : \"alice.w\",\n  \"PrivateIP\" : \"10.0.5.12\",\n  \"ZENLongitude\" : 13.405,\n  \"LogTimestamp\" : \"2025-08-28T08:15:42Z\",\n  \"SessionID\" : \"XyZp98KlMn56\"\n}",
+      "expected_status": null,
+      "expected_service": "user-status",
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"ContentType\" : \"\",\n  \"Customer\" : \"AlphaCorp\",\n  \"EventType\" : \"app-protection\",\n  \"ClientPort\" : 54521,\n  \"ResponseHdrSize\" : 1240,\n  \"ProtocolVersion\" : \"\",\n  \"StatusCode\" : 200,\n  \"RequestBodySize\" : 0,\n  \"ExchangeSequenceIndex\" : 0,\n  \"TimestampRequestReceiveFinish\" : 1661670131000800,\n  \"ClientPublicIp\" : \"192.168.1.101\",\n  \"RequestHdrSize\" : 560,\n  \"ResponseBodySize\" : 512,\n  \"TotalBytesProcessed\" : 1752,\n  \"TimestampResponseReceiveStart\" : 1661670131002000,\n  \"InspectionReqHeadersProcessingTime\" : 500,\n  \"ParanoiaLevel\" : 2,\n  \"TimestampRequestReceiveStart\" : 1661670131000100,\n  \"InspectionReqBodyProcessingTime\" : 700,\n  \"Method\" : \"GET\",\n  \"TimestampResponseTransmitStart\" : 1661670131003000,\n  \"UpgradeHeaderPresent\" : 0,\n  \"SSLInspection\" : 1,\n  \"TimestampRequestTransmitFinish\" : 1661670131001200,\n  \"Domain\" : \"alphacorp.com\",\n  \"TotalTimeRequestTransmit\" : 300,\n  \"Application\" : 145254438888544100,\n  \"CertificateId\" : 145254438888538200,\n  \"AssistantID\" : \"alpha-key-001\",\n  \"TotalTimeResponseTransmit\" : 500,\n  \"TimestampRequestReceiveHeaderFinish\" : 1661670131000250,\n  \"TotalTimeResponseReceive\" : 900,\n  \"ContentEncoding\" : \"\",\n  \"URL\" : \"/login\",\n  \"HTTPError\" : \"success\",\n  \"ApplicationGroup\" : 145254438888544120,\n  \"TimestampRequestTransmitStart\" : 1661670131000900,\n  \"InspectionControlsHitCount\" : 0,\n  \"InspectionRespHeadersProcessingTime\" : 30,\n  \"UserID\" : \"user1@alphacorp.com\",\n  \"UserAgent\" : \"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\",\n  \"OriginDomain\" : \"\",\n  \"Protocol\" : \"1.1\",\n  \"TransferEncoding\" : \"\",\n  \"InspectionRespBodyProcessingTime\" : 5,\n  \"InspectionProfile\" : 145254438888538680,\n  \"TotalTimeRequestReceive\" : 700,\n  \"TimestampResponseReceiveFinish\" : 1661670131002900,\n  \"TimestampResponseTransmitFinish\" : 1661670131003500,\n  \"DoubleEncryption\" : 1,\n  \"Host\" : \"alphacorp.com\",\n  \"InspectionPolicy\" : 145254438888543731,\n  \"InspectionRuleProcessingTime\" : 0,\n  \"ConnectionID\" : \"a9K2s3LmTnYz84GhXvP1\",\n  \"LogTimestamp\" : \"Thu Aug 28 07:02:11 2025\"\n}",
+      "expected_custom": {
+        "Application": 145254438888544100,
+        "ApplicationGroup": 145254438888544120,
+        "AssistantID": "alpha-key-001",
+        "CertificateId": 145254438888538200,
+        "ClientPort": 54521,
+        "ClientPublicIp": "192.168.1.101",
+        "ConnectionID": "a9K2s3LmTnYz84GhXvP1",
+        "ContentEncoding": "",
+        "ContentType": "",
+        "Customer": "AlphaCorp",
+        "Domain": "alphacorp.com",
+        "DoubleEncryption": 1,
+        "EventType": "app-protection",
+        "ExchangeSequenceIndex": 0,
+        "HTTPError": "success",
+        "Host": "alphacorp.com",
+        "InspectionControlsHitCount": 0,
+        "InspectionPolicy": 145254438888543731,
+        "InspectionProfile": 145254438888538680,
+        "InspectionReqBodyProcessingTime": 700,
+        "InspectionReqHeadersProcessingTime": 500,
+        "InspectionRespBodyProcessingTime": 5,
+        "InspectionRespHeadersProcessingTime": 30,
+        "InspectionRuleProcessingTime": 0,
+        "LogTimestamp": "Thu Aug 28 07:02:11 2025",
+        "Method": "GET",
+        "OriginDomain": "",
+        "ParanoiaLevel": 2,
+        "Protocol": "1.1",
+        "ProtocolVersion": "",
+        "RequestBodySize": 0,
+        "RequestHdrSize": 560,
+        "ResponseBodySize": 512,
+        "ResponseHdrSize": 1240,
+        "SSLInspection": 1,
+        "StatusCode": 200,
+        "TimestampRequestReceiveFinish": 1661670131000800,
+        "TimestampRequestReceiveHeaderFinish": 1661670131000250,
+        "TimestampRequestReceiveStart": 1661670131000100,
+        "TimestampRequestTransmitFinish": 1661670131001200,
+        "TimestampRequestTransmitStart": 1661670131000900,
+        "TimestampResponseReceiveFinish": 1661670131002900,
+        "TimestampResponseReceiveStart": 1661670131002000,
+        "TimestampResponseTransmitFinish": 1661670131003500,
+        "TimestampResponseTransmitStart": 1661670131003000,
+        "TotalBytesProcessed": 1752,
+        "TotalTimeRequestReceive": 700,
+        "TotalTimeRequestTransmit": 300,
+        "TotalTimeResponseReceive": 900,
+        "TotalTimeResponseTransmit": 500,
+        "TransferEncoding": "",
+        "URL": "/login",
+        "UpgradeHeaderPresent": 0,
+        "UserAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        "UserID": "user1@alphacorp.com",
+        "http": {
+          "method": "GET",
+          "status_code": 200,
+          "url": "/login",
+          "useragent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+          "useragent_details": {
+            "browser": {
+              "family": "Other"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "10"
+            }
+          },
+          "version": ""
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.168.1.101",
+            "port": 54521
+          }
+        },
+        "ocsf": {
+          "activity_id": 3,
+          "activity_name": "Get",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "HTTP Activity",
+          "class_uid": 4002,
+          "connection_info": {
+            "direction": "Inbound",
+            "direction_id": 1,
+            "uid": "a9K2s3LmTnYz84GhXvP1"
+          },
+          "dst_endpoint": {
+            "domain": "alphacorp.com",
+            "hostname": "alphacorp.com"
+          },
+          "http_request": {
+            "body_length": 0,
+            "http_method": "GET",
+            "url": {
+              "domain": "alphacorp.com",
+              "hostname": "alphacorp.com",
+              "path": "/login"
+            },
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "version": "1.1"
+          },
+          "http_response": {
+            "body_length": 512,
+            "code": 200,
+            "content_type": "",
+            "message": "success"
+          },
+          "metadata": {
+            "event_code": "GET",
+            "product": {
+              "name": "Zscaler Private Access",
+              "vendor_name": "Zscaler"
+            },
+            "tenant_uid": "AlphaCorp",
+            "uid": "a9K2s3LmTnYz84GhXvP1",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.168.1.101",
+            "owner": {
+              "name": "user1@alphacorp.com"
+            },
+            "port": 54521
+          },
+          "status": "Success",
+          "status_code": "200",
+          "status_detail": "success",
+          "status_id": 1,
+          "time": 1756364531000
+        },
+        "timestamp": 1756364531000,
+        "usr": {
+          "id": "user1@alphacorp.com"
+        }
+      },
+      "expected_message": "{\n  \"ContentType\" : \"\",\n  \"Customer\" : \"AlphaCorp\",\n  \"EventType\" : \"app-protection\",\n  \"ClientPort\" : 54521,\n  \"ResponseHdrSize\" : 1240,\n  \"ProtocolVersion\" : \"\",\n  \"StatusCode\" : 200,\n  \"RequestBodySize\" : 0,\n  \"ExchangeSequenceIndex\" : 0,\n  \"TimestampRequestReceiveFinish\" : 1661670131000800,\n  \"ClientPublicIp\" : \"192.168.1.101\",\n  \"RequestHdrSize\" : 560,\n  \"ResponseBodySize\" : 512,\n  \"TotalBytesProcessed\" : 1752,\n  \"TimestampResponseReceiveStart\" : 1661670131002000,\n  \"InspectionReqHeadersProcessingTime\" : 500,\n  \"ParanoiaLevel\" : 2,\n  \"TimestampRequestReceiveStart\" : 1661670131000100,\n  \"InspectionReqBodyProcessingTime\" : 700,\n  \"Method\" : \"GET\",\n  \"TimestampResponseTransmitStart\" : 1661670131003000,\n  \"UpgradeHeaderPresent\" : 0,\n  \"SSLInspection\" : 1,\n  \"TimestampRequestTransmitFinish\" : 1661670131001200,\n  \"Domain\" : \"alphacorp.com\",\n  \"TotalTimeRequestTransmit\" : 300,\n  \"Application\" : 145254438888544100,\n  \"CertificateId\" : 145254438888538200,\n  \"AssistantID\" : \"alpha-key-001\",\n  \"TotalTimeResponseTransmit\" : 500,\n  \"TimestampRequestReceiveHeaderFinish\" : 1661670131000250,\n  \"TotalTimeResponseReceive\" : 900,\n  \"ContentEncoding\" : \"\",\n  \"URL\" : \"/login\",\n  \"HTTPError\" : \"success\",\n  \"ApplicationGroup\" : 145254438888544120,\n  \"TimestampRequestTransmitStart\" : 1661670131000900,\n  \"InspectionControlsHitCount\" : 0,\n  \"InspectionRespHeadersProcessingTime\" : 30,\n  \"UserID\" : \"user1@alphacorp.com\",\n  \"UserAgent\" : \"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\",\n  \"OriginDomain\" : \"\",\n  \"Protocol\" : \"1.1\",\n  \"TransferEncoding\" : \"\",\n  \"InspectionRespBodyProcessingTime\" : 5,\n  \"InspectionProfile\" : 145254438888538680,\n  \"TotalTimeRequestReceive\" : 700,\n  \"TimestampResponseReceiveFinish\" : 1661670131002900,\n  \"TimestampResponseTransmitFinish\" : 1661670131003500,\n  \"DoubleEncryption\" : 1,\n  \"Host\" : \"alphacorp.com\",\n  \"InspectionPolicy\" : 145254438888543731,\n  \"InspectionRuleProcessingTime\" : 0,\n  \"ConnectionID\" : \"a9K2s3LmTnYz84GhXvP1\",\n  \"LogTimestamp\" : \"Thu Aug 28 07:02:11 2025\"\n}",
+      "expected_status": null,
+      "expected_service": "app-protection",
+      "expected_timestamp": 1756364531000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"Origin\" : \"https://beta.demo.org\",\n  \"ClientPrivateIp\" : \"192.168.1.25\",\n  \"Customer\" : \"Beta Testers\",\n  \"EventType\" : \"browser-access\",\n  \"TotalTimeResponseTransmit\" : 2,\n  \"TimestampRequestReceiveHeaderFinish\" : \"2025-08-28T07:06:48.553Z\",\n  \"TotalTimeResponseReceive\" : 3,\n  \"Exporter\" : \"edge-instance-03\",\n  \"StatusCode\" : 502,\n  \"URL\" : \"/api/v1/login\",\n  \"CorsToken\" : \"token_login_345\",\n  \"ResponseSize\" : 498,\n  \"TimestampRequestReceiveFinish\" : \"2025-08-28T07:06:48.556Z\",\n  \"ClientPublicIp\" : \"198.51.100.10\",\n  \"TimestampRequestTransmitStart\" : \"2025-08-28T07:06:48.590Z\",\n  \"TotalTimeConnectionSetup\" : 34,\n  \"UserAgent\" : \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15\",\n  \"XFF\" : \"198.51.100.42\",\n  \"TimestampResponseReceiveStart\" : \"2025-08-28T07:06:48.701Z\",\n  \"Protocol\" : \"HTTPS\",\n  \"ConnectionStatus\" : \"Redirect\",\n  \"ClientPublicPort\" : 60012,\n  \"NameID\" : \"jane.doe@demo.org\",\n  \"RequestSize\" : 1200,\n  \"ConnectionReason\" : \"AuthRedirect\",\n  \"TotalTimeRequestReceive\" : 4,\n  \"TimestampRequestReceiveStart\" : \"2025-08-28T07:06:48.552Z\",\n  \"TimestampResponseReceiveFinish\" : \"2025-08-28T07:06:48.704Z\",\n  \"TimestampResponseTransmitFinish\" : \"2025-08-28T07:06:48.712Z\",\n  \"ApplicationPort\" : 443,\n  \"Host\" : \"api.beta.demo.org\",\n  \"Method\" : \"POST\",\n  \"TimestampResponseTransmitStart\" : \"2025-08-28T07:06:48.710Z\",\n  \"ConnectionID\" : \"xyz908op\",\n  \"TotalTimeServerResponse\" : 109,\n  \"TimestampRequestTransmitFinish\" : \"2025-08-28T07:06:48.592Z\",\n  \"LogTimestamp\" : \"Thu August 28 07:12:25 2025\",\n  \"TotalTimeRequestTransmit\" : 2\n}",
+      "expected_custom": {
+        "ApplicationPort": 443,
+        "ClientPrivateIp": "192.168.1.25",
+        "ClientPublicIp": "198.51.100.10",
+        "ClientPublicPort": 60012,
+        "ConnectionID": "xyz908op",
+        "ConnectionReason": "AuthRedirect",
+        "ConnectionStatus": "Redirect",
+        "CorsToken": "token_login_345",
+        "Customer": "Beta Testers",
+        "EventType": "browser-access",
+        "Exporter": "edge-instance-03",
+        "Host": "api.beta.demo.org",
+        "LogTimestamp": "Thu August 28 07:12:25 2025",
+        "Method": "POST",
+        "NameID": "jane.doe@demo.org",
+        "Origin": "https://beta.demo.org",
+        "Protocol": "HTTPS",
+        "RequestSize": 1200,
+        "ResponseSize": 498,
+        "StatusCode": 502,
+        "TimestampRequestReceiveFinish": "2025-08-28T07:06:48.556Z",
+        "TimestampRequestReceiveHeaderFinish": "2025-08-28T07:06:48.553Z",
+        "TimestampRequestReceiveStart": "2025-08-28T07:06:48.552Z",
+        "TimestampRequestTransmitFinish": "2025-08-28T07:06:48.592Z",
+        "TimestampRequestTransmitStart": "2025-08-28T07:06:48.590Z",
+        "TimestampResponseReceiveFinish": "2025-08-28T07:06:48.704Z",
+        "TimestampResponseReceiveStart": "2025-08-28T07:06:48.701Z",
+        "TimestampResponseTransmitFinish": "2025-08-28T07:06:48.712Z",
+        "TimestampResponseTransmitStart": "2025-08-28T07:06:48.710Z",
+        "TotalTimeConnectionSetup": 34,
+        "TotalTimeRequestReceive": 4,
+        "TotalTimeRequestTransmit": 2,
+        "TotalTimeResponseReceive": 3,
+        "TotalTimeResponseTransmit": 2,
+        "TotalTimeServerResponse": 109,
+        "URL": "/api/v1/login",
+        "UserAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15",
+        "XFF": "198.51.100.42",
+        "http": {
+          "method": "POST",
+          "status_code": 502,
+          "url": "/api/v1/login",
+          "useragent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15",
+          "useragent_details": {
+            "browser": {
+              "family": "Safari"
+            },
+            "device": {
+              "brand": "Apple",
+              "category": "Desktop",
+              "family": "Mac",
+              "model": "Mac"
+            },
+            "os": {
+              "family": "Mac OS X",
+              "major": "10",
+              "minor": "15",
+              "patch": "7"
+            }
+          }
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "198.51.100.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 6,
+          "activity_name": "Post",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "HTTP Activity",
+          "class_uid": 4002,
+          "connection_info": {
+            "direction": "Inbound",
+            "direction_id": 1,
+            "protocol_name": "HTTPS",
+            "uid": "xyz908op"
+          },
+          "dst_endpoint": {
+            "hostname": "api.beta.demo.org",
+            "port": 443
+          },
+          "http_request": {
+            "http_method": "POST",
+            "length": 1200,
+            "referrer": "https://beta.demo.org",
+            "url": {
+              "hostname": "api.beta.demo.org",
+              "path": "/api/v1/login",
+              "port": 443
+            },
+            "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15"
+          },
+          "http_response": {
+            "code": 502,
+            "length": 498,
+            "status": "Redirect"
+          },
+          "metadata": {
+            "event_code": "POST",
+            "product": {
+              "name": "Zscaler Private Access",
+              "vendor_name": "Zscaler"
+            },
+            "uid": "xyz908op",
+            "version": "1.5.0"
+          },
+          "severity": "High",
+          "severity_id": 4,
+          "src_endpoint": {
+            "ip": "198.51.100.10",
+            "owner": {
+              "name": "jane.doe@demo.org",
+              "org": {
+                "name": "Beta Testers"
+              },
+              "uid": "jane.doe@demo.org"
+            },
+            "port": 60012
+          },
+          "status": "Failure",
+          "status_code": "502",
+          "status_detail": "Redirect",
+          "status_id": 2,
+          "time": 1756365145000
+        },
+        "usr": {
+          "id": "jane.doe@demo.org"
+        }
+      },
+      "expected_message": "{\n  \"Origin\" : \"https://beta.demo.org\",\n  \"ClientPrivateIp\" : \"192.168.1.25\",\n  \"Customer\" : \"Beta Testers\",\n  \"EventType\" : \"browser-access\",\n  \"TotalTimeResponseTransmit\" : 2,\n  \"TimestampRequestReceiveHeaderFinish\" : \"2025-08-28T07:06:48.553Z\",\n  \"TotalTimeResponseReceive\" : 3,\n  \"Exporter\" : \"edge-instance-03\",\n  \"StatusCode\" : 502,\n  \"URL\" : \"/api/v1/login\",\n  \"CorsToken\" : \"token_login_345\",\n  \"ResponseSize\" : 498,\n  \"TimestampRequestReceiveFinish\" : \"2025-08-28T07:06:48.556Z\",\n  \"ClientPublicIp\" : \"198.51.100.10\",\n  \"TimestampRequestTransmitStart\" : \"2025-08-28T07:06:48.590Z\",\n  \"TotalTimeConnectionSetup\" : 34,\n  \"UserAgent\" : \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15\",\n  \"XFF\" : \"198.51.100.42\",\n  \"TimestampResponseReceiveStart\" : \"2025-08-28T07:06:48.701Z\",\n  \"Protocol\" : \"HTTPS\",\n  \"ConnectionStatus\" : \"Redirect\",\n  \"ClientPublicPort\" : 60012,\n  \"NameID\" : \"jane.doe@demo.org\",\n  \"RequestSize\" : 1200,\n  \"ConnectionReason\" : \"AuthRedirect\",\n  \"TotalTimeRequestReceive\" : 4,\n  \"TimestampRequestReceiveStart\" : \"2025-08-28T07:06:48.552Z\",\n  \"TimestampResponseReceiveFinish\" : \"2025-08-28T07:06:48.704Z\",\n  \"TimestampResponseTransmitFinish\" : \"2025-08-28T07:06:48.712Z\",\n  \"ApplicationPort\" : 443,\n  \"Host\" : \"api.beta.demo.org\",\n  \"Method\" : \"POST\",\n  \"TimestampResponseTransmitStart\" : \"2025-08-28T07:06:48.710Z\",\n  \"ConnectionID\" : \"xyz908op\",\n  \"TotalTimeServerResponse\" : 109,\n  \"TimestampRequestTransmitFinish\" : \"2025-08-28T07:06:48.592Z\",\n  \"LogTimestamp\" : \"Thu August 28 07:12:25 2025\",\n  \"TotalTimeRequestTransmit\" : 2\n}",
+      "expected_status": null,
+      "expected_service": "browser-access",
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"Policy\" : \"PRA SSH Policy\",\n  \"ServicePort\" : 22,\n  \"Connector\" : \"NY-AppConnector-2\",\n  \"Platform\" : \"linux\",\n  \"Customer\" : \"Global Corp\",\n  \"EventType\" : \"user-activity\",\n  \"PRAConsoleType\" : \"SSH\",\n  \"ClientCity\" : \"New York\",\n  \"ClientZEN\" : \"broker1.us-east\",\n  \"PRACredentialLoginType\" : \"Username/Password\",\n  \"ClientCountryCode\" : \"US\",\n  \"Idp\" : \"Okta\",\n  \"PRAConnectionID\" : \"PRA-SESSION-1\",\n  \"PRAErrorStatus\" : \"\",\n  \"PRASharedMode\" : \"control\",\n  \"ConnectionStatus\" : \"active\",\n  \"PRAApprovalID\" : 11111,\n  \"AppGroup\" : \"Privileged Access\",\n  \"ClientPrivateIP\" : \"10.0.4.15\",\n  \"DoubleEncryption\" : \"0\",\n  \"Hostname\" : \"PRA-SERVER\",\n  \"Host\" : \"10.40.1.100\",\n  \"PRACredentialUserName\" : \"root\",\n  \"ConnectionID\" : \"pra001,conn001\",\n  \"ClientPublicIP\" : \"23.44.55.66\",\n  \"Username\" : \"dave@global.com\",\n  \"PRARecordingStatus\" : \"Available\",\n  \"PRACapabilityPolicyID\" : 22222,\n  \"LogTimestamp\" : \"Fri Aug 29 05:40:42 2025\",\n  \"SessionID\" : \"pra001\",\n  \"Application\" : \"PRA-SSH-Server\"\n}",
+      "expected_custom": {
+        "AppGroup": "Privileged Access",
+        "Application": "PRA-SSH-Server",
+        "ClientCity": "New York",
+        "ClientCountryCode": "US",
+        "ClientPrivateIP": "10.0.4.15",
+        "ClientPublicIP": "23.44.55.66",
+        "ClientZEN": "broker1.us-east",
+        "ConnectionID": "pra001,conn001",
+        "ConnectionStatus": "active",
+        "Connector": "NY-AppConnector-2",
+        "Customer": "Global Corp",
+        "DoubleEncryption": "0",
+        "EventType": "user-activity",
+        "Host": "10.40.1.100",
+        "Hostname": "PRA-SERVER",
+        "Idp": "Okta",
+        "LogTimestamp": "Fri Aug 29 05:40:42 2025",
+        "PRAApprovalID": 11111,
+        "PRACapabilityPolicyID": 22222,
+        "PRAConnectionID": "PRA-SESSION-1",
+        "PRAConsoleType": "SSH",
+        "PRACredentialLoginType": "Username/Password",
+        "PRACredentialUserName": "root",
+        "PRAErrorStatus": "",
+        "PRARecordingStatus": "Available",
+        "PRASharedMode": "control",
+        "Platform": "linux",
+        "Policy": "PRA SSH Policy",
+        "ServicePort": 22,
+        "SessionID": "pra001",
+        "Username": "dave@global.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "23.44.55.66"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Open",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "Network Activity",
+          "class_uid": 4001,
+          "connection_info": {
+            "direction": "Outbound",
+            "direction_id": 2,
+            "session": {
+              "issuer": "Okta",
+              "uid": "PRA-SESSION-1"
+            },
+            "uid": "pra001,conn001"
+          },
+          "dst_endpoint": {
+            "hostname": "PRA-SERVER",
+            "os": {
+              "name": "linux",
+              "type": "Linux",
+              "type_id": 200
+            },
+            "owner": {
+              "name": "root"
+            }
+          },
+          "metadata": {
+            "event_code": "active",
+            "product": {
+              "name": "Zscaler Private Access",
+              "vendor_name": "Zscaler"
+            },
+            "uid": "PRA-SESSION-1",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "23.44.55.66",
+            "location": {
+              "city": "New York",
+              "country": "US"
+            },
+            "owner": {
+              "name": "dave@global.com",
+              "org": {
+                "name": "Global Corp"
+              }
+            },
+            "proxy_endpoint": {
+              "name": "NY-AppConnector-2"
+            },
+            "zone": "broker1.us-east"
+          },
+          "status": "Success",
+          "status_detail": "active",
+          "status_id": 1,
+          "time": 1756446042000
+        },
+        "timestamp": 1756446042000,
+        "usr": {
+          "name": "dave@global.com"
+        }
+      },
+      "expected_message": "{\n  \"Policy\" : \"PRA SSH Policy\",\n  \"ServicePort\" : 22,\n  \"Connector\" : \"NY-AppConnector-2\",\n  \"Platform\" : \"linux\",\n  \"Customer\" : \"Global Corp\",\n  \"EventType\" : \"user-activity\",\n  \"PRAConsoleType\" : \"SSH\",\n  \"ClientCity\" : \"New York\",\n  \"ClientZEN\" : \"broker1.us-east\",\n  \"PRACredentialLoginType\" : \"Username/Password\",\n  \"ClientCountryCode\" : \"US\",\n  \"Idp\" : \"Okta\",\n  \"PRAConnectionID\" : \"PRA-SESSION-1\",\n  \"PRAErrorStatus\" : \"\",\n  \"PRASharedMode\" : \"control\",\n  \"ConnectionStatus\" : \"active\",\n  \"PRAApprovalID\" : 11111,\n  \"AppGroup\" : \"Privileged Access\",\n  \"ClientPrivateIP\" : \"10.0.4.15\",\n  \"DoubleEncryption\" : \"0\",\n  \"Hostname\" : \"PRA-SERVER\",\n  \"Host\" : \"10.40.1.100\",\n  \"PRACredentialUserName\" : \"root\",\n  \"ConnectionID\" : \"pra001,conn001\",\n  \"ClientPublicIP\" : \"23.44.55.66\",\n  \"Username\" : \"dave@global.com\",\n  \"PRARecordingStatus\" : \"Available\",\n  \"PRACapabilityPolicyID\" : 22222,\n  \"LogTimestamp\" : \"Fri Aug 29 05:40:42 2025\",\n  \"SessionID\" : \"pra001\",\n  \"Application\" : \"PRA-SSH-Server\"\n}",
+      "expected_status": null,
+      "expected_service": "user-activity",
+      "expected_timestamp": 1756446042000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"AppExecutablePath\" : [ \"/usr/bin/curl\" ],\n  \"Customer\" : \"NextGenHealth\",\n  \"ConnectionStartTime\" : 1661675251000100,\n  \"EventType\" : \"microsegmentation\",\n  \"ResourceName\" : \"app01.nextgen.net\",\n  \"AppZoneID\" : \"72097421269663744-34567890123456789\",\n  \"EnforcementDisposition\" : \"REJECTED\",\n  \"DestinationPort\" : 43321,\n  \"Direction\" : \"OUTBOUND\",\n  \"AppName\" : \"curl\",\n  \"DestinationIP\" : \"10.45.23.89\",\n  \"AppZoneName\" : \"prod-zone\",\n  \"EnforcementReason\" : \"NO_POLICY_EXISTS\",\n  \"SourceIP\" : \"192.168.1.101\",\n  \"ResourceID\" : \"72097421269663744-23456789012345678\",\n  \"EnforcementAction\" : \"BLOCK\",\n  \"PolicyName\" : \"web_tls_policy\",\n  \"AgentID\" : \"72097421269663744-12345678901234567\",\n  \"AgentName\" : \"agent3.nextgen.net\",\n  \"LogTimestamp\" : \"Fri Aug 29 05:40:42 2025\",\n  \"Protocol\" : 6,\n  \"PolicyID\" : \"72097421269663744-45678901234567890\",\n  \"SourcePorts\" : 54521\n}",
+      "expected_custom": {
+        "AgentID": "72097421269663744-12345678901234567",
+        "AgentName": "agent3.nextgen.net",
+        "AppExecutablePath": [
+          "/usr/bin/curl"
+        ],
+        "AppName": "curl",
+        "AppZoneID": "72097421269663744-34567890123456789",
+        "AppZoneName": "prod-zone",
+        "ConnectionStartTime": 1661675251000100,
+        "Customer": "NextGenHealth",
+        "DestinationIP": "10.45.23.89",
+        "DestinationPort": 43321,
+        "Direction": "OUTBOUND",
+        "EnforcementAction": "BLOCK",
+        "EnforcementDisposition": "REJECTED",
+        "EnforcementReason": "NO_POLICY_EXISTS",
+        "EventType": "microsegmentation",
+        "LogTimestamp": "Fri Aug 29 05:40:42 2025",
+        "PolicyID": "72097421269663744-45678901234567890",
+        "PolicyName": "web_tls_policy",
+        "Protocol": 6,
+        "ProtocolName": "TCP",
+        "ResourceID": "72097421269663744-23456789012345678",
+        "ResourceName": "app01.nextgen.net",
+        "SourceIP": "192.168.1.101",
+        "SourcePorts": 54521,
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.168.1.101",
+            "port": 54521
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.45.23.89",
+            "port": 43321
+          }
+        },
+        "ocsf": {
+          "activity_id": 4,
+          "activity_name": "Fail",
+          "app_name": "curl",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "Network Activity",
+          "class_uid": 4001,
+          "connection_info": {
+            "direction": "Outbound",
+            "direction_id": 2,
+            "protocol_name": "TCP",
+            "protocol_num": 6
+          },
+          "dst_endpoint": {
+            "ip": "10.45.23.89",
+            "port": 43321
+          },
+          "metadata": {
+            "event_code": "BLOCK",
+            "product": {
+              "name": "Zscaler Private Access",
+              "vendor_name": "Zscaler"
+            },
+            "tenant_uid": "NextGenHealth",
+            "version": "1.5.0"
+          },
+          "severity": "High",
+          "severity_id": 4,
+          "src_endpoint": {
+            "hostname": "app01.nextgen.net",
+            "ip": "192.168.1.101",
+            "port": 54521,
+            "uid": "72097421269663744-23456789012345678",
+            "zone": "prod-zone"
+          },
+          "status": "Failure",
+          "status_detail": "NO_POLICY_EXISTS",
+          "status_id": 2,
+          "time": 1756446042000
+        },
+        "timestamp": 1756446042000
+      },
+      "expected_message": "{\n  \"AppExecutablePath\" : [ \"/usr/bin/curl\" ],\n  \"Customer\" : \"NextGenHealth\",\n  \"ConnectionStartTime\" : 1661675251000100,\n  \"EventType\" : \"microsegmentation\",\n  \"ResourceName\" : \"app01.nextgen.net\",\n  \"AppZoneID\" : \"72097421269663744-34567890123456789\",\n  \"EnforcementDisposition\" : \"REJECTED\",\n  \"DestinationPort\" : 43321,\n  \"Direction\" : \"OUTBOUND\",\n  \"AppName\" : \"curl\",\n  \"DestinationIP\" : \"10.45.23.89\",\n  \"AppZoneName\" : \"prod-zone\",\n  \"EnforcementReason\" : \"NO_POLICY_EXISTS\",\n  \"SourceIP\" : \"192.168.1.101\",\n  \"ResourceID\" : \"72097421269663744-23456789012345678\",\n  \"EnforcementAction\" : \"BLOCK\",\n  \"PolicyName\" : \"web_tls_policy\",\n  \"AgentID\" : \"72097421269663744-12345678901234567\",\n  \"AgentName\" : \"agent3.nextgen.net\",\n  \"LogTimestamp\" : \"Fri Aug 29 05:40:42 2025\",\n  \"Protocol\" : 6,\n  \"PolicyID\" : \"72097421269663744-45678901234567890\",\n  \"SourcePorts\" : 54521\n}",
+      "expected_status": null,
+      "expected_service": "microsegmentation",
+      "expected_timestamp": 1756446042000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"ClientAuditUpdate\" : 0,\n  \"User\" : \"sysadmin@example.com\",\n  \"RequestID\" : \"a1b2c3d4-0000-1111-2222-aabbccddeeff\",\n  \"ObjectID\" : 72058050378200001,\n  \"EventType\" : \"audit-logs\",\n  \"AuditOperationType\" : \"Update\",\n  \"CustomerID\" : 72058050378200000,\n  \"ModifiedBy\" : 72057594037900000,\n  \"ObjectName\" : \"ExampleOrg - API Client\",\n  \"ObjectType\" : \"Client Credentials\",\n  \"ModifiedTime\" : \"2025-08-28T12:34:56.000Z\",\n  \"AuditNewValue\" : \"{\\\"id\\\":\\\"72058050378200001\\\",\\\"name\\\":\\\"ExampleOrg - API Client\\\",\\\"clientId\\\":\\\"example_abc123def456\\\",\\\"clientSecret\\\":\\\"********\\\",\\\"enabled\\\":\\\"true\\\",\\\"iamClientId\\\":\\\"abc123def456\\\",\\\"isLocked\\\":\\\"false\\\",\\\"pinSessionEnabled\\\":\\\"false\\\",\\\"role\\\":{\\\"id\\\":\\\"28\\\",\\\"name\\\":\\\"API Full Access\\\"},\\\"syncVersion\\\":\\\"1700000000000\\\",\\\"tokenExpiryTimeInSec\\\":\\\"1800\\\"}\",\n  \"CreationTime\" : \"2025-08-28T12:34:56.000Z\",\n  \"AuditOldValue\" : \"{\\\"id\\\":\\\"72058050378200001\\\",\\\"name\\\":\\\"ExampleOrg - API Client\\\",\\\"clientId\\\":\\\"example_abc123def456\\\",\\\"clientSecret\\\":\\\"********\\\",\\\"enabled\\\":\\\"true\\\",\\\"iamClientId\\\":\\\"abc123def456\\\",\\\"isLocked\\\":\\\"false\\\",\\\"pinSessionEnabled\\\":\\\"false\\\",\\\"role\\\":{\\\"id\\\":\\\"28\\\",\\\"name\\\":\\\"API Full Access\\\"},\\\"syncVersion\\\":\\\"1699999999999\\\",\\\"tokenExpiryTimeInSec\\\":\\\"1800\\\"}\",\n  \"SessionID\" : \"aAbBcCdDeEfFgGhHiIjJkK\"\n}",
+      "expected_custom": {
+        "AuditNewValue": "{\"id\":\"72058050378200001\",\"name\":\"ExampleOrg - API Client\",\"clientId\":\"example_abc123def456\",\"clientSecret\":\"********\",\"enabled\":\"true\",\"iamClientId\":\"abc123def456\",\"isLocked\":\"false\",\"pinSessionEnabled\":\"false\",\"role\":{\"id\":\"28\",\"name\":\"API Full Access\"},\"syncVersion\":\"1700000000000\",\"tokenExpiryTimeInSec\":\"1800\"}",
+        "AuditOldValue": "{\"id\":\"72058050378200001\",\"name\":\"ExampleOrg - API Client\",\"clientId\":\"example_abc123def456\",\"clientSecret\":\"********\",\"enabled\":\"true\",\"iamClientId\":\"abc123def456\",\"isLocked\":\"false\",\"pinSessionEnabled\":\"false\",\"role\":{\"id\":\"28\",\"name\":\"API Full Access\"},\"syncVersion\":\"1699999999999\",\"tokenExpiryTimeInSec\":\"1800\"}",
+        "AuditOperationType": "Update",
+        "ClientAuditUpdate": 0,
+        "CreationTime": "2025-08-28T12:34:56.000Z",
+        "CustomerID": 72058050378200000,
+        "EventType": "audit-logs",
+        "ModifiedBy": 72057594037900000,
+        "ModifiedTime": "2025-08-28T12:34:56.000Z",
+        "ObjectID": 72058050378200001,
+        "ObjectName": "ExampleOrg - API Client",
+        "ObjectType": "Client Credentials",
+        "RequestID": "a1b2c3d4-0000-1111-2222-aabbccddeeff",
+        "SessionID": "aAbBcCdDeEfFgGhHiIjJkK",
+        "User": "sysadmin@example.com",
+        "ocsf": {
+          "activity_id": 3,
+          "activity_name": "Update",
+          "actor": {
+            "user": {
+              "account": {
+                "uid": "72058050378200000"
+              },
+              "email_addr": "sysadmin@example.com",
+              "name": "sysadmin@example.com",
+              "type": "Admin",
+              "type_id": 2,
+              "uid": "72057594037900000"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Entity Management",
+          "class_uid": 3004,
+          "entity": {
+            "name": "ExampleOrg - API Client",
+            "type": "Client Credentials",
+            "uid": "72058050378200001"
+          },
+          "entity_result": {
+            "name": "ExampleOrg - API Client",
+            "type": "Client Credentials",
+            "uid": "72058050378200001"
+          },
+          "message": "Update",
+          "metadata": {
+            "event_code": "audit-logs",
+            "logged_time": 1756384496000,
+            "modified_time": 1756384496000,
+            "original_time": "2025-08-28T12:34:56.000Z",
+            "product": {
+              "name": "Zscaler Private Access",
+              "vendor_name": "Zscaler"
+            },
+            "uid": "a1b2c3d4-0000-1111-2222-aabbccddeeff",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1756384496000
+        },
+        "timestamp": "2025-08-28T12:34:56.000Z",
+        "usr": {
+          "email": "sysadmin@example.com",
+          "id": 72057594037900000
+        }
+      },
+      "expected_message": "{\n  \"ClientAuditUpdate\" : 0,\n  \"User\" : \"sysadmin@example.com\",\n  \"RequestID\" : \"a1b2c3d4-0000-1111-2222-aabbccddeeff\",\n  \"ObjectID\" : 72058050378200001,\n  \"EventType\" : \"audit-logs\",\n  \"AuditOperationType\" : \"Update\",\n  \"CustomerID\" : 72058050378200000,\n  \"ModifiedBy\" : 72057594037900000,\n  \"ObjectName\" : \"ExampleOrg - API Client\",\n  \"ObjectType\" : \"Client Credentials\",\n  \"ModifiedTime\" : \"2025-08-28T12:34:56.000Z\",\n  \"AuditNewValue\" : \"{\\\"id\\\":\\\"72058050378200001\\\",\\\"name\\\":\\\"ExampleOrg - API Client\\\",\\\"clientId\\\":\\\"example_abc123def456\\\",\\\"clientSecret\\\":\\\"********\\\",\\\"enabled\\\":\\\"true\\\",\\\"iamClientId\\\":\\\"abc123def456\\\",\\\"isLocked\\\":\\\"false\\\",\\\"pinSessionEnabled\\\":\\\"false\\\",\\\"role\\\":{\\\"id\\\":\\\"28\\\",\\\"name\\\":\\\"API Full Access\\\"},\\\"syncVersion\\\":\\\"1700000000000\\\",\\\"tokenExpiryTimeInSec\\\":\\\"1800\\\"}\",\n  \"CreationTime\" : \"2025-08-28T12:34:56.000Z\",\n  \"AuditOldValue\" : \"{\\\"id\\\":\\\"72058050378200001\\\",\\\"name\\\":\\\"ExampleOrg - API Client\\\",\\\"clientId\\\":\\\"example_abc123def456\\\",\\\"clientSecret\\\":\\\"********\\\",\\\"enabled\\\":\\\"true\\\",\\\"iamClientId\\\":\\\"abc123def456\\\",\\\"isLocked\\\":\\\"false\\\",\\\"pinSessionEnabled\\\":\\\"false\\\",\\\"role\\\":{\\\"id\\\":\\\"28\\\",\\\"name\\\":\\\"API Full Access\\\"},\\\"syncVersion\\\":\\\"1699999999999\\\",\\\"tokenExpiryTimeInSec\\\":\\\"1800\\\"}\",\n  \"SessionID\" : \"aAbBcCdDeEfFgGhHiIjJkK\"\n}",
+      "expected_status": null,
+      "expected_service": "audit-logs",
+      "expected_timestamp": 1756384496000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

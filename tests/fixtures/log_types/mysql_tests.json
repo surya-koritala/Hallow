@@ -1,0 +1,333 @@
+{
+  "id": "mysql",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "mysql/assets/logs/mysql_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2017-12-29T12:33:33.095243Z         2 Query     SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE CREATE_OPTIONS LIKE partiion;",
+      "expected_custom": {
+        "db": {
+          "date": 1514550813095,
+          "operation": "Query",
+          "statement": "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE CREATE_OPTIONS LIKE partiion;"
+        },
+        "thread_id": 2
+      },
+      "expected_message": "2017-12-29T12:33:33.095243Z         2 Query     SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE CREATE_OPTIONS LIKE partiion;",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1514550813095,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2017-12-29T12:04:09.954078Z 0 [Warning] System table \"plugin\" is expected to be transactional.",
+      "expected_custom": {
+        "db": {
+          "date": 1514549049954,
+          "severity": "Warning"
+        },
+        "message": "System table \"plugin\" is expected to be transactional.",
+        "thread_id": 0
+      },
+      "expected_message": "2017-12-29T12:04:09.954078Z 0 [Warning] System table \"plugin\" is expected to be transactional.",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1514549049954,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "171113 14:14:20  InnoDB: Shutdown completed; log sequence number 1595675",
+      "expected_custom": {
+        "db": {
+          "date": 1510582460000
+        },
+        "message": "Shutdown completed; log sequence number 1595675"
+      },
+      "expected_message": "171113 14:14:20  InnoDB: Shutdown completed; log sequence number 1595675",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1510582460000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "201210 20:58:16\t424242 Query\tSELECT option_value FROM galaxy_guide WHERE option_name = 'zaphod' LIMIT 1;\n",
+      "expected_custom": {
+        "db": {
+          "date": 1607633896000,
+          "operation": "Query",
+          "statement": "SELECT option_value FROM galaxy_guide WHERE option_name = 'zaphod' LIMIT 1;"
+        },
+        "thread_id": 424242
+      },
+      "expected_message": "201210 20:58:16\t424242 Query\tSELECT option_value FROM galaxy_guide WHERE option_name = 'zaphod' LIMIT 1;\n",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1607633896000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "424242 Query\tSELECT option_value FROM galaxy_guide WHERE option_name = 'trillian' LIMIT 1;\n",
+      "expected_custom": {
+        "db": {
+          "operation": "Query",
+          "statement": "SELECT option_value FROM galaxy_guide WHERE option_name = 'trillian' LIMIT 1;"
+        },
+        "thread_id": 424242
+      },
+      "expected_message": "424242 Query\tSELECT option_value FROM galaxy_guide WHERE option_name = 'trillian' LIMIT 1;\n",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2021-07-06  7:29:32 0 [Warning] You need to use --log-bin to make --expire-logs-days or --binlog-expire-logs-seconds work.\n",
+      "expected_custom": {
+        "db": {
+          "date": 1625556572000,
+          "severity": "Warning"
+        },
+        "message": "You need to use --log-bin to make --expire-logs-days or --binlog-expire-logs-seconds work.",
+        "thread_id": 0
+      },
+      "expected_message": "2021-07-06  7:29:32 0 [Warning] You need to use --log-bin to make --expire-logs-days or --binlog-expire-logs-seconds work.\n",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1625556572000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2016-06-15 16:53:33 139651251140544 [Note] InnoDB: The InnoDB memory heap is disabled\n",
+      "expected_custom": {
+        "db": {
+          "date": 1466009613000,
+          "severity": "Note"
+        },
+        "message": "InnoDB: The InnoDB memory heap is disabled",
+        "thread_id": 139651251140544
+      },
+      "expected_message": "2016-06-15 16:53:33 139651251140544 [Note] InnoDB: The InnoDB memory heap is disabled\n",
+      "expected_status": "notice",
+      "expected_service": null,
+      "expected_timestamp": 1466009613000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2016-06-15  7:53:33 139651251140544 [Note] InnoDB: The InnoDB memory heap is disabled\n",
+      "expected_custom": {
+        "db": {
+          "date": 1465977213000,
+          "severity": "Note"
+        },
+        "message": "InnoDB: The InnoDB memory heap is disabled",
+        "thread_id": 139651251140544
+      },
+      "expected_message": "2016-06-15  7:53:33 139651251140544 [Note] InnoDB: The InnoDB memory heap is disabled\n",
+      "expected_status": "notice",
+      "expected_service": null,
+      "expected_timestamp": 1465977213000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "# Query_time: 0.214922  Lock_time: 0.000184 Rows_sent: 248832  Rows_examined: 72\nSET timestamp=1574851393;\nSELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5;\n",
+      "expected_custom": {
+        "Lock_time": 0.000184,
+        "Query_time": 0.214922,
+        "Rows_examined": 72,
+        "Rows_sent": 248832,
+        "db": {
+          "date": 1574851393000.0,
+          "operation": "SELECT",
+          "statement": "SELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5;"
+        },
+        "duration": 214922000.0,
+        "mysql": {
+          "query": {
+            "timestamp": 1574851393.0
+          }
+        }
+      },
+      "expected_message": "# Query_time: 0.214922  Lock_time: 0.000184 Rows_sent: 248832  Rows_examined: 72\nSET timestamp=1574851393;\nSELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5;\n",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1574851393000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "# Time: 2019-11-27T10:43:13.460744Z\n# User@Host: root[root] @ localhost [1.2.3.4]  Id:    35\n# Query_time: 0.214922  Lock_time: 0.000184 Rows_sent: 248832  Rows_examined: 72\nSET timestamp=1574851393;\nSELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5;\n",
+      "expected_custom": {
+        "Lock_time": 0.000184,
+        "Query_time": 0.214922,
+        "Rows_examined": 72,
+        "Rows_sent": 248832,
+        "db": {
+          "date": 1574851393000.0,
+          "host": "localhost",
+          "operation": "SELECT",
+          "statement": "SELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5;",
+          "user": "root[root]"
+        },
+        "duration": 214922000.0,
+        "mysql": {
+          "query": {
+            "id": 35.0,
+            "timestamp": 1574851393.0
+          }
+        },
+        "network": {
+          "client": {
+            "ip": "1.2.3.4"
+          }
+        }
+      },
+      "expected_message": "# Time: 2019-11-27T10:43:13.460744Z\n# User@Host: root[root] @ localhost [1.2.3.4]  Id:    35\n# Query_time: 0.214922  Lock_time: 0.000184 Rows_sent: 248832  Rows_examined: 72\nSET timestamp=1574851393;\nSELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5;\n",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1574851393000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "# Time: 2019-11-27T10:43:13.460744Z\n# User@Host: root[root] @ localhost []  Id:    35\n# Query_time: 0.214922  Lock_time: 0.000184 Rows_sent: 248832  Rows_examined: 72\n# Thread_id: 55   Killed: 0  Errno: 0\n# Bytes_sent: 123456   Bytes_received: 0\nSET timestamp=1574851393;\nSELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5\n",
+      "expected_custom": {
+        "Bytes_received": 0,
+        "Bytes_sent": 123456,
+        "Errno": 0,
+        "Killed": 0,
+        "Lock_time": 0.000184,
+        "Query_time": 0.214922,
+        "Rows_examined": 72,
+        "Rows_sent": 248832,
+        "Thread_id": 55,
+        "db": {
+          "date": 1574851393000.0,
+          "host": "localhost",
+          "operation": "SELECT",
+          "statement": "SELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5",
+          "user": "root[root]"
+        },
+        "duration": 214922000.0,
+        "mysql": {
+          "query": {
+            "id": 35.0,
+            "timestamp": 1574851393.0
+          }
+        },
+        "network": {
+          "bytes_read": 0,
+          "bytes_written": 123456
+        }
+      },
+      "expected_message": "# Time: 2019-11-27T10:43:13.460744Z\n# User@Host: root[root] @ localhost []  Id:    35\n# Query_time: 0.214922  Lock_time: 0.000184 Rows_sent: 248832  Rows_examined: 72\n# Thread_id: 55   Killed: 0  Errno: 0\n# Bytes_sent: 123456   Bytes_received: 0\nSET timestamp=1574851393;\nSELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5\n",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1574851393000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "# Time: 191127 15:45:44\n# User@Host: root[root] @ localhost [1.2.3.4]\n# Thread_id: 55  Schema: app  QC_hit: No\n# Query_time: 0.214922  Lock_time: 0.000159 Rows_sent: 248832  Rows_examined: 12\n# Rows_affected: 0\nuse app;\nSET timestamp=1574869544;\nSELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5;\n",
+      "expected_custom": {
+        "Lock_time": 0.000159,
+        "QC_hit": "No",
+        "Query_time": 0.214922,
+        "Rows_affected": 0,
+        "Rows_examined": 12,
+        "Rows_sent": 248832,
+        "Schema": "app",
+        "Thread_id": 55,
+        "db": {
+          "date": 1574869544000.0,
+          "host": "localhost",
+          "instance": "app",
+          "operation": "SELECT",
+          "statement": "SELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5;",
+          "user": "root[root]"
+        },
+        "duration": 214922000.0,
+        "mysql": {
+          "query": {
+            "timestamp": 1574869544.0
+          }
+        },
+        "network": {
+          "client": {
+            "ip": "1.2.3.4"
+          }
+        }
+      },
+      "expected_message": "# Time: 191127 15:45:44\n# User@Host: root[root] @ localhost [1.2.3.4]\n# Thread_id: 55  Schema: app  QC_hit: No\n# Query_time: 0.214922  Lock_time: 0.000159 Rows_sent: 248832  Rows_examined: 12\n# Rows_affected: 0\nuse app;\nSET timestamp=1574869544;\nSELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5;\n",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1574869544000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "# Time: 191127 15:45:44\n# User@Host: root[root] @ localhost [1.2.3.4]\n# Thread_id: 55  Schema: app  Last_errno: 0  Killed: 0\n# Query_time: 0.214922  Lock_time: 0.000159 Rows_sent: 248832  Rows_examined: 12  Rows_affected: 0\n# Bytes_sent: 123456\n# Stored_routine: fruit.five_product\nuse app;\nSET timestamp=1574869544;\nSELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5;\n",
+      "expected_custom": {
+        "Bytes_sent": 123456,
+        "Killed": 0,
+        "Last_errno": 0,
+        "Lock_time": 0.000159,
+        "Query_time": 0.214922,
+        "Rows_affected": 0,
+        "Rows_examined": 12,
+        "Rows_sent": 248832,
+        "Schema": "app",
+        "Stored_routine": "fruit.five_product",
+        "Thread_id": 55,
+        "db": {
+          "date": 1574869544000.0,
+          "host": "localhost",
+          "instance": "app",
+          "operation": "SELECT",
+          "statement": "SELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5;",
+          "user": "root[root]"
+        },
+        "duration": 214922000.0,
+        "mysql": {
+          "query": {
+            "timestamp": 1574869544.0
+          }
+        },
+        "network": {
+          "bytes_written": 123456,
+          "client": {
+            "ip": "1.2.3.4"
+          }
+        }
+      },
+      "expected_message": "# Time: 191127 15:45:44\n# User@Host: root[root] @ localhost [1.2.3.4]\n# Thread_id: 55  Schema: app  Last_errno: 0  Killed: 0\n# Query_time: 0.214922  Lock_time: 0.000159 Rows_sent: 248832  Rows_examined: 12  Rows_affected: 0\n# Bytes_sent: 123456\n# Stored_routine: fruit.five_product\nuse app;\nSET timestamp=1574869544;\nSELECT * FROM fruit f1, fruit f2, fruit f3, fruit f4, fruit f5;\n",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1574869544000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "id": "nfsstat",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "nfsstat/assets/logs/nfsstat_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "Sep 15 18:48:41 andrew-nfsstat-log kernel: [ 3762.965598] nfsd: fh_verify(20: 00060001 aa56281d c844aa94 bb77f4bd 39792991 00000000)",
+      "expected_custom": {
+        "syslog": {
+          "appname": "nfsd",
+          "hostname": "andrew-nfsstat-log",
+          "time": 3762.965598
+        },
+        "timestamp": 22272521000
+      },
+      "expected_message": "fh_verify(20: 00060001 aa56281d c844aa94 bb77f4bd 39792991 00000000)",
+      "expected_status": null,
+      "expected_service": "nfsd",
+      "expected_timestamp": 22272521000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Sep 15 18:50:17 andrew-nfsstat-log kernel: [ 3859.354703] nfsd_dispatch: vers 4 proc 1",
+      "expected_custom": {
+        "syslog": {
+          "appname": "nfsd_dispatch",
+          "hostname": "andrew-nfsstat-log",
+          "time": 3859.354703
+        },
+        "timestamp": 22272617000
+      },
+      "expected_message": "vers 4 proc 1",
+      "expected_status": null,
+      "expected_service": "nfsd_dispatch",
+      "expected_timestamp": 22272617000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Oct  6 16:16:13 andrew-nfsiostat kernel:  NFSD: laundromat service - starting",
+      "expected_custom": {
+        "syslog": {
+          "appname": "NFSD",
+          "hostname": "andrew-nfsiostat"
+        },
+        "timestamp": 24077773000
+      },
+      "expected_message": "laundromat service - starting",
+      "expected_status": null,
+      "expected_service": "NFSD",
+      "expected_timestamp": 24077773000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Oct  6 16:18:16 andrew-nfsiostat agent[43967]: 2020-10-06 16:18:16 UTC | CORE | WARN | (pkg/collector/python/datadog_agent.go:119 in LogMessage) | nfsstat:5173c35fbc9f51af | (nfsstat.py:44) | No NFS mount points were found.",
+      "expected_custom": {
+        "syslog": {
+          "appname": "agent",
+          "hostname": "andrew-nfsiostat",
+          "time": 43967.0
+        },
+        "timestamp": 24077896000
+      },
+      "expected_message": "2020-10-06 16:18:16 UTC | CORE | WARN | (pkg/collector/python/datadog_agent.go:119 in LogMessage) | nfsstat:5173c35fbc9f51af | (nfsstat.py:44) | No NFS mount points were found.",
+      "expected_status": null,
+      "expected_service": "agent",
+      "expected_timestamp": 24077896000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -12,8 +12,8 @@
 {{- if .Values.operator.leaderTokenSecret -}}
   {{- $tokenSecret = .Values.operator.leaderTokenSecret -}}
   {{- $tokenKey = .Values.operator.leaderTokenKey -}}
-{{- else if and .Values.leader.enabled .Values.leader.existingSecret -}}
-  {{- $tokenSecret = .Values.leader.existingSecret -}}
+{{- else if .Values.leader.enabled -}}
+  {{- $tokenSecret = include "hallow.leaderSecret" . -}}
   {{- $tokenKey = .Values.leader.adminTokenKey -}}
 {{- end -}}
 {{- if .Values.operator.serviceAccount.create }}

@@ -1,5 +1,6 @@
 import { For, Show, createMemo, createSignal, onMount } from 'solid-js';
 import {
+  ApiError,
   apiFetch,
   fmtDateTimeMs,
   fmtDateTimeNs,
@@ -13,8 +14,12 @@ import {
   type SearchReport,
   type SearchTimechartBucket,
 } from '../api';
-import { niceMax } from './OverviewView';
+import { niceMax } from '../components/RateChart';
 import { CopyButton, JsonCodeView, StructuredTailSummary } from '../components/CodeView';
+import { archives, findArchive, loadArchives } from '../archives';
+import ArchiveField from '../components/ArchiveField';
+import { can, needs } from '../session';
+import { TIMES, startNs } from '../stored';
 
 const CONDITION_OP_SYMBOLS: Record<ColdAlertRule['condition_op'], string> = {
   gt: '>',
@@ -189,7 +194,7 @@ export default function SearchView(props: SearchViewProps) {
   let explorerTabBtn: HTMLButtonElement | undefined;
   let alertsTabBtn: HTMLButtonElement | undefined;
 
-  const [source, setSource] = createSignal('file:///tmp/hallow-cold');
+  const [source, setSource] = createSignal('');
   const [pipeQuery, setPipeQuery] = createSignal('');
   const [distributed, setDistributed] = createSignal(false);
   const [endpoint, setEndpoint] = createSignal('');
@@ -201,6 +206,7 @@ export default function SearchView(props: SearchViewProps) {
   const [minSev, setMinSev] = createSignal(0);
   const [bodyRegex, setBodyRegex] = createSignal('');
   const [groupBy, setGroupBy] = createSignal('');
+  const [minutes, setMinutes] = createSignal(60);
   const [limit, setLimit] = createSignal(100);
   const [offset, setOffset] = createSignal(0);
 
@@ -241,7 +247,7 @@ export default function SearchView(props: SearchViewProps) {
   const [alertName, setAlertName] = createSignal('');
   const [alertEnabled, setAlertEnabled] = createSignal(true);
   const [alertSignal, setAlertSignal] = createSignal<'logs' | 'traces' | 'metrics'>('logs');
-  const [alertSource, setAlertSource] = createSignal('file:///tmp/hallow-cold');
+  const [alertSource, setAlertSource] = createSignal('');
   const [alertQuery, setAlertQuery] = createSignal('');
   const [alertDistributed, setAlertDistributed] = createSignal(false);
   const [alertMetricField, setAlertMetricField] = createSignal('rows_matched');
@@ -288,7 +294,22 @@ export default function SearchView(props: SearchViewProps) {
     }
   }
 
+  /** Read from `next`, with the storage options of a known folder. */
+  function pickSource(next: string) {
+    setSource(next);
+    setSourceInvalid(false);
+    const known = findArchive(next);
+    if (known) {
+      setRegion(known.region);
+      setEndpoint(known.endpoint);
+      setAllowHttp(known.allow_http);
+    }
+  }
+
   onMount(() => {
+    void loadArchives().then((all) => {
+      if (!source() && all.length > 0) pickSource(all[0].source);
+    });
     void (async () => {
       try {
         const res = await apiFetch<{ queries: SavedLakeQuery[] }>('/api/v1/search/saved');
@@ -344,7 +365,7 @@ export default function SearchView(props: SearchViewProps) {
     setAlertName('');
     setAlertEnabled(true);
     setAlertSignal(prefill?.signal ?? 'logs');
-    setAlertSource(prefill?.source ?? (source().trim() || 'file:///tmp/hallow-cold'));
+    setAlertSource(prefill?.source ?? (source().trim() || (archives()[0]?.source ?? '')));
     setAlertQuery(prefill?.query ?? '');
     setAlertDistributed(prefill?.distributed ?? false);
     setAlertMetricField('rows_matched');
@@ -363,7 +384,6 @@ export default function SearchView(props: SearchViewProps) {
     const normalizedSignal: 'logs' | 'traces' | 'metrics' =
       curSig === 'traces' || curSig === 'metrics' ? curSig : 'logs';
     resetAlertForm({
-      source: source().trim() || 'file:///tmp/hallow-cold',
       signal: normalizedSignal,
       query: pipeQuery().trim(),
       distributed: distributed(),
@@ -687,7 +707,11 @@ export default function SearchView(props: SearchViewProps) {
       setSaveQueryName('');
       closeSavePopover(true);
       props.onNotify(`Saved query "${trimmedName}"`);
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setSaveNameError(err.message);
+        return;
+      }
       const now = Date.now();
       const slug = trimmedName
         .toLowerCase()
@@ -720,7 +744,7 @@ export default function SearchView(props: SearchViewProps) {
   function applySavedQuery(saved: SavedLakeQuery) {
     setPipeQuery(saved.query);
     if (saved.source.trim()) {
-      setSource(saved.source);
+      pickSource(saved.source);
     }
     setSignal(saved.signal);
     setDistributed(Boolean(saved.distributed));
@@ -745,15 +769,29 @@ export default function SearchView(props: SearchViewProps) {
     }
   }
 
+  /** Every page of a search starts at the same moment. */
+  let from: string | undefined;
+  /** How far back the shown results go, in words. */
+  const [searched, setSearched] = createSignal('');
+
   async function runSearch(nextOffset: number) {
     if (!source().trim()) {
       setSourceInvalid(true);
-      setError('Enter where the logs are stored (file, s3, gs or az address).');
+      setError(
+        can('admin')
+          ? 'Enter where the logs are stored (file, s3, gs or az address).'
+          : 'Your groups store no logs yet.',
+      );
       return;
     }
     setSourceInvalid(false);
     setBusy(true);
     setError(null);
+    if (nextOffset === 0) {
+      from = startNs(Date.now(), minutes());
+      const time = TIMES.find((t) => t.minutes === minutes());
+      setSearched(time ? ` in the ${time.title.toLowerCase()}` : '');
+    }
     setOffset(nextOffset);
     setHoveredBucket(null);
     try {
@@ -765,6 +803,7 @@ export default function SearchView(props: SearchViewProps) {
           region: region().trim(),
           allow_http: allowHttp(),
           signal: signal(),
+          from_ns: from,
           service: service().trim(),
           trace_id_hex: traceId().trim(),
           min_severity: minSev(),
@@ -793,16 +832,8 @@ export default function SearchView(props: SearchViewProps) {
       } else {
         setResultsTab('hits');
       }
-      const distNote = res.distributed
-        ? ` across ${res.workers_queried} worker${res.workers_queried === 1 ? '' : 's'}`
-        : '';
-      props.onNotify(
-        `Found ${fmtNumber(res.rows_matched)} in ${fmtNumber(res.files_scanned)} files${distNote}, ${res.elapsed_ms} ms`,
-      );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(msg);
-      props.onNotify(msg, true);
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -1278,6 +1309,8 @@ export default function SearchView(props: SearchViewProps) {
                           ref={saveTriggerBtnRef}
                           type="button"
                           class="btn btn-xs"
+                          disabled={!can('editor')}
+                          title={needs('editor')}
                           aria-expanded={savePopoverOpen()}
                           aria-controls="ls-save-popover"
                           onClick={() =>
@@ -1289,6 +1322,8 @@ export default function SearchView(props: SearchViewProps) {
                         <button
                           type="button"
                           class="btn btn-xs"
+                          disabled={!can('editor')}
+                          title={needs('editor')}
                           onClick={openCreateAlertFromExplorer}
                         >
                           Create alert
@@ -1332,7 +1367,8 @@ export default function SearchView(props: SearchViewProps) {
                     <button
                       type="button"
                       class="btn btn-primary btn-xs"
-                      disabled={savingQuery()}
+                      disabled={!can('editor') || savingQuery()}
+                      title={needs('editor')}
                       onClick={() => void saveCurrentQuery()}
                     >
                       {savingQuery() ? 'Saving…' : 'Save'}
@@ -1403,6 +1439,8 @@ export default function SearchView(props: SearchViewProps) {
                             type="button"
                             class="saved-chip-del"
                             aria-label={`Delete saved query ${q.name}`}
+                            disabled={!can('editor')}
+                            title={needs('editor')}
                             onClick={() => void deleteSavedQuery(q)}
                           >
                             ×
@@ -1415,30 +1453,13 @@ export default function SearchView(props: SearchViewProps) {
               </div>
 
               <div class="two-col">
-                <div class="field">
-                  <label for="ls-source">
-                    Where the logs are stored
-                  </label>
-                  <input
-                    id="ls-source"
-                    name="source"
-                    type="search"
-                    class="input mono"
-                    required
-                    aria-invalid={sourceInvalid() ? 'true' : undefined}
-                    aria-describedby={error() ? 'ls-error-msg' : undefined}
-                    autocorrect="off"
-                    autocapitalize="none"
-                    spellcheck={false}
-                    enterkeyhint="search"
-                    placeholder="s3://bucket/hallow or file:///tmp/hallow-cold"
-                    value={source()}
-                    onInput={(e) => {
-                      setSource(e.currentTarget.value);
-                      if (sourceInvalid()) setSourceInvalid(false);
-                    }}
-                  />
-                </div>
+                <ArchiveField
+                  id="ls-source"
+                  value={source()}
+                  onPick={pickSource}
+                  invalid={sourceInvalid()}
+                  describedBy={error() ? 'ls-error-msg' : undefined}
+                />
                 <div class="field">
                   <label for="ls-regex">Text to match (regex)</label>
                   <input
@@ -1460,6 +1481,24 @@ export default function SearchView(props: SearchViewProps) {
               <div
                 style="display: grid; grid-template-columns: repeat(auto-fit, minmax(152px, 1fr)); gap: 10px"
               >
+                <div class="field">
+                  <label for="ls-time">Time</label>
+                  <select
+                    id="ls-time"
+                    class="select"
+                    value={String(minutes())}
+                    onChange={(e) => setMinutes(Number(e.currentTarget.value))}
+                  >
+                    <For each={TIMES}>
+                      {(time) => (
+                        <option value={String(time.minutes)} selected={time.minutes === minutes()}>
+                          {time.title}
+                        </option>
+                      )}
+                    </For>
+                    <option value="0">All time</option>
+                  </select>
+                </div>
                 <div class="field">
                   <label for="ls-signal">Type</label>
                   <select
@@ -1558,55 +1597,57 @@ export default function SearchView(props: SearchViewProps) {
                 </div>
               </div>
 
-              <details>
-                <summary class="muted" style="cursor: pointer; font-size: 12px">
-                  Storage options for S3, MinIO or RustFS
-                </summary>
-                <div class="two-col" style="margin-block-start: 10px">
-                  <div class="field">
-                    <label for="ls-endpoint">Address</label>
-                    <input
-                      id="ls-endpoint"
-                      name="endpoint"
-                      type="url"
-                      class="input mono"
-                      autocorrect="off"
-                      autocapitalize="none"
-                      spellcheck={false}
-                      placeholder="http://127.0.0.1:9000"
-                      value={endpoint()}
-                      onInput={(e) => setEndpoint(e.currentTarget.value)}
-                    />
+              <Show when={can('admin') && !findArchive(source())}>
+                <details>
+                  <summary class="muted" style="cursor: pointer; font-size: 12px">
+                    Storage options for S3, MinIO or RustFS
+                  </summary>
+                  <div class="two-col" style="margin-block-start: 10px">
+                    <div class="field">
+                      <label for="ls-endpoint">Address</label>
+                      <input
+                        id="ls-endpoint"
+                        name="endpoint"
+                        type="url"
+                        class="input mono"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck={false}
+                        placeholder="http://127.0.0.1:9000"
+                        value={endpoint()}
+                        onInput={(e) => setEndpoint(e.currentTarget.value)}
+                      />
+                    </div>
+                    <div class="field">
+                      <label for="ls-region">Region</label>
+                      <input
+                        id="ls-region"
+                        name="region"
+                        type="text"
+                        class="input mono"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck={false}
+                        placeholder="us-east-1"
+                        value={region()}
+                        onInput={(e) => setRegion(e.currentTarget.value)}
+                      />
+                    </div>
                   </div>
-                  <div class="field">
-                    <label for="ls-region">Region</label>
+                  <div class="cluster" style="margin-block-start: 8px">
                     <input
-                      id="ls-region"
-                      name="region"
-                      type="text"
-                      class="input mono"
-                      autocorrect="off"
-                      autocapitalize="none"
-                      spellcheck={false}
-                      placeholder="us-east-1"
-                      value={region()}
-                      onInput={(e) => setRegion(e.currentTarget.value)}
+                      id="ls-allow-http"
+                      name="allow_http"
+                      type="checkbox"
+                      checked={allowHttp()}
+                      onChange={(e) => setAllowHttp(e.currentTarget.checked)}
                     />
+                    <label for="ls-allow-http" style="font-size: 12px">
+                      Allow a plain HTTP address (local storage only)
+                    </label>
                   </div>
-                </div>
-                <div class="cluster" style="margin-block-start: 8px">
-                  <input
-                    id="ls-allow-http"
-                    name="allow_http"
-                    type="checkbox"
-                    checked={allowHttp()}
-                    onChange={(e) => setAllowHttp(e.currentTarget.checked)}
-                  />
-                  <label for="ls-allow-http" style="font-size: 12px">
-                    Allow a plain HTTP address (local storage only)
-                  </label>
-                </div>
-              </details>
+                </details>
+              </Show>
 
               <div class="between">
                 <div class="cluster">
@@ -1984,17 +2025,19 @@ export default function SearchView(props: SearchViewProps) {
                         when={report()}
                         fallback={
                           <>
-                            Enter where your logs are stored, for example <code>s3://bucket/hallow</code>, then press Search.
+                            {source()
+                              ? 'Press Search to see the newest logs, or write a query first.'
+                              : 'Pick where the logs are stored, then press Search.'}
                           </>
                         }
                       >
                         {(r) => (
                           <>
-                            Scanned {fmtNumber(r().rows_scanned)} rows across{' '}
-                            {fmtNumber(r().files_scanned)} files with{' '}
                             {r().stats_rows.length > 0 || r().timeline.length > 0
-                              ? 'the totals above.'
-                              : 'no match.'}
+                              ? 'The totals are above.'
+                              : `No match${searched()}.`}{' '}
+                            Read {fmtNumber(r().rows_scanned)} logs in{' '}
+                            {fmtNumber(r().files_scanned)} files.
                           </>
                         )}
                       </Show>
@@ -2252,6 +2295,8 @@ export default function SearchView(props: SearchViewProps) {
                   class="btn btn-primary btn-xs"
                   aria-expanded={alertFormOpen()}
                   aria-controls="alert-rule-form-panel"
+                  disabled={!can('editor')}
+                  title={needs('editor')}
                   onClick={toggleNewAlertForm}
                 >
                   {alertFormOpen() && editingAlertId() === null
@@ -2347,28 +2392,17 @@ export default function SearchView(props: SearchViewProps) {
                       </select>
                     </div>
 
-                    <div class="field">
-                      <label for="ca-source">
-                        Source URI <span aria-hidden="true">*</span>
-                      </label>
-                      <input
-                        ref={alertSourceInputRef}
+                    <div>
+                      <ArchiveField
                         id="ca-source"
-                        name="source"
-                        type="text"
-                        class="input mono"
-                        required
-                        autocorrect="off"
-                        autocapitalize="none"
-                        spellcheck={false}
-                        placeholder="file:///tmp/hallow-cold or s3://bucket/hallow"
-                        aria-invalid={alertFieldErrors().source ? 'true' : 'false'}
-                        aria-describedby={alertFieldErrors().source ? 'ca-source-err' : undefined}
                         value={alertSource()}
-                        onInput={(e) => {
-                          setAlertSource(e.currentTarget.value);
+                        onPick={(next) => {
+                          setAlertSource(next);
                           clearAlertFieldError('source');
                         }}
+                        invalid={Boolean(alertFieldErrors().source)}
+                        describedBy={alertFieldErrors().source ? 'ca-source-err' : undefined}
+                        inputRef={(el) => (alertSourceInputRef = el)}
                       />
                       <Show when={alertFieldErrors().source}>
                         {(msg) => (
@@ -2977,7 +3011,8 @@ export default function SearchView(props: SearchViewProps) {
                                 <button
                                   type="button"
                                   class="btn btn-xs"
-                                  disabled={isEvaluating() || isDeleting()}
+                                  disabled={!can('operator') || isEvaluating() || isDeleting()}
+                                  title={needs('operator')}
                                   onClick={() => void evaluateAlertNow(rule)}
                                 >
                                   {isEvaluating() ? 'Running…' : 'Run now'}
@@ -2985,7 +3020,8 @@ export default function SearchView(props: SearchViewProps) {
                                 <button
                                   type="button"
                                   class="btn btn-xs"
-                                  disabled={isDeleting()}
+                                  disabled={!can('editor') || isDeleting()}
+                                  title={needs('editor')}
                                   onClick={() => openEditAlertForm(rule)}
                                 >
                                   Edit
@@ -2993,7 +3029,8 @@ export default function SearchView(props: SearchViewProps) {
                                 <button
                                   type="button"
                                   class="btn btn-xs btn-danger"
-                                  disabled={isDeleting() || isEvaluating()}
+                                  disabled={!can('editor') || isDeleting() || isEvaluating()}
+                                  title={needs('editor')}
                                   onClick={() => void deleteAlertRule(rule)}
                                 >
                                   {isDeleting() ? 'Deleting…' : 'Delete'}

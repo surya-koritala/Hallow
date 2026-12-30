@@ -4,20 +4,23 @@
 use crate::config::ClientTlsConfig;
 use crate::control::{base64url_decode, base64url_encode, hex_encode, json_error};
 use crate::destinations::push_json_str;
-use crate::sources::{constant_time_eq, mini_json, resolve_secret, unix_now_ns};
+use crate::enterprise::accounts::{Accounts, Who, sha256_hex};
+use crate::enterprise::oidc::OidcConfig;
+use crate::enterprise::saml::SamlConfig;
+use crate::sources::{mini_json, resolve_secret, unix_now_ns};
 use crate::tls::{HallowHttpClient, build_http_client};
 use bytes::Bytes;
-use http::header::AUTHORIZATION;
+use http::header::{AUTHORIZATION, COOKIE};
 use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use ring::{digest, hmac, signature};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -30,9 +33,11 @@ const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000
 // ============================================================================
 
 /// Enterprise RBAC role hierarchy scoped per Worker Group.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    /// A machine that runs Hallow: it reports in and gets its settings, nothing else.
+    Machine = 0,
     #[default]
     Viewer = 1,
     Operator = 2,
@@ -44,6 +49,7 @@ impl Role {
     /// Parse a case-insensitive role label.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "machine" => Some(Self::Machine),
             "viewer" | "read" | "readonly" => Some(Self::Viewer),
             "operator" | "ops" => Some(Self::Operator),
             "editor" | "write" => Some(Self::Editor),
@@ -55,6 +61,7 @@ impl Role {
     /// Lowercase canonical string label.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Machine => "machine",
             Self::Viewer => "viewer",
             Self::Operator => "operator",
             Self::Editor => "editor",
@@ -66,6 +73,8 @@ impl Role {
 /// Control Plane authorization action required for an API endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    /// What a machine does: report in and get its settings.
+    Work,
     /// Read metrics, fleet status, capture snapshots, and audit entries.
     Read,
     /// Run pipeline preview simulations and live SSE capture taps.
@@ -83,7 +92,7 @@ impl Action {
     pub const fn min_role(self) -> Role {
         match self {
             Self::Read | Self::Preview => Role::Viewer,
-            Self::Operate => Role::Operator,
+            Self::Work | Self::Operate => Role::Operator,
             Self::Edit => Role::Editor,
             Self::Admin => Role::Admin,
         }
@@ -102,7 +111,8 @@ pub struct Principal {
 impl Principal {
     /// Check whether this principal holds at least `action.min_role()` AND access to `group`.
     pub fn allows(&self, action: Action, group: Option<&str>) -> bool {
-        if self.role < action.min_role() {
+        let machine_at_work = self.role == Role::Machine && action == Action::Work;
+        if self.role < action.min_role() && !machine_at_work {
             return false;
         }
         let Some(target_group) = group else {
@@ -114,6 +124,26 @@ impl Principal {
         self.groups
             .iter()
             .any(|g| g == "*" || g.eq_ignore_ascii_case(target_group))
+    }
+
+    /// Everyone, when sign-in is turned off.
+    pub fn local_admin() -> Self {
+        Self {
+            subject: "local-admin".to_owned(),
+            role: Role::Admin,
+            groups: vec!["*".to_owned()],
+            auth_method: "open".to_owned(),
+        }
+    }
+
+    /// Whether this caller may read about `group`.
+    pub fn sees(&self, group: &str) -> bool {
+        self.allows(Action::Read, Some(group))
+    }
+
+    /// Whether this caller may read about every group.
+    pub fn sees_all(&self) -> bool {
+        self.role == Role::Admin || self.groups.iter().any(|g| g == "*")
     }
 
     /// Render principal summary as compact JSON for `GET /api/v1/whoami`.
@@ -531,13 +561,57 @@ fn mtls_rule_matches(rule: &MtlsRoleRule, id: &X509ClientIdentity) -> bool {
 }
 
 /// Combined Leader / Control Plane authentication & RBAC configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthConfig {
+    /// No sign-in at all: everyone who can reach the leader is an admin. For tests on one computer.
+    pub open: bool,
+    /// The address people open in the browser. Needed for the company login.
+    pub public_url: String,
+    /// Hours until people have to sign in again.
+    pub session_hours: u64,
     pub tokens: Vec<TokenRule>,
     pub jwt: JwtConfig,
     pub mtls_rules: Vec<MtlsRoleRule>,
-    pub saml: crate::enterprise::saml::SamlConfig,
+    pub oidc: OidcConfig,
+    pub saml: SamlConfig,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            open: false,
+            public_url: String::new(),
+            session_hours: 12,
+            tokens: Vec::new(),
+            jwt: JwtConfig::default(),
+            mtls_rules: Vec::new(),
+            oidc: OidcConfig::default(),
+            saml: SamlConfig::default(),
+        }
+    }
+}
+
+impl AuthConfig {
+    /// No sign-in at all.
+    pub fn no_sign_in() -> Self {
+        Self {
+            open: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the settings already let a person in, so no first admin is needed.
+    pub fn lets_people_in(&self) -> bool {
+        self.open
+            || self.jwt.enabled
+            || self.oidc.enabled()
+            || self.saml.enabled()
+            || self.mtls_rules.iter().any(|r| r.role != Role::Machine)
+            || self.tokens.iter().any(|t| {
+                t.role != Role::Machine && resolve_secret(&t.token_env, &t.token).is_some()
+            })
+    }
 }
 
 /// Encode big-endian unsigned integer bytes `(n, e)` into ASN.1 DER PKCS#1 `RSAPublicKey`
@@ -635,18 +709,30 @@ pub fn sign_hs256_jwt(claims_json: &str, secret: &[u8]) -> String {
 #[derive(Debug, Clone)]
 struct ResolvedToken {
     subject: String,
-    token: String,
+    hash: String,
     role: Role,
     groups: Vec<String>,
 }
 
-/// Compiled thread-safe RBAC & OIDC/JWT/SAML/mTLS authentication manager.
+impl ResolvedToken {
+    fn principal(&self) -> Principal {
+        Principal {
+            subject: self.subject.clone(),
+            role: self.role,
+            groups: self.groups.clone(),
+            auth_method: "token".to_owned(),
+        }
+    }
+}
+
+/// Checks who sends a request and what they may do.
 #[derive(Debug)]
 pub struct AuthManager {
-    tokens: Vec<ResolvedToken>,
-    mtls_rules: Vec<MtlsRoleRule>,
-    saml: crate::enterprise::saml::SamlConfig,
-    saml_hs256_secret: Option<Vec<u8>>,
+    /// People, keys and sessions.
+    pub accounts: Arc<Accounts>,
+    open: bool,
+    tokens: RwLock<Vec<ResolvedToken>>,
+    mtls_rules: RwLock<Vec<MtlsRoleRule>>,
     jwt_enabled: bool,
     hs256_secret: Option<Vec<u8>>,
     rsa_keys: RwLock<Vec<(String, Vec<u8>)>>,
@@ -664,26 +750,25 @@ impl AuthManager {
     /// # Errors
     /// Returns a diagnostic string if static RSA JWKs or TLS config are invalid.
     pub fn from_config(cfg: &AuthConfig) -> Result<Self, String> {
-        let mut tokens = Vec::with_capacity(cfg.tokens.len());
-        for rule in &cfg.tokens {
-            if let Some(secret) = resolve_secret(&rule.token_env, &rule.token) {
-                tokens.push(ResolvedToken {
-                    subject: if rule.subject.trim().is_empty() {
-                        "api-user".to_owned()
-                    } else {
-                        rule.subject.clone()
-                    },
-                    token: secret,
-                    role: rule.role,
-                    groups: if rule.groups.is_empty() {
-                        vec!["*".to_owned()]
-                    } else {
-                        rule.groups.clone()
-                    },
-                });
-            }
-        }
+        Self::with_accounts(cfg, Arc::new(Accounts::open(None)?))
+    }
 
+    /// Like [`Self::from_config`], with the people and keys in `accounts`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string if static RSA JWKs or TLS config are invalid.
+    pub fn with_accounts(cfg: &AuthConfig, accounts: Arc<Accounts>) -> Result<Self, String> {
+        let others = AuthConfig {
+            open: false,
+            ..cfg.clone()
+        };
+        if cfg.open && (others.lets_people_in() || !cfg.tokens.is_empty()) {
+            return Err(
+                "`open = true` (or --no-sign-in) makes everyone an admin, so it cannot be used \
+                 together with tokens or another way to sign in. Remove one of them."
+                    .to_owned(),
+            );
+        }
         let hs256_secret = resolve_secret(&cfg.jwt.hs256_secret_env, &cfg.jwt.hs256_secret)
             .map(String::into_bytes);
 
@@ -706,30 +791,11 @@ impl AuthManager {
             None
         };
 
-        let mtls_rules = cfg
-            .mtls_rules
-            .iter()
-            .map(|r| {
-                let mut cloned = r.clone();
-                if cloned.groups.is_empty() {
-                    cloned.groups = vec!["*".to_owned()];
-                }
-                cloned
-            })
-            .collect();
-
-        let saml_hs256_secret = if cfg.saml.enabled {
-            resolve_secret(&cfg.saml.session_secret_env, &cfg.saml.session_secret)
-                .map(String::into_bytes)
-        } else {
-            None
-        };
-
         Ok(Self {
-            tokens,
-            mtls_rules,
-            saml: cfg.saml.clone(),
-            saml_hs256_secret,
+            accounts,
+            open: cfg.open,
+            tokens: RwLock::new(resolve_tokens(&cfg.tokens)),
+            mtls_rules: RwLock::new(cfg.mtls_rules.clone()),
             jwt_enabled: cfg.jwt.enabled,
             hs256_secret,
             rsa_keys: RwLock::new(rsa_keys),
@@ -750,22 +816,90 @@ impl AuthManager {
         })
     }
 
-    /// Returns `true` when at least one static token, JWT, SAML, or mTLS rule is configured.
-    pub fn is_enforced(&self) -> bool {
-        !self.tokens.is_empty()
-            || self.jwt_enabled
-            || self.saml.enabled
-            || !self.mtls_rules.is_empty()
+    /// Whether callers have to sign in.
+    pub const fn is_enforced(&self) -> bool {
+        !self.open
     }
 
-    /// Access active SAML 2.0 SP configuration.
-    pub const fn saml_config(&self) -> &crate::enterprise::saml::SamlConfig {
-        &self.saml
+    /// Take over changed access tokens and certificate rules without a restart.
+    pub fn reload(&self, cfg: &AuthConfig) {
+        if let Ok(mut tokens) = self.tokens.write() {
+            *tokens = resolve_tokens(&cfg.tokens);
+        }
+        if let Ok(mut rules) = self.mtls_rules.write() {
+            rules.clone_from(&cfg.mtls_rules);
+        }
+    }
+
+    /// The caller behind an access token from the settings or a key, by its SHA-256.
+    fn by_token_hash(&self, hash: &str) -> Option<Principal> {
+        let configured = self.tokens.read().ok().and_then(|tokens| {
+            tokens
+                .iter()
+                .find(|t| t.hash == hash)
+                .map(ResolvedToken::principal)
+        });
+        configured.or_else(|| self.accounts.key_by_hash(hash))
+    }
+
+    /// The person behind a session cookie, and whether they need a new password first.
+    pub fn by_session(&self, headers: &HeaderMap) -> Option<(Principal, bool)> {
+        match self.accounts.session(session_cookie(headers)?)? {
+            Who::User(name) => self.accounts.person(&name),
+            Who::Token(hash) => self.by_token_hash(&hash).map(|p| (p, false)),
+            Who::Fixed {
+                subject,
+                role,
+                groups,
+                method,
+            } => Some((
+                Principal {
+                    subject,
+                    role,
+                    groups,
+                    auth_method: method,
+                },
+                false,
+            )),
+        }
+    }
+
+    /// Who an access token belongs to, for a session in the browser.
+    ///
+    /// # Errors
+    /// Returns [`AuthError`] if it is not valid or only for machines.
+    pub fn token_owner(&self, token: &str) -> Result<(Principal, Who), AuthError> {
+        let hash = sha256_hex(token);
+        let (principal, who) = if let Some(p) = self.by_token_hash(&hash) {
+            (p, Who::Token(hash))
+        } else {
+            let p = self.by_jwt(token)?;
+            let who = Who::Fixed {
+                subject: p.subject.clone(),
+                role: p.role,
+                groups: p.groups.clone(),
+                method: p.auth_method.clone(),
+            };
+            (p, who)
+        };
+        if principal.role == Role::Machine {
+            return Err(AuthError::Forbidden(
+                "this key is for machines, not for the console".to_owned(),
+            ));
+        }
+        Ok((principal, who))
+    }
+
+    fn by_jwt(&self, token: &str) -> Result<Principal, AuthError> {
+        if self.jwt_enabled && token.bytes().filter(|&b| b == b'.').count() == 2 {
+            return self.verify_jwt(token);
+        }
+        Err(AuthError::Unauthorized("invalid credentials".to_owned()))
     }
 
     /// Returns `true` when mTLS client-certificate RBAC rules are configured.
     pub fn mtls_enabled(&self) -> bool {
-        !self.mtls_rules.is_empty()
+        self.mtls_rules.read().is_ok_and(|r| !r.is_empty())
     }
 
     /// Returns `true` when OIDC/JWT verification is enabled.
@@ -837,43 +971,35 @@ impl AuthManager {
         peer_cert_der: Option<&[u8]>,
     ) -> Result<Principal, AuthError> {
         if !self.is_enforced() {
-            return Ok(Principal {
-                subject: "local-admin".to_owned(),
-                role: Role::Admin,
-                groups: vec!["*".to_owned()],
-                auth_method: "open".to_owned(),
-            });
+            return Ok(Principal::local_admin());
         }
         if let Some(token) = extract_token(headers) {
-            for rule in &self.tokens {
-                if constant_time_eq(token.as_bytes(), rule.token.as_bytes()) {
-                    return Ok(Principal {
-                        subject: rule.subject.clone(),
-                        role: rule.role,
-                        groups: rule.groups.clone(),
-                        auth_method: "token".to_owned(),
-                    });
-                }
-            }
-            if (self.jwt_enabled || self.saml.enabled)
-                && token.bytes().filter(|&b| b == b'.').count() == 2
-            {
-                return self.verify_jwt(token);
-            }
-            return Err(AuthError::Unauthorized("invalid credentials".to_owned()));
+            return match self.by_token_hash(&sha256_hex(token)) {
+                Some(principal) => Ok(principal),
+                None => self.by_jwt(token),
+            };
         }
-        if !self.mtls_rules.is_empty()
-            && let Some(cert_der) = peer_cert_der
+        if let Some((principal, must_change)) = self.by_session(headers) {
+            if must_change {
+                return Err(AuthError::Forbidden(
+                    "choose your own password first".to_owned(),
+                ));
+            }
+            return Ok(principal);
+        }
+        if let Some(cert_der) = peer_cert_der
+            && let Ok(rules) = self.mtls_rules.read()
+            && !rules.is_empty()
         {
             let id = extract_x509_client_identity(cert_der).map_err(|e| {
                 AuthError::Unauthorized(format!("invalid mTLS client certificate: {e}"))
             })?;
-            for rule in &self.mtls_rules {
+            for rule in rules.iter() {
                 if mtls_rule_matches(rule, &id) {
                     return Ok(Principal {
                         subject: id.primary_subject(),
                         role: rule.role,
-                        groups: rule.groups.clone(),
+                        groups: all_if_empty(&rule.groups),
                         auth_method: "mtls".to_owned(),
                     });
                 }
@@ -883,10 +1009,7 @@ impl AuthManager {
                 id.primary_subject()
             )));
         }
-        Err(AuthError::Unauthorized(
-            "missing Bearer token, X-Hallow-Token header, or authorized mTLS client certificate"
-                .to_owned(),
-        ))
+        Err(AuthError::Unauthorized("sign in first".to_owned()))
     }
 
     /// Authenticate AND enforce RBAC role & worker-group scope in one call.
@@ -913,15 +1036,31 @@ impl AuthManager {
         action: Action,
         group: Option<&str>,
     ) -> Result<Principal, AuthError> {
-        let principal = self.authenticate_with_peer_cert(headers, peer_cert_der)?;
+        let principal = match self.authenticate_with_peer_cert(headers, peer_cert_der) {
+            Err(AuthError::Unauthorized(_))
+                if action == Action::Work && self.accounts.open_machines() =>
+            {
+                return Ok(Principal {
+                    subject: "machine without a key".to_owned(),
+                    role: Role::Machine,
+                    groups: vec!["*".to_owned()],
+                    auth_method: "open".to_owned(),
+                });
+            }
+            other => other?,
+        };
         if !principal.allows(action, group) {
-            return Err(AuthError::Forbidden(format!(
-                "principal '{}' (role={}) is not permitted to perform {:?} on group '{}'",
-                principal.subject,
-                principal.role.as_str(),
-                action,
-                group.unwrap_or("*")
-            )));
+            let role = principal.role.as_str();
+            return Err(AuthError::Forbidden(match group {
+                Some(group) if principal.allows(action, None) => {
+                    format!("{} has no access to the group {group}", principal.subject)
+                }
+                _ => format!(
+                    "{} has the role {role}, this needs the role {}",
+                    principal.subject,
+                    action.min_role().as_str()
+                ),
+            }));
         }
         Ok(principal)
     }
@@ -962,34 +1101,17 @@ impl AuthManager {
         }
 
         let signing_input = format!("{h_b64}.{p_b64}");
-        let mut verified_as_saml = false;
         match alg.as_str() {
             "HS256" => {
-                let mut ok = false;
-                if self.jwt_enabled
-                    && let Some(ref secret) = self.hs256_secret
+                let Some(ref secret) = self.hs256_secret else {
+                    return Err(AuthError::Unauthorized(
+                        "HS256 JWT verification is not configured".to_owned(),
+                    ));
+                };
+                let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+                if !self.jwt_enabled
+                    || hmac::verify(&key, signing_input.as_bytes(), &sig_bytes).is_err()
                 {
-                    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-                    if hmac::verify(&key, signing_input.as_bytes(), &sig_bytes).is_ok() {
-                        ok = true;
-                    }
-                }
-                if !ok
-                    && self.saml.enabled
-                    && let Some(ref ssec) = self.saml_hs256_secret
-                {
-                    let key = hmac::Key::new(hmac::HMAC_SHA256, ssec);
-                    if hmac::verify(&key, signing_input.as_bytes(), &sig_bytes).is_ok() {
-                        ok = true;
-                        verified_as_saml = true;
-                    }
-                }
-                if !ok {
-                    if self.hs256_secret.is_none() && self.saml_hs256_secret.is_none() {
-                        return Err(AuthError::Unauthorized(
-                            "HS256 JWT verification is not configured".to_owned(),
-                        ));
-                    }
                     return Err(AuthError::Unauthorized(
                         "invalid HS256 JWT signature".to_owned(),
                     ));
@@ -1027,7 +1149,7 @@ impl AuthManager {
             }
         }
 
-        self.parse_and_validate_claims(&payload_bytes, &alg, verified_as_saml)
+        self.parse_and_validate_claims(&payload_bytes, &alg)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1035,7 +1157,6 @@ impl AuthManager {
         &self,
         payload_bytes: &[u8],
         alg: &str,
-        verified_as_saml: bool,
     ) -> Result<Principal, AuthError> {
         let mut sub = String::new();
         let mut iss = String::new();
@@ -1044,17 +1165,6 @@ impl AuthManager {
         let mut nbf: Option<i64> = None;
         let mut role_str = String::new();
         let mut groups: Vec<String> = Vec::new();
-
-        let role_claim_key = if verified_as_saml {
-            "role"
-        } else {
-            self.role_claim.as_str()
-        };
-        let groups_claim_key = if verified_as_saml {
-            "groups"
-        } else {
-            self.groups_claim.as_str()
-        };
 
         let ok = mini_json::for_each_object_field(payload_bytes, |k, v| {
             if k == "sub" {
@@ -1077,9 +1187,9 @@ impl AuthManager {
                 nbf = std::str::from_utf8(v)
                     .ok()
                     .and_then(|s| s.trim().parse().ok());
-            } else if k == role_claim_key {
+            } else if k == self.role_claim {
                 role_str = mini_json::value_as_string(v);
-            } else if k == groups_claim_key {
+            } else if k == self.groups_claim {
                 if v.starts_with(b"[") {
                     let _ = mini_json::for_each_array_item(v, |item| {
                         groups.push(mini_json::value_as_string(item));
@@ -1117,22 +1227,11 @@ impl AuthManager {
         {
             return Err(AuthError::Unauthorized("JWT is not yet valid".to_owned()));
         }
-        if verified_as_saml {
-            if !self.saml.entity_id.trim().is_empty()
-                && !iss.is_empty()
-                && iss != self.saml.entity_id.trim()
-            {
-                return Err(AuthError::Unauthorized(
-                    "SAML session JWT issuer mismatch".to_owned(),
-                ));
-            }
-        } else {
-            if !self.issuer.is_empty() && iss != self.issuer {
-                return Err(AuthError::Unauthorized("JWT issuer mismatch".to_owned()));
-            }
-            if !self.audience.is_empty() && !aud_list.iter().any(|a| a == &self.audience) {
-                return Err(AuthError::Unauthorized("JWT audience mismatch".to_owned()));
-            }
+        if !self.issuer.is_empty() && iss != self.issuer {
+            return Err(AuthError::Unauthorized("JWT issuer mismatch".to_owned()));
+        }
+        if !self.audience.is_empty() && !aud_list.iter().any(|a| a == &self.audience) {
+            return Err(AuthError::Unauthorized("JWT audience mismatch".to_owned()));
         }
 
         let role = Role::parse(&role_str).unwrap_or(Role::Viewer);
@@ -1147,13 +1246,70 @@ impl AuthManager {
             },
             role,
             groups,
-            auth_method: if verified_as_saml {
-                "saml".to_owned()
-            } else {
-                format!("jwt:{alg}")
-            },
+            auth_method: format!("jwt:{alg}"),
         })
     }
+}
+
+fn all_if_empty(groups: &[String]) -> Vec<String> {
+    if groups.is_empty() {
+        vec!["*".to_owned()]
+    } else {
+        groups.to_vec()
+    }
+}
+
+fn resolve_tokens(rules: &[TokenRule]) -> Vec<ResolvedToken> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            let token = resolve_secret(&rule.token_env, &rule.token)?;
+            Some(ResolvedToken {
+                subject: if rule.subject.trim().is_empty() {
+                    "api-user".to_owned()
+                } else {
+                    rule.subject.clone()
+                },
+                hash: sha256_hex(&token),
+                role: rule.role,
+                groups: all_if_empty(&rule.groups),
+            })
+        })
+        .collect()
+}
+
+/// Name of the cookie that holds the session.
+pub const SESSION_COOKIE: &str = "hallow_session";
+
+/// The value of one cookie.
+pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|pair| {
+            let (key, value) = pair.trim().split_once('=')?;
+            (key == name && !value.is_empty()).then_some(value)
+        })
+}
+
+/// Whether any cookie name starts with this.
+pub fn cookie_names_start_with(headers: &HeaderMap, start: &str) -> bool {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .any(|pair| pair.trim().starts_with(start))
+}
+
+/// The session cookie, unless the request brings its own token.
+pub fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    if extract_token(headers).is_some() {
+        return None;
+    }
+    cookie(headers, SESSION_COOKIE)
 }
 
 fn extract_token(headers: &HeaderMap) -> Option<&str> {
@@ -1465,8 +1621,17 @@ impl AuditLog {
     }
 
     /// Serialize filtered entries as JSON (`{"entries":[...]}`).
-    pub fn query_json(&self, actor: Option<&str>, action: Option<&str>, limit: usize) -> String {
-        let entries = self.query(actor, action, limit);
+    pub fn query_json(
+        &self,
+        actor: Option<&str>,
+        action: Option<&str>,
+        limit: usize,
+        visible: impl Fn(&AuditEntry) -> bool,
+    ) -> String {
+        let mut entries = self.query(actor, action, AUDIT_RING_CAPACITY);
+        entries.retain(visible);
+        let extra = entries.len().saturating_sub(limit.max(1));
+        entries.drain(..extra);
         let verify = self.verify_chain();
         let mut out = String::with_capacity(entries.len() * 256 + 128);
         let _ = write!(
@@ -1621,7 +1786,7 @@ mod tests {
     #[test]
     fn rbac_tokens_and_scope_isolation_enforced() {
         // Open mode (no tokens / no JWT) defaults to local-admin
-        let open = AuthManager::from_config(&AuthConfig::default()).unwrap();
+        let open = AuthManager::from_config(&AuthConfig::no_sign_in()).unwrap();
         assert!(!open.is_enforced());
         let p = open
             .authorize(&HeaderMap::new(), Action::Admin, Some("prod"))
@@ -1664,7 +1829,7 @@ mod tests {
             .authorize(&HeaderMap::new(), Action::Read, None)
             .unwrap_err();
         assert_eq!(err_missing.status_code(), StatusCode::UNAUTHORIZED);
-        assert!(err_missing.to_json().contains("missing"));
+        assert!(err_missing.to_json().contains("sign in first"));
 
         let mut h_viewer = HeaderMap::new();
         h_viewer.insert(
@@ -1960,7 +2125,10 @@ mod tests {
             assert_eq!(v.entries_checked, 3);
             let q = log.query(Some("surya"), Some("bundle.deploy"), 10);
             assert_eq!(q.len(), 1);
-            assert!(log.query_json(None, None, 10).contains("\"entries\":["));
+            assert!(
+                log.query_json(None, None, 10, |_| true)
+                    .contains("\"entries\":[")
+            );
         }
 
         // Tamper 1 character in line 2 on disk -> cryptographic verification catches exact seq=2!
@@ -2476,74 +2644,10 @@ mod tests {
             X509ClientIdentity::default().primary_subject(),
             "mtls-client"
         );
-
-        let saml_auth = AuthManager::from_config(&AuthConfig {
-            mtls_rules: vec![MtlsRoleRule {
-                match_cn: "alice-*".to_owned(),
-                role: Role::Viewer,
-                groups: vec![],
-                ..Default::default()
-            }],
-            saml: crate::enterprise::saml::SamlConfig {
-                enabled: true,
-                entity_id: "urn:hallow:sp:test".to_owned(),
-                session_secret: "saml-sec".to_owned(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .unwrap();
-        let bad_iss_saml = sign_hs256_jwt(r#"{"sub":"u","iss":"urn:wrong"}"#, b"saml-sec");
-        let mut sh = HeaderMap::new();
-        sh.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {bad_iss_saml}")).unwrap(),
-        );
-        assert!(saml_auth.authenticate(&sh).is_err());
     }
 
     #[test]
-    fn saml_session_jwt_preserves_role_and_groups_when_oidc_uses_custom_claims_and_sigv4_signs_sts()
-    {
-        // Regression test for Bug #6: OIDC custom role_claim="name" must not downgrade SAML JWTs.
-        let mut cfg = AuthConfig::default();
-        cfg.jwt.enabled = true;
-        cfg.jwt.hs256_secret = "oidc-hs-secret".to_owned();
-        cfg.jwt.role_claim = "custom_oidc_role".to_owned();
-        cfg.jwt.groups_claim = "custom_oidc_groups".to_owned();
-        cfg.saml.enabled = true;
-        cfg.saml.entity_id = "urn:hallow:sp".to_owned();
-        cfg.saml.session_secret = "saml-session-secret".to_owned();
-        let auth = AuthManager::from_config(&cfg).unwrap();
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let header = base64url_encode(br#"{"alg":"HS256","typ":"JWT"}"#);
-        let payload = base64url_encode(
-            format!(
-                r#"{{"sub":"alice@corp","role":"admin","groups":["prod"],"iss":"urn:hallow:sp","aud":"urn:hallow:sp","exp":{}}}"#,
-                now + 300
-            )
-            .as_bytes(),
-        );
-        let signing_input = format!("{header}.{payload}");
-        let key = hmac::Key::new(hmac::HMAC_SHA256, b"saml-session-secret");
-        let sig = base64url_encode(hmac::sign(&key, signing_input.as_bytes()).as_ref());
-        let token = format!("{signing_input}.{sig}");
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
-        );
-        let principal = auth.authenticate(&headers).unwrap();
-        assert_eq!(principal.subject, "alice@corp");
-        assert_eq!(principal.role, Role::Admin);
-        assert_eq!(principal.groups, vec!["prod".to_owned()]);
-
-        // Regression test for Bug #4: STS x-amz-security-token is included in SignedHeaders.
+    fn a_session_token_is_part_of_the_aws_signature() {
         let sigv4 = sign_aws_sigv4(
             "POST",
             "/",

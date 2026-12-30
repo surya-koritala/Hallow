@@ -425,7 +425,7 @@ impl WindowAggregator {
                 let v = s.parse::<f64>().ok()?;
                 v.is_finite().then_some(v)
             }
-            FieldValue::Bool(_) | FieldValue::Null => None,
+            FieldValue::Json(_) | FieldValue::Bool(_) | FieldValue::Null => None,
         }
     }
 
@@ -841,7 +841,7 @@ pub fn decode_clickhouse_row_binary(raw: &[u8]) -> Result<Vec<ExtractedLog>, Str
             severity_text,
             service_name,
             body,
-            fields: Vec::new(),
+            ..ExtractedLog::default()
         });
     }
     Ok(rows)
@@ -957,7 +957,9 @@ fn compute_quantile(sorted: &[f64], q: f64) -> f64 {
 
 fn field_value_to_string(tape: &EventTape, value: FieldValue) -> Option<String> {
     match value {
-        FieldValue::Str(r) => Some(String::from_utf8_lossy(tape.slice(r)).into_owned()),
+        FieldValue::Str(r) | FieldValue::Json(r) => {
+            Some(String::from_utf8_lossy(tape.slice(r)).into_owned())
+        }
         FieldValue::Int(i) => Some(i.to_string()),
         FieldValue::Float(f) => f.is_finite().then(|| f.to_string()),
         FieldValue::Bool(b) => Some(if b { "true" } else { "false" }.to_owned()),

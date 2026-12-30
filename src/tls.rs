@@ -6,24 +6,36 @@
 use crate::config::{ClientTlsConfig, ServerTlsConfig};
 use crate::sources::collectors::encode_base64;
 use bytes::Bytes;
-use http::header::{HOST, PROXY_AUTHORIZATION};
+#[cfg(test)]
+use http::header::HOST;
+use http::header::PROXY_AUTHORIZATION;
 use http::{HeaderValue, Request, Response, Uri};
 use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::body::Incoming;
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::{
+    Client,
+    connect::{Connected, Connection, HttpConnector},
+};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::{AlertDescription, ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
-use std::sync::{Arc, RwLock};
+use std::pin::Pin;
+use std::sync::{
+    Arc, OnceLock, RwLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsAcceptor;
+use tower_service::Service;
 
 const MAX_PROXY_HEADER_BYTES: usize = 16 * 1024;
 
@@ -92,8 +104,62 @@ pub(crate) async fn read_body(
     Some(body.to_bytes())
 }
 
+/// How Linux spaces out what a connection sends: `auto` asks for BBR and keeps the system's choice
+/// when it is not allowed, `system` changes nothing, any other value is an algorithm's name.
+pub const DEFAULT_TCP_CONGESTION: &str = "auto";
+
+/// Applies a `tcp_congestion` setting to an open connection. BBR keeps its speed after a lost
+/// packet, where the usual CUBIC slows down or waits for a timeout.
+pub(crate) fn set_tcp_congestion(tcp: &TcpStream, setting: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        static REFUSED: std::sync::Once = std::sync::Once::new();
+        let name = match setting {
+            "system" => return,
+            "auto" => "bbr",
+            name => name,
+        };
+        if let Err(e) = socket2::SockRef::from(tcp).set_tcp_congestion(name.as_bytes())
+            && setting != "auto"
+        {
+            REFUSED.call_once(|| {
+                eprintln!("[hallow] tcp_congestion = \"{name}\" was refused by the system: {e}");
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (tcp, setting);
+}
+
+/// [`HttpConnector`] that applies `tcp_congestion` to every connection it opens.
+#[derive(Clone, Debug)]
+pub struct PacedConnector {
+    inner: HttpConnector,
+    congestion: Arc<str>,
+}
+
+impl Service<Uri> for PacedConnector {
+    type Response = <HttpConnector as Service<Uri>>::Response;
+    type Error = <HttpConnector as Service<Uri>>::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        let connecting = self.inner.call(dst);
+        let congestion = Arc::clone(&self.congestion);
+        Box::pin(async move {
+            let io = connecting.await?;
+            set_tcp_congestion(io.inner(), &congestion);
+            Ok(io)
+        })
+    }
+}
+
 /// Unified Hyper connector supporting both `http://` and `https://` (`rustls` + `HTTP/1.1` + `HTTP/2`).
-pub type HttpOrHttpsConnector = HttpsConnector<HttpConnector>;
+pub type HttpOrHttpsConnector = HttpsConnector<PacedConnector>;
 
 /// Errors returned when loading PEM certificates/keys, validating proxy config, or initializing `rustls`.
 #[derive(Debug)]
@@ -150,7 +216,7 @@ pub enum HttpClientError {
     /// End-to-end `TLS` handshake through the `HTTP CONNECT` tunnel failed.
     ProxyTls(String),
     /// `HTTP/1.1` or `HTTP/2` framing/protocol error over the proxied transport.
-    ProxyHttp(hyper::Error),
+    ProxyHttp(hyper_util::client::legacy::Error),
 }
 
 impl fmt::Display for HttpClientError {
@@ -172,9 +238,8 @@ impl fmt::Display for HttpClientError {
 impl std::error::Error for HttpClientError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Direct(err) => Some(err),
+            Self::Direct(err) | Self::ProxyHttp(err) => Some(err),
             Self::ProxyConnectIo(err) => Some(err),
-            Self::ProxyHttp(err) => Some(err),
             Self::InvalidUri(_)
             | Self::ProxyAuthRequired
             | Self::ProxyTunnelFailed(_)
@@ -516,6 +581,274 @@ fn split_no_proxy_entry(entry: &str) -> Option<(&str, Option<u16>)> {
     Some((entry, None))
 }
 
+/// What a request sends: one piece, or several that follow each other without being copied together.
+#[derive(Debug, Clone)]
+pub enum RequestBody {
+    One(Full<Bytes>),
+    Parts { next: VecDeque<Bytes>, left: u64 },
+}
+
+impl From<Full<Bytes>> for RequestBody {
+    fn from(body: Full<Bytes>) -> Self {
+        Self::One(body)
+    }
+}
+
+impl From<&[Bytes]> for RequestBody {
+    fn from(parts: &[Bytes]) -> Self {
+        match parts {
+            [one] => Self::One(Full::new(one.clone())),
+            _ => Self::Parts {
+                left: parts.iter().map(|part| part.len() as u64).sum(),
+                next: parts.iter().cloned().collect(),
+            },
+        }
+    }
+}
+
+impl Body for RequestBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        match self.get_mut() {
+            Self::One(body) => Pin::new(body).poll_frame(cx),
+            Self::Parts { next, left } => {
+                let part = next.pop_front();
+                *left -= part.as_ref().map_or(0, |part| part.len() as u64);
+                Poll::Ready(part.map(|part| Ok(Frame::data(part))))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::One(body) => body.is_end_stream(),
+            Self::Parts { left, .. } => *left == 0,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::One(body) => body.size_hint(),
+            Self::Parts { left, .. } => SizeHint::with_exact(*left),
+        }
+    }
+}
+
+const MAX_H2_CLIENTS: usize = 16;
+const STREAMS_PER_H2_CLIENT: usize = 8;
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type PooledClient = Client<HttpsConnector<HallowConnector>, RequestBody>;
+
+struct InFlight<'a>(&'a AtomicUsize);
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+fn cached_env(key: &str) -> Option<String> {
+    static ENV: OnceLock<[(&'static str, Option<String>); 8]> = OnceLock::new();
+    let vars = ENV.get_or_init(|| {
+        [
+            "NO_PROXY",
+            "no_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+        .map(|k| (k, std::env::var(k).ok()))
+    });
+    vars.iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, v)| v.clone())
+}
+fn clone_request(req: &Request<RequestBody>) -> Request<RequestBody> {
+    let mut copy = Request::new(req.body().clone());
+    copy.method_mut().clone_from(req.method());
+    copy.uri_mut().clone_from(req.uri());
+    *copy.version_mut() = req.version();
+    copy.headers_mut().clone_from(req.headers());
+    copy
+}
+fn find_error<'a, E: std::error::Error + 'static>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a E> {
+    let mut cur: Option<&'a (dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(hit) = e.downcast_ref::<E>() {
+            return Some(hit);
+        }
+        // `io::Error::source` skips its custom inner error, so step through `get_ref`.
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io.get_ref()
+        {
+            cur = Some(inner);
+            continue;
+        }
+        cur = e.source();
+    }
+    None
+}
+struct ProxiedStream {
+    io: TokioIo<TcpStream>,
+    proxied: bool,
+}
+impl Connection for ProxiedStream {
+    fn connected(&self) -> Connected {
+        self.io.connected().proxy(self.proxied)
+    }
+}
+impl hyper::rt::Read for ProxiedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+impl hyper::rt::Write for ProxiedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+#[derive(Clone)]
+struct HallowConnector {
+    inner: PacedConnector,
+    proxy_url: Arc<str>,
+    http2_only: bool,
+}
+impl Service<Uri> for HallowConnector {
+    type Response = ProxiedStream;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        let Some(ep) = resolve_proxy_with_env(&self.proxy_url, &dst, cached_env) else {
+            let fut = self.inner.call(dst);
+            return Box::pin(async move {
+                Ok(ProxiedStream {
+                    io: fut.await?,
+                    proxied: false,
+                })
+            });
+        };
+        let Ok(proxy_uri) = ep.uri.parse::<Uri>() else {
+            return Box::pin(async move { Err(HttpClientError::InvalidUri(ep.uri).into()) });
+        };
+        let fut = self.inner.call(proxy_uri);
+        let is_https = dst.scheme() == Some(&http::uri::Scheme::HTTPS);
+        let tunnel = self.http2_only || is_https;
+        Box::pin(async move {
+            let mut io = fut
+                .await
+                .map_err(|e| HttpClientError::ProxyConnectIo(std::io::Error::other(e)))?;
+            if tunnel {
+                let host = dst
+                    .host()
+                    .ok_or_else(|| HttpClientError::InvalidUri("missing URI host".to_owned()))?;
+                let port = dst.port_u16().unwrap_or(if is_https { 443 } else { 80 });
+                http_connect_tunnel(io.inner_mut(), host, port, ep.basic_auth.as_deref()).await?;
+            }
+            Ok(ProxiedStream {
+                io,
+                proxied: !tunnel,
+            })
+        })
+    }
+}
+struct ClientPool {
+    primary: Option<PooledClient>,
+    h2: Box<[OnceLock<PooledClient>]>,
+    h1_ok: AtomicBool,
+    in_flight: AtomicUsize,
+    next: AtomicUsize,
+    h2_conn: HttpsConnector<HallowConnector>,
+    ping: (Duration, Duration),
+}
+impl ClientPool {
+    fn h2_client(&self, slot: usize) -> &PooledClient {
+        self.h2[slot].get_or_init(|| {
+            build_hyper_client(self.h2_conn.clone(), true, self.ping.0, self.ping.1)
+        })
+    }
+    async fn send(
+        &self,
+        req: Request<RequestBody>,
+    ) -> Result<Response<Incoming>, hyper_util::client::legacy::Error> {
+        if let Some(primary) = &self.primary {
+            let fallback =
+                !self.h2.is_empty() && req.uri().scheme() == Some(&http::uri::Scheme::HTTPS);
+            if fallback && let Some(h2) = self.h2[0].get() {
+                return h2.request(req).await;
+            }
+            let backup =
+                (fallback && !self.h1_ok.load(Ordering::Acquire)).then(|| clone_request(&req));
+            return match primary.request(req).await {
+                Ok(resp) => {
+                    if backup.is_some() {
+                        self.h1_ok.store(true, Ordering::Release);
+                    }
+                    Ok(resp)
+                }
+                Err(err)
+                    if fallback
+                        && matches!(
+                            find_error::<rustls::Error>(&err),
+                            Some(rustls::Error::AlertReceived(
+                                AlertDescription::NoApplicationProtocol
+                            ))
+                        ) =>
+                {
+                    let h2 = self.h2_client(0);
+                    if let Some(retry) = backup {
+                        h2.request(retry).await
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            };
+        }
+        let active = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        let _guard = InFlight(&self.in_flight);
+        let wanted = active
+            .div_ceil(STREAMS_PER_H2_CLIENT)
+            .clamp(1, self.h2.len());
+        let slot = if wanted == 1 {
+            0
+        } else {
+            self.next.fetch_add(1, Ordering::Relaxed) % wanted
+        };
+        self.h2_client(slot).request(req).await
+    }
+}
+
 /// Unified Hyper client for outbound hot exports, peer forwarding, cloud IAM, and health probes.
 ///
 /// Uses a zero-overhead pooled direct Hyper client for direct and `NO_PROXY`-bypassed requests,
@@ -524,16 +857,14 @@ fn split_no_proxy_entry(entry: &str) -> Option<(&str, Option<u16>)> {
 /// for `https://`, including `Proxy-Authorization` Basic auth and `HTTP/2` `ALPN`).
 #[derive(Clone)]
 pub struct HallowHttpClient {
-    direct: Client<HttpOrHttpsConnector, Full<Bytes>>,
-    tls_config: Arc<ClientConfig>,
+    pool: Arc<ClientPool>,
     proxy_config: ProxyConfig,
-    http2_only: bool,
 }
 
 impl fmt::Debug for HallowHttpClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HallowHttpClient")
-            .field("http2_only", &self.http2_only)
+            .field("http2_only", &self.pool.primary.is_none())
             .field(
                 "has_explicit_proxy",
                 &!self.proxy_config.proxy_url.is_empty(),
@@ -555,19 +886,16 @@ impl HallowHttpClient {
     /// proxy authentication, or HTTP framing fails.
     pub fn request(
         &self,
-        req: Request<Full<Bytes>>,
-    ) -> impl Future<Output = Result<Response<Incoming>, HttpClientError>> + Send + use<> {
-        let proxy = self.proxy_config.resolve_for_uri(req.uri());
-        let direct = self.direct.clone();
-        let tls_config = Arc::clone(&self.tls_config);
-        let http2_only = self.http2_only;
+        req: Request<impl Into<RequestBody>>,
+    ) -> impl Future<Output = Result<Response<Incoming>, HttpClientError>> + Send {
+        let req = req.map(Into::into);
+        let proxy = resolve_proxy_with_env(&self.proxy_config.proxy_url, req.uri(), cached_env);
+        let pool = Arc::clone(&self.pool);
         async move {
             match proxy {
-                None => direct.request(req).await.map_err(HttpClientError::Direct),
+                None => pool.send(req).await.map_err(HttpClientError::Direct),
                 // (boxed, so that requests without a proxy do not carry its state)
-                Some(endpoint) => {
-                    Box::pin(send_via_proxy(tls_config, http2_only, endpoint, req)).await
-                }
+                Some(endpoint) => Box::pin(send_via_proxy(&pool, &endpoint, req)).await,
             }
         }
     }
@@ -592,10 +920,9 @@ impl HallowHttpClient {
 }
 
 async fn send_via_proxy(
-    tls_config: Arc<ClientConfig>,
-    http2_only: bool,
-    proxy: ProxyEndpoint,
-    mut req: Request<Full<Bytes>>,
+    pool: &ClientPool,
+    proxy: &ProxyEndpoint,
+    mut req: Request<RequestBody>,
 ) -> Result<Response<Incoming>, HttpClientError> {
     let scheme = req
         .uri()
@@ -610,64 +937,50 @@ async fn send_via_proxy(
             "unsupported URI scheme '{scheme}'"
         )));
     };
-
-    let target_host = req
-        .uri()
-        .host()
-        .ok_or_else(|| HttpClientError::InvalidUri("missing URI host".to_owned()))?
-        .to_owned();
-    let default_port = if is_https { 443 } else { 80 };
-    let target_port = req.uri().port_u16().unwrap_or(default_port);
-
-    let mut tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
-        .await
-        .map_err(HttpClientError::ProxyConnectIo)?;
-    let _ = tcp.set_nodelay(true);
-
-    if is_https {
-        http_connect_tunnel(
-            &mut tcp,
-            &target_host,
-            target_port,
-            proxy.basic_auth.as_deref(),
-        )
-        .await?;
-        let sni_str = strip_ipv6_brackets(&target_host).to_owned();
-        let server_name = ServerName::try_from(sni_str)
-            .map_err(|e| HttpClientError::ProxyTls(format!("invalid TLS SNI host: {e}")))?;
-        let tls_stream = TlsConnector::from(tls_config)
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| HttpClientError::ProxyTls(e.to_string()))?;
-        let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
-        if http2_only || negotiated_h2 {
-            send_h2(TokioIo::new(tls_stream), req).await
-        } else {
-            ensure_host_header(&mut req, &target_host, target_port, true)?;
-            set_origin_form_uri(req.uri_mut())?;
-            send_h1(TokioIo::new(tls_stream), req).await
-        }
-    } else if http2_only {
-        http_connect_tunnel(
-            &mut tcp,
-            &target_host,
-            target_port,
-            proxy.basic_auth.as_deref(),
-        )
-        .await?;
-        send_h2(TokioIo::new(tcp), req).await
-    } else {
-        ensure_host_header(&mut req, &target_host, target_port, false)?;
-        if let Some(ref auth) = proxy.basic_auth
-            && !req.headers().contains_key(PROXY_AUTHORIZATION)
-        {
-            let mut val = HeaderValue::from_str(auth)
-                .map_err(|e| HttpClientError::ProxyTunnelFailed(e.to_string()))?;
-            val.set_sensitive(true);
-            req.headers_mut().insert(PROXY_AUTHORIZATION, val);
-        }
-        send_h1(TokioIo::new(tcp), req).await
+    if req.uri().host().is_none() {
+        return Err(HttpClientError::InvalidUri("missing URI host".to_owned()));
     }
+    if !is_https
+        && pool.primary.is_some()
+        && let Some(ref auth) = proxy.basic_auth
+        && !req.headers().contains_key(PROXY_AUTHORIZATION)
+    {
+        let mut val = HeaderValue::from_str(auth)
+            .map_err(|e| HttpClientError::ProxyTunnelFailed(e.to_string()))?;
+        val.set_sensitive(true);
+        req.headers_mut().insert(PROXY_AUTHORIZATION, val);
+    }
+    pool.send(req)
+        .await
+        .map_err(|err| map_proxy_error(err, is_https))
+}
+
+fn map_proxy_error(err: hyper_util::client::legacy::Error, is_https: bool) -> HttpClientError {
+    if let Some(e) = find_error::<HttpClientError>(&err) {
+        match e {
+            HttpClientError::InvalidUri(m) => return HttpClientError::InvalidUri(m.clone()),
+            HttpClientError::ProxyAuthRequired => return HttpClientError::ProxyAuthRequired,
+            HttpClientError::ProxyTunnelFailed(m) => {
+                return HttpClientError::ProxyTunnelFailed(m.clone());
+            }
+            HttpClientError::ProxyConnectIo(io) => {
+                return HttpClientError::ProxyConnectIo(std::io::Error::new(
+                    io.kind(),
+                    io.to_string(),
+                ));
+            }
+            HttpClientError::ProxyTls(m) => return HttpClientError::ProxyTls(m.clone()),
+            HttpClientError::Direct(_) | HttpClientError::ProxyHttp(_) => {}
+        }
+    }
+    if err.is_connect() {
+        return if is_https {
+            HttpClientError::ProxyTls(full_error(&err))
+        } else {
+            HttpClientError::ProxyConnectIo(std::io::Error::other(full_error(&err)))
+        };
+    }
+    HttpClientError::ProxyHttp(err)
 }
 
 async fn http_connect_tunnel(
@@ -757,8 +1070,9 @@ fn parse_connect_status(head: &[u8]) -> Result<(), HttpClientError> {
     }
 }
 
+#[cfg(test)]
 fn ensure_host_header(
-    req: &mut Request<Full<Bytes>>,
+    req: &mut Request<RequestBody>,
     target_host: &str,
     target_port: u16,
     is_https: bool,
@@ -784,6 +1098,7 @@ fn ensure_host_header(
     Ok(())
 }
 
+#[cfg(test)]
 fn set_origin_form_uri(uri: &mut Uri) -> Result<(), HttpClientError> {
     let origin = match uri.path_and_query() {
         Some(pq) if pq.as_str() != "/" => {
@@ -795,38 +1110,6 @@ fn set_origin_form_uri(uri: &mut Uri) -> Result<(), HttpClientError> {
     };
     *uri = origin;
     Ok(())
-}
-
-async fn send_h1<I>(io: I, req: Request<Full<Bytes>>) -> Result<Response<Incoming>, HttpClientError>
-where
-    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(HttpClientError::ProxyHttp)?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    sender
-        .send_request(req)
-        .await
-        .map_err(HttpClientError::ProxyHttp)
-}
-
-async fn send_h2<I>(io: I, req: Request<Full<Bytes>>) -> Result<Response<Incoming>, HttpClientError>
-where
-    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
-        .await
-        .map_err(HttpClientError::ProxyHttp)?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    sender
-        .send_request(req)
-        .await
-        .map_err(HttpClientError::ProxyHttp)
 }
 
 /// Active `rustls` cryptographic provider name (`"aws-lc-rs-fips"` with `--features fips`,
@@ -996,15 +1279,76 @@ pub fn build_http_client(
     cfg: &ClientTlsConfig,
     http2_only: bool,
 ) -> Result<HallowHttpClient, TlsError> {
-    http_client_with_ping(cfg, http2_only, PING_AFTER, PING_TIMEOUT)
+    let versions = if http2_only {
+        HttpVersions::Http2
+    } else {
+        HttpVersions::Both
+    };
+    http_client_with_ping(cfg, versions, "system", PING_AFTER, PING_TIMEOUT)
+}
+
+/// [`build_http_client`] with a `tcp_congestion` setting for the connections it opens.
+///
+/// # Errors
+/// The same as [`build_http_client`].
+pub fn build_paced_http_client(
+    cfg: &ClientTlsConfig,
+    http2_only: bool,
+    tcp_congestion: &str,
+) -> Result<HallowHttpClient, TlsError> {
+    let versions = if http2_only {
+        HttpVersions::Http2
+    } else {
+        HttpVersions::Http1OrH2
+    };
+    http_client_with_ping(cfg, versions, tcp_congestion, PING_AFTER, PING_TIMEOUT)
+}
+
+/// A client whose connections can be upgraded, which HTTP/2 has no way to do.
+///
+/// # Errors
+/// As [`build_http_client`].
+pub fn build_upgrade_client(cfg: &ClientTlsConfig) -> Result<HallowHttpClient, TlsError> {
+    http_client_with_ping(cfg, HttpVersions::Http1, "system", PING_AFTER, PING_TIMEOUT)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpVersions {
+    Http1,
+    Http1OrH2,
+    Http2,
+    Both,
+}
+
+fn build_hyper_client(
+    https: HttpsConnector<HallowConnector>,
+    http2_only: bool,
+    ping_after: Duration,
+    ping_timeout: Duration,
+) -> PooledClient {
+    // Without the ping, every request keeps using an HTTP/2 connection whose other side
+    // vanished, and times out, until the system gives the connection up many minutes later.
+    let mut client_builder = Client::builder(TokioExecutor::new());
+    client_builder
+        .timer(TokioTimer::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(POOL_IDLE)
+        .http2_keep_alive_interval(ping_after)
+        .http2_keep_alive_timeout(ping_timeout);
+    if http2_only {
+        client_builder.http2_only(true);
+    }
+    client_builder.build(https)
 }
 
 fn http_client_with_ping(
     cfg: &ClientTlsConfig,
-    http2_only: bool,
+    versions: HttpVersions,
+    tcp_congestion: &str,
     ping_after: Duration,
     ping_timeout: Duration,
 ) -> Result<HallowHttpClient, TlsError> {
+    let http2_only = versions == HttpVersions::Http2;
     let proxy_trimmed = cfg.proxy_url.trim();
     if !proxy_trimmed.is_empty()
         && !proxy_trimmed.eq_ignore_ascii_case("none")
@@ -1022,49 +1366,44 @@ fn http_client_with_ping(
     connector.set_keepalive(Some(TCP_KEEPALIVE));
     connector.set_keepalive_interval(Some(TCP_KEEPALIVE_EVERY));
     connector.set_keepalive_retries(Some(TCP_KEEPALIVE_TRIES));
-
-    let tls_cfg = build_client_config(cfg)?;
-    let mut proxied_tls_cfg = tls_cfg.clone();
-    proxied_tls_cfg.alpn_protocols = if http2_only {
-        vec![b"h2".to_vec()]
-    } else {
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-    };
-
-    let https = if http2_only {
-        HttpsConnectorBuilder::new()
-            .with_tls_config(tls_cfg)
-            .https_or_http()
-            .enable_http2()
-            .wrap_connector(connector)
-    } else {
-        HttpsConnectorBuilder::new()
-            .with_tls_config(tls_cfg)
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(connector)
-    };
-
-    // Without the ping, every request keeps using an HTTP/2 connection whose other side
-    // vanished, and times out, until the system gives the connection up many minutes later.
-    let mut client_builder = Client::builder(TokioExecutor::new());
-    client_builder
-        .timer(TokioTimer::new())
-        .pool_timer(TokioTimer::new())
-        .pool_idle_timeout(POOL_IDLE)
-        .http2_keep_alive_interval(ping_after)
-        .http2_keep_alive_timeout(ping_timeout);
-    if http2_only {
-        client_builder.http2_only(true);
-    }
-    let direct = client_builder.build(https);
-
-    Ok(HallowHttpClient {
-        direct,
-        tls_config: Arc::new(proxied_tls_cfg),
-        proxy_config: ProxyConfig::from_tls_config(cfg),
+    let connector = HallowConnector {
+        inner: PacedConnector {
+            inner: connector,
+            congestion: Arc::from(tcp_congestion),
+        },
+        proxy_url: Arc::from(proxy_trimmed),
         http2_only,
+    };
+    let base_tls = build_client_config(cfg)?;
+    let with_alpn = |alpn: &[&[u8]]| {
+        let mut tls = base_tls.clone();
+        tls.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        HttpsConnector::from((connector.clone(), Arc::new(tls)))
+    };
+    let alpn: &[&[u8]] = if versions == HttpVersions::Both {
+        &[b"h2", b"http/1.1"]
+    } else {
+        &[b"http/1.1"]
+    };
+    let primary =
+        (!http2_only).then(|| build_hyper_client(with_alpn(alpn), false, ping_after, ping_timeout));
+    let slots = match versions {
+        HttpVersions::Http2 => MAX_H2_CLIENTS,
+        HttpVersions::Http1OrH2 => 1,
+        HttpVersions::Http1 | HttpVersions::Both => 0,
+    };
+    let pool = ClientPool {
+        primary,
+        h2: (0..slots).map(|_| OnceLock::new()).collect(),
+        h1_ok: AtomicBool::new(false),
+        in_flight: AtomicUsize::new(0),
+        next: AtomicUsize::new(1),
+        h2_conn: with_alpn(&[b"h2"]),
+        ping: (ping_after, ping_timeout),
+    };
+    Ok(HallowHttpClient {
+        pool: Arc::new(pool),
+        proxy_config: ProxyConfig::from_tls_config(cfg),
     })
 }
 
@@ -1182,6 +1521,21 @@ impl ReloadableHttpClient {
     }
 }
 
+/// The whole chain of causes, each said once: "request failed: connection refused".
+pub(crate) fn full_error(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut next = err.source();
+    while let Some(cause) = next {
+        let text = cause.to_string();
+        if !out.ends_with(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        next = cause.source();
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -1191,7 +1545,6 @@ mod tests {
     use std::collections::HashMap;
     use std::error::Error as _;
     use std::fs;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 
     #[test]
@@ -1568,7 +1921,7 @@ mod tests {
         // Host header formatting for IPv6, standard hostname default port, and root origin-form URI
         let mut r_v6 = Request::builder()
             .uri("https://[::1]/v1")
-            .body(Full::new(Bytes::new()))
+            .body(RequestBody::from(Full::new(Bytes::new())))
             .unwrap();
         ensure_host_header(&mut r_v6, "[::1]", 443, true).unwrap();
         assert_eq!(r_v6.headers().get(HOST).unwrap(), "[::1]");
@@ -1577,7 +1930,7 @@ mod tests {
 
         let mut r_host = Request::builder()
             .uri("http://example.com/")
-            .body(Full::new(Bytes::new()))
+            .body(RequestBody::from(Full::new(Bytes::new())))
             .unwrap();
         ensure_host_header(&mut r_host, "example.com", 80, false).unwrap();
         assert_eq!(r_host.headers().get(HOST).unwrap(), "example.com");
@@ -1624,6 +1977,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"h2c:/grpc.Health/Check:HTTP/2.0");
+        drop(cli_h2c);
         proxy_task.await.unwrap();
         origin_task.await.unwrap();
 
@@ -1998,21 +2352,13 @@ mod tests {
         assert_eq!(&body[..], b"h1:/api?x=1:HTTP/1.1");
 
         let e_eof = cli
-            .get(
-                format!("https://localhost:{}/", origin_addr.port())
-                    .parse()
-                    .unwrap(),
-            )
+            .get("https://localhost:1/".parse().unwrap())
             .await
             .unwrap_err();
         assert!(matches!(e_eof, HttpClientError::ProxyTunnelFailed(_)));
 
         let e_big = cli
-            .get(
-                format!("https://localhost:{}/", origin_addr.port())
-                    .parse()
-                    .unwrap(),
-            )
+            .get("https://localhost:1/".parse().unwrap())
             .await
             .unwrap_err();
         assert!(matches!(e_big, HttpClientError::ProxyTunnelFailed(_)));
@@ -2025,6 +2371,7 @@ mod tests {
             cli.request(bad_req).await.unwrap_err(),
             HttpClientError::InvalidUri(_)
         ));
+        drop(cli);
 
         let direct_cli = build_http_client(
             &ClientTlsConfig {
@@ -2109,7 +2456,8 @@ mod tests {
                 proxy_url: "none".to_owned(),
                 ..ClientTlsConfig::default()
             },
-            true,
+            HttpVersions::Http2,
+            "system",
             Duration::from_millis(200),
             Duration::from_millis(200),
         )
@@ -2131,5 +2479,237 @@ mod tests {
         }
         assert!(answered, "every request stayed on the silent connection");
         assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    async fn spawn_tls_test_server(
+        tag: &str,
+        alpn: &[&[u8]],
+        h2_only: bool,
+        bar: Option<Arc<tokio::sync::Barrier>>,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        u16,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (dir, cert, acc) = write_test_self_signed(tag, vec!["localhost".to_owned()], alpn);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let c_srv = Arc::clone(&conns);
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acc, c, b) = (acc.clone(), Arc::clone(&c_srv), bar.clone());
+                tokio::spawn(async move {
+                    let Ok(tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let b = b.clone();
+                        async move {
+                            if let Some(b) = b {
+                                b.wait().await;
+                            }
+                            Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(format!(
+                                "{:?}",
+                                req.version()
+                            )))))
+                        }
+                    });
+                    if h2_only {
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    } else {
+                        let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    }
+                });
+            }
+        });
+        (dir, cert, port, conns, task)
+    }
+
+    #[tokio::test]
+    async fn paced_https_uses_parallel_http1_and_falls_back_to_h2() {
+        let (d1, cert1, p1, c1, s1) = spawn_tls_test_server(
+            "paced-h1",
+            &[b"h2", b"http/1.1"],
+            false,
+            Some(Arc::new(tokio::sync::Barrier::new(2))),
+        )
+        .await;
+        let cli1 = build_paced_http_client(
+            &ClientTlsConfig {
+                ca_path: cert1.display().to_string(),
+                proxy_url: "none".to_owned(),
+                ..ClientTlsConfig::default()
+            },
+            false,
+            "system",
+        )
+        .unwrap();
+        let u1: Uri = format!("https://localhost:{p1}/").parse().unwrap();
+        let (r1, r2) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(cli1.get(u1.clone()), cli1.get(u1))
+        })
+        .await
+        .unwrap();
+        for resp in [r1.unwrap(), r2.unwrap()] {
+            assert_eq!(
+                (
+                    resp.status(),
+                    &resp.into_body().collect().await.unwrap().to_bytes()[..]
+                ),
+                (StatusCode::OK, &b"HTTP/1.1"[..])
+            );
+        }
+        assert_eq!(c1.load(Ordering::SeqCst), 2);
+        s1.abort();
+        let _ = fs::remove_dir_all(&d1);
+
+        let (d2, cert2, p2, c2, s2) = spawn_tls_test_server("paced-h2", &[b"h2"], true, None).await;
+        let cli2 = build_paced_http_client(
+            &ClientTlsConfig {
+                ca_path: cert2.display().to_string(),
+                proxy_url: "none".to_owned(),
+                ..ClientTlsConfig::default()
+            },
+            false,
+            "system",
+        )
+        .unwrap();
+        let u2: Uri = format!("https://localhost:{p2}/").parse().unwrap();
+        for _ in 0..2 {
+            let resp = cli2.get(u2.clone()).await.unwrap();
+            assert_eq!(
+                (
+                    resp.status(),
+                    &resp.into_body().collect().await.unwrap().to_bytes()[..]
+                ),
+                (StatusCode::OK, &b"HTTP/2.0"[..])
+            );
+        }
+        assert_eq!(c2.load(Ordering::SeqCst), 1);
+        s2.abort();
+        let _ = fs::remove_dir_all(&d2);
+    }
+
+    #[tokio::test]
+    async fn connect_proxy_reuses_tunnel_and_grpc_spreads_h2() {
+        let (d3, cert3, p3, c3, s3) =
+            spawn_tls_test_server("proxy-reuse", &[b"http/1.1"], false, None).await;
+        let (proxy_addr, proxy_task) = spawn_connect_proxy("Basic Y29ycDpzZWNyZXQ=", 1).await;
+        let cli3 = build_paced_http_client(
+            &ClientTlsConfig {
+                ca_path: cert3.display().to_string(),
+                proxy_url: format!("http://corp:secret@{proxy_addr}"),
+                ..ClientTlsConfig::default()
+            },
+            false,
+            "system",
+        )
+        .unwrap();
+        let u3: Uri = format!("https://localhost:{p3}/").parse().unwrap();
+        let r1 = cli3.get(u3.clone()).await.unwrap();
+        assert_eq!(
+            &r1.into_body().collect().await.unwrap().to_bytes()[..],
+            b"HTTP/1.1"
+        );
+        proxy_task.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let r2 = cli3.get(u3).await.unwrap();
+        assert_eq!(
+            (r2.status(), c3.load(Ordering::SeqCst)),
+            (StatusCode::OK, 1)
+        );
+        s3.abort();
+        let _ = fs::remove_dir_all(&d3);
+
+        let h2_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2_addr = h2_srv.local_addr().unwrap();
+        let (h2_conns, hb) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(tokio::sync::Barrier::new(9)),
+        );
+        let hc = Arc::clone(&h2_conns);
+        let h2_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = h2_srv.accept().await {
+                hc.fetch_add(1, Ordering::SeqCst);
+                let b = Arc::clone(&hb);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_| {
+                        let b = Arc::clone(&b);
+                        async move {
+                            b.wait().await;
+                            Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from_static(
+                                b"ok",
+                            ))))
+                        }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+        let grpc = build_paced_http_client(
+            &ClientTlsConfig {
+                proxy_url: "none".to_owned(),
+                ..ClientTlsConfig::default()
+            },
+            true,
+            "system",
+        )
+        .unwrap();
+        let grpc_url: Uri = format!("http://{h2_addr}/").parse().unwrap();
+        let tasks: Vec<_> = (0..9)
+            .map(|_| {
+                let (c, u) = (grpc.clone(), grpc_url.clone());
+                tokio::spawn(async move { c.get(u).await.unwrap().status() })
+            })
+            .collect();
+        for t in tasks {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), t)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                StatusCode::OK
+            );
+        }
+        assert!(h2_conns.load(Ordering::SeqCst) >= 2);
+        h2_task.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn connections_use_the_congestion_setting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let algorithm = |tcp: &TcpStream| {
+            let raw = socket2::SockRef::from(tcp).tcp_congestion().unwrap();
+            String::from_utf8(raw)
+                .unwrap()
+                .trim_end_matches('\0')
+                .to_owned()
+        };
+        let connect = |setting: &str| {
+            let mut connector = PacedConnector {
+                inner: HttpConnector::new(),
+                congestion: Arc::from(setting),
+            };
+            connector.call(format!("http://{addr}/").parse().unwrap())
+        };
+        let usual = algorithm(connect("system").await.unwrap().inner());
+        // (every Linux allows Reno, also without root)
+        assert_eq!(algorithm(connect("reno").await.unwrap().inner()), "reno");
+        // An unknown name keeps the connection and the usual algorithm.
+        assert_eq!(algorithm(connect("no_such").await.unwrap().inner()), usual);
+        let auto = algorithm(connect("auto").await.unwrap().inner());
+        assert!(auto == "bbr" || auto == usual, "{auto}");
     }
 }

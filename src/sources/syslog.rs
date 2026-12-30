@@ -20,7 +20,7 @@ use crate::tls::ReloadableServerTls;
 use memchr::memchr;
 use serde::Deserialize;
 use std::cell::RefCell;
-use std::future::poll_fn;
+use std::future::{Future as _, poll_fn};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::pin::{Pin, pin};
@@ -309,9 +309,9 @@ impl<F: FnMut(LogText<'_>)> FrameScan for MarkedScan<'_, F> {
 }
 
 /// Most bytes taken from a connection in one read.
-const READ_BYTES: usize = 256 * 1024;
+const READ_BYTES: usize = 128 * 1024;
 /// Text of a connection between two reads. Usually it is the start of one message.
-const READ_BUF_BYTES: usize = 320 * 1024;
+const READ_BUF_BYTES: usize = 160 * 1024;
 const MIN_ROOM_BYTES: usize = 16 * 1024;
 /// A connection that waits keeps this much itself instead of a whole read buffer.
 const MAX_REST_BYTES: usize = 16 * 1024;
@@ -431,6 +431,57 @@ impl FrameReader {
             used = scan(used, SMALL_LINE_BYTES);
         }
         self.done(used);
+    }
+
+    /// Direct-path ingestion using the fused batch loop when eligible, with tail fallback.
+    fn push_direct(
+        &mut self,
+        sess: &mut DirectBatchSession,
+        default_service: &[u8],
+        state: &DirectLogState,
+        batch_max: usize,
+        ready: &mut Vec<ReadyDirectBatch>,
+    ) {
+        let mut now_ns = 0;
+        let data = &self.buf.text[..self.have];
+        if self.framing.skip == Skip::Nothing
+            && self.framing.searched == 0
+            && !data.first().is_some_and(u8::is_ascii_digit)
+            && sess.can_fast_syslog(state)
+        {
+            let mut used = sess.push_syslog_chunk_fast(
+                data,
+                self.framing.max_line_bytes,
+                default_service,
+                state,
+                batch_max,
+                ready,
+            );
+            if used < data.len() {
+                let tail = &data[used..];
+                let mut on_frame = |frame: &[u8]| {
+                    sess.push_syslog_text_at(
+                        LogText::unmarked(frame),
+                        default_service,
+                        state,
+                        batch_max,
+                        &mut now_ns,
+                        ready,
+                    );
+                };
+                let mut t = self.framing.scan_text(tail, 0, usize::MAX, &mut on_frame);
+                if !self.shared.allows(tail.len() - t, self.buf.text.len()) {
+                    t = self
+                        .framing
+                        .scan_text(tail, t, SMALL_LINE_BYTES, &mut on_frame);
+                }
+                used += t;
+            }
+            return self.done(used);
+        }
+        self.marked_frames(|frame| {
+            sess.push_syslog_text_at(frame, default_service, state, batch_max, &mut now_ns, ready);
+        });
     }
 
     /// Drop the first `used` bytes.
@@ -576,7 +627,7 @@ pub fn encode_syslog_frame(
     let mut int_len = 0usize;
     for (k, v) in tape.iter_fields(ev_idx) {
         match v {
-            FieldValue::Str(r) if attr_len < MAX_SYSLOG_TEXTS => {
+            FieldValue::Str(r) | FieldValue::Json(r) if attr_len < MAX_SYSLOG_TEXTS => {
                 attr_refs[attr_len] = (k, tape.slice(r));
                 attr_len += 1;
             }
@@ -1159,6 +1210,34 @@ async fn deliver_direct_batches(
     persist_direct_batches(ready, state).await;
 }
 
+/// Deliver batches, parking `reader`'s buffer only if delivery actually yields on backpressure.
+async fn deliver_direct_batches_or_park(
+    reader: &mut FrameReader,
+    ready: &mut Vec<ReadyDirectBatch>,
+    logs: LogCounts,
+    state: &DirectLogState,
+    source_metrics: &Arc<SourceMetrics>,
+    runtime_metrics: &Arc<crate::server::RuntimeMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    let mut fut = pin!(deliver_direct_batches(
+        ready,
+        logs,
+        state,
+        source_metrics,
+        runtime_metrics,
+        shutdown_rx,
+    ));
+    poll_fn(|cx| {
+        let done = fut.as_mut().poll(cx);
+        if done.is_pending() {
+            reader.park();
+        }
+        done
+    })
+    .await;
+}
+
 /// Resolves when a reload has put another state in place.
 pub(super) async fn state_replaced(ctx: Option<&mut DirectLogContext>) {
     if let Some(ctx) = ctx
@@ -1195,9 +1274,9 @@ async fn read_syslog_stream<S>(
     let output_pool = direct_ctx
         .as_ref()
         .map(|ctx| Arc::clone(&ctx.pools.output_pool));
-    let mut direct_session: Option<DirectBatchSession> = direct_state
+    let mut direct_session: Option<Box<DirectBatchSession>> = direct_state
         .as_deref()
-        .map(|st| DirectBatchSession::new_with_pool(st, output_pool.clone()));
+        .map(|st| st.take_session(output_pool.clone()));
     let mut pending_direct: Vec<ReadyDirectBatch> = Vec::with_capacity(8);
     // Runs only while something is buffered: with thousands of quiet connections, one timer for each
     // would keep a core busy.
@@ -1206,7 +1285,7 @@ async fn read_syslog_stream<S>(
 
     loop {
         let buffered = direct_session
-            .as_ref()
+            .as_deref()
             .is_some_and(DirectBatchSession::has_buffered)
             || enc.as_ref().is_some_and(|enc| !enc.is_empty());
         if buffered && !waits {
@@ -1224,7 +1303,7 @@ async fn read_syslog_stream<S>(
                     continue;
                 };
                 if let (Some(old_state), Some(sess)) =
-                    (direct_state.as_deref(), direct_session.as_mut())
+                    (direct_state.as_deref(), direct_session.as_deref_mut())
                 {
                     let recs = sess.flush_all(old_state, &mut pending_direct);
                     deliver_direct_batches(
@@ -1238,12 +1317,7 @@ async fn read_syslog_stream<S>(
                     .await;
                 }
                 let next = Arc::clone(&*ctx.state_rx.borrow());
-                if let Some(sess) = direct_session.as_mut() {
-                    sess.reset_for_state(&next);
-                } else {
-                    direct_session =
-                        Some(DirectBatchSession::new_with_pool(&next, output_pool.clone()));
-                }
+                direct_session = Some(next.take_session(output_pool.clone()));
                 direct_state = Some(next);
             }
             () = &mut is_due, if waits => {
@@ -1251,7 +1325,7 @@ async fn read_syslog_stream<S>(
                 if let (Some(ctx), Some(dstate), Some(sess)) = (
                     direct_ctx.as_ref(),
                     direct_state.as_deref(),
-                    direct_session.as_mut(),
+                    direct_session.as_deref_mut(),
                 ) && sess.has_buffered()
                 {
                     let recs = sess.flush_all(dstate, &mut pending_direct);
@@ -1275,16 +1349,15 @@ async fn read_syslog_stream<S>(
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        let use_direct = direct_ctx.as_ref().is_some_and(|ctx| {
-                            !ctx.capture.is_active()
-                                && direct_state.as_deref().is_some_and(DirectLogState::is_active)
-                        });
+                        let use_direct = direct_state
+                            .as_deref()
+                            .is_some_and(DirectLogState::is_active);
 
                         if use_direct
                             && let (Some(ctx), Some(dstate), Some(sess)) = (
                                 direct_ctx.as_ref(),
                                 direct_state.as_deref(),
-                                direct_session.as_mut(),
+                                direct_session.as_deref_mut(),
                             )
                         {
                             if let Some(std_enc) = enc.as_mut()
@@ -1293,19 +1366,11 @@ async fn read_syslog_stream<S>(
                                 send_syslog_batch_tcp(payload, count, sink, metrics, &mut stop)
                                     .await;
                             }
-                            reader.marked_frames(|frame| {
-                                sess.push_syslog_text(
-                                    frame,
-                                    default_service,
-                                    dstate,
-                                    batch_max,
-                                    &mut pending_direct,
-                                );
-                            });
+                            reader.push_direct(sess, default_service, dstate, batch_max, &mut pending_direct);
                             if !pending_direct.is_empty() {
-                                reader.park();
                                 let recs = sess.take_counts(dstate);
-                                deliver_direct_batches(
+                                deliver_direct_batches_or_park(
+                                    &mut reader,
                                     &mut pending_direct,
                                     recs,
                                     dstate,
@@ -1319,7 +1384,7 @@ async fn read_syslog_stream<S>(
                             if let (Some(ctx), Some(dstate), Some(sess)) = (
                                 direct_ctx.as_ref(),
                                 direct_state.as_deref(),
-                                direct_session.as_mut(),
+                                direct_session.as_deref_mut(),
                             ) && sess.has_buffered()
                             {
                                 let recs = sess.flush_all(dstate, &mut pending_direct);
@@ -1360,17 +1425,14 @@ async fn read_syslog_stream<S>(
         }
     }
 
-    let use_direct = direct_ctx.as_ref().is_some_and(|ctx| {
-        !ctx.capture.is_active()
-            && direct_state
-                .as_deref()
-                .is_some_and(DirectLogState::is_active)
-    });
+    let use_direct = direct_state
+        .as_deref()
+        .is_some_and(DirectLogState::is_active);
     if use_direct
         && let (Some(ctx), Some(dstate), Some(sess)) = (
             direct_ctx.as_ref(),
             direct_state.as_deref(),
-            direct_session.as_mut(),
+            direct_session.as_deref_mut(),
         )
     {
         reader.finish(|frame| {
@@ -1396,7 +1458,7 @@ async fn read_syslog_stream<S>(
         if let (Some(ctx), Some(dstate), Some(sess)) = (
             direct_ctx.as_ref(),
             direct_state.as_deref(),
-            direct_session.as_mut(),
+            direct_session.as_deref_mut(),
         ) && sess.has_buffered()
         {
             let recs = sess.flush_all(dstate, &mut pending_direct);
@@ -1415,6 +1477,9 @@ async fn read_syslog_stream<S>(
         reader.finish(|frame| {
             encode_syslog_frame(frame, default_service, t, e);
         });
+    }
+    if let (Some(dstate), Some(sess)) = (direct_state.as_deref(), direct_session.take()) {
+        dstate.return_session(sess);
     }
     if let Some(std_enc) = enc.as_mut()
         && let Some((payload, count)) = std_enc.finish()
@@ -1436,7 +1501,7 @@ mod tests {
     /// Streams made of random pieces, received in random amounts.
     #[test]
     fn marked_frames_match_unmarked_frames() {
-        const PIECES: [&[u8]; 24] = [
+        const PIECES: [&[u8]; 27] = [
             b"<134>1 2026-04-12T10:00:00.123Z h1 api 1 - - ",
             b"<13>1 2026-04-12T10:00:01Z - - - - [a b=\"c\\\"]\"] ",
             b"<11>Oct 11 22:14:15 host sshd[4]: ",
@@ -1446,7 +1511,10 @@ mod tests {
             b" ",
             b"\t",
             b"@",
+            b"%",
             b"a.b+c@example.com",
+            b"a%20b@example.com",
+            b"bob%40example.org",
             b"x_@y-z.co.uk_",
             b"123-45-6789",
             b"4111 1111 1111 1111",
@@ -1485,7 +1553,9 @@ mod tests {
         let firewalls = [firewall(false), firewall(true)];
         let mut messages = 0;
         for round in 0..400 {
-            let stream: Vec<u8> = (0..200).flat_map(|_| PIECES[random(24)].to_vec()).collect();
+            let stream: Vec<u8> = (0..200)
+                .flat_map(|_| PIECES[random(PIECES.len())].to_vec())
+                .collect();
             let (mut plain, mut marked) = (FrameReader::new(256), FrameReader::new(256));
             let mut parks = false;
             let mut rest = stream.as_slice();
@@ -2026,5 +2096,135 @@ mod tests {
             decoded_total += st.logs_scanned;
         }
         assert_eq!(decoded_total, 327);
+    }
+
+    #[tokio::test]
+    async fn frame_reader_push_direct_matches_marked_frames_and_cuts() {
+        let mut cfg = crate::config::HallowConfig::default();
+        cfg.hot_export.enabled = false;
+        cfg.cold_tap.enabled = false;
+        cfg.logs.direct_path = true;
+        cfg.destinations.enabled = true;
+        cfg.destinations
+            .destinations
+            .push(crate::destinations::DestinationConfig {
+                name: "wh".to_owned(),
+                kind: crate::destinations::DestinationKind::Webhook,
+                endpoint: "http://127.0.0.1:19080/logs".to_owned(),
+                signals: vec!["logs".to_owned()],
+                ..Default::default()
+            });
+        let pii_cfg = crate::pii::PiiConfig {
+            enabled: true,
+            detect_email: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            ..Default::default()
+        };
+        cfg.pii = pii_cfg.clone();
+
+        let h = "<134>1 2026-04-12T10:00:00Z h1 api 42 - - ";
+        let octet = format!("{h}octet user=a@b.co");
+        let stream = [
+            format!("{h}first user=alice@example.com\n"),
+            format!("{h}{} second\r\n", "a".repeat(300)),
+            format!(
+                "{h}{} oversized line that must be cut at word\n",
+                "word ".repeat(140)
+            ),
+            format!("{} {octet}", octet.len()),
+            format!("{h}after octet \"quote\" bob%40example.org\r\r\n"),
+            format!("{h}caf\u{e9} end\n"),
+            format!("{h}trailing eof without newline"),
+        ]
+        .concat();
+
+        for step in [1usize, 13, 64, 257, 1024, stream.len()] {
+            let make_state = || {
+                let pii = Arc::new(crate::pii::PiiFirewall::compile(&pii_cfg).unwrap());
+                let pipelines =
+                    Arc::new(crate::pipeline::PipelineEngine::for_config(&cfg, None).unwrap());
+                let lookups = Arc::new(crate::lookup::LookupRegistry::load(&cfg.lookups).unwrap());
+                let router = Arc::new(
+                    crate::destinations::DestinationRouter::spawn(&cfg.destinations).unwrap(),
+                );
+                let patterns = Arc::new(crate::patterns::Patterns::new(&cfg.logs, 1, None));
+                let state = DirectLogState::build(
+                    &cfg,
+                    Arc::clone(&pii),
+                    pipelines,
+                    lookups,
+                    router,
+                    crate::direct_path::LogTaps::default(),
+                    &patterns,
+                );
+                (pii, state)
+            };
+            let (pii_fast, state_fast) = make_state();
+            let (pii_slow, state_slow) = make_state();
+            let (mut sess_fast, mut sess_slow) = (
+                DirectBatchSession::new(&state_fast),
+                DirectBatchSession::new(&state_slow),
+            );
+            let (mut r_fast, mut r_slow) = (FrameReader::new(512), FrameReader::new(512));
+            let (mut out_fast, mut out_slow) = (Vec::new(), Vec::new());
+            let (mut cut_fast, mut cut_slow) = (0u64, 0u64);
+
+            for chunk in stream.as_bytes().chunks(step) {
+                receive(&mut r_fast, chunk);
+                r_fast.push_direct(&mut sess_fast, b"syslog", &state_fast, 256, &mut out_fast);
+                cut_fast += r_fast.take_cut();
+
+                receive(&mut r_slow, chunk);
+                let mut now_ns = 0;
+                r_slow.marked_frames(|frame| {
+                    sess_slow.push_syslog_text_at(
+                        frame,
+                        b"syslog",
+                        &state_slow,
+                        256,
+                        &mut now_ns,
+                        &mut out_slow,
+                    );
+                });
+                cut_slow += r_slow.take_cut();
+            }
+            r_fast.finish(|frame| {
+                sess_fast.push_syslog_frame(frame, b"syslog", &state_fast, 256, &mut out_fast);
+            });
+            r_slow.finish(|frame| {
+                sess_slow.push_syslog_frame(frame, b"syslog", &state_slow, 256, &mut out_slow);
+            });
+            let c_fast = sess_fast.flush_all(&state_fast, &mut out_fast);
+            let c_slow = sess_slow.flush_all(&state_slow, &mut out_slow);
+
+            assert_eq!(cut_fast, cut_slow, "step={step}");
+            assert_eq!(cut_fast, 1, "step={step}");
+            assert_eq!(c_fast, c_slow, "step={step}");
+            assert_eq!(out_fast.len(), out_slow.len(), "step={step}");
+            for (f, s) in out_fast.iter().zip(&out_slow) {
+                assert_eq!(f.batch.body, s.batch.body, "step={step}");
+                assert_eq!(f.batch.event_count, s.batch.event_count, "step={step}");
+            }
+            assert_eq!(
+                pii_fast.metrics().events_scanned.load(Ordering::Relaxed),
+                pii_slow.metrics().events_scanned.load(Ordering::Relaxed),
+                "step={step}"
+            );
+            assert_eq!(
+                pii_fast.metrics().fields_scanned.load(Ordering::Relaxed),
+                pii_slow.metrics().fields_scanned.load(Ordering::Relaxed),
+                "step={step}"
+            );
+            assert_eq!(
+                pii_fast.metrics().redactions_total.load(Ordering::Relaxed),
+                pii_slow.metrics().redactions_total.load(Ordering::Relaxed),
+                "step={step}"
+            );
+        }
     }
 }

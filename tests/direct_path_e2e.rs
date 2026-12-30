@@ -5,7 +5,7 @@ use arrow_array::StringArray;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use bytes::Bytes;
-use hallow::config::{ByteSize, ExportProtocol, HallowConfig};
+use hallow::config::{ByteSize, ExportProtocol, HallowConfig, HumanDuration};
 use hallow::destinations::{
     DestinationConfig, DestinationKind, DestinationRouteConfig, DestinationsConfig,
 };
@@ -178,7 +178,6 @@ fn base_server_config(direct_path: bool, destinations: DestinationsConfig) -> Ha
     cfg.hot_export.enabled = false;
     cfg.cold_tap.enabled = false;
     cfg.cardinality.enabled = false;
-    cfg.logs.enabled = false;
     cfg.logs.direct_path = direct_path;
     cfg.sources.syslog = SyslogSourceConfig {
         enabled: true,
@@ -308,6 +307,7 @@ fn to_three(
             targets: vec!["wh".to_owned(), "ch".to_owned(), "hec".to_owned()],
             pool_mode: "fanout".to_owned(),
             final_route: true,
+            ..Default::default()
         }],
     }
 }
@@ -748,6 +748,7 @@ async fn direct_path_eight_connections_3kb_logs_reuses_pools_under_60mb_budget()
             targets: vec!["wh_pool".to_owned()],
             pool_mode: "fanout".to_owned(),
             final_route: true,
+            ..Default::default()
         }],
     };
     let mut cfg = base_server_config(true, dests);
@@ -896,6 +897,7 @@ async fn run_otlp_logs_scenario(direct_path: bool) -> (Vec<String>, Vec<String>,
             targets: vec!["wh".to_owned(), "ch".to_owned(), "hec".to_owned()],
             pool_mode: "fanout".to_owned(),
             final_route: true,
+            ..Default::default()
         }],
     };
     let mut cfg = base_server_config(direct_path, dests);
@@ -1048,6 +1050,7 @@ async fn run_splunk_hec_scenario(direct_path: bool) -> (Vec<String>, Vec<String>
             targets: vec!["wh".to_owned(), "ch".to_owned(), "hec".to_owned()],
             pool_mode: "fanout".to_owned(),
             final_route: true,
+            ..Default::default()
         }],
     };
     let mut cfg = base_server_config(direct_path, dests);
@@ -1327,6 +1330,7 @@ async fn logs_that_no_route_takes_are_counted_without_more_input() {
         targets: vec!["out".to_owned()],
         pool_mode: "fanout".to_owned(),
         final_route: true,
+        ..Default::default()
     }];
     let running = server::start(base_server_config(true, dests))
         .await
@@ -1348,6 +1352,259 @@ async fn logs_that_no_route_takes_are_counted_without_more_input() {
 }
 
 #[tokio::test]
+async fn each_log_goes_where_its_service_and_its_rule_say() {
+    for (direct_path, most) in [(true, "*"), (false, "*"), (true, "web"), (false, "web")] {
+        let sinks = [
+            MockHttpSink::start().await,
+            MockHttpSink::start().await,
+            MockHttpSink::start().await,
+        ];
+        let mut config = format!(
+            r#"
+ingress = {{ grpc_addr = "127.0.0.1:0", http_addr = "127.0.0.1:0", admin_addr = "127.0.0.1:0", engine_shards = 2, reuse_port = false, pin_shard_cores = false }}
+arena.enabled = false
+red_metrics.enabled = false
+hot_export.enabled = false
+cold_tap.enabled = false
+cardinality.enabled = false
+logs.direct_path = {direct_path}
+
+[pipelines]
+enabled = true
+[[pipelines.routes]]
+name = "bad news"
+filter = "severity >= 17"
+pipeline = "as it is"
+output = "errors"
+final_route = false
+[[pipelines.routes]]
+name = "the rest of web"
+filter = 'service == "web"'
+pipeline = "as it is"
+[[pipelines.pipelines]]
+name = "as it is"
+
+[destinations]
+enabled = true
+[[destinations.routes]]
+name = "to the people on call"
+match_output = "err*"
+targets = ["pager"]
+[[destinations.routes]]
+name = "all of payments"
+match_service = "pay*"
+targets = ["ledger", "lake"]
+[[destinations.routes]]
+name = "most"
+match_service = "{most}"
+targets = ["lake"]
+"#
+        );
+        for (name, sink) in ["pager", "ledger", "lake"].iter().zip(&sinks) {
+            let _ = write!(
+                config,
+                "[[destinations.destinations]]\nname = \"{name}\"\nkind = \"webhook\"\n\
+                 endpoint = \"http://{}/logs\"\nsignals = [\"logs\"]\n",
+                sink.addr
+            );
+        }
+        let running = server::start(HallowConfig::from_toml_str(&config).unwrap())
+            .await
+            .unwrap();
+        let active = running.metrics.direct_path_active.load(Ordering::Relaxed);
+        assert_eq!(active, u64::from(direct_path));
+
+        // One request with logs of many services.
+        let mut all = Vec::new();
+        for service in ["web", "payments", "", "web", "pay-2", "search"] {
+            let mut enc = OtlpLogBatchEncoder::new(service);
+            for (severity, name) in [(9, "INFO"), (17, "ERROR")] {
+                let text = format!("{name} of [{service}] {}", all.len());
+                enc.push_record(
+                    service.as_bytes(),
+                    1_776_000_000_000_000_000,
+                    severity,
+                    name.as_bytes(),
+                    text.as_bytes(),
+                    &[],
+                );
+            }
+            all.extend_from_slice(&enc.finish().unwrap().0);
+        }
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/v1/logs", running.http_addr))
+            .header("content-type", "application/x-protobuf")
+            .body(Full::new(Bytes::from(all)))
+            .unwrap();
+        let client: Client<HttpConnector, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build_http();
+        assert_eq!(client.request(request).await.unwrap().status(), 200);
+        let (metrics, exporter) = (running.metrics.clone(), running.exporter_metrics.clone());
+        running.shutdown().await;
+
+        let arrived = sinks.each_ref().map(|sink| {
+            let mut kinds: Vec<String> = parse_webhook_records(&sink.take_bodies())
+                .iter()
+                .map(|log| {
+                    let text = &log[log.find("\"body\":\"").unwrap() + 8..];
+                    text[..=text.find(']').unwrap()].to_owned()
+                })
+                .collect();
+            kinds.sort_unstable();
+            kinds
+        });
+        let of = |severity: &str, services: &[&str]| {
+            let kinds = services.iter().map(|of| format!("{severity} of [{of}]"));
+            kinds.collect::<Vec<_>>()
+        };
+        let every = ["", "pay-2", "payments", "search", "web", "web"];
+        let paid = ["pay-2", "payments"];
+        let (lake, nowhere) = match most {
+            "web" => (&["pay-2", "payments", "web", "web"][..], 2),
+            _ => (&every[..], 0),
+        };
+        let expected = [
+            of("ERROR", &every),
+            [of("ERROR", &paid), of("INFO", &paid)].concat(),
+            [of("ERROR", lake), of("INFO", lake)].concat(),
+        ];
+        assert_eq!(arrived, expected, "direct_path = {direct_path}, {most}");
+        let unrouted = metrics.logs_unrouted.load(Ordering::Relaxed)
+            + exporter.unrouted.load(Ordering::Relaxed);
+        assert_eq!(unrouted, nowhere, "direct_path = {direct_path}, {most}");
+        for sink in sinks {
+            sink.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_log_goes_where_its_source_says_and_copies_change_alone() {
+    let root = new_test_dir("source-of-a-log");
+    let file = root.join("app.log");
+    std::fs::write(&file, "keep this file\nnot this file\n").unwrap();
+    for direct_path in [true, false] {
+        let sinks = [
+            MockHttpSink::start().await,
+            MockHttpSink::start().await,
+            MockHttpSink::start().await,
+        ];
+        let names = ["pager", "ledger", "lake"];
+        let to = |i: usize| DestinationRouteConfig {
+            name: names[i].to_owned(),
+            match_output: names[i].to_owned(),
+            targets: vec![names[i].to_owned()],
+            final_route: false,
+            ..Default::default()
+        };
+        let destinations = DestinationsConfig {
+            enabled: true,
+            destinations: (0..3)
+                .map(|i| DestinationConfig {
+                    name: names[i].to_owned(),
+                    ..one_webhook(&sinks[i])
+                })
+                .collect(),
+            routes: (0..3).map(to).collect(),
+        };
+        let paths = [file.to_string_lossy().into_owned()];
+        let mut cfg = files_config(direct_path, destinations, &paths);
+        cfg.sources.http = HttpIntakeConfig {
+            enabled: true,
+            addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        };
+        cfg.pipelines = toml::from_str(
+            r#"
+enabled = true
+[[routes]]
+name = "calls"
+filter = 'hallow.source == "syslog"'
+pipeline = "note where from"
+output = "pager"
+copy = true
+[[routes]]
+name = "some files"
+filter = 'hallow.source == "files" && log.file.path ~= "/app[.]log$"'
+pipeline = "only some"
+output = "ledger"
+copy = true
+[[routes]]
+name = "all but one source"
+filter = 'hallow.source != "splunk_hec"'
+pipeline = "as it is"
+output = "lake"
+[[pipelines]]
+name = "note where from"
+steps = [{ type = "copy_field", from = "hallow.source", to = "came_from" }, { type = "set", field = "body", value = "call" }]
+[[pipelines]]
+name = "only some"
+steps = [{ type = "filter", expr = 'body contains "keep"', drop_on_false = true }]
+[[pipelines]]
+name = "as it is"
+"#,
+        )
+        .unwrap();
+        let running = server::start(cfg).await.unwrap();
+        let active = running.metrics.direct_path_active.load(Ordering::Relaxed);
+        assert_eq!(active, u64::from(direct_path));
+
+        let mut syslog = TcpStream::connect(running.source_addrs.syslog_tcp.unwrap())
+            .await
+            .unwrap();
+        syslog
+            .write_all(b"<134>1 2026-04-12T10:00:00Z h1 app 1 - - from syslog\n")
+            .await
+            .unwrap();
+        let client: Client<HttpConnector, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build_http();
+        let url = format!("http://{}/v1/logs", running.http_addr);
+        let request = otlp_request(&url, std::iter::once("from an app".to_owned()));
+        assert_eq!(client.request(request).await.unwrap().status(), 200);
+        let intake = running.source_addrs.http_intake.unwrap();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{intake}/services/collector/event"))
+            .body(Full::new(Bytes::from(r#"{"event":"from splunk"}"#)))
+            .unwrap();
+        assert_eq!(client.request(request).await.unwrap().status(), 200);
+
+        let texts = |sink: &MockHttpSink| {
+            let mut texts: Vec<String> = parse_webhook_records(&sink.take_bodies())
+                .iter()
+                .map(|log| {
+                    let text = &log[log.find("\"body\":\"").unwrap() + 8..];
+                    let from = log.contains(r#""came_from":"syslog""#);
+                    let from = if from { " (syslog)" } else { "" };
+                    format!("{}{from}", &text[..text.find('"').unwrap()])
+                })
+                .collect();
+            texts.sort_unstable();
+            texts
+        };
+        wait_until("all logs", || {
+            sinks.iter().map(|sink| texts(sink).len()).sum::<usize>() >= 6
+        })
+        .await;
+        running.shutdown().await;
+        assert_eq!(texts(&sinks[0]), ["call (syslog)"], "{direct_path}");
+        assert_eq!(texts(&sinks[1]), ["keep this file"], "{direct_path}");
+        let rest = [
+            "from an app",
+            "from syslog",
+            "keep this file",
+            "not this file",
+        ];
+        assert_eq!(texts(&sinks[2]), rest, "{direct_path}");
+        for sink in sinks {
+            sink.abort();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn a_reload_to_other_destinations_loses_nothing() {
     const PER_STEP: usize = 3000;
     let sinks = [MockHttpSink::start().await, MockHttpSink::start().await];
@@ -1365,7 +1622,6 @@ red_metrics.enabled = false
 hot_export.enabled = false
 cold_tap.enabled = false
 cardinality.enabled = false
-logs.enabled = false
 sources.syslog = {{ enabled = true, udp_addr = "", tcp_addr = "127.0.0.1:0", batch_max_records = 64, flush_interval_ms = {flush_interval_ms}, reuse_port = false }}
 
 [destinations]
@@ -1423,83 +1679,192 @@ signals = ["logs"]
     }
 }
 
+/// One webhook that gets only new logs if `only_new`, and one that gets all of them.
+fn new_and_all(sinks: &[MockHttpSink; 2], only_new: bool) -> DestinationsConfig {
+    let names = ["new", "all"];
+    let destination = |(name, sink): (&str, _)| DestinationConfig {
+        name: name.to_owned(),
+        ..one_webhook(sink)
+    };
+    let route = |name: &str| DestinationRouteConfig {
+        name: name.to_owned(),
+        match_signal: "logs".to_owned(),
+        targets: vec![name.to_owned()],
+        only_new: only_new && name == "new",
+        ..Default::default()
+    };
+    DestinationsConfig {
+        enabled: true,
+        destinations: names.into_iter().zip(sinks).map(destination).collect(),
+        routes: names.into_iter().map(route).collect(),
+    }
+}
+
+/// How often each step is in `records`, for logs like `step 1 number 17 is done`.
+fn count_steps<const N: usize>(records: &[String]) -> [usize; N] {
+    let mut counts = [0; N];
+    for record in records {
+        let (_, step) = record.split_once("step ").unwrap();
+        counts[step.split_once(' ').unwrap().0.parse::<usize>().unwrap()] += 1;
+    }
+    counts
+}
+
 #[tokio::test]
-async fn folding_counts_every_log_around_reloads_and_at_shutdown() {
+async fn new_logs_are_sent_and_the_archive_has_all_of_them_also_after_an_outage() {
+    const LOGS: usize = 500;
+    for direct_path in [true, false] {
+        let root = new_test_dir("only-new");
+        let archive = root.join("archive");
+        let sinks = [MockHttpSink::start().await, MockHttpSink::start().await];
+        let mut cfg = base_server_config(direct_path, new_and_all(&sinks, true));
+        cfg.cold_tap.enabled = true;
+        cfg.cold_tap.destination = format!("file://{}", archive.display());
+        cfg.cold_tap.spool_dir = root.join("spool").display().to_string();
+        cfg.cold_tap.flush_interval = HumanDuration::from_duration(Duration::from_millis(100));
+        cfg.cold_tap.max_retries = 0;
+        assert_eq!(cfg.warnings(), Vec::<String>::new());
+        let running = server::start(cfg).await.unwrap();
+        let client: Client<HttpConnector, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+        let url = format!("http://{}/v1/logs", running.http_addr);
+        let post = async |step: usize| {
+            for part in 0..5 {
+                let numbers = (0..LOGS).skip(part).step_by(5);
+                let texts = numbers.map(|i| format!("step {step} number {i} is done"));
+                let response = client.request(otlp_request(&url, texts)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+        };
+        let stored = Arc::clone(&running.cold_metrics);
+        let has_stored = |steps: usize| {
+            let count = stored.logs_written.load(Ordering::Relaxed);
+            count == (steps * LOGS) as u64
+        };
+
+        // Nothing is held back before the archive has shown that it works.
+        post(0).await;
+        wait_until("the first files", || has_stored(1)).await;
+        for step in 1..=3 {
+            post(step).await;
+        }
+        wait_until("more files", || has_stored(4)).await;
+
+        // When it breaks, what was held back is still on this machine, and all others are sent.
+        std::fs::rename(&archive, root.join("away")).unwrap();
+        std::fs::write(&archive, "no folder").unwrap();
+        post(4).await;
+        let failed = || stored.spooled_files.load(Ordering::Relaxed) > 0;
+        wait_until("the outage", failed).await;
+        post(5).await;
+        std::fs::remove_file(&archive).unwrap();
+        std::fs::rename(root.join("away"), &archive).unwrap();
+
+        let metrics = Arc::clone(&running.metrics);
+        let exporter = Arc::clone(&running.exporter_metrics);
+        let outputs = running.current_destination_metrics();
+        running.shutdown().await;
+        let sent = parse_webhook_records(&sinks[0].take_bodies());
+        let steps: [usize; 6] = count_steps(&sent);
+        assert_eq!([steps[0], steps[5]], [LOGS; 2], "{steps:?}");
+        // (the 1st, 10th, 100th and 1,000th)
+        let news = steps[1] + steps[2] + steps[3];
+        assert_eq!(news, 4, "{steps:?}");
+        for count in [10, 100, 1000] {
+            let count = format!(r#""hallow.count":"{count}""#);
+            assert_eq!(sent.iter().filter(|log| log.contains(&count)).count(), 1);
+        }
+        let held_back = [0, 1].map(|i| {
+            let (_, _, output) = &outputs.per_dest[i];
+            output.held_back_events.load(Ordering::Relaxed)
+        });
+        assert_eq!(held_back, [6 * LOGS as u64 - sent.len() as u64, 0]);
+        // (another destination got all of them)
+        assert_eq!(metrics.held_back(&exporter), 0);
+        let all = parse_webhook_records(&sinks[1].take_bodies());
+        for logs in [all, parse_archive(&archive)] {
+            assert_eq!(count_steps::<6>(&logs), [LOGS; 6]);
+            assert_eq!(times_arrived(&logs, LOGS), [6; LOGS]);
+        }
+        for sink in sinks {
+            sink.abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[tokio::test]
+async fn every_log_is_sent_or_held_back_around_reloads_and_at_shutdown() {
     const PER_STEP: usize = 3000;
-    for window in ["60s", "100ms"] {
-        let sink = MockHttpSink::start().await;
-        let config = |folds: bool| {
-            format!(
-                r#"
+    let root = new_test_dir("only-new-reload");
+    let sink = MockHttpSink::start().await;
+    let config = |only_new: bool| {
+        format!(
+            r#"
 ingress = {{ grpc_addr = "127.0.0.1:0", http_addr = "127.0.0.1:0", admin_addr = "127.0.0.1:0", engine_shards = 2, reuse_port = false, pin_shard_cores = false }}
 arena.enabled = false
 red_metrics.enabled = false
 hot_export.enabled = false
-cold_tap.enabled = false
+cold_tap = {{ enabled = true, destination = 'file://{0}/archive', spool_dir = '{0}/spool', flush_interval = "100ms" }}
 cardinality.enabled = false
-logs = {{ enabled = {folds}, fold_window = "{window}" }}
 sources.syslog = {{ enabled = true, udp_addr = "", tcp_addr = "127.0.0.1:0", batch_max_records = 64, flush_interval_ms = 5, reuse_port = false }}
 
 [destinations]
 enabled = true
+routes = [{{ name = "r", targets = ["out"], only_new = {only_new} }}]
 
 [[destinations.destinations]]
 name = "out"
 kind = "webhook"
-endpoint = "http://{}/logs"
+endpoint = "http://{1}/logs"
 signals = ["logs"]
 "#,
-                sink.addr
-            )
-        };
-        let first = HallowConfig::from_toml_str(&config(true)).unwrap();
-        let running = server::start(first).await.unwrap();
-        let metrics = Arc::clone(&running.metrics);
-        let is_direct = || metrics.direct_path_active.load(Ordering::Relaxed) == 1;
-        let addr = running.source_addrs.syslog_tcp.unwrap();
-        let mut clients = Vec::new();
-        for _ in 0..2 {
-            clients.push(TcpStream::connect(addr).await.unwrap());
-        }
-        for step in 0..6 {
-            assert!(is_direct());
-            for i in 0..PER_STEP {
-                let line = format!("<134>1 2026-04-12T10:00:00Z h1 app 1 - - job {i} ended\n");
-                clients[i % 2].write_all(line.as_bytes()).await.unwrap();
-            }
-            running.reload_from_toml(&config(step % 2 == 1)).unwrap();
-        }
-        let source = Arc::clone(&running.source_metrics);
-        let received = || source.syslog_events.load(Ordering::Relaxed);
-        wait_until("all logs", || received() == 6 * PER_STEP as u64).await;
-        running.shutdown().await;
-
-        let rows = parse_webhook_records(&sink.take_bodies());
-        let counts: Vec<usize> = rows
-            .iter()
-            .filter_map(|row| row.split_once(r#""hallow.dedup.count":""#))
-            .map(|(_, count)| count.split_once('"').unwrap().0.parse().unwrap())
-            .collect();
-        let alone = rows.len() - counts.len();
-        let all = alone + counts.iter().sum::<usize>();
-        // The first log of a window is also in its count.
-        let extra = all.checked_sub(6 * PER_STEP);
-        assert!(
-            extra.is_some_and(|extra| (1..=counts.len()).contains(&extra)),
-            "{window} {alone} {counts:?}"
-        );
-        assert!(alone < 5 * PER_STEP, "{window} {alone}");
-        if window == "60s" {
-            assert_eq!(counts.len(), 1);
-        }
-        assert_eq!(metrics.logs_ingested.load(Ordering::Relaxed), received());
-        sink.abort();
+            root.display(),
+            sink.addr
+        )
+    };
+    let first = HallowConfig::from_toml_str(&config(true)).unwrap();
+    let running = server::start(first).await.unwrap();
+    let metrics = Arc::clone(&running.metrics);
+    let is_direct = || metrics.direct_path_active.load(Ordering::Relaxed) == 1;
+    let addr = running.source_addrs.syslog_tcp.unwrap();
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        clients.push(TcpStream::connect(addr).await.unwrap());
     }
+    let stored = Arc::clone(&running.cold_metrics);
+    for step in 0..6 {
+        assert!(is_direct());
+        for i in 0..PER_STEP {
+            let line =
+                format!("<134>1 2026-04-12T10:00:00Z h1 app 1 - - step {step} number {i} ended\n");
+            clients[i % 2].write_all(line.as_bytes()).await.unwrap();
+        }
+        if step == 0 {
+            let has_file = || stored.logs_written.load(Ordering::Relaxed) > 0;
+            wait_until("the first file", has_file).await;
+        }
+        running.reload_from_toml(&config(step % 2 == 1)).unwrap();
+    }
+    let source = Arc::clone(&running.source_metrics);
+    let received = || source.syslog_events.load(Ordering::Relaxed);
+    wait_until("all logs", || received() == 6 * PER_STEP as u64).await;
+    running.shutdown().await;
+
+    let sent = parse_webhook_records(&sink.take_bodies());
+    let held_back = metrics.logs_held_back.load(Ordering::Relaxed);
+    assert_eq!(sent.len() as u64 + held_back, received());
+    assert!(held_back > PER_STEP as u64, "{held_back}");
+    assert_eq!(metrics.logs_ingested.load(Ordering::Relaxed), received());
+    let archived = parse_archive(&root.join("archive"));
+    assert_eq!(times_arrived(&archived, PER_STEP), vec![6; PER_STEP]);
+    sink.abort();
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// What `[hot_export]` sends of logs from two sources when the server stops right after the last
 /// one, as text, and last what a webhook for one of the services gets.
-async fn run_export_scenario(direct_path: bool, folds: bool, has_webhook: bool) -> Vec<String> {
+async fn run_export_scenario(direct_path: bool, has_webhook: bool) -> Vec<String> {
     const LOGS: usize = 600;
     let collector = MockHttpSink::start().await;
     let webhook = MockHttpSink::start().await;
@@ -1512,6 +1877,7 @@ async fn run_export_scenario(direct_path: bool, folds: bool, has_webhook: bool) 
                 targets: vec!["out".to_owned()],
                 pool_mode: "fanout".to_owned(),
                 final_route: true,
+                ..Default::default()
             }],
             ..to_one(one_webhook(&webhook))
         }
@@ -1522,7 +1888,6 @@ async fn run_export_scenario(direct_path: bool, folds: bool, has_webhook: bool) 
     cfg.hot_export.enabled = true;
     cfg.hot_export.endpoint = format!("http://{}", collector.addr);
     cfg.hot_export.protocol = ExportProtocol::Http;
-    cfg.logs.enabled = folds;
     let running = server::start(cfg).await.unwrap();
     let metrics = Arc::clone(&running.metrics);
     let is_direct = metrics.direct_path_active.load(Ordering::Relaxed) == 1;
@@ -1558,10 +1923,8 @@ async fn run_export_scenario(direct_path: bool, folds: bool, has_webhook: bool) 
     rows.sort();
     collector.abort();
     webhook.abort();
-    if !folds {
-        assert_eq!(exported.len(), 2 * LOGS);
-    }
-    if !folds && direct_path {
+    assert_eq!(exported.len(), 2 * LOGS);
+    if direct_path {
         // (on the standard path the first log of a batch decides where all of them go)
         assert_eq!(rows.len(), if has_webhook { LOGS / 3 } else { 0 });
     }
@@ -1572,18 +1935,12 @@ async fn run_export_scenario(direct_path: bool, folds: bool, has_webhook: bool) 
 #[tokio::test]
 async fn hot_export_gets_the_same_logs_on_both_paths() {
     for has_webhook in [false, true] {
-        for folds in [false, true] {
-            let mut direct = Box::pin(run_export_scenario(true, folds, has_webhook)).await;
-            assert!(!direct.concat().contains("@example.com"));
-            if folds {
-                assert!((2..200).contains(&direct.len()), "{direct:?}");
-                continue;
-            }
-            let mut standard = Box::pin(run_export_scenario(false, folds, has_webhook)).await;
-            direct.pop();
-            standard.pop();
-            assert_eq!(direct, standard);
-        }
+        let mut direct = Box::pin(run_export_scenario(true, has_webhook)).await;
+        assert!(!direct.concat().contains("@example.com"));
+        let mut standard = Box::pin(run_export_scenario(false, has_webhook)).await;
+        direct.pop();
+        standard.pop();
+        assert_eq!(direct, standard);
     }
 }
 
@@ -1631,14 +1988,21 @@ fn parse_archive(dir: &Path) -> Vec<String> {
 }
 
 /// What the archive has of logs from three sources when the server stops right after the last one.
-/// With `drops`, a pipeline drops half of the others and the rest are folded.
+/// With `drops`, a pipeline drops half of the others and only new ones of the rest are sent.
 async fn run_archive_scenario(direct_path: bool, raw: bool, drops: bool) -> Vec<String> {
     const LOGS: usize = 600;
     let root = new_test_dir("direct-archive");
     let paths = write_log_files(&root.join("logs"));
     let sink = MockHttpSink::start().await;
     let destinations = if drops {
-        to_one(one_webhook(&sink))
+        DestinationsConfig {
+            routes: vec![DestinationRouteConfig {
+                targets: vec!["out".to_owned()],
+                only_new: true,
+                ..Default::default()
+            }],
+            ..to_one(one_webhook(&sink))
+        }
     } else {
         DestinationsConfig::default()
     };
@@ -1648,7 +2012,6 @@ async fn run_archive_scenario(direct_path: bool, raw: bool, drops: bool) -> Vec<
     cfg.cold_tap.archive_raw = raw;
     cfg.cold_tap.max_rows = 250;
     if drops {
-        cfg.logs.enabled = true;
         cfg.pipelines = toml::from_str(
             r#"enabled = true
             routes = [{ name = "r", filter = 'body contains "order"', pipeline = "p" }]
@@ -1704,7 +2067,7 @@ async fn the_archive_has_the_same_logs_on_both_paths() {
         assert_eq!(direct.concat().contains("@example.com"), raw);
         let standard = Box::pin(run_archive_scenario(false, raw, false)).await;
         assert_eq!(direct, standard, "{raw}");
-        // Neither pipelines nor folding change what is in the archive.
+        // Neither pipelines nor routes change what is in the archive.
         let direct_too = Box::pin(run_archive_scenario(true, raw, true)).await;
         assert_eq!(direct, direct_too, "{raw}");
     }

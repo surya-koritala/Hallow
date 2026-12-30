@@ -8,7 +8,9 @@ RUN apt-get update \
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY THIRD_PARTY_NOTICES.md ./
 COPY src ./src
+COPY assets ./assets
 COPY ui/dist ./ui/dist
 COPY docs/assets/hallow-mark.svg ./docs/assets/hallow-mark.svg
 

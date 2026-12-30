@@ -1,0 +1,66 @@
+{
+  "id": "aerospike",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "aerospike/assets/logs/aerospike_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "Nov 16 2020 13:41:29 GMT: INFO (drv_ssd): (drv_ssd.c:1835) {test} /opt/aerospike/data/test.dat: used-bytes 0 free-wblocks 4088 write-q 0 write (0,0.0) defrag-q 0 defrag-read (0,0.0) defrag-write (0,0.0)",
+      "expected_custom": {
+        "logger": {
+          "context": "drv_ssd",
+          "line_number": 1835.0,
+          "name": "drv_ssd.c"
+        },
+        "status": "INFO",
+        "timestamp": 1605534089000
+      },
+      "expected_message": "{test} /opt/aerospike/data/test.dat: used-bytes 0 free-wblocks 4088 write-q 0 write (0,0.0) defrag-q 0 defrag-read (0,0.0) defrag-write (0,0.0)",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1605534089000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Nov 16 2020 13:41:09 GMT: INFO (info): (ticker.c:168) NODE-ID bb902b0a8c04202 CLUSTER-SIZE 1",
+      "expected_custom": {
+        "logger": {
+          "context": "info",
+          "line_number": 168.0,
+          "name": "ticker.c"
+        },
+        "status": "INFO",
+        "timestamp": 1605534069000
+      },
+      "expected_message": "NODE-ID bb902b0a8c04202 CLUSTER-SIZE 1",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1605534069000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Nov 16 2020 13:39:09 GMT: INFO (hardware): (hardware.c:2025) detected 2 CPU(s), 2 core(s), 1 NUMA node(s)",
+      "expected_custom": {
+        "logger": {
+          "context": "hardware",
+          "line_number": 2025.0,
+          "name": "hardware.c"
+        },
+        "status": "INFO",
+        "timestamp": 1605533949000
+      },
+      "expected_message": "detected 2 CPU(s), 2 core(s), 1 NUMA node(s)",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1605533949000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

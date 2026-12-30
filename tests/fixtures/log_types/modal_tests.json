@@ -1,0 +1,29 @@
+{
+  "id": "modal",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "modal/assets/logs/modal_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"hostname\" : \"\",\n  \"rpc\" : \"TokenCreate\",\n  \"target_attr_name\" : \"token_type\",\n  \"level\" : \"success\",\n  \"service\" : \"modal.audit-logs\",\n  \"target_attr_value\" : \"0\",\n  \"client_type\" : \"CLIENT_TYPE_WEB_SERVER\",\n  \"timestamp\" : \"2023-11-24T21:39:37.805667+00:00\"\n}",
+      "expected_custom": {
+        "client_type": "CLIENT_TYPE_WEB_SERVER",
+        "hostname": "",
+        "level": "success",
+        "rpc": "TokenCreate",
+        "service": "modal.audit-logs",
+        "target_attr_name": "token_type",
+        "target_attr_value": "0",
+        "timestamp": "2023-11-24T21:39:37.805667+00:00"
+      },
+      "expected_message": "{\n  \"hostname\" : \"\",\n  \"rpc\" : \"TokenCreate\",\n  \"target_attr_name\" : \"token_type\",\n  \"level\" : \"success\",\n  \"service\" : \"modal.audit-logs\",\n  \"target_attr_value\" : \"0\",\n  \"client_type\" : \"CLIENT_TYPE_WEB_SERVER\",\n  \"timestamp\" : \"2023-11-24T21:39:37.805667+00:00\"\n}",
+      "expected_status": "ok",
+      "expected_service": "modal.audit-logs",
+      "expected_timestamp": 1700861977805,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

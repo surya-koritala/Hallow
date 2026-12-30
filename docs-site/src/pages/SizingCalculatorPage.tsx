@@ -224,10 +224,7 @@ export function SizingCalculatorPage() {
       'action = "rewrite_overflow"',
       '',
       '[logs]',
-      '# Sends only the first of similar logs and then how many there were. false sends every log.',
-      `enabled = ${logsOn ? 'true' : 'false'}`,
       'max_templates = 4096',
-      'fold_window = "5s"',
     );
 
     if (coldOn) {
@@ -578,7 +575,7 @@ export function SizingCalculatorPage() {
                     onChange={(e) => setDiskWal(e.currentTarget.checked)}
                   />
                   <div>
-                    <span class="toggle-title">Persistent FIFO Disk Buffer (WAL)</span>
+                    <span class="toggle-title">Disk Buffer (WAL)</span>
                     <span class="toggle-desc">Per-destination CRC-32 fsync segments surviving SIGKILL</span>
                   </div>
                 </label>

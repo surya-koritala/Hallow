@@ -1,6 +1,42 @@
+export type Role = 'machine' | 'viewer' | 'operator' | 'editor' | 'admin';
+
+/** What the sign-in page knows before anyone signed in. */
+export interface AuthOptions {
+  /** No sign-in: everyone is an admin. */
+  open: boolean;
+  /** People can sign in with a name and password. */
+  password: boolean;
+  /** One button for each company login. */
+  company: { name: string; path: string }[];
+  signed_in: string | null;
+  must_change: boolean;
+}
+
+export interface Person {
+  name: string;
+  role: Role;
+  groups: string[];
+  company: boolean;
+  disabled: boolean;
+  must_change: boolean;
+  created_ns: number;
+  last_seen_ns: number;
+}
+
+export interface AccessKey {
+  id: string;
+  name: string;
+  role: Role;
+  groups: string[];
+  created_by: string;
+  created_ns: number;
+  expires_ns: number;
+  last_used_ns: number;
+}
+
 export interface WhoAmI {
   subject: string;
-  role: 'viewer' | 'operator' | 'editor' | 'admin';
+  role: Role;
   auth_method: string;
   groups: string[];
   mode: 'leader' | 'standalone';
@@ -15,12 +51,15 @@ export interface OverviewStats {
   version: string;
   workers_total: number;
   workers_healthy: number;
+  /** Someone stopped them. */
+  workers_stopped?: number;
   workers_stale: number;
   groups_total: number;
   active_alerts: number;
   logs_ingested: number;
   spans_ingested: number;
-  logs_folded: number;
+  /** They went to the archive alone, because they are like others before them */
+  logs_held_back: number;
   traces_dropped: number;
   pii_redactions: number;
   dest_events_sent: number;
@@ -28,7 +67,7 @@ export interface OverviewStats {
   dest_dlq_written: number;
   /** Everything that arrived, including logs that rules dropped */
   events_received: number;
-  /** Dropped by rules, folded away (minus the summaries sent instead) or sampled out */
+  /** Dropped by rules, held back or sampled out, or no destination asks for it */
   events_removed: number;
   hot_reduction_pct: number;
 }
@@ -42,13 +81,9 @@ export interface CapturedEvent {
   body: string;
   raw_bytes: number;
   attributes: Record<string, string>;
-}
-
-export interface CaptureSnapshot {
-  active: boolean;
-  subscribers: number;
-  total_captured: number;
-  events: CapturedEvent[];
+  /** Where it is from, on a leader. */
+  worker?: string;
+  group?: string;
 }
 
 export interface PreviewInputEvent {
@@ -100,8 +135,17 @@ export interface PreviewReport {
   diffs: PreviewEventDiff[];
 }
 
+export interface StoppedDestination {
+  group: string;
+  name: string;
+  kind: string;
+  endpoint: string;
+}
+
 export interface DestinationRow {
   worker_id: string;
+  /** On a leader */
+  group?: string;
   admin_url: string;
   name: string;
   kind: string;
@@ -113,9 +157,65 @@ export interface DestinationRow {
   batches_sent: number;
   bytes_sent: number;
   failures: number;
+  /** How long nothing has got through. 0 = it works. */
+  failing_ms: number;
+  /** Logs it did not want */
+  refused: number;
+  /** Logs that are gone */
+  lost: number;
+  /** Logs that it did not get, because they are like others before them */
+  held_back: number;
+  /** What it said the last time something went wrong */
+  problem: string;
   dlq_written: number;
   dlq_replayed: number;
   failovers: number;
+}
+
+/** Whether the machines of a group store all their logs. Only those can hold some back. */
+export interface ArchiveUse {
+  /** Empty when there are no groups */
+  name: string;
+  machines: number;
+  keep_all: number;
+}
+
+export interface Destinations {
+  destinations: DestinationRow[];
+  stopped: StoppedDestination[];
+  groups: ArchiveUse[];
+}
+
+/** Logs that only differ in their numbers, ids and times. */
+export interface LogPattern {
+  pattern: string;
+  service: string;
+  severity: number;
+  /** The start of its first log */
+  text: string;
+  logs: number;
+  sent: number;
+  machines: number;
+}
+
+export interface LogPatterns {
+  patterns: LogPattern[];
+  machines: number;
+  /** Those with a destination that only gets new logs */
+  machines_on: number;
+  /** Those of them that hold logs back now, because their archive takes everything */
+  machines_safe: number;
+}
+
+/** The types of logs that machines found, such as nginx */
+export interface LogTypes {
+  types: { name: string; logs: number; machines: number }[];
+  /** Logs of no known type, and those that fit more than one */
+  unknown: number;
+  unclear: number;
+  known_types: number;
+  machines: number;
+  machines_on: number;
 }
 
 export interface ConnectionTestResult {
@@ -124,6 +224,10 @@ export interface ConnectionTestResult {
   status_code: number;
   protocol: string;
   message: string;
+  /** The machine that tried it. Nothing when the answer is from the one that we are connected to. */
+  tested_by?: string;
+  /** Whether a test log arrived. Machines before 0.29 only look whether there is an answer. */
+  delivered?: boolean;
 }
 
 export interface CollectorDryRunReport {
@@ -137,6 +241,7 @@ export interface CollectorDryRunReport {
   samples: string[];
   next_cursor: string | null;
   error: string | null;
+  tested_by?: string;
 }
 
 export interface BundleMeta {
@@ -163,7 +268,8 @@ export interface WorkerGroup {
 export interface WorkerRow {
   worker_id: string;
   group: string;
-  status: 'healthy' | 'stale';
+  /** `stopped` = someone stopped it. `stale` = it does not report and did not say why. */
+  status: 'healthy' | 'stale' | 'stopped';
   hallow_version: string;
   admin_url: string;
   applied_version: number;
@@ -178,6 +284,31 @@ export interface WorkerRow {
   dest_dlq_written: number;
   cpu_shards: number;
   last_reload_error: string;
+  /** Where it is with the version of the leader */
+  upgrade: { state: 'done' | 'busy' | 'waiting' | 'blocked' | 'failed'; why: string };
+}
+
+/** How the machines of a group change to the version of the leader. */
+export interface GroupUpgrade {
+  group: string;
+  state: 'none' | 'running' | 'stopped' | 'done';
+  done: number;
+  busy: number;
+  waiting: number;
+  /** They cannot change by themselves */
+  blocked: number;
+  failed: number;
+  by: string;
+  started_ms: number;
+  stopped_ms: number;
+  /** The machine that did not work. Empty when a person stopped it */
+  machine: string;
+  why: string;
+}
+
+export interface Upgrades {
+  version: string;
+  groups: GroupUpgrade[];
 }
 
 export interface AuditEntry {
@@ -208,13 +339,99 @@ export interface AuditQueryResponse {
   entries: AuditEntry[];
 }
 
+/** Something that is wrong, or was. */
 export interface AlertEvent {
-  key: string;
-  severity: string;
-  worker_id: string;
+  id: string;
+  problem: 'machine' | 'destination' | 'refused' | 'lost' | 'settings' | 'upgrade' | 'loop';
+  severity: 'critical' | 'warning';
+  status: 'open' | 'fixed';
   group: string;
-  message: string;
-  fired_ns: number;
+  /** Empty when it is about machines */
+  destination: string;
+  machines: string[];
+  title: string;
+  detail: string;
+  since_ms: number;
+  ended_ms: number;
+  muted_until_ms: number | null;
+  muted_by: string | null;
+}
+
+export type ChannelKind = 'slack' | 'teams' | 'pagerduty' | 'alertmanager' | 'webhook';
+
+/** Where messages about problems go. */
+export interface AlertChannel {
+  id: string;
+  name: string;
+  kind: ChannelKind;
+  address: string;
+  /** Empty = all groups */
+  groups: string[];
+  /** It is in the settings file of the leader, so it cannot be changed here. */
+  from_file: boolean;
+  sent_ms: number;
+  error: string;
+}
+
+/** Numbers of the past. `null` where nothing was measured. */
+export interface HistoryChart {
+  from_ms: number;
+  /** Where the last point ends. It may be shorter than the others. */
+  to_ms: number;
+  step_ms: number;
+  received: (number | null)[];
+  removed: (number | null)[];
+  sent: (number | null)[];
+  bytes: (number | null)[];
+  lost: (number | null)[];
+}
+
+/** What one agent did, or how often a service called a model or a tool. */
+export interface AgentUse {
+  /** Empty on a machine that runs on its own */
+  group: string;
+  service: string;
+  kind: 'agent' | 'model' | 'tool';
+  name: string;
+  calls: number;
+  failed: number;
+  /** Tokens. The cached ones are part of the input. */
+  input: number;
+  cached: number;
+  output: number;
+  cost_usd: number;
+  time_ms: number;
+  /** How often a tool was called again and again with the same input */
+  loops: number;
+}
+
+export interface AgentsReport {
+  machines: number;
+  /** How many of them count what agents do */
+  machines_on: number;
+  /** Repeated text is sent once. Otherwise it is only counted. */
+  send_once: boolean;
+  /** Text that agents sent, and how much of it they had sent before */
+  bytes: number;
+  repeated: number;
+  uses: AgentUse[];
+  /** Only a leader keeps the past. */
+  chart?: {
+    from_ms: number;
+    to_ms: number;
+    step_ms: number;
+    input: (number | null)[];
+    output: (number | null)[];
+    cost_usd: (number | null)[];
+  };
+}
+
+/** What a model costs, in dollars per million tokens */
+export interface ModelPrice {
+  model: string;
+  input: number;
+  cached_input?: number | null;
+  output: number;
 }
 
 export interface GitOpsStatus {
@@ -401,11 +618,23 @@ export function setAuthToken(tok: string): void {
   }
 }
 
-export async function apiFetch<T>(
-  path: string,
-  init: RequestInit = {},
-): Promise<T> {
+/** An answer from Hallow that says no. */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+/** Sent when an answer says that nobody is signed in any more. */
+export const SIGNED_OUT = 'hallow:signed-out';
+
+function apiRequest(path: string, init: RequestInit): Promise<Response> {
   const headers = new Headers(init.headers ?? {});
+  // Other sites cannot send this, so they cannot use the session of this browser.
+  headers.set('X-Hallow-Console', '1');
   const tok = getAuthToken();
   if (tok && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${tok}`);
@@ -413,42 +642,17 @@ export async function apiFetch<T>(
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const res = await fetch(path, { ...init, headers });
-  const text = await res.text();
-  let parsed: unknown = null;
-  try {
-    parsed = text ? JSON.parse(text) : null;
-  } catch {
-    parsed = { error: text || `HTTP ${res.status}` };
-  }
-  if (!res.ok) {
-    const errObj = parsed as { error?: string } | null;
-    throw new Error(errObj?.error ?? `HTTP ${res.status}`);
-  }
-  return parsed as T;
+  return fetch(path, { ...init, headers });
 }
 
-async function errorText(res: Response): Promise<string> {
-  const text = await res.text();
-  try {
-    return (JSON.parse(text) as { error?: string }).error ?? text;
-  } catch {
-    return text || `HTTP ${res.status}`;
-  }
-}
-
-/** Reads a stream of server events until `signal` stops it. EventSource cannot send the token. */
+/** Read events as they come. Unlike EventSource this can send the headers that sign us in. */
 export async function openStream(
   path: string,
   signal: AbortSignal,
-  onEvent: (data: string) => void,
+  onEvent: (data: string, name: string) => void,
 ): Promise<void> {
-  const tok = getAuthToken();
-  const res = await fetch(path, {
-    signal,
-    headers: tok ? { Authorization: `Bearer ${tok}` } : {},
-  });
-  if (!res.ok) throw new Error(await errorText(res));
+  const res = await apiRequest(path, { signal });
+  if (!res.ok || !res.body) await readAnswer(path, res);
   if (!res.body) return;
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let rest = '';
@@ -458,13 +662,40 @@ export async function openStream(
     const events = (rest + value).split('\n\n');
     rest = events.pop() ?? '';
     for (const event of events) {
-      const data = event
-        .split('\n')
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).trimStart());
-      if (data.length > 0) onEvent(data.join('\n'));
+      const values = (field: string) =>
+        event
+          .split('\n')
+          .filter((line) => line.startsWith(field))
+          .map((line) => line.slice(field.length).trimStart());
+      const data = values('data:');
+      if (data.length > 0) onEvent(data.join('\n'), values('event:')[0] ?? 'message');
     }
   }
+}
+
+export async function apiFetch<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<T> {
+  return readAnswer(path, await apiRequest(path, init));
+}
+
+async function readAnswer<T>(path: string, res: Response): Promise<T> {
+  const text = await res.text();
+  let parsed: unknown = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = { error: text || `HTTP ${res.status}` };
+  }
+  if (!res.ok) {
+    const errObj = parsed as { error?: string } | null;
+    if (res.status === 401 && !path.startsWith('/api/v1/auth/')) {
+      window.dispatchEvent(new Event(SIGNED_OUT));
+    }
+    throw new ApiError(errObj?.error ?? `HTTP ${res.status}`, res.status);
+  }
+  return parsed as T;
 }
 
 export function fmtNumber(n: number): string {
@@ -525,6 +756,27 @@ export function fmtDateTimeMs(ms: number): string {
   const d = new Date(ms);
   if (Number.isNaN(d.getTime())) return '—';
   return d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+}
+
+/** "3 minutes", or nothing for less than one. */
+export function fmtSpanMs(ms: number): string {
+  const units: [number, string][] = [
+    [86_400_000, 'day'],
+    [3_600_000, 'hour'],
+    [60_000, 'minute'],
+  ];
+  for (const [size, name] of units) {
+    const n = Math.floor(ms / size);
+    if (n >= 1) return `${n} ${name}${n === 1 ? '' : 's'}`;
+  }
+  return '';
+}
+
+/** "3 minutes ago", for times when the exact second does not matter. */
+export function fmtAgoNs(ns: number): string {
+  if (!Number.isFinite(ns) || ns <= 0) return 'Never';
+  const span = fmtSpanMs(Date.now() - ns / 1e6);
+  return span ? `${span} ago` : 'Just now';
 }
 
 export function fmtAgeMs(ms: number): string {

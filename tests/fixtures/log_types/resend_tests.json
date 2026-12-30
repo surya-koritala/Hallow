@@ -1,0 +1,179 @@
+{
+  "id": "resend",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "resend/assets/logs/resend_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"data\": {\n    \"email_id\": \"50cd6bf1-577e-4001-9cef-5f55484111f0\",\n    \"headers\": [\n      {\n        \"name\": \"X-Example-ID\",\n        \"value\": \"12312312-1234-1234-1234-123412341234\"\n      }\n    ],\n    \"subject\": \"Subscription Renewal Notice\",\n    \"created_at\": \"2025-11-11T14:38:43.814135+00:00\",\n    \"from\": \"do-not-reply@future.example.com\",\n    \"template_id\": \"f6g7h8i9-j0k1-52l3-m4n5-o6p7q8r9s0t1\",\n    \"to\": [\n      \"gyvonne.hough@example.com\"\n    ],\n    \"click\": {\n      \"ipAddress\": \"2620:1ec:bdf::40\",\n      \"link\": \"https://example.com/products\",\n      \"userAgent\": \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:109.0) Gecko/20100101 Firefox/116.0\",\n      \"timestamp\": \"2025-11-11T14:38:43.814112+00:00\"\n    },\n    \"tags\": {\n      \"priority\": \"high\",\n      \"type\": \"renewal\"\n    }\n  },\n  \"service\": \"events\",\n  \"created_at\": \"2025-11-11T14:38:44.303203+00:00\",\n  \"type\": \"email.clicked\"\n}",
+      "expected_custom": {
+        "created_at": "2025-11-11T14:38:44.303203+00:00",
+        "data": {
+          "click": {
+            "ipAddress": "2620:1ec:bdf::40",
+            "link": "https://example.com/products",
+            "timestamp": "2025-11-11T14:38:43.814112+00:00",
+            "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:109.0) Gecko/20100101 Firefox/116.0"
+          },
+          "created_at": "2025-11-11T14:38:43.814135+00:00",
+          "email_id": "50cd6bf1-577e-4001-9cef-5f55484111f0",
+          "from": "do-not-reply@future.example.com",
+          "headers": [
+            {
+              "name": "X-Example-ID",
+              "value": "12312312-1234-1234-1234-123412341234"
+            }
+          ],
+          "subject": "Subscription Renewal Notice",
+          "tags": {
+            "priority": "high",
+            "type": "renewal"
+          },
+          "template_id": "f6g7h8i9-j0k1-52l3-m4n5-o6p7q8r9s0t1",
+          "to": [
+            "gyvonne.hough@example.com"
+          ]
+        },
+        "network": {
+          "client": {
+            "geoip": {}
+          }
+        },
+        "resend": {
+          "domain": "future.example.com",
+          "recipient_count": 1,
+          "recipients": "gyvonne.hough@example.com"
+        },
+        "service": "events",
+        "type": "email.clicked"
+      },
+      "expected_message": "{\n  \"data\" : {\n    \"email_id\" : \"50cd6bf1-577e-4001-9cef-5f55484111f0\",\n    \"headers\" : [ {\n      \"name\" : \"X-Example-ID\",\n      \"value\" : \"12312312-1234-1234-1234-123412341234\"\n    } ],\n    \"subject\" : \"Subscription Renewal Notice\",\n    \"created_at\" : \"2025-11-11T14:38:43.814135+00:00\",\n    \"from\" : \"do-not-reply@future.example.com\",\n    \"template_id\" : \"f6g7h8i9-j0k1-52l3-m4n5-o6p7q8r9s0t1\",\n    \"to\" : [ \"gyvonne.hough@example.com\" ],\n    \"click\" : {\n      \"ipAddress\" : \"2620:1ec:bdf::40\",\n      \"link\" : \"https://example.com/products\",\n      \"userAgent\" : \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:109.0) Gecko/20100101 Firefox/116.0\",\n      \"timestamp\" : \"2025-11-11T14:38:43.814112+00:00\"\n    },\n    \"tags\" : {\n      \"priority\" : \"high\",\n      \"type\" : \"renewal\"\n    }\n  },\n  \"service\" : \"events\",\n  \"created_at\" : \"2025-11-11T14:38:44.303203+00:00\",\n  \"type\" : \"email.clicked\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1762871924303,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"data\" : {\n    \"unsubscribed\" : 0,\n    \"updated_at\" : \"2025-09-18T17:56:37.669Z\",\n    \"created_at\" : \"2025-09-18T17:56:37.657Z\",\n    \"audience_id\" : \"2f54e077-a7c4-47b1-9577-b9bceb103c8b\",\n    \"id\" : \"90d9ad0d-2c47-4715-b208-53ddd8b2e485\",\n    \"email\" : \"brian+lawrence@mayalane.com\"\n  },\n  \"created_at\" : \"2025-09-18T17:56:37.693Z\",\n  \"type\" : \"contact.created\"\n}",
+      "expected_custom": {
+        "created_at": "2025-09-18T17:56:37.693Z",
+        "data": {
+          "audience_id": "2f54e077-a7c4-47b1-9577-b9bceb103c8b",
+          "created_at": "2025-09-18T17:56:37.657Z",
+          "email": "brian+lawrence@mayalane.com",
+          "id": "90d9ad0d-2c47-4715-b208-53ddd8b2e485",
+          "unsubscribed": 0,
+          "updated_at": "2025-09-18T17:56:37.669Z"
+        },
+        "type": "contact.created"
+      },
+      "expected_message": "{\n  \"data\" : {\n    \"unsubscribed\" : 0,\n    \"updated_at\" : \"2025-09-18T17:56:37.669Z\",\n    \"created_at\" : \"2025-09-18T17:56:37.657Z\",\n    \"audience_id\" : \"2f54e077-a7c4-47b1-9577-b9bceb103c8b\",\n    \"id\" : \"90d9ad0d-2c47-4715-b208-53ddd8b2e485\",\n    \"email\" : \"brian+lawrence@mayalane.com\"\n  },\n  \"created_at\" : \"2025-09-18T17:56:37.693Z\",\n  \"type\" : \"contact.created\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1758218197693,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"data\" : {\n    \"records\" : [ {\n      \"record\" : \"SPF\",\n      \"name\" : \"send.updates\",\n      \"type\" : \"MX\",\n      \"ttl\" : \"Auto\",\n      \"value\" : \"10 feedback-smtp.us-east-1.amazonses.com\",\n      \"status\" : \"verified\"\n    }, {\n      \"record\" : \"SPF\",\n      \"name\" : \"send.updates\",\n      \"type\" : \"TXT\",\n      \"ttl\" : \"Auto\",\n      \"value\" : \"v=spf1 include:amazonses.com ~all\",\n      \"status\" : \"verified\"\n    }, {\n      \"record\" : \"DKIM\",\n      \"name\" : \"resend._domainkey.updates\",\n      \"type\" : \"TXT\",\n      \"ttl\" : \"Auto\",\n      \"value\" : \"p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCsc3nkSAQP+cvX+J3rCJc8Xt3wZI36a2JYFI1/dTErAKm/t8HbdvLjr40sIVLGDe4BvNp63Uv6qbKw8IT3Ix80BPPTF3m/3hylHgB5EM3cgsH4fnjZQlqCsTFV/CRfAuwAWC1V8Xz522+7T2zkTYHiv9aGvTLMkWiV+afr0QKzfwIDAQAB\",\n      \"status\" : \"verified\"\n    } ],\n    \"name\" : \"updates.helodali.com\",\n    \"created_at\" : \"2025-09-18T17:16:34.071Z\",\n    \"id\" : \"a551dcad-81f1-4dcc-bf0c-351227eaea58\",\n    \"region\" : \"us-east-1\",\n    \"status\" : \"verified\"\n  },\n  \"created_at\" : \"2025-09-18T17:48:30.788Z\",\n  \"type\" : \"domain.deleted\"\n}",
+      "expected_custom": {
+        "created_at": "2025-09-18T17:48:30.788Z",
+        "data": {
+          "created_at": "2025-09-18T17:16:34.071Z",
+          "id": "a551dcad-81f1-4dcc-bf0c-351227eaea58",
+          "name": "updates.helodali.com",
+          "records": [
+            {
+              "name": "send.updates",
+              "record": "SPF",
+              "status": "verified",
+              "ttl": "Auto",
+              "type": "MX",
+              "value": "10 feedback-smtp.us-east-1.amazonses.com"
+            },
+            {
+              "name": "send.updates",
+              "record": "SPF",
+              "status": "verified",
+              "ttl": "Auto",
+              "type": "TXT",
+              "value": "v=spf1 include:amazonses.com ~all"
+            },
+            {
+              "name": "resend._domainkey.updates",
+              "record": "DKIM",
+              "status": "verified",
+              "ttl": "Auto",
+              "type": "TXT",
+              "value": "p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCsc3nkSAQP+cvX+J3rCJc8Xt3wZI36a2JYFI1/dTErAKm/t8HbdvLjr40sIVLGDe4BvNp63Uv6qbKw8IT3Ix80BPPTF3m/3hylHgB5EM3cgsH4fnjZQlqCsTFV/CRfAuwAWC1V8Xz522+7T2zkTYHiv9aGvTLMkWiV+afr0QKzfwIDAQAB"
+            }
+          ],
+          "region": "us-east-1",
+          "status": "verified"
+        },
+        "resend": {
+          "domain": "updates.helodali.com"
+        },
+        "type": "domain.deleted"
+      },
+      "expected_message": "{\n  \"data\" : {\n    \"records\" : [ {\n      \"record\" : \"SPF\",\n      \"name\" : \"send.updates\",\n      \"type\" : \"MX\",\n      \"ttl\" : \"Auto\",\n      \"value\" : \"10 feedback-smtp.us-east-1.amazonses.com\",\n      \"status\" : \"verified\"\n    }, {\n      \"record\" : \"SPF\",\n      \"name\" : \"send.updates\",\n      \"type\" : \"TXT\",\n      \"ttl\" : \"Auto\",\n      \"value\" : \"v=spf1 include:amazonses.com ~all\",\n      \"status\" : \"verified\"\n    }, {\n      \"record\" : \"DKIM\",\n      \"name\" : \"resend._domainkey.updates\",\n      \"type\" : \"TXT\",\n      \"ttl\" : \"Auto\",\n      \"value\" : \"p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCsc3nkSAQP+cvX+J3rCJc8Xt3wZI36a2JYFI1/dTErAKm/t8HbdvLjr40sIVLGDe4BvNp63Uv6qbKw8IT3Ix80BPPTF3m/3hylHgB5EM3cgsH4fnjZQlqCsTFV/CRfAuwAWC1V8Xz522+7T2zkTYHiv9aGvTLMkWiV+afr0QKzfwIDAQAB\",\n      \"status\" : \"verified\"\n    } ],\n    \"name\" : \"updates.helodali.com\",\n    \"created_at\" : \"2025-09-18T17:16:34.071Z\",\n    \"id\" : \"a551dcad-81f1-4dcc-bf0c-351227eaea58\",\n    \"region\" : \"us-east-1\",\n    \"status\" : \"verified\"\n  },\n  \"created_at\" : \"2025-09-18T17:48:30.788Z\",\n  \"type\" : \"domain.deleted\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1758217710788,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"data\" : {\n    \"email_id\" : \"d2c6c8bd-6391-4510-be05-06361007ff0a\",\n    \"headers\" : [ {\n      \"name\" : \"Precedence\",\n      \"value\" : \"bulk\"\n    }, {\n      \"name\" : \"X-Entity-Ref-ID\",\n      \"value\" : \"a654fa0b-b6b7-4d9a-a95c-ff58d9086ec1\"\n    }, {\n      \"name\" : \"List-Unsubscribe\",\n      \"value\" : \"<https://unsubscribe.resend.com/?token=sometoken>\"\n    }, {\n      \"name\" : \"List-Unsubscribe-Post\",\n      \"value\" : \"List-Unsubscribe=One-Click\"\n    } ],\n    \"subject\" : \"Time to join the fun\",\n    \"broadcast_id\" : \"2c30ac8d-262b-4785-84ac-4c498f747aaa\",\n    \"created_at\" : \"2025-09-11 21:58:53.475066+00\",\n    \"from\" : \"Helodali <helodali@resend.helodali.com>\",\n    \"to\" : [ \"brian+clarkson@mayalane.com\" ]\n  },\n  \"created_at\" : \"2025-09-11T21:58:59.303Z\",\n  \"type\" : \"email.delivered\"\n}",
+      "expected_custom": {
+        "created_at": "2025-09-11T21:58:59.303Z",
+        "data": {
+          "broadcast_id": "2c30ac8d-262b-4785-84ac-4c498f747aaa",
+          "created_at": "2025-09-11 21:58:53.475066+00",
+          "email_id": "d2c6c8bd-6391-4510-be05-06361007ff0a",
+          "from": "Helodali <helodali@resend.helodali.com>",
+          "headers": [
+            {
+              "name": "Precedence",
+              "value": "bulk"
+            },
+            {
+              "name": "X-Entity-Ref-ID",
+              "value": "a654fa0b-b6b7-4d9a-a95c-ff58d9086ec1"
+            },
+            {
+              "name": "List-Unsubscribe",
+              "value": "<https://unsubscribe.resend.com/?token=sometoken>"
+            },
+            {
+              "name": "List-Unsubscribe-Post",
+              "value": "List-Unsubscribe=One-Click"
+            }
+          ],
+          "subject": "Time to join the fun",
+          "to": [
+            "brian+clarkson@mayalane.com"
+          ]
+        },
+        "resend": {
+          "domain": "resend.helodali.com",
+          "recipient_count": 1,
+          "recipients": "brian+clarkson@mayalane.com"
+        },
+        "type": "email.delivered"
+      },
+      "expected_message": "{\n  \"data\" : {\n    \"email_id\" : \"d2c6c8bd-6391-4510-be05-06361007ff0a\",\n    \"headers\" : [ {\n      \"name\" : \"Precedence\",\n      \"value\" : \"bulk\"\n    }, {\n      \"name\" : \"X-Entity-Ref-ID\",\n      \"value\" : \"a654fa0b-b6b7-4d9a-a95c-ff58d9086ec1\"\n    }, {\n      \"name\" : \"List-Unsubscribe\",\n      \"value\" : \"<https://unsubscribe.resend.com/?token=sometoken>\"\n    }, {\n      \"name\" : \"List-Unsubscribe-Post\",\n      \"value\" : \"List-Unsubscribe=One-Click\"\n    } ],\n    \"subject\" : \"Time to join the fun\",\n    \"broadcast_id\" : \"2c30ac8d-262b-4785-84ac-4c498f747aaa\",\n    \"created_at\" : \"2025-09-11 21:58:53.475066+00\",\n    \"from\" : \"Helodali <helodali@resend.helodali.com>\",\n    \"to\" : [ \"brian+clarkson@mayalane.com\" ]\n  },\n  \"created_at\" : \"2025-09-11T21:58:59.303Z\",\n  \"type\" : \"email.delivered\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1757627939303,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "id": "typingdna",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "typingdna_activelock/assets/logs/typingdna_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"level\" : \"INFO\",\n  \"message\" : \"heartbeat\",\n  \"installID\" : \"dffdbb56868bebd254c07e1171a41544\",\n  \"version\" : \"2.2.7e\",\n  \"appStatus\" : \"operational\",\n  \"speed\" : 230,\n  \"trainMode\" : \"auto\",\n  \"result\" : \"OK\",\n  \"score\" : 230,\n  \"hostname\" : \"Alexandra’s MacBook Pro\",\n  \"domain\" : \"Alexandra’s MacBook Pro\",\n  \"action\" : \"heartbeat\",\n  \"username\" : \"alexandradumitrache\",\n  \"timestamp\" : 1667860216776\n}",
+      "expected_custom": {
+        "action": "heartbeat",
+        "appStatus": "operational",
+        "domain": "Alexandra’s MacBook Pro",
+        "hostname": "Alexandra’s MacBook Pro",
+        "installID": "dffdbb56868bebd254c07e1171a41544",
+        "level": "INFO",
+        "timestamp": 1667860216776,
+        "trainMode": "auto",
+        "typingdna": {
+          "result": "OK",
+          "score": 230,
+          "speed": 230,
+          "username": "alexandradumitrache",
+          "version": "2.2.7e"
+        }
+      },
+      "expected_message": "heartbeat",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

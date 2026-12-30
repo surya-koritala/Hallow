@@ -1,0 +1,71 @@
+{
+  "id": "cacti",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "cacti/assets/logs/cacti_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "10/01/2020 09:14:50 - POLLER: Poller[1] WARNING: Cacti Master Poller process terminated by user",
+      "expected_custom": {
+        "level": "WARNING",
+        "logger": {
+          "name": "POLLER",
+          "thread_name": "Poller"
+        },
+        "timestamp": 1578647690000
+      },
+      "expected_message": "Cacti Master Poller process terminated by user",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1578647690000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020/10/01 09:21:10 - SPINE: Poller[Main Poller] PID[999] FATAL: MySQL Error:'2013', Message:'Lost connection to MySQL server during query'",
+      "expected_custom": {
+        "level": "FATAL",
+        "logger": {
+          "name": "SPINE",
+          "thread_name": "Poller"
+        },
+        "timestamp": 1601544070000
+      },
+      "expected_message": "MySQL Error:'2013', Message:'Lost connection to MySQL server during query'",
+      "expected_status": "emergency",
+      "expected_service": null,
+      "expected_timestamp": 1601544070000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020/01/04 21:25:52 - PING Device[2] SNMP: Device responded to SNMP",
+      "expected_custom": {
+        "timestamp": 1578173152000
+      },
+      "expected_message": "PING Device[2] SNMP: Device responded to SNMP",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1578173152000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020/09/21 22:44:05 - INSTALL: Checking arguments",
+      "expected_custom": {
+        "timestamp": 1600728245000
+      },
+      "expected_message": "INSTALL: Checking arguments",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1600728245000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

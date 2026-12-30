@@ -11,7 +11,7 @@
 
 use bytes::Bytes;
 use hallow::config::{ClientTlsConfig, HallowConfig};
-use hallow::enterprise::auth::{AuthConfig, Role, TokenRule};
+use hallow::enterprise::auth::{AuthConfig, Principal, Role, TokenRule};
 use hallow::enterprise::fleet::{LeaderConfig, start_leader};
 use hallow::server;
 use hallow::sources::OtlpLogBatchEncoder;
@@ -65,6 +65,20 @@ async fn http_req(
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Read a live stream until `wanted` was in it.
+async fn read_until(stream: &mut Response<hyper::body::Incoming>, wanted: &str) -> String {
+    let mut seen = String::new();
+    let read = async {
+        while !seen.contains(wanted) {
+            let frame = stream.body_mut().frame().await.unwrap().unwrap();
+            seen.push_str(&String::from_utf8_lossy(frame.data_ref().unwrap()));
+        }
+    };
+    let in_time = tokio::time::timeout(Duration::from_secs(10), read).await;
+    assert!(in_time.is_ok(), "no {wanted:?} in {seen:?}");
+    seen
 }
 
 async fn send_otlp_log(
@@ -273,7 +287,7 @@ heartbeat_interval_ms = 120
 
     // Wait for both workers to register with the Leader.
     let registered = wait_until(Duration::from_secs(5), || {
-        let j = leader.fleet.workers_json();
+        let j = leader.fleet.workers_json(&Principal::local_admin());
         j.contains("worker-alpha") && j.contains("worker-beta")
     })
     .await;
@@ -455,31 +469,17 @@ heartbeat_interval_ms = 120
         sse_resp.headers().get(CONTENT_TYPE).unwrap(),
         "text/event-stream"
     );
-    // Read initial connected comment frame
-    let first_frame = tokio::time::timeout(Duration::from_secs(3), sse_resp.body_mut().frame())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(String::from_utf8_lossy(first_frame.data_ref().unwrap()).contains("connected"));
-    // Send live log now that SSE tap is active -> receive real telemetry SSE frame!
+    read_until(&mut sse_resp, "connected").await;
     send_otlp_log(
         &client,
         worker_a.http_addr,
         "checkout-api",
-        "live-sse-capture-payload",
+        "live-sse-capture-payload for bob@example.com",
     )
     .await;
-    let ev_frame = tokio::time::timeout(Duration::from_secs(3), sse_resp.body_mut().frame())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let ev_text = String::from_utf8_lossy(ev_frame.data_ref().unwrap()).into_owned();
-    assert!(
-        ev_text.contains("event: telemetry") && ev_text.contains("live-sse-capture-payload"),
-        "expected real SSE telemetry frame, got: {ev_text}"
-    );
+    let seen = read_until(&mut sse_resp, "live-sse-capture-payload").await;
+    assert!(seen.contains("event: telemetry"), "{seen}");
+    read_until(&mut sse_resp, "event: rate\ndata: {\"came_in\":").await;
     drop(sse_resp);
 
     // 10. Pipeline Preview API + Embedded SolidJS UI Assets + Audit Chain Verification!
@@ -645,39 +645,23 @@ enabled = false
         .0,
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(
-        http_req(
-            &client,
-            Method::POST,
-            &format!("{aw}/api/v1/capture"),
-            None,
-            Some("{}")
-        )
-        .await
-        .0,
-        StatusCode::UNAUTHORIZED
-    );
-    for path in [
-        "config",
-        "overview",
-        "destinations",
-        "capture",
-        "capture/stream",
+    // Without the key nobody reads its settings or its logs, and probes still work.
+    for (path, key, expected) in [
+        ("/api/v1/capture", None, StatusCode::UNAUTHORIZED),
+        ("/api/v1/capture/stream", None, StatusCode::UNAUTHORIZED),
+        ("/api/v1/config", None, StatusCode::UNAUTHORIZED),
+        ("/api/v1/overview", Some("wrong"), StatusCode::UNAUTHORIZED),
+        ("/api/v1/config", Some("adm-secret"), StatusCode::OK),
+        ("/healthz", None, StatusCode::OK),
+        ("/metrics", None, StatusCode::OK),
+        ("/", None, StatusCode::OK),
     ] {
-        let url = format!("{aw}/api/v1/{path}");
-        let refused = http_req(&client, Method::GET, &url, None, None).await;
-        assert_eq!(refused.0, StatusCode::UNAUTHORIZED, "{path}");
-    }
-    let url = format!("{aw}/api/v1/config");
-    let allowed = http_req(&client, Method::GET, &url, Some("adm-secret"), None).await;
-    assert_eq!(allowed.0, StatusCode::OK);
-    for path in ["healthz", "metrics"] {
-        let open = http_req(&client, Method::GET, &format!("{aw}/{path}"), None, None).await;
-        assert_eq!(open.0, StatusCode::OK, "{path}");
+        let (status, _) = http_req(&client, Method::GET, &format!("{aw}{path}"), key, None).await;
+        assert_eq!(status, expected, "{path}");
     }
     auth_worker.shutdown().await;
-    // Exercise Leader -> Worker live SSE proxy!
-    let proxy_sse_req = Request::builder()
+    // The leader shows the live logs of all machines, and says which one each is from.
+    let live = Request::builder()
         .method(Method::GET)
         .uri(format!(
             "{leader_url}/api/v1/capture/stream?service=checkout*"
@@ -685,35 +669,48 @@ enabled = false
         .header(AUTHORIZATION, "Bearer tok-viewer")
         .body(Full::new(Bytes::new()))
         .unwrap();
-    let mut proxy_sse = client.request(proxy_sse_req).await.unwrap();
-    assert_eq!(proxy_sse.status(), StatusCode::OK);
-    let pf = tokio::time::timeout(Duration::from_secs(3), proxy_sse.body_mut().frame())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(String::from_utf8_lossy(pf.data_ref().unwrap()).contains("connected"));
-    drop(proxy_sse);
-    let (st, w_cap) = http_req(
+    let mut live = client.request(live).await.unwrap();
+    assert_eq!(live.status(), StatusCode::OK);
+    read_until(&mut live, "event: machines\ndata: {\"running\":2").await;
+    for (worker, id, text) in [
+        (&worker_a, "worker-alpha", "seen-on-a"),
+        (&worker_b, "worker-beta", "seen-on-b"),
+    ] {
+        assert!(wait_until(Duration::from_secs(5), || worker.capture.is_active()).await);
+        send_otlp_log(&client, worker.http_addr, "checkout-api", text).await;
+        let seen = read_until(&mut live, &format!("{text}\"")).await;
+        let event = seen.lines().find(|line| line.contains(text)).unwrap();
+        let event: serde_json::Value = serde_json::from_str(&event["data: ".len()..]).unwrap();
+        assert_eq!(event["worker"], id);
+        assert_eq!(event["group"], "prod-fleet");
+    }
+    drop(live);
+    for worker in [&worker_a, &worker_b] {
+        assert!(wait_until(Duration::from_secs(5), || !worker.capture.is_active()).await);
+    }
+    let (st, snapshot) = http_req(
         &client,
-        Method::POST,
-        &format!("{worker_admin}/api/v1/capture"),
+        Method::GET,
+        &format!("{leader_url}/api/v1/capture?service=checkout*"),
+        Some("tok-viewer"),
         None,
-        Some(r#"{"always_tap":true,"emit":{"signal":"logs","service":"edge","severity":9,"body":"standalone-tap"}}"#),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(w_cap.contains("standalone-tap"));
+    assert!(
+        snapshot.contains("seen-on-a") && snapshot.contains("seen-on-b"),
+        "{snapshot}"
+    );
     let (st, w_snap) = http_req(
         &client,
         Method::GET,
-        &format!("{worker_admin}/api/v1/capture?service=edge"),
+        &format!("{worker_admin}/api/v1/capture?service=checkout*"),
         None,
         None,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(w_snap.contains("standalone-tap"));
+    assert!(w_snap.contains("seen-on-a") && !w_snap.contains("seen-on-b"));
     let (st, w_prev) = http_req(
         &client,
         Method::POST,
@@ -756,6 +753,51 @@ enabled = false
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(l_probe.contains("\"reachable\":true"));
+    assert!(!l_probe.contains("tested_by"));
+    // For a group one of its machines does the test.
+    let for_group = probe_body.replacen('{', r#"{"group":"prod-fleet","#, 1);
+    let url = format!("{leader_url}/api/v1/connections/test");
+    let tested = http_req(
+        &client,
+        Method::POST,
+        &url,
+        Some("tok-worker"),
+        Some(&for_group),
+    );
+    let (st, tested) = tested.await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        tested.contains("\"reachable\":true") && tested.contains("\"tested_by\":\"worker-"),
+        "{tested}"
+    );
+    // It sends a log to a destination that it has, or to one that somebody wants to add.
+    let settings = |port: &str| {
+        let toml = format!(
+            "[[destinations.destinations]]\nname = \"new\"\nkind = \"otlp_http\"\nendpoint = \"http://{port}\""
+        );
+        serde_json::json!({"group": "prod-fleet", "settings": toml}).to_string()
+    };
+    let known = r#"{"group":"prod-fleet","name":"otlp_mirror"}"#.to_owned();
+    let nobody = r#"{"group":"","name":"otlp_mirror"}"#.to_owned();
+    let new = settings(&sink_addr.to_string());
+    for (key, body, status, expected) in [
+        ("tok-worker", &known, 200, "\"delivered\":true"),
+        ("tok-editor", &new, 200, "a test log arrived"),
+        (
+            "tok-editor",
+            &settings("127.0.0.1:1"),
+            200,
+            "\"delivered\":false",
+        ),
+        // (the settings can name any variable, so this takes the right to change them)
+        ("tok-worker", &new, 403, "cannot test"),
+        ("tok-viewer", &known, 403, ""),
+        ("tok-worker", &nobody, 400, "nothing was sent"),
+    ] {
+        let (st, tested) = http_req(&client, Method::POST, &url, Some(key), Some(body)).await;
+        assert_eq!(st.as_u16(), status, "{body}: {tested}");
+        assert!(tested.contains(expected), "{body}: {tested}");
+    }
     let (st, _) = http_req(
         &client,
         Method::POST,
@@ -777,6 +819,7 @@ enabled = false
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(dlq_proxy.contains("\"scanned\":0"));
+    assert!(dlq_proxy.contains("\"answered\":2"), "{dlq_proxy}");
 
     // Verify embedded SolidJS assets serve HTTP 200 on BOTH Leader and Standalone Worker (GET + HEAD)!
     for base in [&leader_url, &worker_admin] {

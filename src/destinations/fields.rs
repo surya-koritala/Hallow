@@ -1,6 +1,7 @@
 //! The fields of a log besides its time, severity, service and text: what its source knows about it
 //! (host, file, pod, ...), what Hallow adds (`hallow.dedup.count`), and its trace.
 
+use super::shape::{LOKI_METADATA, SPLUNK_SOURCE};
 use super::{DestinationConfig, DestinationKind, utf8_lossy};
 use crate::direct_path::{append_attribute, push_json_bytes_lossy};
 use crate::stateful::encode_ch_string;
@@ -19,6 +20,8 @@ pub(crate) struct LogFields<'a> {
     pub span_id: &'a [u8],
     /// Names and texts that the source has at hand.
     pub list: &'a [(&'a [u8], &'a [u8])],
+    /// What Hallow says about the log. It needs no masking.
+    pub own: &'a [(&'static [u8], String)],
     pub syslog: Option<&'a SyslogHeader<'a>>,
     /// An OTLP `LogRecord`, or only its attributes.
     pub record: &'a [u8],
@@ -46,6 +49,8 @@ pub(crate) enum Value<'a> {
     Text(&'a [u8]),
     /// An OTLP `AnyValue`.
     Any(&'a [u8]),
+    /// An OTLP `AnyValue` that needs no masking.
+    SafeAny(&'a [u8]),
     /// From a pipeline, masked already.
     Tape(&'a EventTape, FieldValue),
 }
@@ -55,9 +60,9 @@ impl<'a> Value<'a> {
     pub(crate) fn text(self) -> Cow<'a, [u8]> {
         match self {
             Self::Safe(text) | Self::Text(text) => Cow::Borrowed(text),
-            Self::Any(value) => value_text(value),
+            Self::Any(value) | Self::SafeAny(value) => value_text(value),
             Self::Tape(tape, value) => match value {
-                FieldValue::Str(text) => Cow::Borrowed(tape.slice(text)),
+                FieldValue::Str(text) | FieldValue::Json(text) => Cow::Borrowed(tape.slice(text)),
                 FieldValue::Int(number) => Cow::Owned(number.to_string().into_bytes()),
                 FieldValue::Float(number) => Cow::Owned(number.to_string().into_bytes()),
                 FieldValue::Bool(true) => Cow::Borrowed(b"true"),
@@ -69,9 +74,23 @@ impl<'a> Value<'a> {
 }
 
 impl Value<'_> {
+    /// Append it as JSON. Numbers and yes / no stay what they are.
+    pub(crate) fn push_json(self, out: &mut Vec<u8>) {
+        match self {
+            Self::Any(value) | Self::SafeAny(value) => push_json_value(out, value, 1),
+            Self::Tape(_, FieldValue::Int(_) | FieldValue::Bool(_) | FieldValue::Json(_)) => {
+                out.extend_from_slice(&self.text());
+            }
+            Self::Tape(_, FieldValue::Float(number)) if number.is_finite() => {
+                out.extend_from_slice(&self.text());
+            }
+            _ => push_json_bytes_lossy(out, &self.text()),
+        }
+    }
+
     /// Whether it is one text or number, and not a list, a map, bytes or nothing.
     pub(crate) fn is_simple(self) -> bool {
-        let Self::Any(value) = self else {
+        let (Self::Any(value) | Self::SafeAny(value)) = self else {
             return true;
         };
         let mut at = 0;
@@ -206,13 +225,16 @@ impl<'a> LogFields<'a> {
         }
         for_each_resource_attribute(self.resource, |name, value| {
             if !self.has_id(name) && !self.has_own(name) {
-                f(name, Value::Safe(&value_text(value)));
+                f(name, Value::SafeAny(value));
             }
         });
     }
 
     /// Call `f` with the fields that the source gave to this log.
     pub(crate) fn for_each_of_source(&self, mut f: impl FnMut(&'a [u8], Value<'_>)) {
+        for (name, text) in self.own {
+            f(name, Value::Safe(text.as_bytes()));
+        }
         for (name, text) in self.list {
             f(name, Value::Text(text));
         }
@@ -224,6 +246,16 @@ impl<'a> LogFields<'a> {
         for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
             f(name, Value::Any(value));
         });
+    }
+
+    /// Whether it has a source or a source type of Splunk.
+    #[inline]
+    pub(crate) fn is_from_splunk(&self) -> bool {
+        let source = SPLUNK_SOURCE.as_bytes();
+        // (the source type starts with the same letters)
+        self.list.iter().any(|(name, _)| name.starts_with(source))
+            || (!self.record.is_empty() && memchr::memmem::find(self.record, source).is_some())
+            || self.of_tape().any(|(name, _)| name.starts_with(source))
     }
 
     /// Bytes of text in the fields that are not on the tape.
@@ -527,14 +559,34 @@ fn close(out: &mut Vec<u8>, start: usize, brackets: [u8; 2]) {
 pub enum FieldsForm {
     /// Not at all.
     None,
-    /// As the last member of a JSON object. This is what comes before the value: `,"name":`.
-    Json(Vec<u8>),
+    /// At the end of a JSON object.
+    Json(JsonFields),
     /// The rest of the `fields` of a Splunk HEC event, which has one already, and its `host`.
-    Splunk { send: bool },
+    Splunk {
+        /// Fields that have a place of their own in the event.
+        skip: &'static [&'static str],
+    },
+    /// The end of the `fields` of a Splunk HEC event, and its `host`. The rest is in the event, or
+    /// not sent.
+    SplunkHost,
     /// A `Map(String, String)` at the end of a `RowBinary` row.
     Binary,
     /// As the attributes of an OTLP `LogRecord`.
     Otlp,
+}
+
+/// How fields stand in a JSON object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JsonFields {
+    /// What comes before the object with the fields: `,"name":`. Without it they are members of the
+    /// row itself.
+    before: Vec<u8>,
+    /// Numbers and yes / no stay what they are.
+    is_typed: bool,
+    /// The object with the fields is a text.
+    is_text: bool,
+    /// Names that the row has already.
+    taken: &'static [&'static [u8]],
 }
 
 impl FieldsForm {
@@ -542,8 +594,9 @@ impl FieldsForm {
         let name = cfg.fields_name();
         match cfg.kind {
             DestinationKind::OtlpHttp => Self::Otlp,
+            DestinationKind::SplunkHec if cfg.sends_json() || name.is_empty() => Self::SplunkHost,
             DestinationKind::SplunkHec => Self::Splunk {
-                send: !name.is_empty(),
+                skip: cfg.kept_of_splunk(),
             },
             _ if name.is_empty() => Self::None,
             DestinationKind::Clickhouse
@@ -554,33 +607,63 @@ impl FieldsForm {
             {
                 Self::Binary
             }
+            // Both have a place for texts only.
+            DestinationKind::Loki if name == LOKI_METADATA => Self::Json(JsonFields {
+                before: b",".to_vec(),
+                ..JsonFields::default()
+            }),
+            DestinationKind::Loki => Self::None,
+            DestinationKind::Logscale => Self::Json(JsonFields {
+                is_typed: true,
+                taken: &[b"service", b"severity"],
+                ..JsonFields::default()
+            }),
             _ => {
-                let mut start = vec![b','];
-                push_json_bytes_lossy(&mut start, name.as_bytes());
-                start.push(b':');
-                Self::Json(start)
+                let mut before = vec![b','];
+                push_json_bytes_lossy(&mut before, name.as_bytes());
+                before.push(b':');
+                Self::Json(JsonFields {
+                    before,
+                    is_typed: !matches!(
+                        cfg.kind,
+                        DestinationKind::Webhook
+                            | DestinationKind::Clickhouse
+                            | DestinationKind::Kinesis
+                            | DestinationKind::Pubsub
+                            | DestinationKind::EventHubs
+                    ),
+                    // (BigQuery takes the value of a JSON column as text)
+                    is_text: cfg.kind == DestinationKind::Bigquery,
+                    taken: &[],
+                })
             }
         }
     }
 
     /// Whether a destination takes any fields.
     pub(crate) const fn is_on(&self) -> bool {
-        !matches!(self, Self::None | Self::Splunk { send: false })
+        !matches!(self, Self::None)
     }
 
     /// Encode one more field.
     #[inline]
     pub(crate) fn add(&self, to: &mut FieldsText, name: &[u8], text: &[u8]) {
         match self {
-            Self::None | Self::Splunk { send: false } => return,
-            Self::Json(_) => {}
-            Self::Splunk { send: true } => {
+            Self::None => return,
+            Self::Json(form) => {
+                form.begin(to, name);
+                push_json_bytes_lossy(&mut to.members, text);
+                return;
+            }
+            Self::Splunk { skip } if skip.iter().any(|skip| skip.as_bytes() == name) => return,
+            Self::Splunk { .. } | Self::SplunkHost => {
                 let is_host = matches!(name, b"host" | b"host.name");
                 if is_host && to.host.is_empty() && !text.is_empty() {
                     push_json_bytes_lossy(&mut to.host, text);
                 }
                 // (these two have a place of their own in the event)
-                if matches!(name, b"host" | b"hallow_event_id") {
+                if matches!(self, Self::SplunkHost) || matches!(name, b"host" | b"hallow_event_id")
+                {
                     return;
                 }
             }
@@ -607,6 +690,17 @@ impl FieldsForm {
         push_json_bytes_lossy(&mut to.members, text);
     }
 
+    /// [`Self::add`] for a value that needs no masking.
+    fn add_value(&self, to: &mut FieldsText, name: &[u8], value: Value<'_>) {
+        match self {
+            Self::Json(form) if form.is_typed => {
+                form.begin(to, name);
+                value.push_json(&mut to.members);
+            }
+            _ => self.add(to, name, &value.text()),
+        }
+    }
+
     /// Append encoded fields to a row.
     #[inline]
     pub(crate) fn write(&self, parts: &[&FieldsText], out: &mut Vec<u8>) {
@@ -617,15 +711,21 @@ impl FieldsForm {
         };
         match self {
             Self::None => {}
-            Self::Json(start) => {
-                if parts.iter().any(|part| !part.members.is_empty()) {
-                    out.extend_from_slice(start);
+            Self::Json(form) => {
+                if form.before.is_empty() {
+                    members(out);
+                } else if parts.iter().any(|part| !part.members.is_empty()) {
+                    out.extend_from_slice(&form.before);
                     let first = out.len();
                     members(out);
                     close(out, first, *b"{}");
+                    if form.is_text {
+                        let object = out.split_off(first);
+                        push_json_bytes_lossy(out, &object);
+                    }
                 }
             }
-            Self::Splunk { .. } => {
+            Self::Splunk { .. } | Self::SplunkHost => {
                 members(out);
                 out.push(b'}');
                 if let Some(part) = parts.iter().find(|part| !part.host.is_empty()) {
@@ -645,10 +745,24 @@ impl FieldsForm {
     pub(crate) fn encode(&self, fields: &LogFields<'_>) -> Vec<u8> {
         let (mut text, mut out) = (FieldsText::default(), Vec::new());
         if self.is_on() {
-            fields.for_each(|name, value| self.add(&mut text, name, &value.text()));
+            fields.for_each(|name, value| self.add_value(&mut text, name, value));
         }
         self.write(&[&text], &mut out);
         out
+    }
+}
+
+impl JsonFields {
+    /// Append what comes before the value of a field.
+    #[inline]
+    fn begin(&self, to: &mut FieldsText, name: &[u8]) {
+        to.members.push(b',');
+        if self.taken.contains(&name) {
+            push_json_bytes_lossy(&mut to.members, &[b"attributes.", name].concat());
+        } else {
+            push_json_bytes_lossy(&mut to.members, name);
+        }
+        to.members.push(b':');
     }
 }
 

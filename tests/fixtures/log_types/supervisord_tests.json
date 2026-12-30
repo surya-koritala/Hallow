@@ -1,0 +1,37 @@
+{
+  "id": "supervisord",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "supervisord/assets/logs/supervisord_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2020-09-18 10:10:32,584 BLAT Increased RLIMIT_NOFILE limit to 128000",
+      "expected_custom": {
+        "status": "BLAT",
+        "timestamp": 1600423832584
+      },
+      "expected_message": "Increased RLIMIT_NOFILE limit to 128000",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1600423832584,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-09-18 10:10:32,592 TRAC /var/run/supervisor.sock:Medusa (V1.12) started at Fri Sep 18 10:10:32 2020\n\tHostname: <unix domain socket>\n\tPort:/var/run/supervisor.sock",
+      "expected_custom": {
+        "status": "TRAC",
+        "timestamp": 1600423832592
+      },
+      "expected_message": "/var/run/supervisor.sock:Medusa (V1.12) started at Fri Sep 18 10:10:32 2020\n\tHostname: <unix domain socket>\n\tPort:/var/run/supervisor.sock",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1600423832592,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

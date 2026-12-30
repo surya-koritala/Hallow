@@ -1,0 +1,44 @@
+{
+  "id": "prefect",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "prefect/assets/logs/prefect_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "13:42:21.560 | ERROR   | Task run 'fail-23b' - Finished in state Failed('Task run encountered an exception RuntimeError: Intentional fail for testing')",
+      "expected_custom": {
+        "level": "ERROR",
+        "prefect_resource": {
+          "name": "fail-23b",
+          "type": "Task run "
+        },
+        "timestamp": 31498941560
+      },
+      "expected_message": "Task run 'fail-23b' - Finished in state Failed('Task run encountered an exception RuntimeError: Intentional fail for testing')",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 31498941560,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "13:42:21.560 | ERROR   | prefect.worker - Still processing items: 5 items remaining",
+      "expected_custom": {
+        "level": "ERROR",
+        "prefect_resource": {
+          "type": "prefect.worker"
+        },
+        "timestamp": 31498941560
+      },
+      "expected_message": "prefect.worker - Still processing items: 5 items remaining",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 31498941560,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

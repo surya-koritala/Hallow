@@ -1,0 +1,35 @@
+{
+  "id": "beyondtrust-identity-security-insights",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "beyondtrust_identity_security_insights/assets/logs/beyondtrust-identity-security-insights_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"severity\" : \"Critical\",\n  \"entityType\" : \"account\",\n  \"entityName\" : \"john.briley@gmail.com\",\n  \"incidentType\" : \"Detection\",\n  \"link\" : \"https://app.beyondtrust.io/insights/dfrijfr/detections/details/f17987fed-81c9-46f2-8157-67ca3ca2a6b8/instance/1c77442c780bfb068550f6e8c35bec6e\",\n  \"tenantId\" : \"7945s164-2f4b-45a7-8eca-44d36144f061\",\n  \"location\" : \"okta/https://trial-1345678.okta.com\",\n  \"source\" : \"okta/https://trial-1345678.okta.com\",\n  \"incidentId\" : \"1c77442b840bfb068550f6e8c35bec6e\",\n  \"definitionId\" : \"f1201fed-46c9-46f2-8157-67ca3ca2a6b8\",\n  \"timestamp\" : \"07/02/2025 12:45:14\"\n}",
+      "expected_custom": {
+        "definitionId": "f1201fed-46c9-46f2-8157-67ca3ca2a6b8",
+        "entityName": "john.briley@gmail.com",
+        "entityType": "account",
+        "incidentId": "1c77442b840bfb068550f6e8c35bec6e",
+        "incidentType": "Detection",
+        "link": "https://app.beyondtrust.io/insights/dfrijfr/detections/details/f17987fed-81c9-46f2-8157-67ca3ca2a6b8/instance/1c77442c780bfb068550f6e8c35bec6e",
+        "location": "okta/https://trial-1345678.okta.com",
+        "provider": "okta",
+        "service": "okta-detection",
+        "severity": "Critical",
+        "source": "okta/https://trial-1345678.okta.com",
+        "status": "critical",
+        "tenantId": "7945s164-2f4b-45a7-8eca-44d36144f061",
+        "timestamp": 1751460314000
+      },
+      "expected_message": "{\n  \"severity\" : \"Critical\",\n  \"entityType\" : \"account\",\n  \"entityName\" : \"john.briley@gmail.com\",\n  \"incidentType\" : \"Detection\",\n  \"link\" : \"https://app.beyondtrust.io/insights/dfrijfr/detections/details/f17987fed-81c9-46f2-8157-67ca3ca2a6b8/instance/1c77442c780bfb068550f6e8c35bec6e\",\n  \"tenantId\" : \"7945s164-2f4b-45a7-8eca-44d36144f061\",\n  \"location\" : \"okta/https://trial-1345678.okta.com\",\n  \"source\" : \"okta/https://trial-1345678.okta.com\",\n  \"incidentId\" : \"1c77442b840bfb068550f6e8c35bec6e\",\n  \"definitionId\" : \"f1201fed-46c9-46f2-8157-67ca3ca2a6b8\",\n  \"timestamp\" : \"07/02/2025 12:45:14\"\n}",
+      "expected_status": "critical",
+      "expected_service": "okta-detection",
+      "expected_timestamp": 1751460314000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

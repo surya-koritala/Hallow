@@ -473,6 +473,11 @@ fn all_destination_kinds() -> Vec<DestinationKind> {
         DestinationKind::GcpLogging,
         DestinationKind::AzureMonitor,
         DestinationKind::Webhook,
+        DestinationKind::ObjectStorage,
+        DestinationKind::Postgres,
+        DestinationKind::Redis,
+        DestinationKind::Firehose,
+        DestinationKind::Sqs,
     ];
     // Compile-time exhaustiveness guard: adding a new DestinationKind forces updating this list.
     for &k in &kinds {
@@ -504,7 +509,12 @@ fn all_destination_kinds() -> Vec<DestinationKind> {
             | DestinationKind::CloudwatchLogs
             | DestinationKind::GcpLogging
             | DestinationKind::AzureMonitor
-            | DestinationKind::Webhook => {}
+            | DestinationKind::Webhook
+            | DestinationKind::ObjectStorage
+            | DestinationKind::Postgres
+            | DestinationKind::Redis
+            | DestinationKind::Firehose
+            | DestinationKind::Sqs => {}
         }
     }
     kinds
@@ -553,6 +563,8 @@ fn schema_metadata_and_all_top_level_hallow_config_keys_match_bidirectionally() 
         "logs",
         "cluster",
         "pii",
+        "agents",
+        "log_types",
         "lookups",
         "pipelines",
         "metric_transforms",
@@ -560,6 +572,7 @@ fn schema_metadata_and_all_top_level_hallow_config_keys_match_bidirectionally() 
         "destinations",
         "control_plane",
         "io_uring",
+        "secrets",
     ]
     .into_iter()
     .collect();
@@ -808,7 +821,14 @@ fn core_config_enums_match_json_schema() {
     );
     assert_eq!(
         read_schema_enum(&schema, "DestinationConfig", Some("format")).unwrap(),
-        BTreeSet::from(["", "json_each_row", "row_binary", "arrow_stream"])
+        BTreeSet::from([
+            "",
+            "json_each_row",
+            "row_binary",
+            "arrow_stream",
+            "json",
+            "text"
+        ])
     );
     let expected_sasl = BTreeSet::from([
         "",

@@ -5,14 +5,18 @@
 //! In steady state, a shard reuses one pre-allocated `EventTape` across batches via
 //! `clear()`, performing **zero heap allocations** per event or per parsed field.
 
+use crate::config::LogLevel;
+use crate::destinations::severity_num_to_text;
+use crate::obslog::RateLimitedLog;
 use memchr::{memchr, memchr2, memchr3};
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Hard adversarial safety caps preventing stack overflow or field-explosion OOMs.
 pub const MAX_NESTING_DEPTH: usize = 32;
-pub const MAX_FIELDS_PER_EVENT: usize = 512;
+pub const MAX_FIELDS_PER_EVENT: usize = 1024;
 pub const MAX_KEY_BYTES: usize = 256;
 
 /// Compact 8-byte byte-slice handle into [`EventTape`]'s flat byte slab.
@@ -42,6 +46,8 @@ impl ByteRange {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FieldValue {
     Str(ByteRange),
+    /// A list or an object, as JSON. For the rules it is text, for destinations it stays what it is.
+    Json(ByteRange),
     Int(i64),
     Float(f64),
     Bool(bool),
@@ -73,15 +79,38 @@ pub struct TapeEvent {
     pub kind: EventKind,
     pub timestamp_ns: u64,
     pub severity: u8,
+    /// How a rule wrote the severity, if one did.
+    pub severity_text: ByteRange,
     pub service: ByteRange,
     pub body: ByteRange,
+    /// Where it came from, such as `syslog`. Only there when a rule asks for it.
+    pub source: ByteRange,
     pub field_start: u32,
     pub field_len: u32,
     pub dropped: bool,
+    /// The outputs of the pipeline routes that took it, one bit for each.
+    pub outputs: u64,
     /// The text of the log gets masked where it is written, not by `redact_pii`.
     pub masks_body_late: bool,
     /// `redact_pii` has run.
     pub masked: bool,
+}
+
+#[cold]
+fn say_field_is_left_out(name: &[u8]) {
+    static LOG: RateLimitedLog = RateLimitedLog::new();
+    let start = &name[..name.len().min(80)];
+    LOG.emit(
+        LogLevel::Warn,
+        "field_left_out",
+        &[
+            ("field", &String::from_utf8_lossy(start)),
+            (
+                "message",
+                "rules and masking take up to 1024 fields of a log, with names of up to 256 bytes; the others are left out",
+            ),
+        ],
+    );
 }
 
 const MAX_KEPT_BYTES: usize = 4 * 1024 * 1024;
@@ -131,6 +160,14 @@ impl EventTape {
             self.bytes.shrink_to(MAX_KEPT_BYTES);
             self.fields.shrink_to(MAX_KEPT_FIELDS);
         }
+    }
+
+    /// Heap bytes currently reserved by the tape's arenas.
+    #[inline]
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.bytes.capacity()
+            + self.fields.capacity() * size_of::<TapeField>()
+            + self.events.capacity() * size_of::<TapeEvent>()
     }
 
     /// Number of events currently stored on the tape.
@@ -196,11 +233,14 @@ impl EventTape {
             kind,
             timestamp_ns,
             severity,
+            severity_text: ByteRange::EMPTY,
             service: svc_r,
             body: body_r,
+            source: ByteRange::EMPTY,
             field_start,
             field_len: 0,
             dropped: false,
+            outputs: 0,
             masks_body_late: false,
             masked: false,
         });
@@ -238,7 +278,7 @@ impl EventTape {
         };
         let fields = self.iter_fields(event_idx).map(|(key, value)| {
             let text = match value {
-                FieldValue::Str(text) => self.slice(text).len(),
+                FieldValue::Str(text) | FieldValue::Json(text) => self.slice(text).len(),
                 _ => 0,
             };
             key.len() + text
@@ -250,6 +290,12 @@ impl EventTape {
     /// The first event from `from` on that was not dropped.
     pub fn first_kept(&self, from: usize) -> Option<usize> {
         (from..self.events.len()).find(|&idx| !self.events[idx].dropped)
+    }
+
+    /// The events from `from` on that were not dropped.
+    pub fn kept_from(&self, from: usize) -> impl Iterator<Item = (usize, &TapeEvent)> {
+        let events = self.events.iter().enumerate().skip(from);
+        events.filter(|(_, event)| !event.dropped)
     }
 
     /// Immutable view of an event by index.
@@ -299,7 +345,7 @@ impl EventTape {
     /// Look up an active string field value as `&[u8]`.
     pub fn get_str(&self, event_idx: usize, key: &[u8]) -> Option<&[u8]> {
         match self.get_field(event_idx, key)? {
-            FieldValue::Str(r) => Some(self.slice(r)),
+            FieldValue::Str(r) | FieldValue::Json(r) => Some(self.slice(r)),
             _ => None,
         }
     }
@@ -307,7 +353,11 @@ impl EventTape {
     /// Append a new field or overwrite an existing active field on `event_idx`.
     /// Enforces `MAX_FIELDS_PER_EVENT` and `MAX_KEY_BYTES`.
     pub fn set_field(&mut self, event_idx: usize, key: &[u8], value: FieldValue) -> bool {
-        if key.is_empty() || key.len() > MAX_KEY_BYTES {
+        if key.is_empty() {
+            return false;
+        }
+        if key.len() > MAX_KEY_BYTES {
+            say_field_is_left_out(key);
             return false;
         }
         let Some(ev) = self.events.get(event_idx).copied() else {
@@ -328,6 +378,7 @@ impl EventTape {
 
         let active_count = self.fields[start..end].iter().filter(|f| f.active).count();
         if active_count >= MAX_FIELDS_PER_EVENT {
+            say_field_is_left_out(key);
             return false;
         }
 
@@ -380,6 +431,39 @@ impl EventTape {
         }
     }
 
+    /// Say where an event came from.
+    pub fn set_source(&mut self, event_idx: usize, source: &[u8]) {
+        let source = self.push_bytes(source);
+        if let Some(event) = self.events.get_mut(event_idx) {
+            event.source = source;
+        }
+    }
+
+    /// Set the severity and how it is written. Without a text it gets the usual one.
+    pub(crate) fn set_severity(&mut self, event_idx: usize, severity: u8, text: &[u8]) {
+        let severity_text = self.push_bytes(text);
+        if let Some(event) = self.events.get_mut(event_idx) {
+            event.severity = severity;
+            event.severity_text = severity_text;
+        }
+    }
+
+    /// The text of the severity of an event that came with this severity and text.
+    pub(crate) fn severity_text<'a>(
+        &'a self,
+        event: &TapeEvent,
+        was: u8,
+        text: &'a [u8],
+    ) -> &'a [u8] {
+        if !event.severity_text.is_empty() {
+            self.slice(event.severity_text)
+        } else if event.severity == was {
+            text
+        } else {
+            severity_num_to_text(event.severity).as_bytes()
+        }
+    }
+
     /// Update an event's service name bytes.
     pub fn set_service(&mut self, event_idx: usize, new_service: &[u8]) {
         let r = self.push_bytes(new_service);
@@ -388,54 +472,85 @@ impl EventTape {
         }
     }
 
-    /// Tombstone-drop a field by key in `O(field_len)` with zero shifts.
+    /// Tombstone-drop a field by key in `O(field_len)` with zero shifts. If there is no `key`, this
+    /// drops what is in it, such as `key.id`.
     pub fn drop_field(&mut self, event_idx: usize, key: &[u8]) -> bool {
-        let Some(ev) = self.events.get(event_idx).copied() else {
-            return false;
-        };
-        let start = ev.field_start as usize;
-        let end = start
-            .saturating_add(ev.field_len as usize)
-            .min(self.fields.len());
+        if key.contains(&b'*') {
+            // (what Hallow says about a log is not what somebody means by `h*`)
+            let is_ours =
+                |name: &[u8]| name.starts_with(b"hallow.") && !key.starts_with(b"hallow.");
+            return self.drop_named(event_idx, |name| is_like(name, key) && !is_ours(name));
+        }
+        self.drop_named(event_idx, |name| name == key)
+            || self.drop_named(event_idx, |name| is_inside(name, key))
+    }
+
+    fn drop_named(&mut self, event_idx: usize, is_named: impl Fn(&[u8]) -> bool) -> bool {
         let mut removed = false;
-        for f in &mut self.fields[start..end] {
-            if f.active && f.key.as_slice(&self.bytes) == key {
-                f.active = false;
+        for at in self.field_range(event_idx) {
+            let field = &mut self.fields[at];
+            if field.active && is_named(field.key.as_slice(&self.bytes)) {
+                field.active = false;
                 removed = true;
             }
         }
         removed
     }
 
-    /// Keep ONLY fields whose keys appear in `allowlist`; tombstone all others.
-    pub fn keep_only_fields(&mut self, event_idx: usize, allowlist: &[&[u8]]) {
-        let Some(ev) = self.events.get(event_idx).copied() else {
-            return;
-        };
-        let start = ev.field_start as usize;
-        let end = start
-            .saturating_add(ev.field_len as usize)
-            .min(self.fields.len());
-        for f in &mut self.fields[start..end] {
-            if f.active {
-                let k = f.key.as_slice(&self.bytes);
-                if !allowlist.contains(&k) {
-                    f.active = false;
-                }
+    fn field_range(&self, event_idx: usize) -> Range<usize> {
+        let event = self.events.get(event_idx).copied().unwrap_or_default();
+        let start = event.field_start as usize;
+        let end = start.saturating_add(event.field_len as usize);
+        start..end.min(self.fields.len())
+    }
+
+    /// Whether there are fields in `name`, such as `name.id`.
+    pub(crate) fn has_inside(&self, event_idx: usize, name: &[u8]) -> bool {
+        let mut fields = self.fields[self.field_range(event_idx)].iter();
+        fields.any(|field| field.active && is_inside(field.key.as_slice(&self.bytes), name))
+    }
+
+    /// Keep ONLY fields whose keys appear in `allowlist`; tombstone all others. If there is none with
+    /// a name of the list, what is in it stays, such as `name.id`.
+    pub fn keep_only_fields(&mut self, event_idx: usize, allowlist: &[Vec<u8>]) {
+        for at in self.field_range(event_idx) {
+            let key = self.fields[at].key.as_slice(&self.bytes);
+            let is_kept = |name: &Vec<u8>| {
+                name == key
+                    || (is_inside(key, name) && self.get_field(event_idx, name).is_none())
+                    || (name.contains(&b'*') && is_like(key, name))
+            };
+            if self.fields[at].active && !allowlist.iter().any(is_kept) {
+                self.fields[at].active = false;
             }
         }
     }
 
-    /// Rename a field key in-place without allocating outside the tape arena.
+    /// Rename a field key in-place without allocating outside the tape arena. If there is no `from`,
+    /// this renames what is in it.
     pub fn rename_field(&mut self, event_idx: usize, from: &[u8], to: &[u8]) -> bool {
         if to.is_empty() || to.len() > MAX_KEY_BYTES || from == to {
             return false;
         }
-        let Some(val) = self.get_field(event_idx, from) else {
-            return false;
-        };
-        self.drop_field(event_idx, from);
-        self.set_field(event_idx, to, val)
+        if let Some(val) = self.get_field(event_idx, from) {
+            self.drop_field(event_idx, from);
+            return self.set_field(event_idx, to, val);
+        }
+        // (`from.id` becomes `to.id`)
+        let mut inside = Vec::new();
+        for at in self.field_range(event_idx) {
+            let field = self.fields[at];
+            let key = field.key.as_slice(&self.bytes);
+            if field.active && is_inside(key, from) {
+                inside.push(([to, &key[from.len()..]].concat(), field.value));
+            }
+        }
+        self.drop_named(event_idx, |name| is_inside(name, from));
+        let mut is_renamed = false;
+        for (name, value) in inside {
+            is_renamed |= self.set_field(event_idx, &name, value);
+        }
+        is_renamed
     }
 
     /// Truncate a string field value to at most `max_bytes` (preserving valid UTF-8 boundaries).
@@ -450,7 +565,7 @@ impl EventTape {
         for f in &mut self.fields[start..end] {
             if f.active
                 && f.key.as_slice(&self.bytes) == key
-                && let FieldValue::Str(mut r) = f.value
+                && let FieldValue::Str(mut r) | FieldValue::Json(mut r) = f.value
                 && (r.len as usize) > max_bytes
             {
                 let raw = r.as_slice(&self.bytes);
@@ -482,6 +597,7 @@ impl EventTape {
             out.push(b':');
             match v {
                 FieldValue::Str(r) => write_json_escaped(self.slice(r), out),
+                FieldValue::Json(r) => out.extend_from_slice(self.slice(r)),
                 FieldValue::Int(n) => {
                     let mut buf = [0u8; 32];
                     let s = fmt_i64_buf(n, &mut buf);
@@ -514,7 +630,7 @@ impl EventTape {
             out.extend_from_slice(k);
             out.push(b'=');
             match v {
-                FieldValue::Str(r) => {
+                FieldValue::Str(r) | FieldValue::Json(r) => {
                     let s = self.slice(r);
                     if s.is_empty()
                         || s.iter()
@@ -603,6 +719,39 @@ fn write_json_escaped(raw: &[u8], out: &mut Vec<u8>) {
 // 1. Zero-Alloc JSON Parser (SIMD memchr2 string fast path + dot-path flatten)
 // ============================================================================
 
+/// Whether `key` is the name of something in `name`, as `user.id` is in `user`.
+pub(crate) fn is_inside(key: &[u8], name: &[u8]) -> bool {
+    let rest = key.strip_prefix(name);
+    !name.is_empty() && rest.is_some_and(|rest| rest.first() == Some(&b'.'))
+}
+
+/// Whether the field `key`, or one that it is in, has a name like `pattern`, where `*` is any text.
+pub(crate) fn is_like(key: &[u8], pattern: &[u8]) -> bool {
+    let dots = (0..key.len()).filter(|at| key[*at] == b'.');
+    let mut ends = dots.chain([key.len()]);
+    ends.any(|end| is_all_like(&key[..end], pattern))
+}
+
+fn is_all_like(text: &[u8], pattern: &[u8]) -> bool {
+    let (mut at, mut next) = (0, 0);
+    // The last `*`, and where what it stands for ends.
+    let mut star = None;
+    while at < text.len() {
+        if pattern.get(next) == Some(&b'*') {
+            star = Some((next, at));
+            next += 1;
+        } else if pattern.get(next) == Some(&text[at]) {
+            (at, next) = (at + 1, next + 1);
+        } else if let Some((known, end)) = star {
+            star = Some((known, end + 1));
+            (at, next) = (end + 1, known + 1);
+        } else {
+            return false;
+        }
+    }
+    pattern[next..].iter().all(|b| *b == b'*')
+}
+
 /// Structured parser errors returned on malformed untrusted payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
@@ -656,6 +805,16 @@ pub fn parse_json_into(
     event_idx: usize,
     input: &[u8],
 ) -> Result<usize, ParseError> {
+    parse_json_under(tape, event_idx, b"", input)
+}
+
+/// The same with fields called `name.member`, unless `name` is empty.
+pub(crate) fn parse_json_under(
+    tape: &mut EventTape,
+    event_idx: usize,
+    name: &[u8],
+    input: &[u8],
+) -> Result<usize, ParseError> {
     let mut p = JsonParser {
         src: input,
         pos: 0,
@@ -666,6 +825,7 @@ pub fn parse_json_into(
         return Err(ParseError::Syntax);
     }
     let mut ks = KeyStack::new();
+    let _ = ks.push_segment(name);
     p.parse_object(tape, event_idx, &mut ks, 0)?;
     Ok(p.fields_added)
 }
@@ -1295,7 +1455,7 @@ pub fn parse_syslog_into(
     }
     let facility = i64::from(pri >> 3);
     let sev = (pri & 0x07) as u8;
-    let otlp_sev = syslog_severity_to_otlp(sev);
+    let otlp_sev = crate::sources::severity_of_syslog(sev);
 
     let mut added = 0usize;
     if tape.set_field(
@@ -1328,18 +1488,6 @@ pub fn parse_syslog_into(
     // Otherwise parse RFC 3164 BSD Syslog: "Mmm dd hh:mm:ss HOST TAG[PID]: MSG"
     added += parse_syslog_3164(tape, event_idx, rest, default_year);
     Ok(added)
-}
-
-fn syslog_severity_to_otlp(sev: u8) -> u8 {
-    match sev {
-        0 => 21,    // Emergency -> FATAL
-        1 => 20,    // Alert -> ERROR4
-        2 => 19,    // Critical -> ERROR3
-        3 => 17,    // Error -> ERROR
-        4 => 13,    // Warning -> WARN
-        5 | 6 => 9, // Notice/Info -> INFO
-        _ => 5,     // Debug -> DEBUG
-    }
 }
 
 fn parse_syslog_5424(
@@ -2019,20 +2167,73 @@ pub fn parse_timestamp_ns(raw: &[u8], default_year: i32) -> Option<u64> {
     None
 }
 
+/// The first time in the start of a line, such as `10.0.0.1 - - [29/Dec/2026:08:00:00 +0000] "GET /"`
+/// or `2026/12/29 08:00:00 [error] no`. A number counts only if it is all of `text`.
+pub(crate) fn find_timestamp_ns(text: &[u8], default_year: i32) -> Option<u64> {
+    const LOOK_IN: usize = 256;
+    let start = &text[..text.len().min(LOOK_IN)];
+    let is_new = |at: usize| at == 0 || !start[at - 1].is_ascii_alphanumeric();
+    parse_timestamp_ns(text, default_year).or_else(|| {
+        let mut places = (0..start.len().saturating_sub(14)).filter(|at| is_new(*at));
+        places.find_map(|at| time_at_start(&start[at..], default_year))
+    })
+}
+
+/// The time that `s` starts with, whatever comes after it.
+fn time_at_start(s: &[u8], default_year: i32) -> Option<u64> {
+    if !s[0].is_ascii_digit() {
+        return (s[3] == b' ')
+            .then(|| parse_bsd_syslog_ts(s, default_year))
+            .flatten();
+    }
+    if s.len() >= 20 && s[2] == b'/' && s[6] == b'/' && s[11] == b':' {
+        return parse_clf_ns(s);
+    }
+    let is_date = s.len() >= 19
+        && matches!(s[4], b'-' | b'/')
+        && s[7] == s[4]
+        && matches!(s[10], b'T' | b' ')
+        && s[13] == b':'
+        && s[16] == b':';
+    if !is_date {
+        return None;
+    }
+    let digits = |from: usize| {
+        let rest = s.get(from..).unwrap_or_default();
+        rest.iter().take_while(|b| b.is_ascii_digit()).count()
+    };
+    let mut time = [0u8; 40];
+    let mut len = 19;
+    if matches!(s.get(19), Some(b'.' | b',')) && (1..=12).contains(&digits(20)) {
+        len = 20 + digits(20);
+    }
+    time[..len].copy_from_slice(&s[..len]);
+    (time[4], time[7]) = (b'-', b'-');
+    // (`+0100`, `+01:00` or ` +0100`)
+    let zone = len + usize::from(s.get(len) == Some(&b' '));
+    if matches!(s.get(zone), Some(b'+' | b'-')) && matches!(digits(zone + 1), 2 | 4) {
+        let zone = &s[zone..s.len().min(zone + 6)];
+        time[len..len + zone.len()].copy_from_slice(zone);
+        len += zone.len();
+    }
+    parse_rfc3339_ns(&time[..len])
+}
+
 fn parse_epoch_ns(s: &[u8]) -> Option<u64> {
-    if let Some(dot) = memchr(b'.', s) {
-        let secs = parse_u64_ascii(&s[..dot])?;
-        let frac = parse_frac_nanos(&s[dot + 1..])?;
-        return secs.checked_mul(1_000_000_000)?.checked_add(frac);
-    }
-    let val = parse_u64_ascii(s)?;
-    match s.len() {
-        1..=10 => val.checked_mul(1_000_000_000),
-        11..=13 => val.checked_mul(1_000_000),
-        14..=16 => val.checked_mul(1_000),
-        17..=20 => Some(val),
-        _ => None,
-    }
+    let whole = memchr(b'.', s).unwrap_or(s.len());
+    let val = parse_u64_ascii(&s[..whole])?;
+    let unit = match whole {
+        1..=10 => 1_000_000_000,
+        11..=13 => 1_000_000,
+        14..=16 => 1_000,
+        17..=20 => 1,
+        _ => return None,
+    };
+    let rest = match s.get(whole + 1..) {
+        Some(rest) => parse_frac_nanos(rest)? / (1_000_000_000 / unit),
+        None => 0,
+    };
+    val.checked_mul(unit)?.checked_add(rest)
 }
 
 fn parse_rfc3339_ns(s: &[u8]) -> Option<u64> {
@@ -2446,7 +2647,7 @@ mod tests {
         assert!(kvs.contains("deployment.env=prod"));
         assert!(kvs.contains("status=200"));
 
-        tape.keep_only_fields(e0, &[b"deployment.env", b"status"]);
+        tape.keep_only_fields(e0, &[b"deployment.env".to_vec(), b"status".to_vec()]);
         assert!(tape.get_field(e0, b"ok").is_none());
         assert!(tape.get_field(e0, b"status").is_some());
 
@@ -2631,6 +2832,86 @@ mod tests {
     }
 
     #[test]
+    fn a_name_can_stand_for_many() {
+        let is_like = |key: &str, pattern: &str| super::is_like(key.as_bytes(), pattern.as_bytes());
+        for (key, pattern) in [
+            ("tags", "t*"),
+            ("tags.0", "t*"),
+            ("user.name", "u*r"),
+            ("shop_id", "*_id"),
+            ("shop_id.old", "*_id"),
+            ("aXbXc", "a*b*c"),
+            ("ababc", "*abc"),
+            ("a", "a**"),
+        ] {
+            assert!(is_like(key, pattern), "{key} {pattern}");
+        }
+        for (key, pattern) in [
+            ("at", "t*"),
+            ("shop_ids", "*_id"),
+            ("ab", "a*b*c"),
+            ("", "a*"),
+        ] {
+            assert!(!is_like(key, pattern), "{key} {pattern}");
+        }
+
+        let mut tape = EventTape::default();
+        let log = tape.push_event(EventKind::Log, 0, 9, b"svc", b"hi");
+        for name in ["tags.0", "time", "hallow.kind", "host", "user.id"] {
+            assert!(tape.set_str(log, name.as_bytes(), b"1"));
+        }
+        let names = |tape: &EventTape| {
+            let names = tape.iter_fields(log).map(|(key, _)| key.to_vec());
+            names
+                .map(|key| String::from_utf8(key).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert!(tape.drop_field(log, b"t*") && !tape.drop_field(log, b"t*"));
+        assert_eq!(names(&tape), ["hallow.kind", "host", "user.id"]);
+        // (that is something Hallow says about it)
+        assert!(tape.drop_field(log, b"h*"));
+        assert_eq!(names(&tape), ["hallow.kind", "user.id"]);
+        tape.keep_only_fields(log, &[b"us*".to_vec()]);
+        assert_eq!(names(&tape), ["user.id"]);
+    }
+
+    #[test]
+    fn a_time_is_found_in_a_line() {
+        let t_utc = parse_timestamp_ns(b"2026-12-23T19:14:53.500Z", 2026).unwrap();
+        let clf = t_utc - 500_000_000;
+        for (line, is_whole) in [
+            ("2026-12-23T19:14:53.500Z ERROR no", false),
+            ("2026-12-23 19:14:53,500 [main] ERROR no", false),
+            ("2026-12-23 20:14:53.500 +0100 no", false),
+            ("E, [2026-12-23T19:14:53.500000 #7] no", false),
+            ("ts=2026-12-23T14:14:53.500-05:00 level=info", false),
+            (r#"{"a":1,"time":"2026-12-23T19:14:53.5Z"}"#, false),
+            ("2026/12/23 19:14:53 [error] 7#7: no", true),
+            (r#"10.0.0.1 - - [23/Dec/2026:19:14:53 +0000] "GET /""#, true),
+            ("<34>Dec 23 19:14:53 web-1 sshd: no", true),
+            ("Dec 23 19:14:53 web-1 sshd: no", true),
+        ] {
+            let time = if is_whole { clf } else { t_utc };
+            assert_eq!(
+                find_timestamp_ns(line.as_bytes(), 2026),
+                Some(time),
+                "{line}"
+            );
+        }
+        for line in [
+            "",
+            "no time in here, 1700000000 or 10:00:00",
+            "id 12026-12-23T19:14:53Z",
+            "2026-13-23 19:14:53 no",
+            "2026-12-23 no time of day",
+            "Dec 23",
+            &format!("{}2026-12-23T19:14:53Z", "-".repeat(300)),
+        ] {
+            assert_eq!(find_timestamp_ns(line.as_bytes(), 2026), None, "{line}");
+        }
+    }
+
+    #[test]
     fn auto_timestamp_and_multiline_assembler_handle_all_formats_and_caps() {
         // RFC 3339 UTC + offset
         let t_utc = parse_timestamp_ns(b"2026-12-23T19:14:53.500Z", 2026).unwrap();
@@ -2652,6 +2933,11 @@ mod tests {
         );
 
         // Apache CLF
+        // (milliseconds, with what is less than one)
+        assert_eq!(
+            parse_timestamp_ns(b"1700000000123.000456", 2026),
+            Some(1_700_000_000_123_000_456)
+        );
         let clf = parse_timestamp_ns(b"23/Dec/2026:19:14:53 +0000", 2026).unwrap();
         assert_eq!(clf, t_utc - 500_000_000);
 
@@ -2736,7 +3022,7 @@ mod tests {
         assert!(!tape.set_field(99, b"k", FieldValue::Null));
         assert!(!tape.set_field(0, b"", FieldValue::Null));
         assert!(!tape.drop_field(99, b"k"));
-        tape.keep_only_fields(99, &[b"k"]);
+        tape.keep_only_fields(99, &[b"k".to_vec()]);
         assert!(!tape.rename_field(99, b"a", b"b"));
         assert!(!tape.rename_field(0, b"a", b"a"));
         assert!(!tape.truncate_field(99, b"k", 4));

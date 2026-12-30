@@ -1,0 +1,562 @@
+{
+  "id": "juniper-srx-firewall",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "juniper_srx_firewall/assets/logs/juniper-srx-firewall_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"tunnel-inspection\" : \"Off\",\n  \"user-type\" : \"N/A\",\n  \"reason\" : \"idle Timeout\",\n  \"packet-incoming-interface\" : \"ge-0/0/1.0\",\n  \"bytes-from-client\" : \"650\",\n  \"source-tenant\" : \"N/A\",\n  \"peer-destination-port\" : \"0\",\n  \"nat-connection-tag\" : \"0\",\n  \"src-vrf-grp\" : \"N/A\",\n  \"connection-tag\" : \"0\",\n  \"service-name\" : \"junos-https\",\n  \"hostname\" : \"NA NA\",\n  \"session-flag\" : \"0\",\n  \"policy-name\" : \"default-permit\",\n  \"destination-address\" : \"10.10.20.20\",\n  \"packets-from-server\" : \"8\",\n  \"nat-destination-port\" : \"443\",\n  \"src-nat-rule-name\" : \"snat_pat\",\n  \"nat-source-address\" : \"20.20.20.20\",\n  \"destination-service\" : \"N/A\",\n  \"peer-source-port\" : \"0\",\n  \"source-zone-name\" : \"trust\",\n  \"secure-web-proxy-session-type\" : \"NA\",\n  \"bytes-from-server\" : \"6268\",\n  \"tunnel-inspection-policy-set\" : \"root\",\n  \"application-characteristics\" : \"N/A\",\n  \"peer-source-address\" : \"0.0.0.0\",\n  \"session-id\" : \"105822\",\n  \"source-port\" : \"50267\",\n  \"roles\" : \"N/A\",\n  \"dst-nat-rule-type\" : \"N/A\",\n  \"nested-application\" : \"UNKNOWN\",\n  \"syslog\" : {\n    \"severity\" : 6,\n    \"hostname\" : \"dds-srx\",\n    \"appname\" : \"RT_FLOW\",\n    \"msgid\" : \"RT_FLOW_SESSION_CLOSE\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"source-address\" : \"10.10.10.10\",\n  \"destination-zone-name\" : \"untrust\",\n  \"application-category\" : \"N/A\",\n  \"application-sub-category\" : \"N/A\",\n  \"src-nat-rule-type\" : \"source rule\",\n  \"elapsed-time\" : \"1803\",\n  \"nat-source-port\" : \"10019\",\n  \"nat-destination-address\" : \"30.30.30.30\",\n  \"application-risk\" : \"-1\",\n  \"packets-from-client\" : \"6\",\n  \"peer-session-id\" : \"0\",\n  \"dst-nat-rule-name\" : \"N/A\",\n  \"application\" : \"UNKNOWN\",\n  \"encrypted\" : \"UNKNOWN\",\n  \"peer-destination-address\" : \"0.0.0.0\",\n  \"destination-port\" : \"443\",\n  \"protocol-id\" : \"6\",\n  \"username\" : \"user1\",\n  \"dst-vrf-grp\" : \"N/A\"\n}",
+      "expected_custom": {
+        "application": "UNKNOWN",
+        "application-category": "N/A",
+        "application-characteristics": "N/A",
+        "application-risk": "-1",
+        "application-sub-category": "N/A",
+        "connection-tag": "0",
+        "destination-service": "N/A",
+        "destination-zone-name": "untrust",
+        "dst-nat-rule-name": "N/A",
+        "dst-nat-rule-type": "N/A",
+        "dst-vrf-grp": "N/A",
+        "encrypted": "UNKNOWN",
+        "hostname": "NA NA",
+        "juniper_srx_firewall": {
+          "elapsed_time": "1803",
+          "packets_from_client": "6",
+          "packets_from_server": "8"
+        },
+        "nat-connection-tag": "0",
+        "nat-destination-address": "30.30.30.30",
+        "nat-destination-port": "443",
+        "nat-source-address": "20.20.20.20",
+        "nat-source-port": "10019",
+        "nested-application": "UNKNOWN",
+        "network": {
+          "bytes_read": "650",
+          "bytes_written": "6268",
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "50267"
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.10.20.20",
+            "port": "443"
+          }
+        },
+        "packet-incoming-interface": "ge-0/0/1.0",
+        "peer-destination-address": "0.0.0.0",
+        "peer-destination-port": "0",
+        "peer-session-id": "0",
+        "peer-source-address": "0.0.0.0",
+        "peer-source-port": "0",
+        "policy-name": "default-permit",
+        "protocol": "TCP",
+        "protocol-id": "6",
+        "reason": "idle Timeout",
+        "roles": "N/A",
+        "secure-web-proxy-session-type": "NA",
+        "service": "juniper-srx-firewall",
+        "service-name": "junos-https",
+        "session-flag": "0",
+        "session-id": "105822",
+        "source-tenant": "N/A",
+        "source-zone-name": "trust",
+        "src-nat-rule-name": "snat_pat",
+        "src-nat-rule-type": "source rule",
+        "src-vrf-grp": "N/A",
+        "syslog": {
+          "appname": "RT_FLOW",
+          "facility": 1,
+          "hostname": "dds-srx",
+          "msgid": "RT_FLOW_SESSION_CLOSE",
+          "prival": 14,
+          "severity": 6,
+          "timestamp": "2025-02-19T20:15:19.289Z",
+          "version": 1
+        },
+        "tunnel-inspection": "Off",
+        "tunnel-inspection-policy-set": "root",
+        "user-type": "N/A",
+        "usr": {
+          "name": "user1"
+        }
+      },
+      "expected_message": "{\n  \"tunnel-inspection\" : \"Off\",\n  \"user-type\" : \"N/A\",\n  \"reason\" : \"idle Timeout\",\n  \"packet-incoming-interface\" : \"ge-0/0/1.0\",\n  \"bytes-from-client\" : \"650\",\n  \"source-tenant\" : \"N/A\",\n  \"peer-destination-port\" : \"0\",\n  \"nat-connection-tag\" : \"0\",\n  \"src-vrf-grp\" : \"N/A\",\n  \"connection-tag\" : \"0\",\n  \"service-name\" : \"junos-https\",\n  \"hostname\" : \"NA NA\",\n  \"session-flag\" : \"0\",\n  \"policy-name\" : \"default-permit\",\n  \"destination-address\" : \"10.10.20.20\",\n  \"packets-from-server\" : \"8\",\n  \"nat-destination-port\" : \"443\",\n  \"src-nat-rule-name\" : \"snat_pat\",\n  \"nat-source-address\" : \"20.20.20.20\",\n  \"destination-service\" : \"N/A\",\n  \"peer-source-port\" : \"0\",\n  \"source-zone-name\" : \"trust\",\n  \"secure-web-proxy-session-type\" : \"NA\",\n  \"bytes-from-server\" : \"6268\",\n  \"tunnel-inspection-policy-set\" : \"root\",\n  \"application-characteristics\" : \"N/A\",\n  \"peer-source-address\" : \"0.0.0.0\",\n  \"session-id\" : \"105822\",\n  \"source-port\" : \"50267\",\n  \"roles\" : \"N/A\",\n  \"dst-nat-rule-type\" : \"N/A\",\n  \"nested-application\" : \"UNKNOWN\",\n  \"syslog\" : {\n    \"severity\" : 6,\n    \"hostname\" : \"dds-srx\",\n    \"appname\" : \"RT_FLOW\",\n    \"msgid\" : \"RT_FLOW_SESSION_CLOSE\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"source-address\" : \"10.10.10.10\",\n  \"destination-zone-name\" : \"untrust\",\n  \"application-category\" : \"N/A\",\n  \"application-sub-category\" : \"N/A\",\n  \"src-nat-rule-type\" : \"source rule\",\n  \"elapsed-time\" : \"1803\",\n  \"nat-source-port\" : \"10019\",\n  \"nat-destination-address\" : \"30.30.30.30\",\n  \"application-risk\" : \"-1\",\n  \"packets-from-client\" : \"6\",\n  \"peer-session-id\" : \"0\",\n  \"dst-nat-rule-name\" : \"N/A\",\n  \"application\" : \"UNKNOWN\",\n  \"encrypted\" : \"UNKNOWN\",\n  \"peer-destination-address\" : \"0.0.0.0\",\n  \"destination-port\" : \"443\",\n  \"protocol-id\" : \"6\",\n  \"username\" : \"user1\",\n  \"dst-vrf-grp\" : \"N/A\"\n}",
+      "expected_status": "info",
+      "expected_service": "juniper-srx-firewall",
+      "expected_timestamp": 1739996119289,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"profile-name\" : \"profile-1\",\n  \"reason\" : \"timeout\",\n  \"source-port\" : \"12345\",\n  \"roles\" : [ \"admin\" ],\n  \"nested-application\" : \"NestedApp\",\n  \"bytes-from-client\" : 2048,\n  \"syslog\" : {\n    \"severity\" : 5,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"APPTRACK_SESSION_CLOSE\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"multipath-rule-name\" : \"multipath-1\",\n  \"source-address\" : \"10.10.10.10\",\n  \"src-vrf-grp\" : \"vrf-1\",\n  \"service-name\" : \"HTTP\",\n  \"uplink-incoming-interface-name\" : \"uplink-eth0\",\n  \"sub-category\" : \"security\",\n  \"destination-zone-name\" : \"external\",\n  \"dscp-value\" : 10,\n  \"policy-name\" : \"policy-1\",\n  \"uplink-tx-bytes\" : 1024,\n  \"uplink-rx-bytes\" : 2048,\n  \"destination-address\" : \"10.10.20.20\",\n  \"elapsed-time\" : 300,\n  \"nat-source-port\" : \"54321\",\n  \"routing-instance\" : \"instance-1\",\n  \"packets-from-server\" : 150,\n  \"nat-destination-address\" : \"10.10.20.20\",\n  \"packets-from-client\" : 100,\n  \"nat-destination-port\" : \"8080\",\n  \"src-nat-rule-name\" : \"src-rule-1\",\n  \"nat-source-address\" : \"10.10.10.10\",\n  \"source-zone-name\" : \"internal\",\n  \"bytes-from-server\" : 4096,\n  \"apbr-rule-type\" : \"type-1\",\n  \"dst-nat-rule-name\" : \"dst-rule-1\",\n  \"destination-interface-name\" : \"eth0\",\n  \"application\" : \"Web\",\n  \"encrypted\" : false,\n  \"destination-port\" : \"80\",\n  \"rule-name\" : \"rule-1\",\n  \"apbr-policy-name\" : \"apbr-1\",\n  \"protocol-id\" : \"6\",\n  \"category\" : \"network\",\n  \"session-id\" : \"sess-001\",\n  \"username\" : \"user1\",\n  \"dst-vrf-grp\" : \"vrf-2\"\n}",
+      "expected_custom": {
+        "apbr-policy-name": "apbr-1",
+        "apbr-rule-type": "type-1",
+        "application": "Web",
+        "category": "network",
+        "destination-interface-name": "eth0",
+        "destination-zone-name": "external",
+        "dscp-value": 10,
+        "dst-nat-rule-name": "dst-rule-1",
+        "dst-vrf-grp": "vrf-2",
+        "encrypted": false,
+        "juniper_srx_firewall": {
+          "elapsed_time": 300,
+          "packets_from_client": 100,
+          "packets_from_server": 150
+        },
+        "multipath-rule-name": "multipath-1",
+        "nat-destination-address": "10.10.20.20",
+        "nat-destination-port": "8080",
+        "nat-source-address": "10.10.10.10",
+        "nat-source-port": "54321",
+        "nested-application": "NestedApp",
+        "network": {
+          "bytes_read": 2048,
+          "bytes_written": 4096,
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "12345"
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.10.20.20",
+            "port": "80"
+          }
+        },
+        "policy-name": "policy-1",
+        "profile-name": "profile-1",
+        "protocol": "TCP",
+        "protocol-id": "6",
+        "reason": "timeout",
+        "roles": [
+          "admin"
+        ],
+        "routing-instance": "instance-1",
+        "rule-name": "rule-1",
+        "service": "juniper-srx-firewall",
+        "service-name": "HTTP",
+        "session-id": "sess-001",
+        "source-zone-name": "internal",
+        "src-nat-rule-name": "src-rule-1",
+        "src-vrf-grp": "vrf-1",
+        "sub-category": "security",
+        "syslog": {
+          "facility": 1,
+          "hostname": "dds-srx",
+          "msgid": "APPTRACK_SESSION_CLOSE",
+          "prival": 14,
+          "severity": 5,
+          "timestamp": "2025-02-19T20:15:19.289Z",
+          "version": 1
+        },
+        "uplink-incoming-interface-name": "uplink-eth0",
+        "uplink-rx-bytes": 2048,
+        "uplink-tx-bytes": 1024,
+        "usr": {
+          "name": "user1"
+        }
+      },
+      "expected_message": "{\n  \"profile-name\" : \"profile-1\",\n  \"reason\" : \"timeout\",\n  \"source-port\" : \"12345\",\n  \"roles\" : [ \"admin\" ],\n  \"nested-application\" : \"NestedApp\",\n  \"bytes-from-client\" : 2048,\n  \"syslog\" : {\n    \"severity\" : 5,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"APPTRACK_SESSION_CLOSE\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"multipath-rule-name\" : \"multipath-1\",\n  \"source-address\" : \"10.10.10.10\",\n  \"src-vrf-grp\" : \"vrf-1\",\n  \"service-name\" : \"HTTP\",\n  \"uplink-incoming-interface-name\" : \"uplink-eth0\",\n  \"sub-category\" : \"security\",\n  \"destination-zone-name\" : \"external\",\n  \"dscp-value\" : 10,\n  \"policy-name\" : \"policy-1\",\n  \"uplink-tx-bytes\" : 1024,\n  \"uplink-rx-bytes\" : 2048,\n  \"destination-address\" : \"10.10.20.20\",\n  \"elapsed-time\" : 300,\n  \"nat-source-port\" : \"54321\",\n  \"routing-instance\" : \"instance-1\",\n  \"packets-from-server\" : 150,\n  \"nat-destination-address\" : \"10.10.20.20\",\n  \"packets-from-client\" : 100,\n  \"nat-destination-port\" : \"8080\",\n  \"src-nat-rule-name\" : \"src-rule-1\",\n  \"nat-source-address\" : \"10.10.10.10\",\n  \"source-zone-name\" : \"internal\",\n  \"bytes-from-server\" : 4096,\n  \"apbr-rule-type\" : \"type-1\",\n  \"dst-nat-rule-name\" : \"dst-rule-1\",\n  \"destination-interface-name\" : \"eth0\",\n  \"application\" : \"Web\",\n  \"encrypted\" : false,\n  \"destination-port\" : \"80\",\n  \"rule-name\" : \"rule-1\",\n  \"apbr-policy-name\" : \"apbr-1\",\n  \"protocol-id\" : \"6\",\n  \"category\" : \"network\",\n  \"session-id\" : \"sess-001\",\n  \"username\" : \"user1\",\n  \"dst-vrf-grp\" : \"vrf-2\"\n}",
+      "expected_status": "notice",
+      "expected_service": "juniper-srx-firewall",
+      "expected_timestamp": 1739996119289,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"source-zone-name\" : \"trust\",\n  \"source-port\" : \"1234\",\n  \"destination-port\" : \"80\",\n  \"interface-name\" : \"ge-0/0/0\",\n  \"protocol-id\" : \"6\",\n  \"destination-address\" : \"10.10.10.20\",\n  \"syslog\" : {\n    \"severity\" : 5,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"FLOW_LOG_PKT_DROP\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"message\" : \"Packet dropped 10.10.10.10/1234->10.10.10.20/80 6 ge-0/0/0 trust\",\n  \"source-address\" : \"10.10.10.10\"\n}",
+      "expected_custom": {
+        "interface-name": "ge-0/0/0",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "1234"
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.10.10.20",
+            "port": "80"
+          }
+        },
+        "protocol": "TCP",
+        "protocol-id": "6",
+        "service": "juniper-srx-firewall",
+        "source-zone-name": "trust",
+        "syslog": {
+          "facility": 1,
+          "hostname": "dds-srx",
+          "msgid": "FLOW_LOG_PKT_DROP",
+          "prival": 14,
+          "severity": 5,
+          "timestamp": "2025-02-19T20:15:19.289Z",
+          "version": 1
+        }
+      },
+      "expected_message": "Packet dropped 10.10.10.10/1234->10.10.10.20/80 6 ge-0/0/0 trust",
+      "expected_status": "notice",
+      "expected_service": "juniper-srx-firewall",
+      "expected_timestamp": 1739996119289,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"dummyhost10\",\n  \"win-grp\" : \"dummygroup10\",\n  \"device-os\" : \"Windows 10\",\n  \"src-ip-str\" : \"10.10.10.10\",\n  \"win-domain\" : \"dummydomain10\",\n  \"syslog\" : {\n    \"severity\" : 5,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"REMOTE_ACCESS_VPN_AUTH_OK\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"realm-name\" : \"dummyrealm10\",\n  \"user-application\" : \"dummyapp10\",\n  \"device-id-str\" : \"dummydevice10\",\n  \"username\" : \"dummyuser10\"\n}",
+      "expected_custom": {
+        "category": "Remote Access VPN Auth",
+        "device-id-str": "dummydevice10",
+        "device-os": "Windows 10",
+        "hostname": "dummyhost10",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "realm-name": "dummyrealm10",
+        "service": "juniper-srx-firewall",
+        "syslog": {
+          "facility": 1,
+          "hostname": "dds-srx",
+          "msgid": "REMOTE_ACCESS_VPN_AUTH_OK",
+          "prival": 14,
+          "severity": 5,
+          "timestamp": "2025-02-19T20:15:19.289Z",
+          "version": 1
+        },
+        "user-application": "dummyapp10",
+        "usr": {
+          "name": "dummyuser10"
+        },
+        "win-domain": "dummydomain10",
+        "win-grp": "dummygroup10"
+      },
+      "expected_message": "{\n  \"hostname\" : \"dummyhost10\",\n  \"win-grp\" : \"dummygroup10\",\n  \"device-os\" : \"Windows 10\",\n  \"src-ip-str\" : \"10.10.10.10\",\n  \"win-domain\" : \"dummydomain10\",\n  \"syslog\" : {\n    \"severity\" : 5,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"REMOTE_ACCESS_VPN_AUTH_OK\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"realm-name\" : \"dummyrealm10\",\n  \"user-application\" : \"dummyapp10\",\n  \"device-id-str\" : \"dummydevice10\",\n  \"username\" : \"dummyuser10\"\n}",
+      "expected_status": "notice",
+      "expected_service": "juniper-srx-firewall",
+      "expected_timestamp": 1739996119289,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"dummyhost1\",\n  \"win-grp\" : \"dummygroup1\",\n  \"device-os\" : \"Windows 10\",\n  \"error-message\" : \"Invalid password\",\n  \"src-ip-str\" : \"192.10.10.10\",\n  \"win-domain\" : \"dummydomain1\",\n  \"syslog\" : {\n    \"severity\" : 4,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"REMOTE_ACCESS_VPN_AUTH_FAIL\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"realm-name\" : \"dummyrealm1\",\n  \"user-application\" : \"dummyapp1\",\n  \"device-id-str\" : \"dummydevice1\",\n  \"username\" : \"dummyuser1\"\n}",
+      "expected_custom": {
+        "category": "Remote Access VPN Auth",
+        "device-id-str": "dummydevice1",
+        "device-os": "Windows 10",
+        "error-message": "Invalid password",
+        "hostname": "dummyhost1",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.10.10.10"
+          }
+        },
+        "realm-name": "dummyrealm1",
+        "service": "juniper-srx-firewall",
+        "syslog": {
+          "facility": 1,
+          "hostname": "dds-srx",
+          "msgid": "REMOTE_ACCESS_VPN_AUTH_FAIL",
+          "prival": 14,
+          "severity": 4,
+          "timestamp": "2025-02-19T20:15:19.289Z",
+          "version": 1
+        },
+        "user-application": "dummyapp1",
+        "usr": {
+          "name": "dummyuser1"
+        },
+        "win-domain": "dummydomain1",
+        "win-grp": "dummygroup1"
+      },
+      "expected_message": "{\n  \"hostname\" : \"dummyhost1\",\n  \"win-grp\" : \"dummygroup1\",\n  \"device-os\" : \"Windows 10\",\n  \"error-message\" : \"Invalid password\",\n  \"src-ip-str\" : \"192.10.10.10\",\n  \"win-domain\" : \"dummydomain1\",\n  \"syslog\" : {\n    \"severity\" : 4,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"REMOTE_ACCESS_VPN_AUTH_FAIL\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"realm-name\" : \"dummyrealm1\",\n  \"user-application\" : \"dummyapp1\",\n  \"device-id-str\" : \"dummydevice1\",\n  \"username\" : \"dummyuser1\"\n}",
+      "expected_status": "warn",
+      "expected_service": "juniper-srx-firewall",
+      "expected_timestamp": 1739996119289,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"client-address\" : \"10.10.10.10\",\n  \"group-name\" : \"dummygroup1\",\n  \"syslog\" : {\n    \"severity\" : 4,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"FWAUTH_WEBAUTH_SUCCESS\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"username\" : \"dummyuser10\"\n}",
+      "expected_custom": {
+        "category": "Web Auth",
+        "group-name": "dummygroup1",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "service": "juniper-srx-firewall",
+        "syslog": {
+          "facility": 1,
+          "hostname": "dds-srx",
+          "msgid": "FWAUTH_WEBAUTH_SUCCESS",
+          "prival": 14,
+          "severity": 4,
+          "timestamp": "2025-02-19T20:15:19.289Z",
+          "version": 1
+        },
+        "usr": {
+          "name": "dummyuser10"
+        }
+      },
+      "expected_message": "{\n  \"client-address\" : \"10.10.10.10\",\n  \"group-name\" : \"dummygroup1\",\n  \"syslog\" : {\n    \"severity\" : 4,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"FWAUTH_WEBAUTH_SUCCESS\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"username\" : \"dummyuser10\"\n}",
+      "expected_status": "warn",
+      "expected_service": "juniper-srx-firewall",
+      "expected_timestamp": 1739996119289,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"client-address\" : \"10.10.10.10\",\n  \"group-name\" : \"dummygroup1\",\n  \"syslog\" : {\n    \"severity\" : 4,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"FWAUTH_WEBAUTH_SUCCESS\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"username\" : \"dummyuser10\"\n}",
+      "expected_custom": {
+        "category": "Web Auth",
+        "group-name": "dummygroup1",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "service": "juniper-srx-firewall",
+        "syslog": {
+          "facility": 1,
+          "hostname": "dds-srx",
+          "msgid": "FWAUTH_WEBAUTH_SUCCESS",
+          "prival": 14,
+          "severity": 4,
+          "timestamp": "2025-02-19T20:15:19.289Z",
+          "version": 1
+        },
+        "usr": {
+          "name": "dummyuser10"
+        }
+      },
+      "expected_message": "{\n  \"client-address\" : \"10.10.10.10\",\n  \"group-name\" : \"dummygroup1\",\n  \"syslog\" : {\n    \"severity\" : 4,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"FWAUTH_WEBAUTH_SUCCESS\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"username\" : \"dummyuser10\"\n}",
+      "expected_status": "warn",
+      "expected_service": "juniper-srx-firewall",
+      "expected_timestamp": 1739996119289,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"verdict-number\" : 2,\n  \"reason\" : \"spyware detected\",\n  \"hostname\" : \"host-3\",\n  \"threat-score\" : 75,\n  \"policy-name\" : \"policy-3\",\n  \"state\" : \"cleaning\",\n  \"syslog\" : {\n    \"severity\" : 3,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"AAMW_HOST_INFECTED_EVENT_LOG\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:17:19.289Z\"\n  },\n  \"message\" : \"Host infected due to spyware download\",\n  \"tenant-id\" : \"tenant-003\",\n  \"source-address\" : \"10.10.10.10\",\n  \"status\" : \"infected\",\n  \"username\" : \"user3\"\n}",
+      "expected_custom": {
+        "hostname": "host-3",
+        "juniper_srx_firewall": {
+          "threat_score": 75,
+          "verdict_number": 2
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "policy-name": "policy-3",
+        "reason": "spyware detected",
+        "service": "juniper-srx-firewall",
+        "state": "cleaning",
+        "status": "infected",
+        "syslog": {
+          "facility": 1,
+          "hostname": "dds-srx",
+          "msgid": "AAMW_HOST_INFECTED_EVENT_LOG",
+          "prival": 14,
+          "severity": 3,
+          "timestamp": "2025-02-19T20:17:19.289Z",
+          "version": 1
+        },
+        "tenant-id": "tenant-003",
+        "usr": {
+          "name": "user3"
+        }
+      },
+      "expected_message": "Host infected due to spyware download",
+      "expected_status": "error",
+      "expected_service": "juniper-srx-firewall",
+      "expected_timestamp": 1739996239289,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"outbound-bytes\" : \"4096\",\n  \"source-port\" : \"12346\",\n  \"inbound-bytes\" : \"2048\",\n  \"roles\" : [ \"user\" ],\n  \"syslog\" : {\n    \"severity\" : 4,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"IDP_ATTACK_LOG_EVENT\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:15:19.289Z\"\n  },\n  \"protocol-name\" : \"TCP\",\n  \"source-address\" : \"10.10.10.10\",\n  \"source-interface-name\" : \"eth1\",\n  \"repeat-count\" : \"2\",\n  \"service-name\" : \"HTTPS\",\n  \"destination-zone-name\" : \"external\",\n  \"inbound-packets\" : \"15\",\n  \"xff-header\" : \"10.0.0.3\",\n  \"alert\" : \"false\",\n  \"message-type\" : \"Attack log\",\n  \"policy-name\" : \"policy-2\",\n  \"threat-severity\" : \"medium\",\n  \"destination-address\" : \"10.10.20.20\",\n  \"action\" : \"block\",\n  \"elapsed-time\" : \"150\",\n  \"nat-source-port\" : \"54322\",\n  \"application-name\" : \"Secure Web\",\n  \"attack-name\" : \"Cross-Site Scripting\",\n  \"nat-destination-address\" : \"10.10.20.20\",\n  \"nat-destination-port\" : \"8443\",\n  \"cve-id\" : \"CVE-2021-12346\",\n  \"message\" : \"Attack blocked\",\n  \"nat-source-address\" : \"10.10.10.10\",\n  \"epoch-time\" : \"1672531200\",\n  \"source-zone-name\" : \"internal\",\n  \"outbound-packets\" : \"30\",\n  \"destination-interface-name\" : \"eth2\",\n  \"packet-log-id\" : \"pkt-002\",\n  \"destination-port\" : \"443\",\n  \"rule-name\" : \"rule-2\",\n  \"export-id\" : \"exp-002\",\n  \"rulebase-name\" : \"rulebase-2\",\n  \"username\" : \"user2\",\n  \"session-id\" : \"sess-002\"\n}",
+      "expected_custom": {
+        "action": "block",
+        "alert": "false",
+        "application-name": "Secure Web",
+        "attack-name": "Cross-Site Scripting",
+        "cve-id": "CVE-2021-12346",
+        "destination-interface-name": "eth2",
+        "destination-zone-name": "external",
+        "epoch-time": "1672531200",
+        "export-id": "exp-002",
+        "juniper_srx_firewall": {
+          "elapsed_time": "150",
+          "inbound_bytes": "2048",
+          "inbound_packets": "15",
+          "outbound_bytes": "4096",
+          "outbound_packets": "30"
+        },
+        "message-type": "Attack log",
+        "nat-destination-address": "10.10.20.20",
+        "nat-destination-port": "8443",
+        "nat-source-address": "10.10.10.10",
+        "nat-source-port": "54322",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "12346"
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.10.20.20",
+            "port": "443"
+          }
+        },
+        "packet-log-id": "pkt-002",
+        "policy-name": "policy-2",
+        "protocol-name": "TCP",
+        "repeat-count": "2",
+        "roles": [
+          "user"
+        ],
+        "rule-name": "rule-2",
+        "rulebase-name": "rulebase-2",
+        "service": "juniper-srx-firewall",
+        "service-name": "HTTPS",
+        "session-id": "sess-002",
+        "source-interface-name": "eth1",
+        "source-zone-name": "internal",
+        "syslog": {
+          "facility": 1,
+          "hostname": "dds-srx",
+          "msgid": "IDP_ATTACK_LOG_EVENT",
+          "prival": 14,
+          "severity": 4,
+          "timestamp": "2025-02-19T20:15:19.289Z",
+          "version": 1
+        },
+        "threat-severity": "medium",
+        "usr": {
+          "name": "user2"
+        },
+        "xff-header": "10.0.0.3"
+      },
+      "expected_message": "Attack blocked",
+      "expected_status": "warn",
+      "expected_service": "juniper-srx-firewall",
+      "expected_timestamp": 1739996119289,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"source-port\" : \"50001\",\n  \"reason\" : \"Malware\",\n  \"profile\" : \"web-protection-2\",\n  \"roles\" : [ \"user\" ],\n  \"source-zone\" : \"internal\",\n  \"nested-application\" : \"HTTPS\",\n  \"syslog\" : {\n    \"severity\" : 4,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"WEBFILTER_URL_BLOCKED\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:16:19.289Z\"\n  },\n  \"urlcategory-risk\" : \"5\",\n  \"source-address\" : \"10.10.10.10\",\n  \"url\" : \"https://example.com\",\n  \"destination-zone\" : \"external\",\n  \"application\" : \"Secure Web\",\n  \"application-sub-category\" : \"High Risk\",\n  \"destination-port\" : \"443\",\n  \"destination-address\" : \"10.10.20.20\",\n  \"category\" : \"Malicious\",\n  \"session-id\" : \"sess-002\",\n  \"username\" : \"user2\"\n}",
+      "expected_custom": {
+        "action": "Blocked",
+        "application": "Secure Web",
+        "application-sub-category": "High Risk",
+        "category": "Malicious",
+        "destination-zone": "external",
+        "nested-application": "HTTPS",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "50001"
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.10.20.20",
+            "port": "443"
+          }
+        },
+        "profile": "web-protection-2",
+        "reason": "Malware",
+        "roles": [
+          "user"
+        ],
+        "service": "juniper-srx-firewall",
+        "session-id": "sess-002",
+        "source-zone": "internal",
+        "syslog": {
+          "facility": 1,
+          "hostname": "dds-srx",
+          "msgid": "WEBFILTER_URL_BLOCKED",
+          "prival": 14,
+          "severity": 4,
+          "timestamp": "2025-02-19T20:16:19.289Z",
+          "version": 1
+        },
+        "url": "https://example.com",
+        "urlcategory-risk": "5",
+        "usr": {
+          "name": "user2"
+        }
+      },
+      "expected_message": "{\n  \"source-port\" : \"50001\",\n  \"reason\" : \"Malware\",\n  \"profile\" : \"web-protection-2\",\n  \"roles\" : [ \"user\" ],\n  \"source-zone\" : \"internal\",\n  \"nested-application\" : \"HTTPS\",\n  \"syslog\" : {\n    \"severity\" : 4,\n    \"hostname\" : \"dds-srx\",\n    \"msgid\" : \"WEBFILTER_URL_BLOCKED\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T20:16:19.289Z\"\n  },\n  \"urlcategory-risk\" : \"5\",\n  \"source-address\" : \"10.10.10.10\",\n  \"url\" : \"https://example.com\",\n  \"destination-zone\" : \"external\",\n  \"application\" : \"Secure Web\",\n  \"application-sub-category\" : \"High Risk\",\n  \"destination-port\" : \"443\",\n  \"destination-address\" : \"10.10.20.20\",\n  \"category\" : \"Malicious\",\n  \"session-id\" : \"sess-002\",\n  \"username\" : \"user2\"\n}",
+      "expected_status": "warn",
+      "expected_service": "juniper-srx-firewall",
+      "expected_timestamp": 1739996179289,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"attack-name\" : \"ICMP Echo\",\n  \"source-zone-name\" : \"untrust\",\n  \"interface-name\" : \"ge-0/0/1\",\n  \"destination-address\" : \"10.10.20.20\",\n  \"action\" : \"alert\",\n  \"syslog\" : {\n    \"severity\" : 4,\n    \"hostname\" : \"dds-srx\",\n    \"appname\" : \"RT_SCREEN\",\n    \"msgid\" : \"RT_SCREEN_ICMP\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T15:16:19.289+05:00\"\n  },\n  \"source-address\" : \"10.10.10.10\"\n}",
+      "expected_custom": {
+        "action": "alert",
+        "attack-name": "ICMP Echo",
+        "category": "ICMP",
+        "interface-name": "ge-0/0/1",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.10.20.20"
+          }
+        },
+        "service": "juniper-srx-firewall",
+        "source-zone-name": "untrust",
+        "syslog": {
+          "appname": "RT_SCREEN",
+          "facility": 1,
+          "hostname": "dds-srx",
+          "msgid": "RT_SCREEN_ICMP",
+          "prival": 14,
+          "severity": 4,
+          "timestamp": "2025-02-19T15:16:19.289+05:00",
+          "version": 1
+        }
+      },
+      "expected_message": "{\n  \"attack-name\" : \"ICMP Echo\",\n  \"source-zone-name\" : \"untrust\",\n  \"interface-name\" : \"ge-0/0/1\",\n  \"destination-address\" : \"10.10.20.20\",\n  \"action\" : \"alert\",\n  \"syslog\" : {\n    \"severity\" : 4,\n    \"hostname\" : \"dds-srx\",\n    \"appname\" : \"RT_SCREEN\",\n    \"msgid\" : \"RT_SCREEN_ICMP\",\n    \"prival\" : 14,\n    \"facility\" : 1,\n    \"version\" : 1,\n    \"timestamp\" : \"2025-02-19T15:16:19.289+05:00\"\n  },\n  \"source-address\" : \"10.10.10.10\"\n}",
+      "expected_status": "warn",
+      "expected_service": "juniper-srx-firewall",
+      "expected_timestamp": 1739960179289,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

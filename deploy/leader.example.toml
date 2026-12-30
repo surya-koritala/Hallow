@@ -1,0 +1,105 @@
+# Settings of the leader: the console, and the settings of all machines.
+#
+#   hallow leader --config leader.toml --data-dir /var/lib/hallow-leader
+#
+# Everything here is optional. Without it, the first start makes the account "admin" and prints
+# its password. More people and the keys for machines are made in the console.
+
+bind_addr = "0.0.0.0:9095"
+
+# Signs the settings that machines get. The machines need the same secret (signing_secret_env).
+# signing_secret_env = "HALLOW_BUNDLE_SIGNING_SECRET"
+
+# "Look up prices" on the page "AI agents" reads the open price list of LiteLLM from GitHub.
+# Without a way to GitHub, say where a copy is, with a path or an address.
+# model_prices = "/etc/hallow/model_prices.json"
+
+# [server_tls]
+# enabled = true
+# cert_path = "/etc/hallow/tls/leader.crt"
+# key_path = "/etc/hallow/tls/leader.key"
+
+# ---------------------------------------------------------------------------------------------
+# Company login. People press a button on the sign-in page and need no password here.
+# ---------------------------------------------------------------------------------------------
+# [auth]
+# public_url = "https://hallow.example.com" # the address people open
+# session_hours = 12
+
+# OpenID Connect: Okta, Microsoft Entra ID, Google, Keycloak, Auth0 and others.
+# Allow this address there: https://hallow.example.com/api/v1/auth/oidc/callback
+# [auth.oidc]
+# name = "Okta" # text on the button
+# issuer = "https://example.okta.com"
+# client_id = "hallow"
+# client_secret_env = "HALLOW_OIDC_SECRET"
+# scopes = ["email", "profile", "groups"]
+
+# Who gets which role. The first rule that fits counts, and nobody else gets in. Roles:
+#   viewer    looks around
+#   operator  also replays stored logs
+#   editor    also changes settings
+#   admin     everything
+# `groups` are the worker groups they see. Without it, all.
+# [[auth.oidc.roles]]
+# claim = "groups"
+# value = "platform-team"
+# role = "admin"
+
+# [[auth.oidc.roles]]
+# claim = "groups"
+# value = "payments"
+# role = "editor"
+# groups = ["payments"]
+
+# SAML. Give the login server this address: https://hallow.example.com/api/v1/auth/saml/metadata
+# [auth.saml]
+# name = "Company login"
+# metadata = "https://login.example.com/app/hallow/metadata" # or a file
+
+# [[auth.saml.roles]]
+# claim = "groups"
+# value = "platform-team"
+# role = "admin"
+
+# ---------------------------------------------------------------------------------------------
+# Alerts: a machine goes silent, or a destination fails, refuses or loses logs. Add Slack, Teams,
+# PagerDuty, Alertmanager or a webhook in the console under "Alerts", or some of them here.
+# ---------------------------------------------------------------------------------------------
+# [alerts]
+# slack_webhook_url = "vault://secret/data/hallow#slack"
+# pagerduty_routing_key = "vault://secret/data/hallow#pagerduty"
+# webhook_url = "https://example.com/hallow"
+# alert_after_ms = 60000         # tell people when it lasted this long
+# cooldown_ms = 14400000         # tell them again after this, 0 = never
+# stale_worker_after_ms = 15000  # a machine is silent after this
+
+# ---------------------------------------------------------------------------------------------
+# Upgrades: "Fleet" in the console upgrades the machines of a group to the version of this leader.
+# Machines get the files from the leader and check their signature. Without a way to GitHub, put
+# the files of a release into the data folder, in releases/v0.29.0/, or say where a copy is.
+# ---------------------------------------------------------------------------------------------
+# [upgrades]
+# source = "https://mirror.example.com/hallow" # with the folder v0.29.0
+
+# ---------------------------------------------------------------------------------------------
+# Secrets from Vault or OpenBao. Any setting can then say where its secret is, for example
+#   client_secret = "vault://secret/data/hallow#oidc"
+# The same section works in hallow.toml. There, tokens and passwords of destinations are read
+# again every five minutes and when they are refused, so a new one works without a restart.
+# ---------------------------------------------------------------------------------------------
+# [secrets]
+# vault_addr = "https://vault.example.com:8200" # or the variable VAULT_ADDR
+# vault_role = "hallow"                         # signs in with the Kubernetes service account
+# # Outside Kubernetes, an app role or a token:
+# # vault_role_id = "..."
+# # vault_secret_id_env = "HALLOW_VAULT_SECRET_ID"
+# # vault_token_path = "/run/vault/token"
+
+# ---------------------------------------------------------------------------------------------
+# A second leader takes over when the first one stops. Both use the same storage.
+# ---------------------------------------------------------------------------------------------
+# [ha]
+# enabled = true
+# store_uri = "s3://example-bucket/hallow-leader"
+# advertise_url = "https://leader-a.example.com:9095"

@@ -1,5 +1,5 @@
 //! Differential proptest, single-core throughput, and dual-path live HTTP/gRPC E2E tests
-//! for OTLP Logs: Zero-Copy Scanner, SIMD `memchr` Tokenizer, Drain Log-Storm Folder,
+//! for OTLP Logs: Zero-Copy Scanner, SIMD `memchr` Tokenizer,
 //! and 100% Lossless Cold Logs Parquet Archival.
 
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
@@ -59,40 +59,6 @@ impl LogsSinkState {
                     .sum::<usize>()
             })
             .sum()
-    }
-
-    fn summary_counts(&self) -> Vec<(String, i64)> {
-        let mut out = Vec::new();
-        for (_, req) in self.batches.lock().unwrap().iter() {
-            for rl in &req.resource_logs {
-                for sl in &rl.scope_logs {
-                    for lr in &sl.log_records {
-                        let mut dedup_cnt = None;
-                        let mut tpl_id = None;
-                        for kv in &lr.attributes {
-                            if kv.key == "hallow.dedup.count"
-                                && let Some(AnyValue {
-                                    value: Some(Value::IntValue(n)),
-                                }) = kv.value
-                            {
-                                dedup_cnt = Some(n);
-                            }
-                            if kv.key == "hallow.template_id"
-                                && let Some(AnyValue {
-                                    value: Some(Value::StringValue(ref s)),
-                                }) = kv.value
-                            {
-                                tpl_id = Some(s.clone());
-                            }
-                        }
-                        if let (Some(cnt), Some(tid)) = (dedup_cnt, tpl_id) {
-                            out.push((tid, cnt));
-                        }
-                    }
-                }
-            }
-        }
-        out
     }
 
     fn first_received_at(&self) -> Option<Instant> {
@@ -228,7 +194,7 @@ proptest! {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn live_dual_path_log_storm_folds_hot_99pct_and_archives_100pct_cold_parquet() {
+async fn every_log_of_a_storm_reaches_the_exporter_and_the_archive() {
     let sink_state = Arc::new(LogsSinkState::default());
     let sink_addr = start_logs_http_sink(Arc::clone(&sink_state)).await;
 
@@ -267,12 +233,6 @@ async fn live_dual_path_log_storm_folds_hot_99pct_and_archives_100pct_cold_parqu
             ..Default::default()
         },
         logs: LogsConfig {
-            enabled: true,
-            max_templates: 512,
-            fold_window: HumanDuration::from_duration(Duration::from_millis(300)),
-            similarity_threshold: 0.5,
-            max_children_per_node: 32,
-            passthrough_severity_min: 0,
             batch_max_records: 256,
             ..Default::default()
         },
@@ -347,7 +307,6 @@ async fn live_dual_path_log_storm_folds_hot_99pct_and_archives_100pct_cold_parqu
         );
     }
 
-    // Wait past fold_window so summary flushes, check /metrics, then gracefully shut down!
     tokio::time::sleep(Duration::from_millis(450)).await;
     let prom_req = Request::builder()
         .method(Method::GET)
@@ -372,14 +331,14 @@ async fn live_dual_path_log_storm_folds_hot_99pct_and_archives_100pct_cold_parqu
         "{prom_body}"
     );
     assert!(
-        prom_body.contains("hallow_logs_folded_suppressed_total "),
+        prom_body.contains("hallow_logs_held_back_total 0"),
         "{prom_body}"
     );
 
     let cold_metrics = Arc::clone(&running.cold_metrics);
     running.shutdown().await;
 
-    // 1) First occurrence arrived with ultra-low alert latency (well below fold_window)!
+    // 1) The first log arrived at once.
     let first_at = sink_state.first_received_at().unwrap();
     let first_latency = first_at.saturating_duration_since(sent_at);
     assert!(
@@ -387,22 +346,8 @@ async fn live_dual_path_log_storm_folds_hot_99pct_and_archives_100pct_cold_parqu
         "first occurrence alert delayed: {first_latency:?}"
     );
 
-    // 2) Hot sink received dramatic >= 99% volume reduction AND valid hallow.dedup.count summary!
-    let hot_records = sink_state.total_records();
-    assert!(
-        hot_records <= 10,
-        "expected <= 10 hot records from 4,000 storm logs, got {hot_records}"
-    );
-    let summaries = sink_state.summary_counts();
-    assert!(
-        !summaries.is_empty(),
-        "expected folded summary with hallow.dedup.count"
-    );
-    let summed_counts: i64 = summaries.iter().map(|(_, c)| *c).sum();
-    assert!(
-        summed_counts >= 3_900,
-        "expected folded summary total >= 3900, got {summed_counts} ({summaries:?})"
-    );
+    // 2) The exporter sent all of them.
+    assert_eq!(sink_state.total_records(), 4_000);
 
     // 3) Cold Parquet retained 100.0% (4,000 / 4,000) of raw logs losslessly!
     assert_eq!(
@@ -435,7 +380,7 @@ async fn live_dual_path_log_storm_folds_hot_99pct_and_archives_100pct_cold_parqu
 }
 
 #[test]
-fn single_core_tokenizer_and_drain_folder_throughput_benchmark() {
+fn single_core_tokenizer_throughput_benchmark() {
     let sample = b"2026-12-23T05:14:53Z ERROR db_timeout pool=primary conn_id=98234 ip=10.0.14.22:5432 trace=550e8400-e29b-41d4-a716-446655440000 latency=5002ms";
     let iters = 500_000usize;
     let start = Instant::now();
@@ -451,39 +396,6 @@ fn single_core_tokenizer_and_drain_folder_throughput_benchmark() {
     eprintln!(
         "SIMD memchr tokenizer single-core: {lines_per_sec:.0} lines/sec ({iters} lines in {elapsed:?})"
     );
-
-    // Also measure full end-to-end wire scan + SIMD tokenize + DrainLogFolder storm collapse single-core!
-    let mut folder = hallow::logs::DrainLogFolder::new(&LogsConfig {
-        enabled: true,
-        ..Default::default()
-    });
-    let storm_lines: Vec<String> = (0..1_000)
-        .map(|i| {
-            format!(
-                "2026-12-23T05:14:53Z ERROR db_timeout pool=primary conn_id={i} ip=10.0.1.{}:5432 trace=550e8400-e29b-41d4-a716-{i:012x} latency={}ms",
-                i % 250,
-                500 + (i % 100)
-            )
-        })
-        .collect();
-    let refs: Vec<&[u8]> = storm_lines.iter().map(String::as_bytes).collect();
-    let wire = encode_synthetic_logs_batch(b"checkout-api", 17, b"ERROR", &refs);
-    let drain_batches = 200usize; // 200,000 log records
-    let d_start = Instant::now();
-    let mut emitted = 0u64;
-    for _ in 0..drain_batches {
-        scan_export_logs_request(std::hint::black_box(&wire), |v| {
-            folder.ingest_log(&v, 1_000_000_000, &mut |_| emitted += 1);
-        })
-        .unwrap();
-    }
-    let d_elapsed = d_start.elapsed();
-    #[allow(clippy::cast_precision_loss)]
-    let drain_lps = ((drain_batches * 1_000) as f64) / d_elapsed.as_secs_f64().max(1e-9);
-    eprintln!(
-        "Full wire-scan + SIMD tokenize + Drain fold single-core: {drain_lps:.0} logs/sec (200k logs -> {emitted} immediate in {d_elapsed:?})"
-    );
-    assert_eq!(emitted, 1);
 
     // In release mode tokenizer MUST exceed 1,000,000 lines/sec on a single core.
     #[cfg(not(debug_assertions))]

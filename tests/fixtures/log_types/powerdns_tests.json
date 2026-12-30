@@ -1,0 +1,45 @@
+{
+  "id": "powerdns",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "powerdns_recursor/assets/logs/powerdns_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "Oct 08 15:08:53 cc-test-powerdns pdns_recursor[16261]: Only allowing queries from: 127.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 192.168.0.0/16, 172.16.0.0/12, ::1/128, fc00::/7, fe80::/10",
+      "expected_custom": {
+        "hostname": "cc-test-powerdns",
+        "pid": 16261,
+        "syslog": {
+          "appname": "pdns_recursor"
+        },
+        "timestamp": 24246533000
+      },
+      "expected_message": "Only allowing queries from: 127.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 192.168.0.0/16, 172.16.0.0/12, ::1/128, fc00::/7, fe80::/10",
+      "expected_status": null,
+      "expected_service": "pdns_recursor",
+      "expected_timestamp": 24246533000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Oct 08 15:08:53 cc-test-powerdns pdns_recursor[16261]: Inserting rfc 1918 private space zones",
+      "expected_custom": {
+        "hostname": "cc-test-powerdns",
+        "pid": 16261,
+        "syslog": {
+          "appname": "pdns_recursor"
+        },
+        "timestamp": 24246533000
+      },
+      "expected_message": "Inserting rfc 1918 private space zones",
+      "expected_status": null,
+      "expected_service": "pdns_recursor",
+      "expected_timestamp": 24246533000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -26,7 +26,127 @@ export interface ConnectorInfo {
   liveApplySource?: boolean;
   collectorPreset?: string;
   defaultOAuthTokenUrl?: string;
+  /** The `kind` in the settings, if it is not the id */
+  kind?: string;
+  /** Tells by its address that a saved connection goes to this service */
+  host?: RegExp;
+  /** The header for an API key */
+  authHeader?: string;
+  /** Headers that the service asks for with every request */
+  headers?: { name: string; label: string; value: string }[];
+  /** What the user name is called there */
+  userLabel?: string;
+  /** An AWS service whose address comes from the region */
+  awsService?: string;
+  /** The ways to sign in, if not all of them work there */
+  signIn?: string[];
+  /** What the environment variable holds, if that is not plain */
+  secretHint?: string;
+  /** Can get only the text of a log or all of it, and which one if nobody chooses */
+  messages?: 'json' | 'text';
+  /** Has no address that says https */
+  hasTls?: boolean;
 }
+
+/** A service that takes logs with the OpenTelemetry protocol. Addresses and headers are from its docs. */
+const service = (
+  id: string,
+  name: string,
+  defaultEndpoint: string,
+  host: RegExp,
+  more: Partial<ConnectorInfo>,
+): ConnectorInfo => ({
+  id,
+  name,
+  shortName: name,
+  category: 'destination',
+  protocol: 'HTTPS · OpenTelemetry',
+  summary: `Logs, metrics and traces to ${name}`,
+  defaultEndpoint,
+  defaultCompression: 'gzip',
+  defaultAuthMode: 'api_key',
+  defaultTokenEnv: `${id.toUpperCase()}_API_KEY`,
+  hasTlsProxy: true,
+  kind: 'otlp_http',
+  host,
+  signIn: [more.defaultAuthMode ?? 'api_key'],
+  ...more,
+});
+
+const SERVICES: ConnectorInfo[] = [
+  service('new_relic', 'New Relic', 'https://otlp.nr-data.net', /\bnr-data\.net/, {
+    authHeader: 'api-key',
+    defaultTokenEnv: 'NEW_RELIC_LICENSE_KEY',
+  }),
+  service(
+    'grafana_cloud',
+    'Grafana Cloud',
+    'https://otlp-gateway-your-zone.grafana.net/otlp',
+    /\.grafana\.net/,
+    {
+      defaultAuthMode: 'basic',
+      defaultTokenEnv: 'GRAFANA_CLOUD_TOKEN',
+      userLabel: 'Instance ID',
+    },
+  ),
+  service(
+    'dynatrace',
+    'Dynatrace',
+    'https://your-environment.live.dynatrace.com/api/v2/otlp',
+    /\bdynatrace\.com/,
+    {
+      authHeader: 'authorization',
+      defaultTokenEnv: 'DYNATRACE_AUTHORIZATION',
+      secretHint: 'It holds the word Api-Token, a space and your token.',
+    },
+  ),
+  service('honeycomb', 'Honeycomb', 'https://api.honeycomb.io', /\bhoneycomb\.io/, {
+    authHeader: 'x-honeycomb-team',
+  }),
+  service('axiom', 'Axiom', 'https://api.axiom.co', /\baxiom\.co/, {
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'AXIOM_TOKEN',
+    headers: [{ name: 'x-axiom-dataset', label: 'Dataset', value: 'logs' }],
+  }),
+  service(
+    'better_stack',
+    'Better Stack',
+    'https://your-host.betterstackdata.com',
+    /\bbetterstackdata\.com/,
+    { defaultAuthMode: 'bearer', defaultTokenEnv: 'BETTER_STACK_SOURCE_TOKEN' },
+  ),
+  service(
+    'coralogix',
+    'Coralogix',
+    'https://ingress.your-region.coralogix.com',
+    /\bcoralogix\.(com|us|in)/,
+    {
+      defaultAuthMode: 'bearer',
+      headers: [
+        { name: 'cx-application-name', label: 'Application', value: 'hallow' },
+        { name: 'cx-subsystem-name', label: 'Subsystem', value: 'logs' },
+      ],
+    },
+  ),
+  service(
+    'signoz',
+    'SigNoz Cloud',
+    'https://ingest.your-region.signoz.cloud',
+    /\bsignoz\.cloud/,
+    { authHeader: 'signoz-ingestion-key', defaultTokenEnv: 'SIGNOZ_INGESTION_KEY' },
+  ),
+  service(
+    'elastic_cloud',
+    'Elastic Cloud',
+    'https://your-project.ingest.your-region.aws.elastic.cloud',
+    /\.ingest\..*elastic\.cloud/,
+    {
+      authHeader: 'authorization',
+      defaultTokenEnv: 'ELASTIC_AUTHORIZATION',
+      secretHint: 'It holds the word ApiKey, a space and your key.',
+    },
+  ),
+];
 
 export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   // Destinations
@@ -62,6 +182,8 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     resourceLabel: 'Topic',
     defaultResource: 'hallow-events',
     isKafka: true,
+    messages: 'text',
+    hasTls: true,
     hasTlsProxy: true,
   },
   {
@@ -77,7 +199,10 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'REDPANDA_SASL_PASSWORD',
     resourceLabel: 'Topic',
     defaultResource: 'telemetry-raw',
+    kind: 'kafka',
     isKafka: true,
+    messages: 'text',
+    hasTls: true,
     hasTlsProxy: true,
   },
   {
@@ -131,7 +256,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     protocol: 'HTTPS · SigV4 PutLogEvents',
     summary: 'One log stream for each service',
     defaultEndpoint: 'https://logs.us-east-1.amazonaws.com/',
-    defaultCompression: 'none',
+    defaultCompression: '',
     defaultAuthMode: 'aws_sigv4',
     defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
     databaseLabel: 'Log Group Name',
@@ -140,6 +265,9 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultResource: 'hallow-${service}',
     defaultRegion: 'us-east-1',
     hasRegion: true,
+    awsService: 'logs',
+    messages: 'text',
+    signIn: ['auto', 'aws_sigv4'],
     hasTlsProxy: true,
   },
   {
@@ -211,6 +339,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'SPLUNK_HEC_TOKEN',
     resourceLabel: 'Index',
     defaultResource: 'main',
+    messages: 'text',
     hasTlsProxy: true,
   },
   {
@@ -221,9 +350,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     protocol: 'TCP · S2S v3 Binary',
     summary: 'Straight to Splunk indexers',
     defaultEndpoint: 'splunk-idx.internal:9997',
-    defaultCompression: 'none',
+    defaultCompression: '',
     defaultAuthMode: 'none',
     defaultTokenEnv: '',
+    signIn: ['none'],
+    hasTls: true,
     hasTlsProxy: true,
   },
   {
@@ -237,6 +368,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
     defaultTokenEnv: 'LOKI_TOKEN',
+    messages: 'text',
     hasTlsProxy: true,
   },
   {
@@ -359,10 +491,12 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     protocol: 'TCP / UDP · RFC 6587',
     summary: 'Any syslog server, over TCP, UDP or TLS',
     defaultEndpoint: 'syslog.internal:6514',
-    defaultCompression: 'none',
+    defaultCompression: '',
     defaultAuthMode: 'none',
     defaultTokenEnv: '',
     isSyslog: true,
+    signIn: ['none'],
+    hasTls: true,
     hasTlsProxy: true,
   },
   {
@@ -399,13 +533,15 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     protocol: 'HTTPS · SigV4 PutRecords',
     summary: 'Logs into a stream',
     defaultEndpoint: 'https://kinesis.us-east-1.amazonaws.com',
-    defaultCompression: 'none',
+    defaultCompression: '',
     defaultAuthMode: 'aws_sigv4',
     defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
     resourceLabel: 'Stream Name',
     defaultResource: 'hallow-events',
     defaultRegion: 'us-east-1',
     hasRegion: true,
+    awsService: 'kinesis',
+    signIn: ['auto', 'aws_sigv4'],
     hasTlsProxy: true,
   },
   {
@@ -447,8 +583,98 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'NATS_AUTH_TOKEN',
     resourceLabel: 'Subject',
     defaultResource: 'telemetry.${service}',
+    signIn: ['none', 'bearer', 'basic'],
+    messages: 'text',
+    hasTls: true,
     hasTlsProxy: true,
   },
+  {
+    id: 'object_storage',
+    name: 'Files in a bucket',
+    shortName: 'Files',
+    category: 'destination',
+    protocol: 'S3 · Google Cloud Storage · Azure Blob · MinIO',
+    summary: 'JSON files in a bucket or folder, for other tools',
+    defaultEndpoint: 's3://my-bucket/logs/${service}',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'auto',
+    defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
+    defaultRegion: 'us-east-1',
+    hasRegion: true,
+    signIn: ['auto', 'basic'],
+    userLabel: 'Access key ID',
+    messages: 'json',
+  },
+  {
+    id: 'postgres',
+    name: 'PostgreSQL',
+    shortName: 'Postgres',
+    category: 'destination',
+    protocol: 'TCP / TLS · INSERT',
+    summary: 'Rows in a table that you made',
+    defaultEndpoint: 'postgres://db.example.com:5432/logs',
+    defaultCompression: '',
+    defaultAuthMode: 'basic',
+    defaultTokenEnv: 'PGPASSWORD',
+    resourceLabel: 'Table',
+    defaultResource: 'hallow_logs',
+    signIn: ['none', 'basic'],
+    hasTls: true,
+  },
+  {
+    id: 'redis',
+    name: 'Redis or Valkey',
+    shortName: 'Redis',
+    category: 'destination',
+    protocol: 'TCP / TLS · RPUSH, PUBLISH or XADD',
+    summary: 'A list, a channel or a stream',
+    defaultEndpoint: 'redis://redis.example.com:6379/0',
+    defaultCompression: '',
+    defaultAuthMode: 'basic',
+    defaultTokenEnv: 'REDIS_PASSWORD',
+    resourceLabel: 'Key',
+    defaultResource: 'hallow-events',
+    signIn: ['none', 'basic'],
+    messages: 'json',
+    hasTls: true,
+    hasTlsProxy: true,
+  },
+  {
+    id: 'sqs',
+    name: 'Amazon SQS',
+    shortName: 'AWS SQS',
+    category: 'destination',
+    protocol: 'HTTPS · SendMessageBatch',
+    summary: 'One message for each log, also in FIFO queues',
+    defaultEndpoint: 'https://sqs.us-east-1.amazonaws.com/123456789012/my-queue',
+    defaultCompression: '',
+    defaultAuthMode: 'auto',
+    defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
+    signIn: ['auto', 'aws_sigv4'],
+    messages: 'json',
+    hasTlsProxy: true,
+  },
+  {
+    id: 'firehose',
+    name: 'Amazon Data Firehose',
+    shortName: 'Firehose',
+    category: 'destination',
+    protocol: 'HTTPS · PutRecordBatch',
+    summary: 'A stream that writes to S3, Redshift and others',
+    defaultEndpoint: 'https://firehose.us-east-1.amazonaws.com',
+    defaultCompression: '',
+    defaultAuthMode: 'auto',
+    defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
+    resourceLabel: 'Stream name',
+    defaultResource: '',
+    defaultRegion: 'us-east-1',
+    hasRegion: true,
+    awsService: 'firehose',
+    signIn: ['auto', 'aws_sigv4'],
+    messages: 'json',
+    hasTlsProxy: true,
+  },
+  ...SERVICES,
   {
     id: 'webhook',
     name: 'Webhook',
@@ -888,8 +1114,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
 ];
 
-export function getConnectorInfo(kind: string): ConnectorInfo {
+/** What the console knows about a kind of connection, or about the service at its address. */
+export function getConnectorInfo(kind: string, endpoint = ''): ConnectorInfo {
   const normalized = kind.toLowerCase();
+  const known = SERVICES.find((c) => c.kind === normalized && c.host?.test(endpoint));
+  if (known) return known;
   const exact = CONNECTOR_CATALOG.find((c) => c.id === normalized);
   if (exact) return exact;
   return {
@@ -906,6 +1135,10 @@ export function getConnectorInfo(kind: string): ConnectorInfo {
     hasTlsProxy: true,
   };
 }
+
+/** The icon of a connection. */
+export const iconOf = (kind: string, endpoint: string): string =>
+  SERVICES.find((c) => c === getConnectorInfo(kind, endpoint))?.id ?? kind;
 
 interface ConnectorIconProps {
   kind: string;
@@ -925,9 +1158,19 @@ const GLYPHS: Record<string, string> = {
   gelf: 'M4 12h4l2-5 4 10 2-5h4',
   col_okta: 'M12 12a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7ZM5 20a7 7 0 0 1 14 0',
   shield: 'M12 3.5 5 6.4v4.8c0 4.2 3 7.2 7 8.8 4-1.6 7-4.6 7-8.8V6.4z',
+  object_storage: 'M5 7h14l-1.8 12H6.8zM5 7c0-1.7 3.1-3 7-3s7 1.3 7 3-3.1 3-7 3-7-1.3-7-3Z',
+  postgres:
+    'M5 6.5c0-1.7 3.1-3 7-3s7 1.3 7 3-3.1 3-7 3-7-1.3-7-3Zv11c0 1.7 3.1 3 7 3s7-1.3 7-3v-11M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3',
+  redis: 'M4 8l8-4 8 4-8 4zM4 12l8 4 8-4M4 16l8 4 8-4',
+  sqs: 'M4 7h4v10H4zM10 7h4v10h-4zM16 7h4v10h-4z',
+  firehose: 'M4 7h9M4 12h13M4 17h9M14 8.5l3.5 3.5-3.5 3.5',
+  service: 'M7.5 18a4 4 0 0 1-.6-7.9 5.5 5.5 0 0 1 10.6 1.3A3.4 3.4 0 0 1 17 18z',
   webhook:
     'M9.5 14.5 14.5 9.5M8.2 11.4l-1.5 1.5a3 3 0 1 0 4.2 4.2l1.5-1.5M15.8 12.6l1.5-1.5a3 3 0 1 0-4.2-4.2l-1.5 1.5',
 };
+
+const glyph = (id: string): string =>
+  GLYPHS[id] ?? (SERVICES.some((c) => c.id === id) ? GLYPHS.service : GLYPHS.webhook);
 
 export function ConnectorIcon(props: ConnectorIconProps) {
   const h = () => props.size ?? 28;
@@ -940,7 +1183,7 @@ export function ConnectorIcon(props: ConnectorIconProps) {
       fallback={
         <span class="conn-icon" style={box()} aria-hidden="true">
           <svg viewBox="0 0 24 24">
-            <path d={GLYPHS[props.kind.toLowerCase().replace(/^src_/, '')] ?? GLYPHS.webhook} />
+            <path d={glyph(props.kind.toLowerCase().replace(/^src_/, ''))} />
           </svg>
         </span>
       }

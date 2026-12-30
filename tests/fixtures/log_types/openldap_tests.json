@@ -1,0 +1,162 @@
+{
+  "id": "openldap",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "openldap/assets/logs/openldap_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "[19-06-2019 09:12:19] slapd debug  conn=1008 op=2 do_unbind",
+      "expected_custom": {
+        "date": 1560935539000,
+        "function": {
+          "name": "do_unbind"
+        },
+        "level": "debug",
+        "logger": {
+          "name": "slapd",
+          "operation": 2,
+          "thread_id": 1008
+        }
+      },
+      "expected_message": "[19-06-2019 09:12:19] slapd debug  conn=1008 op=2 do_unbind",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1560935539000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[19-06-2019 09:12:06] slapd debug  => access_allowed: search access to \"olcDatabase={-1}frontend,cn=config\" \"objectClass\" requested",
+      "expected_custom": {
+        "date": 1560935526000,
+        "function": {
+          "io": "=>",
+          "name": "access_allowed"
+        },
+        "level": "debug",
+        "logger": {
+          "name": "slapd"
+        },
+        "message": "search access to \"olcDatabase={-1}frontend,cn=config\" \"objectClass\" requested"
+      },
+      "expected_message": "[19-06-2019 09:12:06] slapd debug  => access_allowed: search access to \"olcDatabase={-1}frontend,cn=config\" \"objectClass\" requested",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1560935526000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[19-06-2019 09:12:06] slapd debug  <= check a_dn_pat: gidNumber=0+uidNumber=0,cn=peercred,cn=external,cn=auth",
+      "expected_custom": {
+        "date": 1560935526000,
+        "function": {
+          "io": "<=",
+          "name": "check a_dn_pat"
+        },
+        "level": "debug",
+        "logger": {
+          "name": "slapd"
+        },
+        "message": "gidNumber=0+uidNumber=0,cn=peercred,cn=external,cn=auth"
+      },
+      "expected_message": "[19-06-2019 09:12:06] slapd debug  <= check a_dn_pat: gidNumber=0+uidNumber=0,cn=peercred,cn=external,cn=auth",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1560935526000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[19-06-2019 12:40:17] slapd debug  conn=1015 fd=12 ACCEPT from IP=192.168.100.9:39994 (IP=192.168.1.1:389)",
+      "expected_custom": {
+        "date": 1560948017000,
+        "function": {
+          "name": "ACCEPT"
+        },
+        "level": "debug",
+        "logger": {
+          "fd": 12,
+          "name": "slapd",
+          "thread_id": 1015
+        },
+        "network": {
+          "client": {
+            "ip": "192.168.100.9",
+            "port": "39994"
+          },
+          "destination": {
+            "ip": "192.168.1.1",
+            "port": "389"
+          }
+        }
+      },
+      "expected_message": "[19-06-2019 12:40:17] slapd debug  conn=1015 fd=12 ACCEPT from IP=192.168.100.9:39994 (IP=192.168.1.1:389)",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1560948017000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[19-06-2019 12:28:30] slapd debug  conn=1014 fd=12 ACCEPT from PATH=/var/run/slapd/ldapi (PATH=/var/run/slapd/ldapi/dest)",
+      "expected_custom": {
+        "date": 1560947310000,
+        "destination": {
+          "path": "/var/run/slapd/ldapi/dest"
+        },
+        "function": {
+          "name": "ACCEPT"
+        },
+        "level": "debug",
+        "logger": {
+          "fd": 12,
+          "name": "slapd",
+          "thread_id": 1014
+        },
+        "source": {
+          "path": "/var/run/slapd/ldapi"
+        }
+      },
+      "expected_message": "[19-06-2019 12:28:30] slapd debug  conn=1014 fd=12 ACCEPT from PATH=/var/run/slapd/ldapi (PATH=/var/run/slapd/ldapi/dest)",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1560947310000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[19-06-2019 12:40:17] slapd debug  conn=1015 op=1 SEARCH RESULT tag=101 err=32 nentries=0 text=",
+      "expected_custom": {
+        "date": 1560948017000,
+        "function": {
+          "name": "SEARCH RESULT"
+        },
+        "level": "debug",
+        "logger": {
+          "name": "slapd",
+          "operation": 1,
+          "thread_id": 1015
+        },
+        "message": {
+          "err": 32,
+          "nentries": 0,
+          "tag": 101
+        }
+      },
+      "expected_message": "[19-06-2019 12:40:17] slapd debug  conn=1015 op=1 SEARCH RESULT tag=101 err=32 nentries=0 text=",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1560948017000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

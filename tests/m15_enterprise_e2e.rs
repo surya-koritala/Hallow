@@ -9,30 +9,23 @@ use hallow::async_enrich::{HttpEnrichConfig, RedisEnrichConfig};
 use hallow::config::{ClientTlsConfig, HallowConfig, ServerTlsConfig};
 use hallow::enterprise::auth::{AuthConfig, MtlsRoleRule, Role, TokenRule};
 use hallow::enterprise::fleet::{LeaderConfig, start_leader};
-use hallow::enterprise::saml::SamlConfig;
 use hallow::lookup::{LookupRegistry, LookupsConfig};
 use hallow::pipeline::{
     PipelineDef, PipelineEngine, PipelineVmState, PipelinesConfig, RouteConfig, TransformStep,
 };
 use hallow::server;
-use hallow::sources::collectors::encode_base64;
 use hallow::tape::{EventKind, EventTape};
 use hallow::tls::build_http_client;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
+use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
-use ring::digest;
-use ring::rand::SystemRandom;
-use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
-use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs;
 use std::net::SocketAddr;
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -62,292 +55,6 @@ async fn http_call(
         headers,
         String::from_utf8_lossy(&bytes).into_owned(),
     )
-}
-
-fn generate_ephemeral_rsa_cert_and_key() -> (String, RsaKeyPair) {
-    let dir = std::env::temp_dir().join(format!(
-        "hallow-m15-saml-e2e-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    let key_pem_path = dir.join("idp.key");
-    let key_der_path = dir.join("idp.der");
-    let cert_pem_path = dir.join("idp.crt");
-
-    let st = Command::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            key_pem_path.to_str().unwrap(),
-            "-out",
-            cert_pem_path.to_str().unwrap(),
-            "-days",
-            "1",
-            "-subj",
-            "/CN=idp.e2e.local",
-        ])
-        .status()
-        .unwrap();
-    assert!(st.success(), "openssl req failed");
-
-    let st2 = Command::new("openssl")
-        .args([
-            "pkcs8",
-            "-topk8",
-            "-nocrypt",
-            "-in",
-            key_pem_path.to_str().unwrap(),
-            "-outform",
-            "DER",
-            "-out",
-            key_der_path.to_str().unwrap(),
-        ])
-        .status()
-        .unwrap();
-    assert!(st2.success(), "openssl pkcs8 failed");
-
-    let cert_pem = fs::read_to_string(&cert_pem_path).unwrap();
-    let der = fs::read(&key_der_path).unwrap();
-    let _ = fs::remove_dir_all(&dir);
-    let pair = RsaKeyPair::from_pkcs8(&der)
-        .or_else(|_| RsaKeyPair::from_der(&der))
-        .unwrap();
-    (cert_pem, pair)
-}
-
-fn build_signed_saml_response_b64(rsa: &RsaKeyPair, entity_id: &str) -> String {
-    let assertion_no_sig = format!(
-        concat!(
-            r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_e2e1">"#,
-            r#"<saml:Issuer>https://idp.e2e.local</saml:Issuer>"#,
-            r#"<saml:Subject><saml:NameID>surya@e2e.local</saml:NameID></saml:Subject>"#,
-            r#"<saml:Conditions NotBefore="2020-01-01T00:00:00Z" NotOnOrAfter="2099-01-01T00:00:00Z">"#,
-            r#"<saml:AudienceRestriction><saml:Audience>{entity_id}</saml:Audience></saml:AudienceRestriction>"#,
-            r#"</saml:Conditions>"#,
-            r#"<saml:AttributeStatement><saml:Attribute Name="groups">"#,
-            r#"<saml:AttributeValue>secops-admins</saml:AttributeValue>"#,
-            r#"</saml:Attribute></saml:AttributeStatement>"#,
-            r#"</saml:Assertion>"#
-        ),
-        entity_id = entity_id
-    );
-    let digest_b64 =
-        encode_base64(digest::digest(&digest::SHA256, assertion_no_sig.as_bytes()).as_ref());
-    let signed_info = format!(
-        concat!(
-            r#"<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">"#,
-            r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>"#,
-            r#"<ds:Reference URI="&#35;_e2e1">"#,
-            r#"<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>"#,
-            r#"<ds:DigestValue>{digest_b64}</ds:DigestValue>"#,
-            r#"</ds:Reference></ds:SignedInfo>"#
-        ),
-        digest_b64 = digest_b64
-    );
-    let mut sig = vec![0u8; rsa.public().modulus_len()];
-    rsa.sign(
-        &RSA_PKCS1_SHA256,
-        &SystemRandom::new(),
-        signed_info.as_bytes(),
-        &mut sig,
-    )
-    .unwrap();
-    let sig_b64 = encode_base64(&sig);
-    let sig_block = format!(
-        r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue></ds:Signature>"#
-    );
-    let signed_assertion =
-        assertion_no_sig.replacen("<saml:Subject>", &format!("{sig_block}<saml:Subject>"), 1);
-    let xml = format!(
-        r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" ID="_r1">{signed_assertion}</samlp:Response>"#
-    );
-    encode_base64(xml.as_bytes())
-}
-
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn live_saml_sso_endpoints_verify_signature_mint_jwt_and_authorize_fleet() {
-    let (idp_cert_pem, rsa) = generate_ephemeral_rsa_cert_and_key();
-    let mut group_role_map = BTreeMap::new();
-    group_role_map.insert("secops-admins".to_owned(), "admin".to_owned());
-
-    let leader = start_leader(LeaderConfig {
-        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-        auth: AuthConfig {
-            saml: SamlConfig {
-                enabled: true,
-                entity_id: "urn:hallow:sp:e2e".to_owned(),
-                acs_url: "http://127.0.0.1/api/v1/auth/saml/acs".to_owned(),
-                idp_sso_url: "https://idp.e2e.local/sso".to_owned(),
-                idp_cert_pem,
-                group_role_map,
-                session_secret: "e2e-saml-session-signing-secret".to_owned(),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-
-    let base = format!("http://{}", leader.addr);
-    let client = build_http_client(&ClientTlsConfig::default(), false).unwrap();
-
-    // 1. Metadata XML is publicly served
-    let (st, hdrs, xml) = http_call(
-        &client,
-        Method::GET,
-        &format!("{base}/api/v1/auth/saml/metadata"),
-        None,
-        None,
-        "",
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(
-        hdrs.get(CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("samlmetadata+xml")
-    );
-    assert!(xml.contains("urn:hallow:sp:e2e"));
-
-    // 2. Login endpoint redirects to IdP with SAMLRequest + RelayState
-    let (st, hdrs, _) = http_call(
-        &client,
-        Method::GET,
-        &format!("{base}/api/v1/auth/saml/login?RelayState=%2Ffleet"),
-        None,
-        None,
-        "",
-    )
-    .await;
-    assert_eq!(st, StatusCode::FOUND);
-    let loc = hdrs.get(LOCATION).unwrap().to_str().unwrap();
-    assert!(loc.starts_with("https://idp.e2e.local/sso?SAMLRequest="));
-    assert!(loc.contains("RelayState="));
-
-    // 3. Protected endpoint rejects unauthenticated caller
-    let (st, _, _) = http_call(
-        &client,
-        Method::GET,
-        &format!("{base}/api/v1/whoami"),
-        None,
-        None,
-        "",
-    )
-    .await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED);
-
-    // 4. ACS validates signed RSA-SHA256 SAMLResponse and returns HS256 session_jwt
-    let b64 = build_signed_saml_response_b64(&rsa, "urn:hallow:sp:e2e");
-    let encoded_form = format!(
-        "SAMLResponse={}",
-        b64.replace('+', "%2B")
-            .replace('/', "%2F")
-            .replace('=', "%3D")
-    );
-    let (st, _, acs_json) = http_call(
-        &client,
-        Method::POST,
-        &format!("{base}/api/v1/auth/saml/acs"),
-        None,
-        Some("application/x-www-form-urlencoded"),
-        &encoded_form,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "ACS failed: {acs_json}");
-    assert!(acs_json.contains("\"role\":\"admin\""));
-    let marker = "\"session_jwt\":\"";
-    let start = acs_json.find(marker).unwrap() + marker.len();
-    let end = start + acs_json[start..].find('"').unwrap();
-    let session_jwt = acs_json[start..end].to_owned();
-    assert!(!session_jwt.is_empty());
-
-    // 4b. ACS also accepts JSON SAMLResponse and rejects missing or tampered payloads cleanly
-    let (st, _, _) = http_call(
-        &client,
-        Method::POST,
-        &format!("{base}/api/v1/auth/saml/acs"),
-        None,
-        Some("application/json"),
-        &format!(r#"{{"SAMLResponse":"{b64}"}}"#),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, _, _) = http_call(
-        &client,
-        Method::POST,
-        &format!("{base}/api/v1/auth/saml/acs"),
-        None,
-        Some("application/x-www-form-urlencoded"),
-        "OtherField=1",
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
-    let (st, _, _) = http_call(
-        &client,
-        Method::POST,
-        &format!("{base}/api/v1/auth/saml/acs"),
-        None,
-        Some("application/x-www-form-urlencoded"),
-        "SAMLResponse=not-valid-saml",
-    )
-    .await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED);
-
-    // 5. Session JWT authorizes /api/v1/whoami AND admin group creation!
-    let (st, _, who) = http_call(
-        &client,
-        Method::GET,
-        &format!("{base}/api/v1/whoami"),
-        Some(&session_jwt),
-        None,
-        "",
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "whoami failed: {who}");
-    assert!(who.contains("\"auth_method\":\"saml\""));
-    assert!(who.contains("\"saml_enabled\":true"));
-    assert!(who.contains("\"crypto_provider\":"));
-
-    let (st, _, _) = http_call(
-        &client,
-        Method::POST,
-        &format!("{base}/api/v1/groups"),
-        Some(&session_jwt),
-        Some("application/json"),
-        r#"{"name":"saml-group","description":"created via SAML SSO"}"#,
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-
-    // 6. Audit log recorded the SAML login & group creation cleanly
-    let (st, _, audit) = http_call(
-        &client,
-        Method::GET,
-        &format!("{base}/api/v1/audit"),
-        Some(&session_jwt),
-        None,
-        "",
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(audit.contains("\"action\":\"saml.login\""));
-
-    leader.shutdown().await;
 }
 
 #[tokio::test]
@@ -570,13 +277,15 @@ async fn live_collector_dry_run_and_async_redis_http_enrichment_pipeline_e2e() {
     let leader = start_leader(LeaderConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         auth: AuthConfig {
-            tokens: vec![TokenRule {
-                subject: "ops".to_owned(),
-                token: "ops-tok".to_owned(),
-                role: Role::Operator,
-                groups: vec!["*".to_owned()],
-                ..Default::default()
-            }],
+            tokens: [Role::Operator, Role::Editor]
+                .map(|role| TokenRule {
+                    subject: role.as_str().to_owned(),
+                    token: format!("{}-tok", role.as_str()),
+                    role,
+                    groups: vec!["*".to_owned()],
+                    ..Default::default()
+                })
+                .into(),
             ..Default::default()
         },
         ..Default::default()
@@ -607,11 +316,22 @@ async fn live_collector_dry_run_and_async_redis_http_enrichment_pipeline_e2e() {
     assert!(body_standalone.contains("\"records_found\":1"));
     assert!(body_standalone.contains("next-cf-9"));
 
+    let (st, _, _) = http_call(
+        &client,
+        Method::POST,
+        &format!("http://{}/api/v1/collectors/test", leader.addr),
+        Some("operator-tok"),
+        Some("application/json"),
+        &test_body,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
     let (st, _, body_leader) = http_call(
         &client,
         Method::POST,
         &format!("http://{}/api/v1/collectors/test", leader.addr),
-        Some("ops-tok"),
+        Some("editor-tok"),
         Some("application/json"),
         &test_body,
     )
@@ -623,7 +343,7 @@ async fn live_collector_dry_run_and_async_redis_http_enrichment_pipeline_e2e() {
     );
     assert!(body_leader.contains("\"ok\":true"));
 
-    // Invalid collector test body -> 400, bad method -> 405, leader unauth -> 401, disabled SAML -> 400
+    // Invalid collector test body -> 400, bad method -> 405, leader unauth -> 401
     let (st, _, _) = http_call(
         &client,
         Method::POST,
@@ -657,28 +377,6 @@ async fn live_collector_dry_run_and_async_redis_http_enrichment_pipeline_e2e() {
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    let (st, _, _) = http_call(
-        &client,
-        Method::GET,
-        &format!("http://{}/api/v1/auth/saml/login", leader.addr),
-        None,
-        None,
-        "",
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
-    let (st, _, _) = http_call(
-        &client,
-        Method::POST,
-        &format!("http://{}/api/v1/auth/saml/acs", leader.addr),
-        None,
-        Some("application/x-www-form-urlencoded"),
-        "SAMLResponse=abc",
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
     // 4. Test EnrichRedis + EnrichHttp inside compiled PipelineEngine + LookupRegistry!
     let reg = LookupRegistry::load(&LookupsConfig {
         redis: vec![RedisEnrichConfig {
@@ -704,6 +402,7 @@ async fn live_collector_dry_run_and_async_redis_http_enrichment_pipeline_e2e() {
             pipeline: "p_async".to_owned(),
             output: "default".to_owned(),
             final_route: true,
+            copy: false,
         }],
         pipelines: vec![PipelineDef {
             name: "p_async".to_owned(),

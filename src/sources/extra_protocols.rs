@@ -444,7 +444,7 @@ async fn emit_nats_log_blocking(
     payload: &[u8],
     stop: &mut StreamStop,
 ) {
-    let mut enc = OtlpLogBatchEncoder::new("hallow.nats");
+    let mut enc = OtlpLogBatchEncoder::new("hallow.source.nats");
     let mut attrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(3);
     attrs.push((b"nats.subject", subject.as_bytes()));
     if let Some(r) = reply {
@@ -487,7 +487,7 @@ fn emit_nats_log(
     headers: Option<&[u8]>,
     payload: &[u8],
 ) {
-    let mut enc = OtlpLogBatchEncoder::new("hallow.nats");
+    let mut enc = OtlpLogBatchEncoder::new("hallow.source.nats");
     let mut attrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(3);
     attrs.push((b"nats.subject", subject.as_bytes()));
     if let Some(r) = reply {
@@ -1111,7 +1111,7 @@ fn decode_influx_with_precision(
     } else {
         default_service
     };
-    let mut enc = OtlpMetricBatchEncoder::new("hallow.influx", svc.as_bytes());
+    let mut enc = OtlpMetricBatchEncoder::new("hallow.source.influx", svc.as_bytes());
     let mut bad_lines = 0usize;
     for line in text.split('\n') {
         let trimmed = line.trim();
@@ -1148,7 +1148,7 @@ pub fn decode_graphite_plaintext(
     } else {
         default_service
     };
-    let mut enc = OtlpMetricBatchEncoder::new("hallow.graphite", svc.as_bytes());
+    let mut enc = OtlpMetricBatchEncoder::new("hallow.source.graphite", svc.as_bytes());
     let mut bad_lines = 0usize;
     for line in text.split('\n') {
         let trimmed = line.trim();
@@ -1581,7 +1581,7 @@ fn decompress_gelf(raw: &[u8], max_decompressed: usize) -> Result<Vec<u8>, &'sta
     }
 }
 
-const fn gelf_syslog_level_to_otlp(level: i64) -> (u8, &'static [u8]) {
+pub(super) const fn gelf_syslog_level_to_otlp(level: i64) -> (u8, &'static [u8]) {
     match level {
         0..=2 => (21, b"FATAL"),
         3 => (17, b"ERROR"),
@@ -1667,7 +1667,7 @@ pub fn decode_gelf_payload(
     } else {
         default_service
     };
-    let mut enc = OtlpLogBatchEncoder::new("hallow.gelf");
+    let mut enc = OtlpLogBatchEncoder::new("hallow.source.gelf");
     enc.push_record(
         svc.as_bytes(),
         timestamp_ns,
@@ -2448,7 +2448,7 @@ pub fn spawn_snmp_trap_source(
                     } else {
                         &default_service
                     };
-                    let mut enc = OtlpLogBatchEncoder::new("hallow.snmp");
+                    let mut enc = OtlpLogBatchEncoder::new("hallow.source.snmp");
                     enc.push_record(
                         svc.as_bytes(),
                         0,
@@ -2763,7 +2763,7 @@ pub fn decode_wef_xml_events(raw: &[u8], default_service: &str) -> Option<(Bytes
     if xml.trim().is_empty() || contains_xml_bomb_marker(xml) {
         return None;
     }
-    let mut enc = OtlpLogBatchEncoder::new("hallow.wef");
+    let mut enc = OtlpLogBatchEncoder::new("hallow.source.wef");
     let mut rem = xml;
     let mut count = 0usize;
     while let Some((_, inner, tail)) = find_next_element(rem, "Event") {

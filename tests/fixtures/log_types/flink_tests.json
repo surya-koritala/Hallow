@@ -1,0 +1,60 @@
+{
+  "id": "flink",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "flink/assets/logs/flink_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2020-02-03 18:43:07,009 WARN  org.apache.kafka.clients.producer.ProducerConfig              - The configuration 'group.id' was supplied but isn't a known config.",
+      "expected_custom": {
+        "level": "WARN",
+        "logger": {
+          "name": "org.apache.kafka.clients.producer.ProducerConfig"
+        },
+        "timestamp": 1580755387009
+      },
+      "expected_message": "The configuration 'group.id' was supplied but isn't a known config.",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1580755387009,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-02-03 18:43:07,389 INFO  org.apache.kafka.common.utils.AppInfoParser                   - Kafka version: 2.2.0",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "name": "org.apache.kafka.common.utils.AppInfoParser"
+        },
+        "timestamp": 1580755387389
+      },
+      "expected_message": "Kafka version: 2.2.0",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1580755387389,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-02-03 18:43:12,251 INFO  org.apache.flink.streaming.api.functions.sink.TwoPhaseCommitSinkFunction  - FlinkKafkaProducer 1/2 - checkpoint 88 complete, committing transaction TransactionHolder{handle=KafkaTransactionState [transactionalId=null, producerId=-1, epoch=-1], transactionStartTime=1580755391235} from checkpoint 88",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "name": "org.apache.flink.streaming.api.functions.sink.TwoPhaseCommitSinkFunction"
+        },
+        "timestamp": 1580755392251
+      },
+      "expected_message": "FlinkKafkaProducer 1/2 - checkpoint 88 complete, committing transaction TransactionHolder{handle=KafkaTransactionState [transactionalId=null, producerId=-1, epoch=-1], transactionStartTime=1580755391235} from checkpoint 88",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1580755392251,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

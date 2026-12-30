@@ -1,0 +1,72 @@
+{
+  "id": "dagster-plus",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "dagster/assets/logs/dagster-plus_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"run_id\" : \"a3bcb088-1640-40dc-9701-4b554c0b9cac\",\n  \"event_type\" : \"STEP_WORKER_STARTED\",\n  \"job_name\" : \"diamond_asset_job\",\n  \"service\" : \"dagster-plus\",\n  \"message\" : \"Executing step \\\"diamond_final_asset\\\" in subprocess.\",\n  \"timestamp\" : \"1747684829.8596163\",\n  \"deployment\" : \"prod\"\n}",
+      "expected_custom": {
+        "dagster-plus": {
+          "event_type": "STEP_WORKER_STARTED"
+        },
+        "deployment": "prod",
+        "job_name": "diamond_asset_job",
+        "run_id": "a3bcb088-1640-40dc-9701-4b554c0b9cac",
+        "service": "dagster-plus",
+        "status": "info",
+        "timestamp": "1747684829.8596163"
+      },
+      "expected_message": "Executing step \"diamond_final_asset\" in subprocess.",
+      "expected_status": "info",
+      "expected_service": "dagster-plus",
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"run_id\" : \"ff550567-4f6f-4aa0-a7b1-548d97a99170\",\n  \"event_type\" : \"STEP_FAILURE\",\n  \"job_name\" : \"__ASSET_JOB\",\n  \"service\" : \"dagster-plus\",\n  \"message\" : \"Execution of step \\\"dbt_non_partitioned_models\\\" failed.\",\n  \"timestamp\" : \"1747684973.981837\",\n  \"deployment\" : \"prod\"\n}",
+      "expected_custom": {
+        "dagster-plus": {
+          "event_type": "STEP_FAILURE"
+        },
+        "deployment": "prod",
+        "job_name": "__ASSET_JOB",
+        "run_id": "ff550567-4f6f-4aa0-a7b1-548d97a99170",
+        "service": "dagster-plus",
+        "status": "error",
+        "timestamp": "1747684973.981837"
+      },
+      "expected_message": "Execution of step \"dbt_non_partitioned_models\" failed.",
+      "expected_status": "error",
+      "expected_service": "dagster-plus",
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"run_id\" : \"a3bcb088-1640-40dc-9701-4b554c0b9cac\",\n  \"event_type\" : \"ENGINE_EVENT\",\n  \"job_name\" : \"diamond_asset_job\",\n  \"service\" : \"dagster-plus\",\n  \"message\" : \"Starting run metrics thread with container_metrics_enabled=True and python_metrics_enabled=False\",\n  \"timestamp\" : \"1747684824.7399628\",\n  \"deployment\" : \"prod\"\n}",
+      "expected_custom": {
+        "dagster-plus": {
+          "event_type": "ENGINE_EVENT"
+        },
+        "deployment": "prod",
+        "job_name": "diamond_asset_job",
+        "run_id": "a3bcb088-1640-40dc-9701-4b554c0b9cac",
+        "service": "dagster-plus",
+        "status": "info",
+        "timestamp": "1747684824.7399628"
+      },
+      "expected_message": "Starting run metrics thread with container_metrics_enabled=True and python_metrics_enabled=False",
+      "expected_status": "info",
+      "expected_service": "dagster-plus",
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

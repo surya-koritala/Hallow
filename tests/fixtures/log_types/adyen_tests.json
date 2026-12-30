@@ -1,0 +1,143 @@
+{
+  "id": "adyen",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "adyen/assets/logs/adyen_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n\t\"notificationItems\": [\n\t\t{\n\t\t\t\"NotificationRequestItem\": {\n\t\t\t\t\"eventCode\": \"AUTHORISATION\",\n\t\t\t\t\"merchantAccountCode\": \"ABCD123\",\n\t\t\t\t\"reason\": \"1234:7777:12/2012\",\n\t\t\t\t\"amount\": {\n\t\t\t\t\t\"currency\": \"EUR\",\n\t\t\t\t\t\"value\": 101\n\t\t\t\t},\n\t\t\t\t\"operations\": [\n\t\t\t\t\t\"CANCEL\",\n\t\t\t\t\t\"CAPTURE\",\n\t\t\t\t\t\"REFUND\"\n\t\t\t\t],\n\t\t\t\t\"success\": \"true\",\n\t\t\t\t\"paymentMethod\": \"visa\",\n\t\t\t\t\"additionalData\": {\n\t\t\t\t\t\"expiryDate\": \"12/2012\",\n\t\t\t\t\t\"authCode\": \"1234\",\n\t\t\t\t\t\"cardSummary\": \"7777\",\n\t\t\t\t\t\"totalFraudScore\": \"10\",\n\t\t\t\t\t\"hmacSignature\": \"snUIAaCX6vgmaF4vr65BYPyvl4D9QX1VICKbpBXD8=\",\n\t\t\t\t\t\"NAME2\": \"VALUE2\",\n\t\t\t\t\t\"NAME1\": \"VALUE1\",\n\t\t\t\t\t\"fraudCheck-6-ShopperIpUsage\": \"10\"\n\t\t\t\t},\n\t\t\t\t\"merchantReference\": \"8313840770001\",\n\t\t\t\t\"pspReference\": \"PB5FVSKW5N6DN65\",\n\t\t\t\t\"eventDate\": \"2024-09-24T14:47:01+02:00\"\n\t\t\t}\n\t\t}\n\t],\n\t\"live\": \"true\"\n}",
+      "input_service": "transaction",
+      "expected_custom": {
+        "eventDate": "2024-09-24T14:47:01+02:00",
+        "evt": {
+          "name": "AUTHORISATION"
+        },
+        "live": "true",
+        "notificationItems": [
+          {
+            "NotificationRequestItem": {
+              "additionalData": {
+                "NAME1": "VALUE1",
+                "NAME2": "VALUE2",
+                "authCode": "1234",
+                "cardSummary": "7777",
+                "expiryDate": "12/2012",
+                "fraudCheck-6-ShopperIpUsage": "10",
+                "hmacSignature": "snUIAaCX6vgmaF4vr65BYPyvl4D9QX1VICKbpBXD8=",
+                "totalFraudScore": "10"
+              },
+              "amount": {
+                "currency": "EUR",
+                "value": 101
+              },
+              "eventCode": "AUTHORISATION",
+              "eventDate": "2024-09-24T14:47:01+02:00",
+              "merchantAccountCode": "ABCD123",
+              "merchantReference": "8313840770001",
+              "operations": [
+                "CANCEL",
+                "CAPTURE",
+                "REFUND"
+              ],
+              "paymentMethod": "visa",
+              "pspReference": "PB5FVSKW5N6DN65",
+              "reason": "1234:7777:12/2012",
+              "success": "true"
+            }
+          }
+        ],
+        "pspReference": "PB5FVSKW5N6DN65",
+        "service": "transaction"
+      },
+      "expected_message": "{\n  \"notificationItems\" : [ {\n    \"NotificationRequestItem\" : {\n      \"eventCode\" : \"AUTHORISATION\",\n      \"merchantAccountCode\" : \"ABCD123\",\n      \"reason\" : \"1234:7777:12/2012\",\n      \"amount\" : {\n        \"currency\" : \"EUR\",\n        \"value\" : 101\n      },\n      \"operations\" : [ \"CANCEL\", \"CAPTURE\", \"REFUND\" ],\n      \"success\" : \"true\",\n      \"paymentMethod\" : \"visa\",\n      \"additionalData\" : {\n        \"expiryDate\" : \"12/2012\",\n        \"authCode\" : \"1234\",\n        \"cardSummary\" : \"7777\",\n        \"totalFraudScore\" : \"10\",\n        \"hmacSignature\" : \"snUIAaCX6vgmaF4vr65BYPyvl4D9QX1VICKbpBXD8=\",\n        \"NAME2\" : \"VALUE2\",\n        \"NAME1\" : \"VALUE1\",\n        \"fraudCheck-6-ShopperIpUsage\" : \"10\"\n      },\n      \"merchantReference\" : \"8313840770001\",\n      \"pspReference\" : \"PB5FVSKW5N6DN65\",\n      \"eventDate\" : \"2024-09-24T14:47:01+02:00\"\n    }\n  } ],\n  \"live\" : \"true\"\n}",
+      "expected_status": null,
+      "expected_service": "transaction",
+      "expected_timestamp": 1727182021000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n\t\"notificationItems\": [\n\t\t{\n\t\t\t\"NotificationRequestItem\": {\n\t\t\t\t\"eventCode\": \"PAYOUT_THIRDPARTY\",\n\t\t\t\t\"merchantAccountCode\": \"ABCD123\",\n\t\t\t\t\"originalReference\": \"pspReference of the PAYOUT_THIRDPARTY\",\n\t\t\t\t\"reason\": \"\",\n\t\t\t\t\"amount\": {\n\t\t\t\t\t\"currency\": \"EUR\",\n\t\t\t\t\t\"value\": 0\n\t\t\t\t},\n\t\t\t\t\"success\": \"true\",\n\t\t\t\t\"additionalData\": {\n\t\t\t\t\t\"hmacSignature\": \"moFrJq/s/SzE8devOIm2EYFaEQQsRWHp8e4OdwB5Y=\"\n\t\t\t\t},\n\t\t\t\t\"merchantReference\": \"testMerchantRf1\",\n\t\t\t\t\"pspReference\": \"HVC6JNTJW3DV65\",\n\t\t\t\t\"eventDate\": \"2024-09-24T14:48:29+02:00\"\n\t\t\t}\n\t\t}\n\t],\n\t\"live\": \"true\"\n}",
+      "input_service": "payout",
+      "expected_custom": {
+        "eventDate": "2024-09-24T14:48:29+02:00",
+        "evt": {
+          "name": "PAYOUT_THIRDPARTY"
+        },
+        "live": "true",
+        "notificationItems": [
+          {
+            "NotificationRequestItem": {
+              "additionalData": {
+                "hmacSignature": "moFrJq/s/SzE8devOIm2EYFaEQQsRWHp8e4OdwB5Y="
+              },
+              "amount": {
+                "currency": "EUR",
+                "value": 0
+              },
+              "eventCode": "PAYOUT_THIRDPARTY",
+              "eventDate": "2024-09-24T14:48:29+02:00",
+              "merchantAccountCode": "ABCD123",
+              "merchantReference": "testMerchantRf1",
+              "originalReference": "pspReference of the PAYOUT_THIRDPARTY",
+              "pspReference": "HVC6JNTJW3DV65",
+              "reason": "",
+              "success": "true"
+            }
+          }
+        ],
+        "pspReference": "HVC6JNTJW3DV65",
+        "service": "payout"
+      },
+      "expected_message": "{\n  \"notificationItems\" : [ {\n    \"NotificationRequestItem\" : {\n      \"eventCode\" : \"PAYOUT_THIRDPARTY\",\n      \"merchantAccountCode\" : \"ABCD123\",\n      \"originalReference\" : \"pspReference of the PAYOUT_THIRDPARTY\",\n      \"reason\" : \"\",\n      \"amount\" : {\n        \"currency\" : \"EUR\",\n        \"value\" : 0\n      },\n      \"success\" : \"true\",\n      \"additionalData\" : {\n        \"hmacSignature\" : \"moFrJq/s/SzE8devOIm2EYFaEQQsRWHp8e4OdwB5Y=\"\n      },\n      \"merchantReference\" : \"testMerchantRf1\",\n      \"pspReference\" : \"HVC6JNTJW3DV65\",\n      \"eventDate\" : \"2024-09-24T14:48:29+02:00\"\n    }\n  } ],\n  \"live\" : \"true\"\n}",
+      "expected_status": null,
+      "expected_service": "payout",
+      "expected_timestamp": 1727182109000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n\t\"notificationItems\": [\n\t\t{\n\t\t\t\"NotificationRequestItem\": {\n\t\t\t\t\"eventCode\": \"CHARGEBACK\",\n\t\t\t\t\"merchantAccountCode\": \"ABCD123\",\n\t\t\t\t\"reason\": \"\",\n\t\t\t\t\"amount\": {\n\t\t\t\t\t\"currency\": \"EUR\",\n\t\t\t\t\t\"value\": 0\n\t\t\t\t},\n\t\t\t\t\"success\": \"true\",\n\t\t\t\t\"additionalData\": {\n\t\t\t\t\t\"hmacSignature\": \"jJgfaV99ZVYh/AIigUxaNKIMwsK2cWzA+7qqUWaeA=\"\n\t\t\t\t},\n\t\t\t\t\"merchantReference\": \"testMrchantRef1\",\n\t\t\t\t\"pspReference\": \"HHCPTJW39ZDV65\",\n\t\t\t\t\"eventDate\": \"2024-09-24T14:49:59+02:00\"\n\t\t\t}\n\t\t}\n\t],\n\t\"live\": \"true\"\n}",
+      "input_service": "dispute",
+      "expected_custom": {
+        "eventDate": "2024-09-24T14:49:59+02:00",
+        "evt": {
+          "name": "CHARGEBACK"
+        },
+        "live": "true",
+        "notificationItems": [
+          {
+            "NotificationRequestItem": {
+              "additionalData": {
+                "hmacSignature": "jJgfaV99ZVYh/AIigUxaNKIMwsK2cWzA+7qqUWaeA="
+              },
+              "amount": {
+                "currency": "EUR",
+                "value": 0
+              },
+              "eventCode": "CHARGEBACK",
+              "eventDate": "2024-09-24T14:49:59+02:00",
+              "merchantAccountCode": "ABCD123",
+              "merchantReference": "testMrchantRef1",
+              "pspReference": "HHCPTJW39ZDV65",
+              "reason": "",
+              "success": "true"
+            }
+          }
+        ],
+        "pspReference": "HHCPTJW39ZDV65",
+        "service": "dispute"
+      },
+      "expected_message": "{\n  \"notificationItems\" : [ {\n    \"NotificationRequestItem\" : {\n      \"eventCode\" : \"CHARGEBACK\",\n      \"merchantAccountCode\" : \"ABCD123\",\n      \"reason\" : \"\",\n      \"amount\" : {\n        \"currency\" : \"EUR\",\n        \"value\" : 0\n      },\n      \"success\" : \"true\",\n      \"additionalData\" : {\n        \"hmacSignature\" : \"jJgfaV99ZVYh/AIigUxaNKIMwsK2cWzA+7qqUWaeA=\"\n      },\n      \"merchantReference\" : \"testMrchantRef1\",\n      \"pspReference\" : \"HHCPTJW39ZDV65\",\n      \"eventDate\" : \"2024-09-24T14:49:59+02:00\"\n    }\n  } ],\n  \"live\" : \"true\"\n}",
+      "expected_status": null,
+      "expected_service": "dispute",
+      "expected_timestamp": 1727182199000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

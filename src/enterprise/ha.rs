@@ -852,6 +852,36 @@ impl HaCoordinator {
             .map_err(|e| format!("failed replicating HA bundle '{group_name}:v{version}': {e}"))
     }
 
+    /// Save a file next to the groups, such as the people and keys.
+    ///
+    /// # Errors
+    /// Returns a message if the shared storage cannot be written.
+    pub async fn save_state(&self, name: &str, json: String) -> Result<(), String> {
+        let path = join_prefixed_path(&self.prefix, &format!("state/{name}"));
+        self.store
+            .put(&path, PutPayload::from(Bytes::from(json)))
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("cannot save {name} to the shared storage: {e}"))
+    }
+
+    /// Read a file saved with [`Self::save_state`], or `None` when there is none yet.
+    ///
+    /// # Errors
+    /// Returns a message if the shared storage cannot be read.
+    pub async fn load_state(&self, name: &str) -> Result<Option<String>, String> {
+        let path = join_prefixed_path(&self.prefix, &format!("state/{name}"));
+        let failed = |e: StoreError| format!("cannot read {name} from the shared storage: {e}");
+        let raw = match self.store.get(&path).await {
+            Ok(found) => found.bytes().await.map_err(failed)?,
+            Err(StoreError::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(failed(e)),
+        };
+        String::from_utf8(raw.to_vec())
+            .map(Some)
+            .map_err(|e| format!("{name} in the shared storage is damaged: {e}"))
+    }
+
     /// Load all replicated groups and their bundle JSON payloads from `<prefix>/state/groups/`.
     ///
     /// Returns a sorted `Vec<(group_name, meta_json, bundle_jsons)>`.

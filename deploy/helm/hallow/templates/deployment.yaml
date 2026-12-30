@@ -85,6 +85,9 @@ spec:
             - name: config
               mountPath: /etc/hallow
               readOnly: true
+            {{- with include "hallow.stateMounts" . | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.worker.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -92,6 +95,9 @@ spec:
         - name: config
           configMap:
             name: {{ include "hallow.fullname" . }}-config
+        {{- with include "hallow.stateVolumes" . | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
         {{- with .Values.worker.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

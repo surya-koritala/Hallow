@@ -16,7 +16,7 @@ export function QuickstartPage(props: QuickstartPageProps) {
         <p class="page-lead">
           <strong>Hallow</strong> is a single binary written in Rust (
           <code>#![forbid(unsafe_code)]</code>, distroless OCI image) that sits in front of any SIEM, observability backend, or data lake. It ingests logs, metrics, and
-          traces from 25+ protocols, applies zero-allocation filtering, PII redaction, Drain folding, and tail sampling,
+          traces from 25+ protocols, applies zero-allocation filtering, PII redaction, and tail sampling,
           and can archive the raw telemetry to Zstd Parquet on S3, GCS, or Azure.
         </p>
 
@@ -107,7 +107,7 @@ export function QuickstartPage(props: QuickstartPageProps) {
               Compiled <code>Hallow-QL</code> bytecode VM over zero-alloc <code>EventTape</code>, single-pass PII DFA
               (Mask, salted SHA-256, NIST FF1 FPE), OCSF/ECS/CIM presets, stateful <code>window_aggregate</code> &amp;{' '}
               <code>correlate</code>, GeoIP2 MMDB / IOC / K8s / Cloud / async Redis &amp; HTTP enrichment, 100%-recall
-              tail sampling, HLL cardinality quarantine, and SIMD Drain log folding.
+              tail sampling, and HLL cardinality quarantine.
             </p>
           </div>
           <div class="cap-card">

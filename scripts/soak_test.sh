@@ -88,9 +88,7 @@ action = "rewrite_overflow"
 allowlist_keys = ["service.name", "env", "route", "status"]
 
 [logs]
-enabled = true
 max_templates = 2048
-fold_window = "2s"
 EOF
 }
 

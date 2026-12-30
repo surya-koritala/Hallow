@@ -11,15 +11,19 @@ pub mod cloud_logs;
 pub mod cloud_streams;
 pub mod collectors;
 pub mod edge;
+pub mod elastic;
 pub mod evtx;
 pub mod extra_protocols;
 pub mod http_intake;
+pub mod loki;
 pub mod prometheus_scrape;
+pub(crate) mod records;
 pub mod streaming;
 pub mod syslog;
 pub mod tail;
 pub mod wire_protocols;
 
+use crate::control::handover;
 use crate::destinations::fields::LogFields;
 use crate::direct_path::DirectLogRecord;
 use crate::wire::{WIRE_LEN, append_len_field, encode_varint};
@@ -1022,6 +1026,7 @@ pub(crate) async fn hand_over_direct_batches(
         tokio::time::sleep(TCP_SHUTDOWN_DRAIN_TIMEOUT).await;
     };
     tokio::pin!(give_up);
+    state.sort_batches(ready);
     let mut sent = 0;
     for item in ready.iter() {
         tokio::select! {
@@ -1263,6 +1268,17 @@ pub struct OtlpLogBatchEncoder {
     tmp_any: Vec<u8>,
     tmp_kv: Vec<u8>,
     count: usize,
+}
+
+/// Where a log came from, by the scope that each source gives its logs: `syslog`, `files`, `kafka`.
+/// It is `otlp` for one that came with the scope of an application.
+pub(crate) fn source_of(raw_scope: &[u8]) -> &[u8] {
+    let name = match raw_scope {
+        [0x0a, len, rest @ ..] => rest.get(..usize::from(*len)),
+        _ => None,
+    };
+    name.and_then(|name| name.strip_prefix(b"hallow.source."))
+        .unwrap_or(b"otlp")
 }
 
 impl OtlpLogBatchEncoder {
@@ -1720,6 +1736,18 @@ pub(crate) fn limit_network_buffers(listener: &Socket) {
 /// # Errors
 /// Returns `std::io::Error` if socket creation, bind, or listen fails.
 pub fn bind_source_tcp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<TcpListener> {
+    TcpListener::from_std(open_tcp_port(addr, reuse_port)?)
+}
+
+/// The same for listeners without `tokio`.
+pub(crate) fn open_tcp_port(
+    addr: SocketAddr,
+    reuse_port: bool,
+) -> std::io::Result<std::net::TcpListener> {
+    if let Some(open) = handover::port(addr, Type::STREAM) {
+        open.set_nonblocking(true)?;
+        return Ok(open.into());
+    }
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     sock.set_reuse_address(true)?;
     #[cfg(unix)]
@@ -1732,7 +1760,7 @@ pub fn bind_source_tcp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<Tc
     sock.set_nonblocking(true)?;
     sock.bind(&SockAddr::from(addr))?;
     sock.listen(LISTEN_BACKLOG)?;
-    TcpListener::from_std(sock.into())
+    Ok(sock.into())
 }
 
 /// Bind a non-blocking UDP socket with optional `SO_REUSEPORT` and 4 MiB receive buffer hint.
@@ -1740,6 +1768,10 @@ pub fn bind_source_tcp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<Tc
 /// # Errors
 /// Returns `std::io::Error` if socket creation or bind fails.
 pub fn bind_source_udp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<UdpSocket> {
+    if let Some(open) = handover::port(addr, Type::DGRAM) {
+        open.set_nonblocking(true)?;
+        return UdpSocket::from_std(open.into());
+    }
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     #[cfg(unix)]
@@ -1795,6 +1827,12 @@ pub(crate) mod mini_json {
         }
     }
 
+    /// The number of the four digits `at` this place of an escape.
+    fn escaped_code(src: &[u8], at: usize) -> Option<u32> {
+        let digits = std::str::from_utf8(src.get(at..at + 4)?).ok()?;
+        u32::from_str_radix(digits, 16).ok()
+    }
+
     /// Decode a JSON string literal starting at `src[*pos] == b'"'`, advancing `*pos` past closing quote.
     pub(crate) fn parse_string(src: &[u8], pos: &mut usize) -> Option<String> {
         if src.get(*pos) != Some(&b'"') {
@@ -1820,14 +1858,20 @@ pub(crate) mod mini_json {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let hex = src.get(*pos..*pos + 4)?;
+                            src.get(*pos..*pos + 4)?;
+                            let mut code = escaped_code(src, *pos);
                             *pos += 4;
-                            let code = std::str::from_utf8(hex)
-                                .ok()
-                                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                                .and_then(char::from_u32)
-                                .unwrap_or('\u{FFFD}');
-                            out.push(code);
+                            // (what is not in the first 65,536 characters, like an emoji, is written
+                            // as two escapes)
+                            if let Some(high @ 0xD800..=0xDBFF) = code
+                                && src[*pos..].starts_with(b"\\u")
+                                && let Some(low @ 0xDC00..=0xDFFF) = escaped_code(src, *pos + 2)
+                            {
+                                code = Some(0x1_0000 + ((high - 0xD800) << 10) + (low - 0xDC00));
+                                *pos += 6;
+                            }
+                            let decoded = code.and_then(char::from_u32);
+                            out.push(decoded.unwrap_or('\u{FFFD}'));
                         }
                         other => out.push(other as char),
                     }
@@ -2011,23 +2055,60 @@ pub(crate) mod mini_json {
 
 /// Map standard log level text (`error`, `warn`, `info`, `debug`, `fatal`) to OTLP `severity_number`.
 pub fn severity_text_to_otlp(text: &str) -> u8 {
-    let t = text.trim();
-    if t.eq_ignore_ascii_case("fatal")
-        || t.eq_ignore_ascii_case("crit")
-        || t.eq_ignore_ascii_case("critical")
-        || t.eq_ignore_ascii_case("emerg")
-    {
-        21
-    } else if t.eq_ignore_ascii_case("error") || t.eq_ignore_ascii_case("err") {
-        17
-    } else if t.eq_ignore_ascii_case("warn") || t.eq_ignore_ascii_case("warning") {
-        13
-    } else if t.eq_ignore_ascii_case("debug") {
-        5
-    } else if t.eq_ignore_ascii_case("trace") {
-        1
-    } else {
-        9
+    severity_named(text).unwrap_or(9)
+}
+
+/// The OTLP `severity_number` for the name of a level, if it is one.
+pub(crate) fn severity_named(text: &str) -> Option<u8> {
+    const NAMES: [(u8, &[&str]); 6] = [
+        (9, &["info", "information", "informational", "notice"]),
+        (13, &["warn", "warning"]),
+        (17, &["error", "err", "severe"]),
+        (5, &["debug", "verbose"]),
+        (1, &["trace"]),
+        (
+            21,
+            &[
+                "fatal",
+                "critical",
+                "crit",
+                "emergency",
+                "emerg",
+                "alert",
+                "panic",
+            ],
+        ),
+    ];
+    let text = text.trim();
+    let is_it = |names: &[&str]| names.iter().any(|name| text.eq_ignore_ascii_case(name));
+    let found = NAMES.iter().find(|(_, names)| is_it(names));
+    found.map(|(number, _)| *number)
+}
+
+/// The OTLP `severity_number` for a level that is a number, as pino and bunyan write it.
+pub(crate) const fn severity_of_level(level: i64) -> Option<u8> {
+    match level {
+        10 => Some(1),
+        20 => Some(5),
+        30 => Some(9),
+        40 => Some(13),
+        50 => Some(17),
+        60 => Some(21),
+        _ => None,
+    }
+}
+
+/// The OTLP `severity_number` for a severity of syslog, as OpenTelemetry maps them.
+pub(crate) const fn severity_of_syslog(severity: u8) -> u8 {
+    match severity {
+        0 => 21, // emergency
+        1 => 19, // alert
+        2 => 18, // critical
+        3 => 17, // error
+        4 => 13, // warning
+        5 => 10, // notice
+        6 => 9,  // info
+        _ => 5,  // debug
     }
 }
 
@@ -2146,12 +2227,28 @@ mod tests {
         assert!(mini_json::skip_value(b"\"unterminated", &mut 0, 0).is_none());
         assert!(mini_json::skip_value(b"{}", &mut 0, 33).is_none());
 
+        // An emoji is two escapes. Half of one is no character.
+        for (json, text) in [
+            (r#""a \ud83e\udd85 b""#, "a \u{1f985} b"),
+            (r#""\uD83E\uDD85""#, "\u{1f985}"),
+            (r#""\ud83e""#, "\u{fffd}"),
+            (r#""\ud83e\n""#, "\u{fffd}\n"),
+            (r#""\ud83e\u0041""#, "\u{fffd}A"),
+            (r#""\udd85\ud83e""#, "\u{fffd}\u{fffd}"),
+        ] {
+            assert_eq!(mini_json::value_as_string(json.as_bytes()), text, "{json}");
+        }
+        assert!(mini_json::parse_string(br#""\ud83e\u12"#, &mut 0).is_none());
+
         // Moving past a string, or borrowing it, gives what decoding it gives.
         let mut seed = 7u32;
         for _ in 0..50_000 {
             let mut text = vec![b'"'];
             for _ in 0..12 {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if seed >> 28 == 0 {
+                    text.extend_from_slice(br"\ud83e\udd85");
+                }
                 text.push(b"\"\\u0a9n/\xe9\xff "[(seed >> 16) as usize % 11]);
             }
             text.truncate(1 + (seed >> 8) as usize % 13);

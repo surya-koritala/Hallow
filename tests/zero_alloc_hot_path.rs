@@ -9,22 +9,20 @@
 use hallow::cardinality::{
     CardinalityFirewall, SyntheticDataPoint, encode_synthetic_metrics_batch,
 };
-use hallow::config::{CardinalityConfig, HumanDuration, LogsConfig};
+use hallow::config::CardinalityConfig;
 use hallow::expr::CompiledExpr;
 use hallow::k8s_enrich::{CloudMetaConfig, CloudMetadata, K8sPodIndex};
-use hallow::logs::{DrainLogFolder, encode_synthetic_logs_batch, tokenize_log_body};
+use hallow::logs::tokenize_log_body;
 use hallow::lookup::{CsvLookupTable, IocTable, LookupRegistry};
 use hallow::pii::{PiiAction, PiiConfig, PiiFirewall, RedactOutcome};
 use hallow::pipeline::{PipelineEngine, PipelineVmState, PipelinesConfig};
 use hallow::tape::{
     EventKind, EventTape, parse_cef_into, parse_json_into, parse_kv_into, parse_syslog_into,
 };
-use hallow::wire::scan_export_logs_request;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 struct CountingAllocator;
 
@@ -76,7 +74,7 @@ fn measure_allocs<T, F: FnOnce() -> T>(f: F) -> (T, usize, usize) {
 fn zero_alloc_hot_path_suite() {
     phase_1_event_tape_parsers_and_json_serializer();
     phase_2_pii_firewall_clean_mask_and_ff1();
-    phase_3_drain_log_folder_steady_state();
+    phase_3_tokenize_log_body();
     phase_4_cardinality_firewall_clean_passthrough();
     phase_5_k8s_pod_index_lookups();
     phase_6_compiled_pipeline_vm_and_hallow_ql();
@@ -188,79 +186,16 @@ fn phase_2_pii_firewall_clean_mask_and_ff1() {
     );
 }
 
-/// Phase 3: `DrainLogFolder` steady-state template folding (`tokenize_log_body` + `ingest_log` + `tick`).
-fn phase_3_drain_log_folder_steady_state() {
-    let cfg = LogsConfig {
-        enabled: true,
-        max_templates: 128,
-        fold_window: HumanDuration::from_duration(Duration::from_secs(5)),
-        similarity_threshold: 0.5,
-        max_children_per_node: 16,
-        passthrough_severity_min: 0,
-        batch_max_records: 128,
-        ..Default::default()
-    };
-    let mut folder = DrainLogFolder::new(&cfg);
-
-    let warmup_wire = encode_synthetic_logs_batch(
-        b"payments-api",
-        17,
-        b"ERROR",
-        &[b"2026-12-24T05:14:53Z ERROR db_timeout pool=primary conn_id=10001 latency=150ms req=550e8400-e29b-41d4-a716-446655440000"],
-    );
-    // Warm up template #1 into the Drain tree (first-seen template populates the bucket + sample slot).
-    let mut warmup_emitted = 0u64;
-    scan_export_logs_request(&warmup_wire, |view| {
-        folder.ingest_log(&view, 1_000_000_000, &mut |_| warmup_emitted += 1);
-    })
-    .unwrap();
-    assert_eq!(warmup_emitted, 1);
-    assert_eq!(folder.stats().templates_active, 1);
-
-    // Prepare 32 steady-state duplicate storm logs matching the registered template with varying dynamic values.
-    let storm_lines: Vec<String> = (0..32)
-        .map(|i| {
-            format!(
-                "2026-12-24T05:14:54Z ERROR db_timeout pool=primary conn_id={} latency={}ms req=550e8400-e29b-41d4-a716-{i:012x}",
-                20_000 + i,
-                100 + i
-            )
-        })
-        .collect();
-    let storm_refs: Vec<&[u8]> = storm_lines.iter().map(String::as_bytes).collect();
-    let storm_wire = encode_synthetic_logs_batch(b"payments-api", 17, b"ERROR", &storm_refs);
-
-    let ((tok_count, summaries), allocs, bytes) = measure_allocs(|| {
-        let mut tokens_seen = 0usize;
-        let mut emitted_summaries = 0u64;
-        scan_export_logs_request(&storm_wire, |view| {
-            tokens_seen += tokenize_log_body(view.body).len();
-            folder.ingest_log(&view, 2_000_000_000, &mut |ev| {
-                if ev.folded_summary.is_some() {
-                    emitted_summaries += 1;
-                }
-            });
-        })
-        .unwrap();
-        // Window rollover flush via tick() also emits borrowed summary slices with 0 heap allocs.
-        folder.tick(8_000_000_000, &mut |ev| {
-            if ev.folded_summary.is_some() {
-                emitted_summaries += 1;
-            }
-        });
-        (tokens_seen, emitted_summaries)
+/// Phase 3: `tokenize_log_body`.
+fn phase_3_tokenize_log_body() {
+    let line = b"2026-12-24T05:14:53Z ERROR db_timeout pool=primary conn_id=10001 latency=150ms req=550e8400-e29b-41d4-a716-446655440000";
+    let (count, allocs, bytes) = measure_allocs(|| {
+        (0..32)
+            .map(|_| tokenize_log_body(line).len())
+            .sum::<usize>()
     });
-
-    assert!(tok_count >= 32 * 5);
-    assert_eq!(summaries, 1);
-    assert_eq!(folder.stats().logs_folded_suppressed, 32);
-    assert_eq!(
-        allocs, 0,
-        "Phase 3 (DrainLogFolder steady-state ingest_log + tokenize_log_body + tick) allocated {allocs}x ({bytes}B)!"
-    );
-    eprintln!(
-        "[zero_alloc_hot_path] Phase 3 DrainLogFolder steady-state: {allocs} allocs ({bytes}B)"
-    );
+    assert!(count >= 32 * 5);
+    assert_eq!(allocs, 0, "Phase 3 allocated {allocs}x ({bytes}B)!");
 }
 
 /// Phase 4: `CardinalityFirewall::process_otlp_metrics` clean pass-through (`Cow::Borrowed`, 0 allocs).

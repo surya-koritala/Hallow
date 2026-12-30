@@ -43,8 +43,8 @@ rbac:
 worker:
   # Workload topology for Hallow workers: "deployment" (gateway) or "daemonset" (node agent).
   mode: "deployment"
-  # Optional existing Secret name supplying worker fleet credentials (`admin-token`, `signing-secret`).
-  # Falls back to `leader.existingSecret` when `leader.enabled` is true and this is empty.
+  # Your own Secret with the machine key and signing secret, for workers of a leader elsewhere.
+  # Empty = the Secret of the leader in this release.
   authTokenSecret: ""
   authTokenKey: "admin-token"
   signingSecretKey: "signing-secret"
@@ -55,7 +55,8 @@ worker:
     # Override Leader URL (defaults to http(s)://<release>-hallow-leader:<leader.service.port>).
     leaderUrl: ""
     workerGroup: "default"
-    workerId: "worker-0"
+    # Name at the leader. Empty = the name of the pod, or of the node with worker.mode=daemonset.
+    workerId: ""
     heartbeatIntervalMs: 2000
     uiEnabled: true
     captureCapacity: 512
@@ -76,6 +77,11 @@ worker:
       type: RollingUpdate
       rollingUpdate:
         maxUnavailable: 1
+  # Logs that wait on disk while a destination is down (/var/lib/hallow).
+  state:
+    # A folder of the node, which also outlives the pod. Empty uses a volume of the pod: it outlives
+    # a crash, but not an upgrade. The pod has to be allowed to write there.
+    hostPath: ""
   extraEnv: []
   extraVolumes: []
   extraVolumeMounts: []
@@ -149,10 +155,17 @@ leader:
     accessModes:
       - ReadWriteOnce
     size: 5Gi
-  # Optional existing Secret containing `signing-secret` and/or `admin-token`.
+  # Your own Secret with the keys of the leader. Empty = the chart makes one, with a password for
+  # the account `admin`, and keeps it on upgrades. Set your own with tools that only render the
+  # chart, such as Argo CD: they would make new keys each time.
   existingSecret: ""
   signingSecretKey: "signing-secret"
+  # Token for scripts and the operator.
   adminTokenKey: "admin-token"
+  # Entry of your own Secret with the key of the machines. Empty = they use the admin token.
+  machineKeyKey: ""
+  # Entry of your own Secret with the first password of `admin`. Empty = it is in the log.
+  adminPasswordKey: ""
   tls:
     # Set enabled: true when leader.configToml enables [server_tls] so probes and worker leader_url use HTTPS.
     enabled: false
@@ -242,6 +255,13 @@ config:
     maxRows: 65536
     maxBytes: "32MiB"
     flushInterval: "30s"
+    # Logs wait here until they are stored, so a crash or an outage of the bucket does not lose them.
+    # Routes with only_new need it.
+    spool:
+      enabled: true
+      maxBytes: "2GiB"
+      # A folder of the node only for these logs. Empty keeps them with the others, see worker.state.
+      hostPath: ""
   # Arbitrary additional TOML appended to hallow.toml (pipelines, sources, destinations, lookups, pii, etc.).
   extraToml: ""
 

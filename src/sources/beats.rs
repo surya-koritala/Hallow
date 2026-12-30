@@ -10,8 +10,9 @@
 //!   `SourceSink::send_logs` succeeds.
 
 use crate::config::ServerTlsConfig;
+use crate::sources::records::{Around, Records, Sender};
 use crate::sources::{
-    OtlpLogBatchEncoder, SourceMetrics, SourceSink, StreamStop, bind_source_tcp, mini_json,
+    OtlpLogBatchEncoder, SourceMetrics, SourceSink, StreamStop, bind_source_tcp,
     send_logs_blocking_until_shutdown,
 };
 use crate::tls::ReloadableServerTls;
@@ -81,17 +82,14 @@ impl BeatsSourceHandle {
     }
 }
 
-/// Decoded Lumberjack v2 batch containing the highest sequence number and `(service, json_body)` events.
+/// Decoded Lumberjack v2 batch containing the highest sequence number and the events, which are JSON.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LumberjackBatch {
     pub max_seq: u32,
-    pub events: Vec<(String, String)>,
+    pub events: Vec<String>,
 }
 
 /// Pure Lumberjack v2 frame decoder handling `2W`, `2J`, `2D`, and bounded zlib `2C` batches.
-///
-/// Extracts each event's service name from `service.name` or `agent.type` (flat or nested JSON
-/// object fields), falling back to `"beats"` when neither is present.
 ///
 /// # Errors
 /// Returns a static error string on unsupported version, unknown frame type, truncated frame,
@@ -100,23 +98,14 @@ pub fn decode_lumberjack_v2_frames(
     buf: &[u8],
     max_decompressed: usize,
 ) -> Result<LumberjackBatch, &'static str> {
-    decode_lumberjack_v2_frames_with_default(buf, max_decompressed, DEFAULT_SERVICE_NAME)
-}
-
-fn decode_lumberjack_v2_frames_with_default(
-    buf: &[u8],
-    max_decompressed: usize,
-    default_service: &str,
-) -> Result<LumberjackBatch, &'static str> {
     let mut batch = LumberjackBatch::default();
-    decode_lumberjack_inner(buf, max_decompressed, default_service, true, &mut batch)?;
+    decode_lumberjack_inner(buf, max_decompressed, true, &mut batch)?;
     Ok(batch)
 }
 
 fn decode_lumberjack_inner(
     buf: &[u8],
     max_decompressed: usize,
-    default_service: &str,
     allow_compressed: bool,
     out: &mut LumberjackBatch,
 ) -> Result<(), &'static str> {
@@ -158,16 +147,14 @@ fn decode_lumberjack_inner(
                 pos = end;
                 let body = std::str::from_utf8(payload)
                     .map_err(|_| "invalid utf-8 in lumberjack json frame")?;
-                let service = extract_service_from_json(payload, default_service);
                 out.max_seq = out.max_seq.max(seq);
-                out.events.push((service, body.to_owned()));
+                out.events.push(body.to_owned());
             }
             FRAME_DATA => {
-                let (seq, service, json_body, next_pos) =
-                    decode_data_frame(buf, pos, default_service)?;
+                let (seq, json_body, next_pos) = decode_data_frame(buf, pos)?;
                 pos = next_pos;
                 out.max_seq = out.max_seq.max(seq);
-                out.events.push((service, json_body));
+                out.events.push(json_body);
             }
             FRAME_COMPRESSED => {
                 if !allow_compressed {
@@ -189,13 +176,7 @@ fn decode_lumberjack_inner(
                     .ok_or("truncated lumberjack compressed frame")?;
                 pos = end;
                 let decompressed = decompress_zlib_bounded(compressed, max_decompressed)?;
-                decode_lumberjack_inner(
-                    &decompressed,
-                    max_decompressed,
-                    default_service,
-                    false,
-                    out,
-                )?;
+                decode_lumberjack_inner(&decompressed, max_decompressed, false, out)?;
             }
             _ => return Err("unknown lumberjack frame type"),
         }
@@ -203,11 +184,7 @@ fn decode_lumberjack_inner(
     Ok(())
 }
 
-fn decode_data_frame(
-    buf: &[u8],
-    start: usize,
-    default_service: &str,
-) -> Result<(u32, String, String, usize), &'static str> {
+fn decode_data_frame(buf: &[u8], start: usize) -> Result<(u32, String, usize), &'static str> {
     let seq = read_u32_be(buf, start)?;
     let count_pos = start
         .checked_add(4)
@@ -224,19 +201,11 @@ fn decode_data_frame(
 
     let mut json = String::with_capacity(remaining.min(1024).saturating_add(2));
     json.push('{');
-    let mut svc_name: Option<String> = None;
-    let mut agent_type: Option<String> = None;
 
     for i in 0..pair_count {
         let (key, next_pos) = read_len_utf8(buf, pos, "key")?;
         let (val, end_pos) = read_len_utf8(buf, next_pos, "value")?;
         pos = end_pos;
-
-        if key == "service.name" && !val.is_empty() {
-            svc_name = Some(val.to_owned());
-        } else if key == "agent.type" && !val.is_empty() && agent_type.is_none() {
-            agent_type = Some(val.to_owned());
-        }
 
         if i > 0 {
             json.push(',');
@@ -246,11 +215,7 @@ fn decode_data_frame(
         write_json_escaped(val, &mut json);
     }
     json.push('}');
-
-    let service = svc_name
-        .or(agent_type)
-        .unwrap_or_else(|| default_service.to_owned());
-    Ok((seq, service, json, pos))
+    Ok((seq, json, pos))
 }
 
 fn read_u32_be(buf: &[u8], pos: usize) -> Result<u32, &'static str> {
@@ -317,53 +282,6 @@ fn decompress_zlib_bounded(raw: &[u8], max_decompressed: usize) -> Result<Vec<u8
         return Err("lumberjack decompressed payload exceeds limit");
     }
     Ok(out)
-}
-
-fn extract_service_from_json(payload: &[u8], default_service: &str) -> String {
-    let mut svc_name: Option<String> = None;
-    let mut agent_type: Option<String> = None;
-    let _ = mini_json::for_each_object_field(payload, |key, raw_val| match key {
-        "service.name" => {
-            if raw_val.starts_with(b"\"") {
-                let s = mini_json::value_as_string(raw_val);
-                if !s.is_empty() {
-                    svc_name = Some(s);
-                }
-            }
-        }
-        "service" if svc_name.is_none() && raw_val.starts_with(b"{") => {
-            let _ = mini_json::for_each_object_field(raw_val, |k, v| {
-                if k == "name" && v.starts_with(b"\"") {
-                    let s = mini_json::value_as_string(v);
-                    if !s.is_empty() {
-                        svc_name = Some(s);
-                    }
-                }
-            });
-        }
-        "agent.type" if agent_type.is_none() => {
-            if raw_val.starts_with(b"\"") {
-                let s = mini_json::value_as_string(raw_val);
-                if !s.is_empty() {
-                    agent_type = Some(s);
-                }
-            }
-        }
-        "agent" if agent_type.is_none() && raw_val.starts_with(b"{") => {
-            let _ = mini_json::for_each_object_field(raw_val, |k, v| {
-                if k == "type" && v.starts_with(b"\"") {
-                    let s = mini_json::value_as_string(v);
-                    if !s.is_empty() {
-                        agent_type = Some(s);
-                    }
-                }
-            });
-        }
-        _ => {}
-    });
-    svc_name
-        .or(agent_type)
-        .unwrap_or_else(|| default_service.to_owned())
 }
 
 fn write_json_escaped(s: &str, out: &mut String) {
@@ -614,6 +532,7 @@ async fn serve_beats_stream<S>(
         .saturating_add(FRAME_HEADER_OVERHEAD * 2);
     let mut acc = Vec::with_capacity(16 * 1024);
     let mut enc = OtlpLogBatchEncoder::new("hallow.source.beats");
+    let mut records = Records::default();
 
     loop {
         tokio::select! {
@@ -632,7 +551,7 @@ async fn serve_beats_stream<S>(
                             max_frame_bytes,
                             max_decompressed_bytes,
                             default_service,
-                            &mut enc,
+                            (&mut enc, &mut records),
                             metrics,
                         ) else {
                             break;
@@ -673,20 +592,21 @@ fn drain_complete_frames(
     max_frame_bytes: usize,
     max_decompressed_bytes: usize,
     default_service: &str,
-    enc: &mut OtlpLogBatchEncoder,
+    (enc, records): (&mut OtlpLogBatchEncoder, &mut Records),
     metrics: &Arc<SourceMetrics>,
 ) -> Option<(u32, bool)> {
+    let around = Around {
+        sender: Sender::Beats,
+        service: default_service,
+        ..Around::default()
+    };
     let mut max_seq = 0u32;
     let mut has_events = false;
 
     loop {
         match inspect_lumberjack_frame(acc, max_frame_bytes) {
             FrameStatus::Complete(consumed) => {
-                let decoded = decode_lumberjack_v2_frames_with_default(
-                    &acc[..consumed],
-                    max_decompressed_bytes,
-                    default_service,
-                );
+                let decoded = decode_lumberjack_v2_frames(&acc[..consumed], max_decompressed_bytes);
                 acc.drain(..consumed);
                 let Ok(batch) = decoded else {
                     metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
@@ -695,15 +615,8 @@ fn drain_complete_frames(
                 if !batch.events.is_empty() {
                     max_seq = max_seq.max(batch.max_seq);
                     has_events = true;
-                    for (service, json_body) in batch.events {
-                        enc.push_record(
-                            service.as_bytes(),
-                            0,
-                            9,
-                            b"INFO",
-                            json_body.as_bytes(),
-                            &[(b"beats.protocol", b"lumberjack_v2")],
-                        );
+                    for event in batch.events {
+                        records.push_json(enc, event.as_bytes(), &around);
                     }
                 }
             }
@@ -805,29 +718,48 @@ mod tests {
         let batch = decode_lumberjack_v2_frames(&wire, 64 * 1024).unwrap();
         assert_eq!(batch.max_seq, 4);
         assert_eq!(batch.events.len(), 4);
-        assert_eq!(batch.events[0].0, "checkout");
-        assert_eq!(batch.events[1].0, "filebeat");
         assert_eq!(
-            batch.events[1].1,
-            r#"{"agent.type":"filebeat","message":"line1\n\"quoted\"\\end"}"#
-        );
-        assert_eq!(batch.events[2].0, "auth-api");
-        assert_eq!(batch.events[3].0, "worker");
-        assert_eq!(
-            batch.events[3].1,
-            r#"{"host":"node-1","service.name":"worker"}"#
+            batch.events[1..],
+            [
+                r#"{"agent.type":"filebeat","message":"line1\n\"quoted\"\\end"}"#,
+                r#"{"service.name":"auth-api","agent.type":"metricbeat","ok":true}"#,
+                r#"{"host":"node-1","service.name":"worker"}"#,
+            ]
         );
 
-        // Fallback default service when absent
-        let plain = frame_json(7, br#"{"message":"no service"}"#);
-        let fallback = decode_lumberjack_v2_frames(&plain, 1024).unwrap();
-        assert_eq!(fallback.max_seq, 7);
-        assert_eq!(fallback.events[0].0, "beats");
-
-        // Nested agent.type + flat empty service.name ignored
-        let nested_agent = frame_json(8, br#"{"service.name":"","agent":{"type":"packetbeat"}}"#);
-        let res = decode_lumberjack_v2_frames(&nested_agent, 1024).unwrap();
-        assert_eq!(res.events[0].0, "packetbeat");
+        wire.extend_from_slice(&frame_json(5, br#"{"message":"no service"}"#));
+        // An agent with nested fields, and a service without a name
+        let nested = br#"{"service.name":"","agent":{"type":"packetbeat"},"tags":["a","b"]}"#;
+        wire.extend_from_slice(&frame_json(6, nested));
+        let mut enc = OtlpLogBatchEncoder::new("hallow.source.beats");
+        let metrics = Arc::new(SourceMetrics::default());
+        let last = drain_complete_frames(
+            &mut wire,
+            1 << 20,
+            1 << 20,
+            "beats",
+            (&mut enc, &mut Records::default()),
+            &metrics,
+        );
+        assert_eq!(last, Some((6, true)));
+        let (otlp, _) = enc.finish().unwrap();
+        let logs = crate::sources::records::seen(&otlp);
+        let first: Vec<_> = logs
+            .iter()
+            .map(|log| log.split(" |").next().unwrap())
+            .collect();
+        assert_eq!(
+            first,
+            [
+                "checkout INFO paid",
+                "filebeat INFO line1\n\"quoted\"\\end",
+                r#"auth-api INFO {"service.name":"auth-api","agent.type":"metricbeat","ok":true}"#,
+                r#"worker INFO {"host":"node-1","service.name":"worker"}"#,
+                "beats INFO no service",
+                r#"packetbeat INFO {"service.name":"","agent":{"type":"packetbeat"},"tags":["a","b"]}"#,
+            ]
+        );
+        assert!(logs[5].contains(r#"tags.0="a" tags.1="b""#), "{}", logs[5]);
 
         // Empty input yields empty batch cleanly
         let empty = decode_lumberjack_v2_frames(&[], 1024).unwrap();
@@ -1092,7 +1024,7 @@ mod tests {
         // disabled no-op, invalid bind addr, and oversized frame rejection.
         let ctrl_frame = frame_data(10, &[("k", "a\x08\x0c\r\t\x01b")]);
         let ctrl_batch = decode_lumberjack_v2_frames(&ctrl_frame, 4096).unwrap();
-        assert!(ctrl_batch.events[0].1.contains(r"\b\f\r\t\u0001"));
+        assert!(ctrl_batch.events[0].contains(r"\b\f\r\t\u0001"));
 
         let trunc_val = [
             b'2', b'D', 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, b'k', 0, 0, 0, 9, b'x',

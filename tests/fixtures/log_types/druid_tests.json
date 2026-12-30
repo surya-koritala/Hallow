@@ -1,0 +1,248 @@
+{
+  "id": "druid",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "druid/assets/logs/druid_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2019-09-10T09:40:20,909 INFO [Coordinator-Exec--0] org.apache.druid.server.coordinator.helper.DruidCoordinatorSegmentInfoLoader - Starting coordination. Getting available segments.",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "name": "org.apache.druid.server.coordinator.helper.DruidCoordinatorSegmentInfoLoader",
+          "thread_name": "Coordinator-Exec--0"
+        },
+        "timestamp": 1568108420909
+      },
+      "expected_message": "Starting coordination. Getting available segments.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1568108420909,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2019-07-25T20:12:02,335 INFO [main] org.apache.druid.server.metrics.MetricsModule - Adding monitor[org.apache.druid.java.util.metrics.JvmMonitor@2fd954f]\nException in thread \"main\" java.lang.RuntimeException: com.google.inject.CreationException: Unable to create injector, see the following errors:\n\n1) No implementation for java.util.List<org.apache.druid.segment.realtime.FireDepartment> was bound.\n",
+      "expected_custom": {
+        "error": {
+          "stack": "Exception in thread \"main\" java.lang.RuntimeException: com.google.inject.CreationException: Unable to create injector, see the following errors:\n\n1) No implementation for java.util.List<org.apache.druid.segment.realtime.FireDepartment> was bound."
+        },
+        "level": "INFO",
+        "logger": {
+          "name": "org.apache.druid.server.metrics.MetricsModule",
+          "thread_name": "main"
+        },
+        "timestamp": 1564085522335
+      },
+      "expected_message": "Adding monitor[org.apache.druid.java.util.metrics.JvmMonitor@2fd954f]",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1564085522335,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2019-07-25T20:26:56,776 INFO [main] org.apache.druid.guice.JsonConfigurator - Unable to parse [druid.monitoring.monitors]=[[\"org.apache.druid.client.cache.CacheMonitor\",\"org.apache.druid.java.util.metrics.SysMonitor\",\"org.apache.druid.server.metrics.HistoricalMetricsMonitor\",\"org.apache.druid.java.util.metrics.JvmMonitor\",\"org.apache.druid.java.util.metrics.JvmCpuMonitor\",\"org.apache.druid.java.util.metrics.CpuAcctDeltaMonitor\",\"org.apache.druid.java.util.metrics.JvmThreadsMonitor\"] as a json object, using as is.\ncom.fasterxml.jackson.core.JsonParseException: Unexpected end-of-input: expected close marker for ARRAY\n at [Source: [org.apache.druid.client.cache.CacheMonitor, line: 1, column: 727]\n  at com.fasterxml.jackson.core.JsonParser\n  at com.fasterxml.jackson.core.base.ParserMinimalBase\n",
+      "expected_custom": {
+        "error": {
+          "kind": "com.fasterxml.jackson.core.JsonParseException",
+          "message": "Unexpected end-of-input: expected close marker for ARRAY",
+          "stack": "com.fasterxml.jackson.core.JsonParseException: Unexpected end-of-input: expected close marker for ARRAY\n at [Source: [org.apache.druid.client.cache.CacheMonitor, line: 1, column: 727]\n  at com.fasterxml.jackson.core.JsonParser\n  at com.fasterxml.jackson.core.base.ParserMinimalBase"
+        },
+        "level": "INFO",
+        "logger": {
+          "name": "org.apache.druid.guice.JsonConfigurator",
+          "thread_name": "main"
+        },
+        "timestamp": 1564086416776
+      },
+      "expected_message": "Unable to parse [druid.monitoring.monitors]=[[\"org.apache.druid.client.cache.CacheMonitor\",\"org.apache.druid.java.util.metrics.SysMonitor\",\"org.apache.druid.server.metrics.HistoricalMetricsMonitor\",\"org.apache.druid.java.util.metrics.JvmMonitor\",\"org.apache.druid.java.util.metrics.JvmCpuMonitor\",\"org.apache.druid.java.util.metrics.CpuAcctDeltaMonitor\",\"org.apache.druid.java.util.metrics.JvmThreadsMonitor\"] as a json object, using as is.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1564086416776,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2019-09-10T09:40:20,909 INFO [Coordinator-Exec--0] org.apache.druid.server.coordinator.helper.DruidCoordinatorSegmentInfoLoader - 1234567 123 - Starting coordination. Getting available segments.",
+      "expected_custom": {
+        "dd": {
+          "span_id": "123"
+        },
+        "level": "INFO",
+        "logger": {
+          "name": "org.apache.druid.server.coordinator.helper.DruidCoordinatorSegmentInfoLoader",
+          "thread_name": "Coordinator-Exec--0"
+        },
+        "timestamp": 1568108420909
+      },
+      "expected_message": "Starting coordination. Getting available segments.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1568108420909,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2000-09-07 14:07:41,508 [main] INFO  MyApp - Entering application.",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "name": "MyApp",
+          "thread_name": "main"
+        },
+        "timestamp": 968335661508
+      },
+      "expected_message": "Entering application.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 968335661508,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "54 [main] INFO MyApp.foo.bar - Entering application.",
+      "expected_custom": {
+        "duration": 54,
+        "level": "INFO",
+        "logger": {
+          "name": "MyApp.foo.bar",
+          "thread_name": "main"
+        }
+      },
+      "expected_message": "Entering application.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2000-09-07 14:07:44 INFO org.foo.bar:32 - Entering application.",
+      "expected_custom": {
+        "level": "INFO",
+        "line": 32,
+        "logger": {
+          "name": "org.foo.bar"
+        },
+        "timestamp": 968335664000
+      },
+      "expected_message": "Entering application.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 968335664000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2000-09-07 14:07:44.452 [main] INFO org.foo.bar - Entering application.",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "name": "org.foo.bar",
+          "thread_name": "main"
+        },
+        "timestamp": 968335664452
+      },
+      "expected_message": "Entering application.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 968335664452,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2000-09-07 14:07:41,508 [main] INFO  MyApp - 1234567 123 - Entering application.",
+      "expected_custom": {
+        "dd": {
+          "span_id": "123"
+        },
+        "level": "INFO",
+        "logger": {
+          "name": "MyApp",
+          "thread_name": "main"
+        },
+        "timestamp": 968335661508
+      },
+      "expected_message": "Entering application.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 968335661508,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "54 [main] INFO MyApp.foo.bar - 1234567 123 - Entering application.",
+      "expected_custom": {
+        "dd": {
+          "span_id": "123"
+        },
+        "duration": 54,
+        "level": "INFO",
+        "logger": {
+          "name": "MyApp.foo.bar",
+          "thread_name": "main"
+        }
+      },
+      "expected_message": "Entering application.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2000-09-07 14:07:44 INFO org.foo.bar:32 - 1234567 123 - Entering application.",
+      "expected_custom": {
+        "dd": {
+          "span_id": "123"
+        },
+        "level": "INFO",
+        "line": 32,
+        "logger": {
+          "name": "org.foo.bar"
+        },
+        "timestamp": 968335664000
+      },
+      "expected_message": "Entering application.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 968335664000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2000-09-07 14:07:44.452 [main] INFO org.foo.bar - 1234567 123 - Entering application.",
+      "expected_custom": {
+        "dd": {
+          "span_id": "123"
+        },
+        "level": "INFO",
+        "logger": {
+          "name": "org.foo.bar",
+          "thread_name": "main"
+        },
+        "timestamp": 968335664452
+      },
+      "expected_message": "Entering application.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 968335664452,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

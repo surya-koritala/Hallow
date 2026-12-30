@@ -1,0 +1,86 @@
+{
+  "id": "jboss_wildfly",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "jboss_wildfly/assets/logs/jboss_wildfly_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2019-04-24 07:04:23,431 ERROR [org.jboss.as.quickstarts.logging.LoggingExample] (default task-1) THIS IS AN ERROR MESSAGE",
+      "expected_custom": {
+        "date": 1556089463431,
+        "level": "ERROR",
+        "logger": {
+          "name": "org.jboss.as.quickstarts.logging.LoggingExample",
+          "thread_name": "default task-1"
+        }
+      },
+      "expected_message": "2019-04-24 07:04:23,431 ERROR [org.jboss.as.quickstarts.logging.LoggingExample] (default task-1) THIS IS AN ERROR MESSAGE",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1556089463431,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "127.0.0.1 - - [24/Apr/2019:07:13:05 +0000] \"GET /jboss-logging/home.jsp HTTP/1.1\" 200 369",
+      "expected_custom": {
+        "date": 1556089985000,
+        "http": {
+          "method": "GET",
+          "status_category": "OK",
+          "status_code": 200,
+          "url": "/jboss-logging/home.jsp",
+          "url_details": {
+            "path": "/jboss-logging/home.jsp"
+          },
+          "version": "1.1"
+        },
+        "network": {
+          "bytes_written": 369,
+          "client": {
+            "ip": "127.0.0.1"
+          }
+        }
+      },
+      "expected_message": "127.0.0.1 - - [24/Apr/2019:07:13:05 +0000] \"GET /jboss-logging/home.jsp HTTP/1.1\" 200 369",
+      "expected_status": "ok",
+      "expected_service": null,
+      "expected_timestamp": 1556089985000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "127.0.0.1 - john [24/Apr/2019:07:13:08 +0000] \"PUT /jboss-logging/ HTTP/1.1\" 403 169",
+      "expected_custom": {
+        "date": 1556089988000,
+        "http": {
+          "auth": "john",
+          "method": "PUT",
+          "status_category": "warning",
+          "status_code": 403,
+          "url": "/jboss-logging/",
+          "url_details": {
+            "path": "/jboss-logging/"
+          },
+          "version": "1.1"
+        },
+        "network": {
+          "bytes_written": 169,
+          "client": {
+            "ip": "127.0.0.1"
+          }
+        }
+      },
+      "expected_message": "127.0.0.1 - john [24/Apr/2019:07:13:08 +0000] \"PUT /jboss-logging/ HTTP/1.1\" 403 169",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1556089988000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

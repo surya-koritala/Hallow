@@ -1,0 +1,74 @@
+{
+  "id": "bottomline",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "bottomline_recordandreplay/assets/logs/bottomline_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"bottomline\" : {\n    \"mainframe\" : {\n      \"activity\" : {\n        \"reference\" : \"\",\n        \"money\" : {\n          \"reference\" : \"\",\n          \"amount\" : 0,\n          \"destination\" : {\n            \"currency\" : \"\"\n          },\n          \"source\" : {\n            \"currency\" : \"\"\n          },\n          \"transaction_type\" : \"\"\n        },\n        \"resource\" : {\n          \"duration\" : 222000000,\n          \"code\" : \"BNKLSTM\",\n          \"name\" : \"Current Account Subsystem - List  Menu\"\n        },\n        \"usr\" : {\n          \"duration\" : 1602000000,\n          \"action\" : \"[enter]\",\n          \"id\" : \"dalek\"\n        },\n        \"session\" : {\n          \"timezone\" : \"NULL\",\n          \"step\" : \"7\",\n          \"id\" : \"08FD09FE-50ED-4F55-9080-F0D4ECF85C24\",\n          \"source\" : \"UNKNOWN\",\n          \"replay\" : \"http://35.87.210.81:30023/replay/cfrm_replay/replay.jsp?gxsessionid=08FD09FE-50ED-4F55-9080-F0D4ECF85C24&gxstep=7\",\n          \"type\" : \"3270\"\n        },\n        \"type\" : \"Access\",\n        \"message\" : \"dalek accessed the following resource: BNKLSTM\",\n        \"account\" : {\n          \"id\" : \"\"\n        },\n        \"timestamp\" : \"2023-01-17T17:04:29.199Z\",\n        \"customer\" : {\n          \"id\" : \"\"\n        },\n        \"network\" : {\n          \"destination\" : {\n            \"ip\" : \"192.168.1.37\"\n          },\n          \"client\" : {\n            \"ip\" : \"192.168.1.178\"\n          }\n        }\n      }\n    }\n  }\n}",
+      "expected_custom": {
+        "bottomline": {
+          "mainframe": {
+            "activity": {
+              "account": {
+                "id": ""
+              },
+              "customer": {
+                "id": ""
+              },
+              "money": {
+                "amount": 0,
+                "destination": {
+                  "currency": ""
+                },
+                "reference": "",
+                "source": {
+                  "currency": ""
+                },
+                "transaction_type": ""
+              },
+              "reference": "",
+              "resource": {
+                "code": "BNKLSTM",
+                "duration": 222000000,
+                "name": "Current Account Subsystem - List  Menu"
+              },
+              "session": {
+                "id": "08FD09FE-50ED-4F55-9080-F0D4ECF85C24",
+                "replay": "http://35.87.210.81:30023/replay/cfrm_replay/replay.jsp?gxsessionid=08FD09FE-50ED-4F55-9080-F0D4ECF85C24&gxstep=7",
+                "source": "UNKNOWN",
+                "step": "7",
+                "timezone": "NULL",
+                "type": "3270"
+              },
+              "timestamp": "2023-01-17T17:04:29.199Z",
+              "type": "Access",
+              "usr": {
+                "action": "[enter]",
+                "duration": 1602000000,
+                "id": "dalek"
+              }
+            }
+          }
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.168.1.178"
+          },
+          "destination": {
+            "ip": "192.168.1.37"
+          }
+        }
+      },
+      "expected_message": "dalek accessed the following resource: BNKLSTM",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1673975069199,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -119,8 +119,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_auth_jwt_saml"
-path = "fuzz_targets/fuzz_auth_jwt_saml.rs"
+name = "fuzz_auth_jwt"
+path = "fuzz_targets/fuzz_auth_jwt.rs"
 test = false
 doc = false
 bench = false

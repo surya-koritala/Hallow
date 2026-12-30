@@ -2,12 +2,12 @@
 //! bounded retry queue, exponential backoff + jitter, and non-blocking circuit breaking.
 
 use crate::config::{ExportProtocol, HotExportConfig, LogLevel, ResolvedSignalExport};
+use crate::destinations::router::count_otlp_batch_events;
 use crate::destinations::{DestSignal, DestinationRouter};
 use crate::framer::encode_grpc_frame;
 use crate::obslog::{RateLimitedLog, log_event};
 use crate::tls::{HallowHttpClient, ReloadableHttpClient, TlsError, without_secrets};
 use crate::wal::{DiskWal, WalMetrics};
-use crate::wire::peek_first_resource_service_name;
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{Method, Request};
@@ -132,6 +132,16 @@ pub enum ExportKind {
     EncodedLogs,
 }
 
+impl ExportKind {
+    const fn signal(self) -> DestSignal {
+        match self {
+            Self::Traces => DestSignal::Traces,
+            Self::Metrics => DestSignal::Metrics,
+            Self::Logs | Self::EncodedLogs => DestSignal::Logs,
+        }
+    }
+}
+
 /// Outbound pre-framed OTLP protobuf payload.
 #[derive(Debug, Clone)]
 pub struct ExportJob {
@@ -151,6 +161,10 @@ pub struct ExporterMetrics {
     pub retries: AtomicU64,
     pub dropped_queue_full: AtomicU64,
     pub failed_batches: AtomicU64,
+    /// Logs and spans that no destination takes, because of the routes.
+    pub unrouted: AtomicU64,
+    /// Logs that went to no destination, because all that they are for only get new ones.
+    pub held_back: AtomicU64,
     pub wal: Arc<WalMetrics>,
 }
 
@@ -297,27 +311,18 @@ impl HotExporterHandle {
         if !router.is_enabled() {
             return false;
         }
-        let sig = match kind {
-            ExportKind::Traces => DestSignal::Traces,
-            ExportKind::Metrics => DestSignal::Metrics,
-            ExportKind::Logs | ExportKind::EncodedLogs => DestSignal::Logs,
-        };
-        let svc = std::str::from_utf8(peek_first_resource_service_name(payload)).unwrap_or("");
-        router.would_reject_wal_full(sig, svc, payload.len(), in_flight_ingress_bytes)
+        router.would_reject_batch(kind.signal(), payload, in_flight_ingress_bytes)
     }
 
     fn dispatch_to_destinations(&self, job: &ExportJob) {
         if let Some(ref rx) = self.destinations {
             let router = rx.borrow();
             if router.is_enabled() {
-                let sig = match job.kind {
-                    ExportKind::Traces => DestSignal::Traces,
-                    ExportKind::Metrics => DestSignal::Metrics,
-                    ExportKind::Logs | ExportKind::EncodedLogs => DestSignal::Logs,
-                };
-                let svc = std::str::from_utf8(peek_first_resource_service_name(&job.payload))
-                    .unwrap_or("");
-                router.dispatch(sig, svc, &job.payload);
+                for (service, part) in router.parts(&job.payload) {
+                    if !router.dispatch(job.kind.signal(), service, &part) {
+                        self.count_unrouted(job.kind.signal(), &part);
+                    }
+                }
             }
         }
     }
@@ -361,7 +366,7 @@ impl HotExporterHandle {
         }
     }
 
-    async fn dispatch_to_destinations_backpressured(&self, job: &ExportJob) {
+    async fn dispatch_to_destinations_backpressured(&self, job: &ExportJob, outputs: &[Arc<str>]) {
         let router = self
             .destinations
             .as_ref()
@@ -369,14 +374,33 @@ impl HotExporterHandle {
         if let Some(router) = router
             && router.is_enabled()
         {
-            let sig = match job.kind {
-                ExportKind::Traces => DestSignal::Traces,
-                ExportKind::Metrics => DestSignal::Metrics,
-                ExportKind::Logs | ExportKind::EncodedLogs => DestSignal::Logs,
-            };
-            let svc =
-                std::str::from_utf8(peek_first_resource_service_name(&job.payload)).unwrap_or("");
-            router.dispatch_backpressured(sig, svc, &job.payload).await;
+            let signal = job.kind.signal();
+            for (service, part) in router.parts(&job.payload) {
+                let done = router
+                    .dispatch_outputs_backpressured(signal, service, outputs, &part)
+                    .await;
+                if !done.is_taken {
+                    self.count_unrouted(signal, &part);
+                }
+                if done.held_back > 0 && !self.sends_all(signal) {
+                    let count = done.held_back;
+                    self.metrics.held_back.fetch_add(count, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Whether `[hot_export]` sends it too.
+    fn sends_all(&self, signal: DestSignal) -> bool {
+        let is_nobody = || self.logs_reach.as_ref().is_some_and(|r| r.is_nobody());
+        self.hot_enabled && (signal == DestSignal::Metrics || !is_nobody())
+    }
+
+    /// Count what no destination takes, unless `[hot_export]` sends it.
+    fn count_unrouted(&self, signal: DestSignal, batch: &[u8]) {
+        if signal != DestSignal::Metrics && !self.sends_all(signal) {
+            let count = count_otlp_batch_events(signal, batch);
+            self.metrics.unrouted.fetch_add(count, Ordering::Relaxed);
         }
     }
 
@@ -384,7 +408,17 @@ impl HotExporterHandle {
     /// to `OUTBOUND_LOG_BYTE_BUDGET` (`32 MiB`) so tight `MemoryMax` containers never OOM under
     /// sustained multi-million-log transform bursts.
     pub async fn enqueue_backpressured(&self, job: ExportJob) -> bool {
-        self.dispatch_to_destinations_backpressured(&job).await;
+        self.enqueue_outputs_backpressured(job, &[]).await
+    }
+
+    /// [`Self::enqueue_backpressured`] for logs that rules sent to `outputs`.
+    pub async fn enqueue_outputs_backpressured(
+        &self,
+        job: ExportJob,
+        outputs: &[Arc<str>],
+    ) -> bool {
+        self.dispatch_to_destinations_backpressured(&job, outputs)
+            .await;
         if !self.hot_enabled {
             return true;
         }

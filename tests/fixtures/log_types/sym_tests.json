@@ -1,0 +1,110 @@
+{
+  "id": "sym",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "sym/assets/logs/sym_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"actor\" : {\n    \"identity\" : {\n      \"service\" : \"sym\",\n      \"external_id\" : \"cloud\",\n      \"email\" : \"ari@symops.io\"\n    },\n    \"name\" : \"Ari Tang\",\n    \"user\" : \"sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest\",\n    \"username\" : \"ari@symops.io\"\n  },\n  \"service\" : \"sym\",\n  \"meta\" : {\n    \"schema_version\" : 7\n  },\n  \"run\" : {\n    \"parent\" : \"sym:run:flow_selection:1.0.0:88827c22-c38a-4891-9e69-3f23ccdeb726\",\n    \"actors\" : {\n      \"request\" : {\n        \"identity\" : {\n          \"user_id\" : \"U01CAEHPK0E\",\n          \"service\" : \"slack\",\n          \"external_id\" : \"T0106DCL4BB\"\n        },\n        \"name\" : \"Ari Tang\",\n        \"user\" : \"sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest\",\n        \"username\" : \"ari@symops.io\"\n      },\n      \"approve\" : {\n        \"identity\" : {\n          \"user_id\" : \"U01CAEHPK0E\",\n          \"service\" : \"slack\",\n          \"external_id\" : \"T0106DCL4BB\"\n        },\n        \"name\" : \"Ari Tang\",\n        \"user\" : \"sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest\",\n        \"username\" : \"ari@symops.io\"\n      },\n      \"prompt\" : {\n        \"identity\" : {\n          \"service\" : \"sym\",\n          \"external_id\" : \"cloud\",\n          \"email\" : \"ari@symops.io\"\n        },\n        \"name\" : \"Ari Tang\",\n        \"user\" : \"sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest\",\n        \"username\" : \"ari@symops.io\"\n      },\n      \"escalate\" : {\n        \"identity\" : {\n          \"service\" : \"sym\",\n          \"external_id\" : \"cloud\",\n          \"email\" : \"ari@symops.io\"\n        },\n        \"name\" : \"Ari Tang\",\n        \"user\" : \"sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest\",\n        \"username\" : \"ari@symops.io\"\n      }\n    },\n    \"srn\" : \"sym:run:iam_access:latest:c0754fef-465d-46f9-9a60-e0b3390a4cf2\",\n    \"flow\" : \"sym:flow:iam_access:155.0.0:83acf82f-ebd7-4449-94b1-4374e2f17900\"\n  },\n  \"id\" : \"16e2b5b0-33d0-4da3-a948-19031c9aab80\",\n  \"state\" : {\n    \"status\" : \"completed\"\n  },\n  \"event\" : {\n    \"template\" : \"sym:template:approval:1.0.0\",\n    \"channel\" : \"internal\",\n    \"type\" : \"escalate\",\n    \"srn\" : \"sym:event-spec:approval:1.0.0:escalate\",\n    \"timestamp\" : \"2023-07-26T16:05:06.504423\"\n  },\n  \"fields\" : {\n    \"duration\" : 600,\n    \"reason\" : \"asdfsdf\",\n    \"target_id\" : \"e26d0777-c108-47c1-97aa-f703e311bf5c\",\n    \"target\" : {\n      \"settings\" : {\n        \"iam_group\" : \"Sym-Staging-IAM-Strategy-Group\"\n      },\n      \"name\" : \"sym-staging-iam-strategy-group\",\n      \"label\" : \"IAM Test Target\",\n      \"type\" : \"aws_iam_group\",\n      \"srn\" : \"sym:access_target:aws_iam_group:sym-staging-iam-strategy-group:3.0.0:e26d0777-c108-47c1-97aa-f703e311bf5c\"\n    }\n  },\n  \"type\" : \"event\"\n}",
+      "expected_custom": {
+        "actor": {
+          "identity": {
+            "email": "ari@symops.io",
+            "external_id": "cloud",
+            "service": "sym"
+          },
+          "name": "Ari Tang"
+        },
+        "event": {
+          "channel": "internal",
+          "srn": "sym:event-spec:approval:1.0.0:escalate",
+          "template": "sym:template:approval:1.0.0",
+          "timestamp": "2023-07-26T16:05:06.504423",
+          "type": "escalate"
+        },
+        "fields": {
+          "duration": 600,
+          "reason": "asdfsdf",
+          "target": {
+            "label": "IAM Test Target",
+            "name": "sym-staging-iam-strategy-group",
+            "settings": {
+              "iam_group": "Sym-Staging-IAM-Strategy-Group"
+            },
+            "srn": "sym:access_target:aws_iam_group:sym-staging-iam-strategy-group:3.0.0:e26d0777-c108-47c1-97aa-f703e311bf5c",
+            "type": "aws_iam_group"
+          },
+          "target_id": "e26d0777-c108-47c1-97aa-f703e311bf5c"
+        },
+        "id": "16e2b5b0-33d0-4da3-a948-19031c9aab80",
+        "meta": {
+          "schema_version": 7
+        },
+        "run": {
+          "actors": {
+            "approve": {
+              "identity": {
+                "external_id": "T0106DCL4BB",
+                "service": "slack",
+                "user_id": "U01CAEHPK0E"
+              },
+              "name": "Ari Tang",
+              "user": "sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest",
+              "username": "ari@symops.io"
+            },
+            "escalate": {
+              "identity": {
+                "email": "ari@symops.io",
+                "external_id": "cloud",
+                "service": "sym"
+              },
+              "name": "Ari Tang",
+              "user": "sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest",
+              "username": "ari@symops.io"
+            },
+            "prompt": {
+              "identity": {
+                "email": "ari@symops.io",
+                "external_id": "cloud",
+                "service": "sym"
+              },
+              "name": "Ari Tang",
+              "user": "sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest",
+              "username": "ari@symops.io"
+            },
+            "request": {
+              "identity": {
+                "external_id": "T0106DCL4BB",
+                "service": "slack",
+                "user_id": "U01CAEHPK0E"
+              },
+              "name": "Ari Tang",
+              "user": "sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest",
+              "username": "ari@symops.io"
+            }
+          },
+          "flow": "sym:flow:iam_access:155.0.0:83acf82f-ebd7-4449-94b1-4374e2f17900",
+          "parent": "sym:run:flow_selection:1.0.0:88827c22-c38a-4891-9e69-3f23ccdeb726",
+          "srn": "sym:run:iam_access:latest:c0754fef-465d-46f9-9a60-e0b3390a4cf2"
+        },
+        "service": "sym",
+        "state": {
+          "status": "completed"
+        },
+        "type": "event",
+        "usr": {
+          "email": "ari@symops.io",
+          "id": "sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest"
+        }
+      },
+      "expected_message": "{\n  \"actor\" : {\n    \"identity\" : {\n      \"service\" : \"sym\",\n      \"external_id\" : \"cloud\",\n      \"email\" : \"ari@symops.io\"\n    },\n    \"name\" : \"Ari Tang\",\n    \"user\" : \"sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest\",\n    \"username\" : \"ari@symops.io\"\n  },\n  \"service\" : \"sym\",\n  \"meta\" : {\n    \"schema_version\" : 7\n  },\n  \"run\" : {\n    \"parent\" : \"sym:run:flow_selection:1.0.0:88827c22-c38a-4891-9e69-3f23ccdeb726\",\n    \"actors\" : {\n      \"request\" : {\n        \"identity\" : {\n          \"user_id\" : \"U01CAEHPK0E\",\n          \"service\" : \"slack\",\n          \"external_id\" : \"T0106DCL4BB\"\n        },\n        \"name\" : \"Ari Tang\",\n        \"user\" : \"sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest\",\n        \"username\" : \"ari@symops.io\"\n      },\n      \"approve\" : {\n        \"identity\" : {\n          \"user_id\" : \"U01CAEHPK0E\",\n          \"service\" : \"slack\",\n          \"external_id\" : \"T0106DCL4BB\"\n        },\n        \"name\" : \"Ari Tang\",\n        \"user\" : \"sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest\",\n        \"username\" : \"ari@symops.io\"\n      },\n      \"prompt\" : {\n        \"identity\" : {\n          \"service\" : \"sym\",\n          \"external_id\" : \"cloud\",\n          \"email\" : \"ari@symops.io\"\n        },\n        \"name\" : \"Ari Tang\",\n        \"user\" : \"sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest\",\n        \"username\" : \"ari@symops.io\"\n      },\n      \"escalate\" : {\n        \"identity\" : {\n          \"service\" : \"sym\",\n          \"external_id\" : \"cloud\",\n          \"email\" : \"ari@symops.io\"\n        },\n        \"name\" : \"Ari Tang\",\n        \"user\" : \"sym:user:normal:ba76b21a-6fa9-473f-af93-07d441c5d4da:latest\",\n        \"username\" : \"ari@symops.io\"\n      }\n    },\n    \"srn\" : \"sym:run:iam_access:latest:c0754fef-465d-46f9-9a60-e0b3390a4cf2\",\n    \"flow\" : \"sym:flow:iam_access:155.0.0:83acf82f-ebd7-4449-94b1-4374e2f17900\"\n  },\n  \"id\" : \"16e2b5b0-33d0-4da3-a948-19031c9aab80\",\n  \"state\" : {\n    \"status\" : \"completed\"\n  },\n  \"event\" : {\n    \"template\" : \"sym:template:approval:1.0.0\",\n    \"channel\" : \"internal\",\n    \"type\" : \"escalate\",\n    \"srn\" : \"sym:event-spec:approval:1.0.0:escalate\",\n    \"timestamp\" : \"2023-07-26T16:05:06.504423\"\n  },\n  \"fields\" : {\n    \"duration\" : 600,\n    \"reason\" : \"asdfsdf\",\n    \"target_id\" : \"e26d0777-c108-47c1-97aa-f703e311bf5c\",\n    \"target\" : {\n      \"settings\" : {\n        \"iam_group\" : \"Sym-Staging-IAM-Strategy-Group\"\n      },\n      \"name\" : \"sym-staging-iam-strategy-group\",\n      \"label\" : \"IAM Test Target\",\n      \"type\" : \"aws_iam_group\",\n      \"srn\" : \"sym:access_target:aws_iam_group:sym-staging-iam-strategy-group:3.0.0:e26d0777-c108-47c1-97aa-f703e311bf5c\"\n    }\n  },\n  \"type\" : \"event\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1690387506504,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

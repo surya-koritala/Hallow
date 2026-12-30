@@ -1,0 +1,342 @@
+{
+  "id": "sshd",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "ssh_check/assets/logs/sshd_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"journald\": {\n    \"_HOSTNAME\": \"ssh-server\",\n    \"_SOURCE_REALTIME_TIMESTAMP\": 1768399940641849\n  },\n  \"message\": \"pam_unix(sshd:session): session closed for user marc.szalkiewicz\"\n}",
+      "expected_custom": {
+        "journald": {
+          "_HOSTNAME": "ssh-server",
+          "_SOURCE_REALTIME_TIMESTAMP": 1768399940641849
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Logoff",
+          "actor": {
+            "user": {
+              "name": "marc.szalkiewicz"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Authentication",
+          "class_uid": 3002,
+          "dst_endpoint": {
+            "hostname": "ssh-server"
+          },
+          "metadata": {
+            "event_code": "session closed",
+            "product": {
+              "name": "OpenSSH",
+              "vendor_name": "OpenBSD"
+            },
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1768399940641849,
+          "user": {
+            "name": "marc.szalkiewicz"
+          }
+        },
+        "system": {
+          "action": "session closed",
+          "user": "marc.szalkiewicz"
+        }
+      },
+      "expected_message": "pam_unix(sshd:session): session closed for user marc.szalkiewicz",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"journald\": {\n    \"_HOSTNAME\": \"ssh-server\",\n    \"_SOURCE_REALTIME_TIMESTAMP\": 1768399940641849\n  },\n  \"message\": \"Accepted publickey for topdog from 172.22.179.72 port 58599 ssh2: RSA 08:fd:c7:75:ee:fbxxxx:xxxxx\"\n}",
+      "expected_custom": {
+        "journald": {
+          "_HOSTNAME": "ssh-server",
+          "_SOURCE_REALTIME_TIMESTAMP": 1768399940641849
+        },
+        "network": {
+          "client": {
+            "ip": "172.22.179.72",
+            "port": "58599"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Logon",
+          "actor": {
+            "user": {
+              "name": "topdog"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Authentication",
+          "class_uid": 3002,
+          "dst_endpoint": {
+            "hostname": "ssh-server"
+          },
+          "metadata": {
+            "event_code": "Accepted",
+            "product": {
+              "name": "OpenSSH",
+              "vendor_name": "OpenBSD"
+            },
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "172.22.179.72",
+            "port": 58599
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1768399940641849,
+          "user": {
+            "name": "topdog"
+          }
+        },
+        "system": {
+          "action": "Accepted",
+          "algorithm": "RSA",
+          "key": "08:fd:c7:75:ee:fbxxxx:xxxxx",
+          "type": "publickey",
+          "user": "topdog"
+        }
+      },
+      "expected_message": "Accepted publickey for topdog from 172.22.179.72 port 58599 ssh2: RSA 08:fd:c7:75:ee:fbxxxx:xxxxx",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"journald\": {\n    \"_HOSTNAME\": \"ssh-server\",\n    \"_SOURCE_REALTIME_TIMESTAMP\": 1768399940641849\n  },\n  \"message\": \"Received disconnect from 172.22.179.72: 11: disconnected by user\"\n}",
+      "expected_custom": {
+        "journald": {
+          "_HOSTNAME": "ssh-server",
+          "_SOURCE_REALTIME_TIMESTAMP": 1768399940641849
+        },
+        "network": {
+          "client": {
+            "ip": "172.22.179.72"
+          }
+        },
+        "system": {
+          "action": "disconnect",
+          "type": "11: disconnected by user"
+        }
+      },
+      "expected_message": "Received disconnect from 172.22.179.72: 11: disconnected by user",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"journald\": {\n    \"_HOSTNAME\": \"ssh-server\",\n    \"_SOURCE_REALTIME_TIMESTAMP\": 1768399940641849\n  },\n  \"message\": \"Failed password for invalid user admin from 192.168.1.100 port 22334 ssh2\"\n}",
+      "expected_custom": {
+        "journald": {
+          "_HOSTNAME": "ssh-server",
+          "_SOURCE_REALTIME_TIMESTAMP": 1768399940641849
+        },
+        "network": {
+          "client": {
+            "ip": "192.168.1.100",
+            "port": "22334"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Logon",
+          "actor": {
+            "user": {
+              "name": "admin"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Authentication",
+          "class_uid": 3002,
+          "dst_endpoint": {
+            "hostname": "ssh-server"
+          },
+          "metadata": {
+            "event_code": "Failed",
+            "product": {
+              "name": "OpenSSH",
+              "vendor_name": "OpenBSD"
+            },
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.168.1.100",
+            "port": 22334
+          },
+          "status": "Failure",
+          "status_id": 2,
+          "time": 1768399940641849,
+          "user": {
+            "name": "admin"
+          }
+        },
+        "system": {
+          "action": "Failed",
+          "type": "password",
+          "user": "admin"
+        }
+      },
+      "expected_message": "Failed password for invalid user admin from 192.168.1.100 port 22334 ssh2",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"journald\": {\n    \"_HOSTNAME\": \"ssh-server\",\n    \"_SOURCE_REALTIME_TIMESTAMP\": 1768399940641849\n  },\n  \"message\": \"Starting session: shell on pts/0 for ubuntu from 192.168.1.100 port 49630 id 0\"\n}",
+      "expected_custom": {
+        "journald": {
+          "_HOSTNAME": "ssh-server",
+          "_SOURCE_REALTIME_TIMESTAMP": 1768399940641849
+        },
+        "network": {
+          "client": {
+            "ip": "192.168.1.100",
+            "port": "49630"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Logon",
+          "actor": {
+            "user": {
+              "name": "ubuntu"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Authentication",
+          "class_uid": 3002,
+          "dst_endpoint": {
+            "hostname": "ssh-server"
+          },
+          "metadata": {
+            "event_code": "Starting session",
+            "product": {
+              "name": "OpenSSH",
+              "vendor_name": "OpenBSD"
+            },
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.168.1.100",
+            "port": 49630
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1768399940641849,
+          "user": {
+            "name": "ubuntu"
+          }
+        },
+        "system": {
+          "action": "Starting session",
+          "session_id": 0,
+          "tty": "pts/0",
+          "type": "shell",
+          "user": "ubuntu"
+        }
+      },
+      "expected_message": "Starting session: shell on pts/0 for ubuntu from 192.168.1.100 port 49630 id 0",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"journald\": {\n    \"_HOSTNAME\": \"ssh-server\",\n    \"_SOURCE_REALTIME_TIMESTAMP\": 1768399940641849\n  },\n  \"message\": \"Close session: user ubuntu from 192.168.1.100 port 49630 id 0\"\n}",
+      "expected_custom": {
+        "journald": {
+          "_HOSTNAME": "ssh-server",
+          "_SOURCE_REALTIME_TIMESTAMP": 1768399940641849
+        },
+        "network": {
+          "client": {
+            "ip": "192.168.1.100",
+            "port": "49630"
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Logoff",
+          "actor": {
+            "user": {
+              "name": "ubuntu"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Authentication",
+          "class_uid": 3002,
+          "dst_endpoint": {
+            "hostname": "ssh-server"
+          },
+          "metadata": {
+            "event_code": "Close session",
+            "product": {
+              "name": "OpenSSH",
+              "vendor_name": "OpenBSD"
+            },
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.168.1.100",
+            "port": 49630
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1768399940641849,
+          "user": {
+            "name": "ubuntu"
+          }
+        },
+        "system": {
+          "action": "Close session",
+          "session_id": 0,
+          "user": "ubuntu"
+        }
+      },
+      "expected_message": "Close session: user ubuntu from 192.168.1.100 port 49630 id 0",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

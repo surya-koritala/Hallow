@@ -25,7 +25,7 @@ use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
 use crate::wire::{append_len_field, read_len_delimited, read_tag, read_varint, skip_field};
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
-use memchr::{memchr, memchr_iter, memrchr};
+use memchr::{memchr, memchr_iter, memchr2, memrchr};
 use regex_automata::Input;
 use regex_automata::meta::{Cache as MetaCache, Regex as MetaRegex};
 use ring::digest;
@@ -267,10 +267,40 @@ pub struct PiiCache {
 
 impl PiiCache {
     /// Do something that masks without counting it, because the same is masked and counted again.
-    pub(crate) fn uncounted(&mut self, mask: impl FnOnce(&mut Self)) {
+    pub(crate) fn uncounted<T>(&mut self, mask: impl FnOnce(&mut Self) -> T) -> T {
         let tally = std::mem::take(&mut self.tally);
-        mask(self);
+        let masked = mask(self);
         self.tally = tally;
+        masked
+    }
+
+    /// Count a log body already known to have no matches (for example via byte marks).
+    #[inline]
+    pub(crate) fn count_clean_body(&mut self, input: &[u8]) {
+        self.tally.events += 1;
+        self.tally.fields += u64::from(!input.is_empty());
+    }
+
+    /// Add batched counts from the direct fast path.
+    #[inline]
+    pub(crate) fn add_fast_counts(&mut self, events: u64, fields: u64, redactions: u64) {
+        self.tally.events += events;
+        self.tally.fields += fields;
+        self.tally.redactions += redactions;
+    }
+
+    /// Drop oversized scratch allocations before returning a session to the pool.
+    pub(crate) fn trim(&mut self) {
+        self.tally = PiiTally::default();
+        self.clean = CleanTexts::default();
+        self.scratch.clear();
+        if self.scratch.capacity() > 64 * 1024 {
+            self.scratch = Vec::with_capacity(512);
+        }
+        self.scan.windows.clear();
+        if self.scan.windows.capacity() > 1024 {
+            self.scan.windows = Vec::with_capacity(16);
+        }
     }
 }
 
@@ -357,18 +387,28 @@ impl PiiTally {
 pub(crate) trait MaskOut {
     /// Called once, before the first kept or masked part.
     fn begin(&mut self);
+    /// Undo everything written since `begin`, when a fast pass must fall back to full matching.
+    fn rewind(&mut self);
     fn keep(&mut self, input: &[u8], part: Range<usize>);
     /// `plain` says that `write` only adds text that JSON does not have to escape.
     fn mask(&mut self, plain: bool, write: impl FnOnce(&mut Vec<u8>));
-    /// Position of the first `@` in `input[from..]`.
+    /// Position of the first `@` or `%` in `input[from..]`.
     #[inline]
-    fn find_at_sign(&self, input: &[u8], from: usize) -> Option<usize> {
-        memchr(b'@', &input[from..]).map(|at| from + at)
+    fn find_email_mark(&self, input: &[u8], from: usize) -> Option<usize> {
+        memchr2(b'@', b'%', &input[from..]).map(|at| from + at)
+    }
+    /// Whether `input` may contain an e-mail address with `%40` in place of its `@`.
+    #[inline]
+    fn has_web_email(&self, input: &[u8]) -> bool {
+        has_web_email(input)
     }
 }
 
 impl MaskOut for Vec<u8> {
     fn begin(&mut self) {
+        self.clear();
+    }
+    fn rewind(&mut self) {
         self.clear();
     }
     fn keep(&mut self, input: &[u8], part: Range<usize>) {
@@ -677,6 +717,24 @@ impl PiiFirewall {
         self.finders.last().is_some_and(|last| last.trigger != 0)
     }
 
+    /// Whether only built-in e-mail detection is enabled.
+    #[inline]
+    pub(crate) fn is_email_only(&self) -> bool {
+        self.has_only_builtin() && self.triggers.on == TRIG_EMAIL | TRIG_WEB_EMAIL
+    }
+
+    /// Static plain-JSON replacement bytes when only built-in e-mail masking is enabled with a
+    /// fixed replacement token.
+    #[inline]
+    pub(crate) fn email_static_replacement(&self) -> Option<&[u8]> {
+        if !self.is_email_only() {
+            return None;
+        }
+        let rule = self.rules.first()?;
+        (rule.action == PiiAction::Mask && rule.keep_last == 0 && rule.plain)
+            .then_some(rule.replacement.as_slice())
+    }
+
     /// Access lock-free runtime metrics.
     #[inline]
     pub const fn metrics(&self) -> &PiiMetrics {
@@ -686,14 +744,27 @@ impl PiiFirewall {
     /// Allocate a dedicated per-shard [`PiiCache`] (once at shard init) so hot-path scans
     /// never contend on internal regex cache pools or allocate heap memory.
     pub fn new_cache(&self) -> PiiCache {
+        if !self.enabled {
+            return PiiCache {
+                scratch: Vec::new(),
+                scan: Scan::default(),
+                tally: PiiTally::default(),
+                clean: CleanTexts::default(),
+            };
+        }
+        // Only the rare `%40` web-email fallback uses a regex when email-only is enabled.
+        let caches = if self.is_email_only() {
+            Vec::new()
+        } else {
+            self.finders
+                .iter()
+                .map(|finder| finder.regex.as_ref().map(MetaRegex::create_cache))
+                .collect()
+        };
         PiiCache {
             scratch: Vec::with_capacity(512),
             scan: Scan {
-                caches: self
-                    .finders
-                    .iter()
-                    .map(|finder| finder.regex.as_ref().map(MetaRegex::create_cache))
-                    .collect(),
+                caches,
                 windows: Vec::with_capacity(16),
                 next: Vec::with_capacity(self.finders.len()),
             },
@@ -852,7 +923,7 @@ impl PiiFirewall {
         cache: &mut PiiCache,
     ) -> Option<Cow<'a, [u8]>> {
         match value {
-            Value::Safe(_) | Value::Tape(..) => Some(value.text()),
+            Value::Safe(_) | Value::SafeAny(_) | Value::Tape(..) => Some(value.text()),
             Value::Text(text) => self.mask_field(key, text, cache),
             Value::Any(any) if self.is_safe_number(any) => Some(value_text(any)),
             Value::Any(any) => match self.mask_inside(key, any, cache)? {
@@ -907,30 +978,52 @@ impl PiiFirewall {
             return RedactOutcome::Clean(Cow::Borrowed(input));
         }
         let only_builtin = self.has_only_builtin();
-        let only_email = self.triggers.on == TRIG_EMAIL | TRIG_WEB_EMAIL;
-        if only_builtin && only_email && !has_web_email(input) {
-            return self.redact_email_only(input, out);
-        }
-        collect_trigger_windows(input, &self.triggers, &mut scan.windows);
+        let has_web = if self.is_email_only() {
+            if let Some(res) = self.redact_email_only(input, out) {
+                return res;
+            }
+            true
+        } else {
+            self.triggers.on & TRIG_WEB_EMAIL != 0 && out.has_web_email(input)
+        };
+        collect_trigger_windows(input, &self.triggers, has_web, &mut scan.windows);
         if only_builtin && scan.windows.is_empty() {
             return RedactOutcome::Clean(Cow::Borrowed(input));
         }
         self.redact_matches(input, out, scan)
     }
 
-    fn redact_email_only<'a, O: MaskOut>(&self, input: &'a [u8], out: &mut O) -> RedactOutcome<'a> {
+    /// Fast path when only built-in e-mail detection is on. Returns `None` after rewinding `out`
+    /// if `%40` appears, so the caller can fall back to full window matching.
+    fn redact_email_only<'a, O: MaskOut>(
+        &self,
+        input: &'a [u8],
+        out: &mut O,
+    ) -> Option<RedactOutcome<'a>> {
         let rule = &self.rules[0];
         let mut cursor = 0usize;
+        let mut scan_pos = 0usize;
         let mut last_copied = 0usize;
         let mut match_count = 0usize;
 
-        while cursor < input.len() {
-            let Some(at) = out.find_at_sign(input, cursor) else {
+        while scan_pos < input.len() {
+            let Some(at) = out.find_email_mark(input, scan_pos) else {
                 break;
             };
+            if input[at] == b'%' {
+                if input[at + 1..].starts_with(b"40") {
+                    if match_count > 0 {
+                        out.rewind();
+                    }
+                    return None;
+                }
+                // `%` is allowed inside an e-mail local part, so keep `cursor` unchanged.
+                scan_pos = at + 1;
+                continue;
+            }
             if let Some((start, end)) = match_email_at(input, cursor, at) {
                 if rule.action == PiiAction::DropField {
-                    return RedactOutcome::DropField;
+                    return Some(RedactOutcome::DropField);
                 }
                 if match_count == 0 {
                     out.begin();
@@ -942,18 +1035,20 @@ impl PiiFirewall {
                 last_copied = end;
                 match_count += 1;
                 cursor = end;
+                scan_pos = end;
             } else {
                 cursor = at + 1;
+                scan_pos = at + 1;
             }
         }
 
         if match_count == 0 {
-            RedactOutcome::Clean(Cow::Borrowed(input))
+            Some(RedactOutcome::Clean(Cow::Borrowed(input)))
         } else {
             out.keep(input, last_copied..input.len());
-            RedactOutcome::Redacted {
+            Some(RedactOutcome::Redacted {
                 matches: match_count,
-            }
+            })
         }
     }
 
@@ -1131,7 +1226,9 @@ impl PiiFirewall {
             };
             let digits;
             let value = match field.value {
-                FieldValue::Str(text) if !text.is_empty() => tape.slice(text),
+                FieldValue::Str(text) | FieldValue::Json(text) if !text.is_empty() => {
+                    tape.slice(text)
+                }
                 FieldValue::Int(number) if self.looks_into(number) => {
                     digits = number.to_string();
                     digits.as_bytes()
@@ -1849,7 +1946,7 @@ const fn is_jwt_char(b: u8) -> bool {
 /// Exact deterministic matcher for `\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b`
 /// (ASCII / `unicode(false)` mode) anchored on `@` at `at` with search lower bound `cursor`.
 #[inline]
-fn match_email_at(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {
+pub(crate) fn match_email_at(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {
     if let Some((start, end)) = match_short_email(input, cursor, at) {
         return Some((start, end));
     }
@@ -1963,7 +2060,7 @@ fn match_any_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usi
 
 /// Whether there may be an e-mail address with `%40` in place of its `@`.
 #[inline]
-fn has_web_email(input: &[u8]) -> bool {
+pub(crate) fn has_web_email(input: &[u8]) -> bool {
     memchr_iter(b'%', input).any(|at| input[at + 1..].starts_with(b"40"))
 }
 
@@ -2173,7 +2270,12 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
 
 /// Scan `input` once for bytes needed by active built-in detectors, populating `windows` with
 /// sorted, disjoint byte ranges around confirmed candidate hits.
-fn collect_trigger_windows(input: &[u8], triggers: &Triggers, windows: &mut Vec<Window>) {
+fn collect_trigger_windows(
+    input: &[u8],
+    triggers: &Triggers,
+    has_web: bool,
+    windows: &mut Vec<Window>,
+) {
     const BLOCKS: usize = 16;
     windows.clear();
     let Triggers {
@@ -2191,7 +2293,7 @@ fn collect_trigger_windows(input: &[u8], triggers: &Triggers, windows: &mut Vec<
             inspect_trigger_pos(input, pos, byte_bits[usize::from(input[pos])], windows);
         }
     };
-    if on & TRIG_WEB_EMAIL != 0 && has_web_email(input) {
+    if has_web {
         // (rare, and not what `find_starts` looks for)
         for pos in 0..input.len() {
             inspect(1, pos);
@@ -4070,5 +4172,141 @@ mod tests {
             let actual = redact_fast_cached(&fw, &mut cache, &input);
             proptest::prop_assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn email_only_marked_and_rewind_paths_match_full_regex() {
+        use crate::byte_marks::{ByteMarks, EMAIL_MARK};
+
+        struct MarkedVec<'a> {
+            out: Vec<u8>,
+            start: usize,
+            marks: &'a ByteMarks,
+            base: usize,
+        }
+
+        impl MaskOut for MarkedVec<'_> {
+            fn begin(&mut self) {
+                self.start = self.out.len();
+            }
+            fn rewind(&mut self) {
+                self.out.truncate(self.start);
+            }
+            fn keep(&mut self, input: &[u8], part: Range<usize>) {
+                self.out.extend_from_slice(&input[part]);
+            }
+            fn mask(&mut self, _plain: bool, write: impl FnOnce(&mut Vec<u8>)) {
+                write(&mut self.out);
+            }
+            fn find_email_mark(&self, input: &[u8], from: usize) -> Option<usize> {
+                self.marks
+                    .next::<EMAIL_MARK>(self.base + from, self.base + input.len())
+                    .map(|at| at - self.base)
+            }
+            fn has_web_email(&self, input: &[u8]) -> bool {
+                let end = self.base + input.len();
+                let mut at = 0;
+                while let Some(hit) = self.marks.next::<EMAIL_MARK>(self.base + at, end) {
+                    let pos = hit - self.base;
+                    if input[pos] == b'%' && input[pos + 1..].starts_with(b"40") {
+                        return true;
+                    }
+                    at = pos + 1;
+                }
+                false
+            }
+        }
+
+        let cases: &[&[u8]] = &[
+            b"",
+            b"plain 100% done with no email",
+            b"trailing %",
+            b"trailing %4",
+            b"trailing %40",
+            b"user%20name@example.com",
+            b"100%25 user%2Btag%20x@sub.example.co.uk 50%",
+            b"first=alice@example.com second=bob%40example.org tail",
+            b"a@b.com%40c.org",
+            b"a@b.com %40",
+            b"foo%40bar@example.com",
+            b"a@b.c%40d.com",
+            b"bad@nope user%20ok@example.com",
+            b"\xff\xfe alice@example.com bob%40example.com \x00%",
+        ];
+
+        let mut long_cases: Vec<Vec<u8>> = cases.iter().copied().map(<[u8]>::to_vec).collect();
+        // Place marks right across 64-byte block edges.
+        for pad in [0usize, 50, 62, 63, 64, 126, 127, 128] {
+            let mut buf = vec![b'x'; pad];
+            buf.extend_from_slice(b" a%20b@example.com c@d.org e%40f.net ");
+            buf.extend(std::iter::repeat_n(b'y', 80));
+            long_cases.push(buf);
+        }
+
+        for action in [PiiAction::Mask, PiiAction::DropField] {
+            for all_builtins in [false, true] {
+                let mut cfg = all_off_pii_config();
+                cfg.default_action = action;
+                cfg.detect_email = true;
+                if all_builtins {
+                    cfg.detect_ssn = true;
+                    cfg.detect_credit_card = true;
+                }
+                let fw = PiiFirewall::compile(&cfg).unwrap();
+                let regex = plain_regexes(&cfg);
+                let mut cache = fw.new_cache();
+
+                for sample in &long_cases {
+                    let expected = redact_reference_full(&fw, &regex, sample);
+                    let plain = redact_fast_cached(&fw, &mut cache, sample);
+                    assert_eq!(plain, expected, "plain mismatch for {sample:?}");
+
+                    // Embed inside a padded buffer at non-zero offset to test block alignment.
+                    let base = 19;
+                    let mut padded = vec![b'@'; base];
+                    padded.extend_from_slice(sample);
+                    padded.extend_from_slice(b"%40tail@z.com");
+                    let mut marks = ByteMarks::default();
+                    marks.cover(&padded, padded.len());
+
+                    let mut out = MarkedVec {
+                        out: b"PREFIX:".to_vec(),
+                        start: 7,
+                        marks: &marks,
+                        base,
+                    };
+                    let res = fw.mask_body(sample, &mut cache, &mut out);
+                    let marked = match res {
+                        RedactOutcome::Clean(_) => {
+                            assert_eq!(out.out, b"PREFIX:");
+                            (0, sample.clone())
+                        }
+                        RedactOutcome::Redacted { .. } => {
+                            assert!(out.out.starts_with(b"PREFIX:"));
+                            (1, out.out[7..].to_vec())
+                        }
+                        RedactOutcome::DropField => (2, Vec::new()),
+                    };
+                    assert_eq!(
+                        marked, expected,
+                        "marked mismatch (action={action:?}, all={all_builtins}) for {sample:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cache_trim_clears_clean_texts() {
+        let mut cfg = all_off_pii_config();
+        cfg.detect_email = true;
+        let fw = PiiFirewall::compile(&cfg).unwrap();
+        let mut cache = fw.new_cache();
+        assert!(fw.mask_field(b"host", b"edge-01", &mut cache).is_some());
+        assert!(cache.clean.has(b"edge-01"));
+        cache.trim();
+        assert!(!cache.clean.has(b"edge-01"));
+        assert!(cache.clean.0.is_empty());
     }
 }

@@ -85,7 +85,7 @@ max_retries = 5
 [cold_tap]
 enabled = true
 destination = "file:///data/hallow-cold"
-node_id = "hallow-local-0"
+# node_id = "edge-1"                       # starts the names of its files; default: name of this machine
 # Archives masked data by default when [pii].enabled = true. Set archive_raw = true ONLY if
 # you explicitly require unmasked raw archival (emits a startup warning).
 archive_raw = false
@@ -96,8 +96,10 @@ archive_raw = false
 # real disk (not /tmp tmpfs) for remote buckets, or set on_backpressure = "drop" to keep ingesting.
 # "drop" is opt-in and counts dropped events in hallow_cold_tap_dropped_events_total.
 on_backpressure = "block"
-# Local spool directory for failed S3/GCS/Azure uploads (replayed on recovery/restart; fails startup if unwritable):
+# Everything waits here until the storage has it, so a crash or an outage loses nothing. Routes with
+# only_new = true need it.
 # spool_dir = "/data/hallow-cold-spool"
+# spool_sync_mode = "relaxed" # "fsync" also loses nothing when the whole machine crashes
 # spool_max_bytes = "1GiB"
 zstd_level = 3
 max_rows = 65536
@@ -116,14 +118,13 @@ allowlist_keys = ["service.name", "env", "deployment.environment", "http.method"
 # "http.server.requests" = 500
 
 [logs]
-# true: send only the first of similar logs in each fold_window and then how many there were. The logs
-# that are folded away can differ in ids, numbers and causes.
-enabled = false
+# For routes with only_new = true. Warnings and errors are always sent (13 = warnings, 17 = errors)
+always_send_severity = 13
+# and logs that did not come for this long are new again.
+quiet_after = "10m"
 max_templates = 4096
-fold_window = "5s"
 similarity_threshold = 0.5
 max_children_per_node = 64
-passthrough_severity_min = 0
 batch_max_records = 512
 # Read, mask and write each log once when every active feature supports it (needs no pipeline step
 # that keeps state, and no failover). The output is the same.
@@ -149,6 +150,30 @@ self_id = "hallow-0"
 # default_action = "mask" # "mask" | "sha256_hash" | "ff1_encrypt" | "drop_field"
 # mask_keep_last = 4
 # ff1_key_env = "HALLOW_FF1_KEY_HEX"
+
+# Optional AI agent traces and logs: count model calls, tokens, cost and tools, and send what an
+# agent has sent before once. None of its spans are sampled away and all of its logs are sent.
+# The archive gets everything (100% live-reloadable)
+# [agents]
+# enabled = true
+# send_once = true      # false: only count, and send everything as it came
+# min_bytes = 256       # anything shorter is always sent
+# resend_after = "1h"   # keep it shorter than your log tool keeps data
+# loop_calls = 10       # the same tool with the same input this often in one run is a loop
+# [[agents.prices]]     # US dollars per million tokens
+# model = "my-model*"
+# input = 2.5
+# cached_input = 0.25
+# output = 10.0
+
+# Optional log types: find out what each log is, such as nginx or PostgreSQL, and make fields of
+# its text before the rules. A log of no known type stays as it is (100% live-reloadable)
+# [log_types]
+# enabled = true
+# allow = ["nginx", "postgresql"]   # only look for these; empty means all
+# definitions_dir = "/etc/hallow/log-types"   # definitions of your own
+# replace_body = false  # true: only keep the message that was found in the text
+# ocsf = false          # true: also write the fields with their OCSF names
 
 # Optional zero-copy CSV tables, MaxMind GeoIP2 MMDBs, Threat-Intel IOC feeds,
 # Kubernetes Pod metadata, and Cloud instance metadata (live-reloadable)
@@ -202,7 +227,7 @@ self_id = "hallow-0"
 
 # --- Enterprise Telemetry Sources (v0.8.0+) ---
 # Every non-OTLP source normalizes directly into Hallow's OTLP pipelines, PII FF1
-# firewall, CSV/GeoIP2/IOC lookups, Drain folding, Cardinality Firewall, and S3 Parquet archival.
+# firewall, CSV/GeoIP2/IOC lookups, Cardinality Firewall, and S3 Parquet archival.
 
 [sources.syslog]
 enabled = false
@@ -304,6 +329,7 @@ enabled = false
 paths = ["/var/log/app/*.log"]
 checkpoint_path = "/var/lib/hallow/file-tail-ckpt.json"
 multiline = true
+# host = "web-1" # what host.name says in each log; the name of the machine if not set
 
 # [[sources.collectors]]
 # name = "okta-prod"
@@ -325,14 +351,16 @@ enabled = false
 
 # [[destinations.destinations]]
 # name = "clickhouse_logs"
-# kind = "clickhouse" # otlp_http | splunk_hec | splunk_s2s | datadog_logs | datadog_series | elastic_bulk | loki | clickhouse | prom_remote_write | kafka | nats | syslog | snowflake | bigquery | sentinel | logscale | google_secops | kinesis | pubsub | event_hubs | slack | pagerduty | webhook
+# kind = "clickhouse" # otlp_http | splunk_hec | splunk_s2s | datadog_logs | datadog_series | elastic_bulk | loki | clickhouse | prom_remote_write | kafka | nats | syslog | snowflake | bigquery | sentinel | logscale | google_secops | kinesis | firehose | sqs | pubsub | event_hubs | object_storage | postgres | redis | slack | pagerduty | webhook
 # endpoint = "http://clickhouse:8123"
 # database = "default"
 # table = "hallow_logs" # supports dynamic ${service} / ${severity} templates
 # format = "json_each_row" # json_each_row | row_binary (native LEB128)
-# # Host, trace ids, other fields and the count of folded logs go into this column. Create it first:
+# # Host, trace ids and all other fields go into this column. Create it first:
 # #   ALTER TABLE hallow_logs ADD COLUMN attributes Map(String, String)
 # attributes_field = "attributes"
+# # A column of the same kind for the service, machine, container and pod, if the table has one:
+# # resource_field = "ResourceAttributes"
 # compression = "gzip"
 # # Post-routing per-destination batching (0 = vendor-safe defaults: ClickHouse 50k rows / 10MiB / 1000ms)
 # batch_max_rows = 50000
@@ -348,6 +376,10 @@ enabled = false
 # endpoint = "https://splunk.internal:8088"
 # index = "main"
 # token_env = "SPLUNK_HEC_TOKEN"
+# # Logs that come from Splunk keep their source and source type if these are not set.
+# sourcetype = "nginx:access"
+# source = "${log.file.path}"
+# # format = "json" # the event is a JSON object with all of the log, not only its text
 # # At-least-once delivery: every event includes a stable indexed `fields.hallow_event_id`
 # # so retries/replays can be counted and deduplicated in Splunk (`| dedup hallow_event_id`).
 # splunk_hec_ack_enabled = true
@@ -367,7 +399,21 @@ enabled = false
 # kind = "loki"
 # endpoint = "http://loki:3100"
 # compression = "gzip"
+# # Each different value is a stream of its own, so keep them few. service and level if not set.
+# labels = { app = "${service}", namespace = "${k8s.namespace.name}" }
+# attributes_field = "structured_metadata" # the other fields, with each line (Loki 3)
 # dlq_uri = "s3://my-telemetry-lake/dlq"
+
+# [[destinations.destinations]]
+# name = "elastic_logs"
+# kind = "elastic_bulk"
+# endpoint = "https://elastic.example.com:9200"
+# # The time is that of the log, in UTC.
+# index = "logs-${service}-${time:%Y.%m.%d}"
+# # All fields next to the text, and not in an object "attributes"
+# attributes_field = "."
+# # Other names for time, service, severity, text and any field. An empty one leaves it out.
+# names = { "host.name" = "host", severity = "level" }
 
 # [[destinations.routes]]
 # name = "fanout_all_logs"
@@ -377,12 +423,62 @@ enabled = false
 # pool_mode = "fanout" # fanout | weighted | failover
 # final_route = true
 
+# # Only what is new to Splunk: the 1st, 10th, 100th ... log of a kind, and all warnings and errors.
+# # The rest stays in the archive. This needs [cold_tap] with a spool_dir. Without it, and while the
+# # archive does not work, all logs are sent.
+# [[destinations.routes]]
+# name = "new_to_splunk"
+# match_signal = "logs"
+# targets = ["splunk_hec"]
+# only_new = true
+
+# # Rules. Routes run from the top, and the first one that takes a log ends it, unless
+# # final_route = false (the next ones get it with the changes) or copy = true (as it came).
+# # The output "null" drops a log. hallow.source says where it came in.
+# [[pipelines.routes]]
+# name = "health"
+# filter = 'hallow.source == "syslog" && ends_with(body, "/healthz")'
+# pipeline = "as_it_is"
+# output = "null"
+# [[pipelines.pipelines]]
+# name = "web"
+# steps = [
+#   { type = "parse_json", as_log = true }, # its message, level, time and service become those of the log
+#   { type = "when", expr = "status >= 500", steps = [{ type = "set", field = "severity", value = "error" }], otherwise = [{ type = "drop_fields", fields = ["headers"] }] },
+# ]
+
+# # Only errors to Splunk: a rule gives them an output, and a route asks for it.
+# [[pipelines.routes]]
+# name = "errors"
+# filter = "severity >= 17"
+# pipeline = "as_it_is"
+# output = "errors"
+# final_route = false # the rules after it see them too
+# [[pipelines.pipelines]]
+# name = "as_it_is"
+# [[destinations.routes]]
+# name = "errors_to_splunk"
+# match_output = "errors"
+# targets = ["splunk_hec"]
+
+# # Vault or OpenBao. A setting then says where its secret is, for example
+# #   token = "vault://secret/data/hallow#splunk"
+# # Tokens and passwords of destinations are read again every five minutes and when they are
+# # refused, so a new one works without a restart. Other settings are read at start and reload.
+# [secrets]
+# vault_addr = "https://vault.example.com:8200" # or the variable VAULT_ADDR
+# vault_role = "hallow" # signs in with the Kubernetes service account
+# # Outside Kubernetes, an app role or a token:
+# # vault_role_id = "..."
+# # vault_secret_id_env = "HALLOW_VAULT_SECRET_ID"
+# # vault_token_path = "/run/vault/token"
+
 # [control_plane]
 # # Attach this worker node to a Hallow Fleet Leader (`hallow leader --bind 0.0.0.0:9095`)
 # enabled = false
 # leader_url = "http://127.0.0.1:9095"
 # worker_group = "prod-us-east"
-# worker_id = "worker-01"
+# worker_id = "worker-01" # default: the name of the host
 # auth_token_env = "HALLOW_LEADER_TOKEN"
 # signing_secret_env = "HALLOW_BUNDLE_SIGNING_SECRET"
 # heartbeat_interval_ms = 2000

@@ -1,0 +1,54 @@
+{
+  "id": "hivemq",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "hivemq/assets/logs/hivemq_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2020-04-25 02:30:38,955 INFO  - Starting HiveMQ extension system.",
+      "expected_custom": {
+        "level": "INFO",
+        "timestamp": 1587781838955
+      },
+      "expected_message": "Starting HiveMQ extension system.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1587781838955,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-04-25 02:30:41,148 INFO  - fwWng: no members discovered after 2001 ms: creating cluster as first member",
+      "expected_custom": {
+        "hivemq": {
+          "node": "fwWng"
+        },
+        "level": "INFO",
+        "timestamp": 1587781841148
+      },
+      "expected_message": "no members discovered after 2001 ms: creating cluster as first member",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1587781841148,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-04-25 02:30:39,006 WARN  -\n################################################################################################################\n# This HiveMQ deployment is not secure! You are lacking Authentication and Authorization.                      #\n# Right now any MQTT client can connect to the broker with a full set of permissions.                          #\n# For production usage, add an appropriate security extension and remove the hivemq-allow-all extension.       #\n# You can download security extensions from the HiveMQ Marketplace (https://www.hivemq.com/extensions/).       #\n################################################################################################################",
+      "expected_custom": {
+        "level": "WARN",
+        "timestamp": 1587781839006
+      },
+      "expected_message": "\n################################################################################################################\n# This HiveMQ deployment is not secure! You are lacking Authentication and Authorization.                      #\n# Right now any MQTT client can connect to the broker with a full set of permissions.                          #\n# For production usage, add an appropriate security extension and remove the hivemq-allow-all extension.       #\n# You can download security extensions from the HiveMQ Marketplace (https://www.hivemq.com/extensions/).       #\n################################################################################################################",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1587781839006,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

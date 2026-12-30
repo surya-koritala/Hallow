@@ -16,7 +16,7 @@ export function VectorMigrationPage() {
         <p class="page-lead">
           Keep a single Rust binary and move more logs with it: on two cores, <strong>7.62M</strong> 160-byte syslog
           messages per second against Vector&apos;s <strong>784k</strong>, and <strong>2.89M</strong> against{' '}
-          <strong>444k</strong> at 1 KB. Tail sampling, log folding, cardinality limits, ClickHouse{' '}
+          <strong>444k</strong> at 1 KB. Tail sampling, sending only new logs, cardinality limits, ClickHouse{' '}
           <code>RowBinary</code> and a fleet control plane are built in.
         </p>
       </header>
@@ -24,14 +24,17 @@ export function VectorMigrationPage() {
       <section class="doc-section" id="vector-cli">
         <h2>Automated Migration CLI</h2>
         <p>
-          Use <code>hallow migrate</code> to translate existing Vector TOML topologies into strictly typed Hallow
-          configurations, then run <code>validate</code> and <code>doctor</code> before deploying.
+          <code>hallow migrate</code> turns the settings of Vector, the OpenTelemetry Collector, Fluent Bit or Cribl
+          Stream into a <code>hallow.toml</code>. Give it a file, several files or a folder. Then run{' '}
+          <code>validate</code> and <code>doctor</code> before you use it.
         </p>
         <CodeBlock code={VECTOR_MIGRATE_CMD} lang="sh" label="Convert vector.toml → hallow.toml" />
         <p class="muted-note">
-          Standard sources, VRL field assignments/filters/redactions, disk buffers, and sinks map cleanly. Complex
-          custom Lua transforms or multi-branch VRL scripts are flagged for review so you can express them cleanly in
-          compiled <code>Hallow-QL</code> stages.
+          Each destination gets the logs that it got before, changed in the same way: the inputs of a sink become{' '}
+          <code>[[pipelines.routes]]</code>, and <code>if</code> and <code>else</code> in VRL become <code>when</code>{' '}
+          steps. What Hallow cannot translate, such as Lua, is listed at the end of the new file with the name of the
+          part. Read that list first. Index names with dates, data streams, labels and the names of fields stay the same,
+          so your searches and dashboards go on. Secrets are not copied: <code>{'${NAME}'}</code> becomes <code>env://NAME</code>.
         </p>
       </section>
 
@@ -58,7 +61,7 @@ export function VectorMigrationPage() {
             </tr>
             <tr>
               <th scope="row">Disk Buffers (<code>buffer.type = "disk"</code>)</th>
-              <td>Per-Destination CRC-32 FIFO WAL</td>
+              <td>Disk buffer of each destination</td>
               <td><code>wal_mode = "on_backpressure"</code> + <code>wal_sync_mode = "fsync"</code> + paced <code>wal_drain_max_bps</code>; verified <code>100,000/100,000</code> zero-loss across <code>SIGKILL</code>.</td>
             </tr>
             <tr>
@@ -144,7 +147,7 @@ export function VectorMigrationPage() {
         <p>
           Replacing regex-in-VRL PII masking and JSON ClickHouse writes with Hallow&apos;s single-pass PII DFA,
           compiled <code>Hallow-QL</code> <code>eval</code>, ClickHouse <code>row_binary</code>, and{' '}
-          <code>fsync</code> FIFO disk WAL.
+          crash-safe disk buffer.
         </p>
         <div class="compare-grid">
           <CodeBlock code={VECTOR_BEFORE_TOML} lang="toml" label="Before: vector.toml" />

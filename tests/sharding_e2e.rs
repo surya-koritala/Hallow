@@ -1,9 +1,8 @@
 //! End-to-end verification of shared-nothing per-core engine sharding (`ingress.engine_shards`):
 //!   1. Multi-shard (`engine_shards = 4`) interleaved trace storms reassemble 100.0% of all
 //!      4-span error & slow traces with zero cross-shard locks and exact 100% RED counts.
-//!   2. Multi-shard affinity-routed log storms fold 100% per template without duplicate storm
-//!      emission across shards, while fanning distinct templates across shards in parallel.
-//!   3. Live `POST /-/reload` updates sampling & log-folding policy atomically across ALL shards.
+//!   2. Every log of a storm is sent once, whichever shard takes it.
+//!   3. Live `POST /-/reload` updates the sampling policy atomically across ALL shards.
 //!   4. Single-shard (`engine_shards = 1`) fast path and multi-shard (`engine_shards = 4`) path
 //!      both publish accurate `hallow_engine_shards` and drain cleanly on shutdown.
 
@@ -16,9 +15,8 @@ use hallow::bench::{
 };
 use hallow::config::{
     ArenaConfig, ByteSize, ExportProtocol, HallowConfig, HotExportConfig, HumanDuration,
-    IngressConfig, LogsConfig, RedMetricsConfig, SamplingConfig,
+    IngressConfig, RedMetricsConfig, SamplingConfig,
 };
-use hallow::logs::log_affinity_hash;
 use hallow::server;
 use http::header::CONTENT_TYPE;
 use http::{Method, Request, StatusCode};
@@ -66,41 +64,12 @@ fn base_sharded_cfg(sink_addr: SocketAddr, shards: usize) -> HallowConfig {
             queue_capacity: 2048,
             ..Default::default()
         },
-        logs: LogsConfig {
-            enabled: true,
-            max_templates: 1024,
-            fold_window: HumanDuration::from_duration(Duration::from_millis(250)),
-            ..Default::default()
-        },
         ..Default::default()
     }
 }
 
-#[test]
-fn log_affinity_hash_is_invariant_across_dynamic_parameters_and_separates_templates() {
-    let h1 = log_affinity_hash(
-        b"checkout-api",
-        b"2026-12-23T05:14:53Z ERROR db_timeout pool=primary conn_id=1 latency=512ms ip=10.0.1.5:5432",
-    );
-    let h2 = log_affinity_hash(
-        b"checkout-api",
-        b"2026-12-23T05:19:01Z ERROR db_timeout pool=primary conn_id=99999 latency=840ms ip=10.0.9.42:5432",
-    );
-    let h_other_tpl = log_affinity_hash(
-        b"checkout-api",
-        b"2026-12-23T05:14:53Z ERROR cache_miss key=user:42 ttl=120s",
-    );
-    let h_other_svc = log_affinity_hash(
-        b"payments-api",
-        b"2026-12-23T05:14:53Z ERROR db_timeout pool=primary conn_id=1",
-    );
-    assert_eq!(h1, h2, "same template must hash identically across shards");
-    assert_ne!(h1, h_other_tpl, "distinct templates should separate");
-    assert_ne!(h1, h_other_svc, "distinct services should separate");
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn multi_shard_engine_preserves_100pct_trace_recall_log_folding_and_live_reload() {
+async fn multi_shard_engine_preserves_100pct_trace_recall_logs_and_live_reload() {
     let sink = GroundTruthSink::start(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .unwrap();
@@ -157,7 +126,7 @@ async fn multi_shard_engine_preserves_100pct_trace_recall_log_folding_and_live_r
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    // 3. Blast 2,000 repetitive log records across 5 templates -> affinity-sharded Drain folding.
+    // 3. Blast 2,000 repetitive log records across 5 templates.
     let (log_batches, _) = build_log_storm_batches(2_000, 5, 200);
     for batch in &log_batches {
         let req = Request::builder()
@@ -233,17 +202,12 @@ protocol = "http"
 batch_max_spans = 512
 flush_interval = "50ms"
 queue_capacity = 2048
-
-[logs]
-enabled = true
-max_templates = 1024
-fold_window = "250ms"
 "#,
         sink.addr
     );
     srv.reload_from_toml(&reload_toml).unwrap();
 
-    // Wait past decision_wait + fold_window and gracefully drain all 4 shards!
+    // Wait past decision_wait and gracefully drain all 4 shards!
     tokio::time::sleep(Duration::from_millis(450)).await;
     let metrics = std::sync::Arc::clone(&srv.metrics);
     srv.shutdown().await;
@@ -252,11 +216,6 @@ fold_window = "250ms"
     assert_eq!(metrics.spans_ingested.load(Ordering::Relaxed), 16_000);
     assert_eq!(metrics.red_spans_recorded.load(Ordering::Relaxed), 16_000);
     assert_eq!(metrics.logs_ingested.load(Ordering::Relaxed), 2_000);
-    assert!(
-        metrics.logs_folded_suppressed.load(Ordering::Relaxed) >= 1_980,
-        "expected >= 1980 folded storm logs across 4 shards, got {}",
-        metrics.logs_folded_suppressed.load(Ordering::Relaxed)
-    );
     assert_eq!(metrics.wire_scan_errors.load(Ordering::Relaxed), 2);
     assert_eq!(metrics.config_reloads.load(Ordering::Relaxed), 1);
 
@@ -280,11 +239,7 @@ fold_window = "250ms"
         "expected strong healthy span reduction (<4500 of 16000), got {}",
         snap.received_spans
     );
-    assert!(
-        snap.received_log_records <= 15,
-        "expected <= 15 hot log records from 2,000 5-template storm logs across 4 shards, got {}",
-        snap.received_log_records
-    );
+    assert_eq!(snap.received_log_records, 2_000);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -8,9 +8,11 @@
 //! ever echoing secret values.
 
 use crate::config::{ClientTlsConfig, HallowConfig, ServerTlsConfig};
+use crate::control::secrets::{is_remote_reference, read_all};
 use crate::destinations::push_json_str;
 use crate::io_uring_transport::{IoUringConfig, is_io_uring_enabled};
 use crate::tls::is_fips_enabled;
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -282,6 +284,22 @@ pub fn small_memory_limit() -> Option<u64> {
     memory_limit().filter(|limit| *limit <= SMALL)
 }
 
+/// The memory that this process may use: its limit, or what the machine has when that is less.
+/// Nothing when neither is known, as on macOS and Windows.
+pub(crate) fn usable_memory_bytes() -> Option<u64> {
+    let machine = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| parse_mem_total(&s));
+    memory_limit().into_iter().chain(machine).min()
+}
+
+/// Parse `MemTotal` of `/proc/meminfo` into bytes.
+fn parse_mem_total(raw: &str) -> Option<u64> {
+    let line = raw.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+    let kib = line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?;
+    kib.checked_mul(1024)
+}
+
 /// Parse Linux cgroup v2 (`memory.max`) or cgroup v1 (`memory.limit_in_bytes`) text.
 fn parse_cgroup_memory_limit(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
@@ -338,6 +356,8 @@ pub fn run_doctor_full(
 ) -> DoctorReport {
     let checks = vec![
         check_config_validation(cfg),
+        check_routes(cfg),
+        check_settings(cfg),
         check_memory_sizing(cfg, env),
         check_storage_paths(cfg, env),
         check_io_uring_readiness(io_uring_cfg, env),
@@ -366,6 +386,30 @@ fn check_config_validation(cfg: &HallowConfig) -> DoctorCheck {
     }
 }
 
+fn check_routes(cfg: &HallowConfig) -> DoctorCheck {
+    let left_out = cfg.destinations.left_out(&cfg.pipelines);
+    if left_out.is_empty() {
+        return DoctorCheck::pass("routes", "Every destination and route can get logs.");
+    }
+    DoctorCheck::warn(
+        "routes",
+        left_out.join(" "),
+        "Name the destination in the targets of a route, or give a rule in [[pipelines.routes]] that output.",
+    )
+}
+
+fn check_settings(cfg: &HallowConfig) -> DoctorCheck {
+    let warnings = cfg.warnings();
+    if warnings.is_empty() {
+        return DoctorCheck::pass("settings", "Every setting does what it says.");
+    }
+    DoctorCheck::warn(
+        "settings",
+        warnings.join(" "),
+        "Change these settings, or leave them out.",
+    )
+}
+
 // ============================================================================
 // Check 2: Container Memory Sizing vs Empirical 512 MiB Container Rule
 // ============================================================================
@@ -378,13 +422,11 @@ fn check_memory_sizing(cfg: &HallowConfig, env: &HostEnvironment) -> DoctorCheck
         0
     };
     let dest_queue_bytes = if cfg.destinations.enabled {
-        cfg.destinations
-            .destinations
-            .iter()
-            .filter(|d| d.enabled)
-            .fold(0u64, |acc, d| {
-                acc.saturating_add(u64::try_from(d.max_queue_bytes).unwrap_or(u64::MAX))
-            })
+        let enabled = || cfg.destinations.destinations.iter().filter(|d| d.enabled);
+        let number = enabled().count();
+        enabled().fold(0u64, |acc, d| {
+            acc.saturating_add(u64::try_from(d.most_bytes(number)).unwrap_or(u64::MAX))
+        })
     } else {
         0
     };
@@ -474,15 +516,9 @@ fn check_storage_paths(cfg: &HallowConfig, env: &HostEnvironment) -> DoctorCheck
             if !d.enabled {
                 continue;
             }
-            let wal_mode = d.wal_mode.trim();
-            if !wal_mode.is_empty()
-                && !wal_mode.eq_ignore_ascii_case("off")
-                && !d.wal_dir.trim().is_empty()
-            {
-                targets.push((
-                    format!("destinations.{}.wal_dir", d.name),
-                    PathBuf::from(d.wal_dir.trim()),
-                ));
+            if d.keeps_on_disk() {
+                let what = format!("destinations.{}.wal_dir", d.name);
+                targets.push((what, cfg.destinations.buffer_dir(d)));
             }
             if let Some(dlq_path) = d.dlq_uri.trim().strip_prefix("file://")
                 && !dlq_path.is_empty()
@@ -841,6 +877,8 @@ fn verify_readable_file(path: &Path) -> Result<(), String> {
 // ============================================================================
 
 struct SecretCheckCtx {
+    /// References to Vault and the like.
+    remote: BTreeMap<String, String>,
     checked: usize,
     failures: Vec<String>,
     warnings: Vec<String>,
@@ -856,12 +894,22 @@ impl SecretCheckCtx {
             &mut self.failures,
             &mut self.warnings,
         );
-        check_uri_secret(val_label, val, &mut self.checked, &mut self.failures);
+        self.check_value(val_label, val);
+    }
+
+    fn check_value(&mut self, label: &str, val: &str) {
+        if is_remote_reference(val) {
+            self.checked += 1;
+            self.remote.insert(val.to_owned(), String::new());
+        } else {
+            check_uri_secret(label, val, &mut self.checked, &mut self.failures);
+        }
     }
 }
 
 fn check_secret_references(cfg: &HallowConfig) -> DoctorCheck {
     let mut ctx = SecretCheckCtx {
+        remote: BTreeMap::new(),
         checked: 0,
         failures: Vec::new(),
         warnings: Vec::new(),
@@ -890,12 +938,7 @@ fn check_secret_references(cfg: &HallowConfig) -> DoctorCheck {
     }
 
     for (hdr, val) in &cfg.hot_export.headers {
-        check_uri_secret(
-            &format!("hot_export.headers.{hdr}"),
-            val,
-            &mut ctx.checked,
-            &mut ctx.failures,
-        );
+        ctx.check_value(&format!("hot_export.headers.{hdr}"), val);
     }
 
     if cfg.destinations.enabled {
@@ -918,6 +961,10 @@ fn check_secret_references(cfg: &HallowConfig) -> DoctorCheck {
         }
     }
 
+    if let Err(e) = read_all(&mut ctx.remote, &cfg.secrets) {
+        ctx.failures.push(e);
+    }
+
     if !ctx.failures.is_empty() {
         return DoctorCheck::fail(
             "secret_references",
@@ -925,7 +972,7 @@ fn check_secret_references(cfg: &HallowConfig) -> DoctorCheck {
                 "Unresolved secret reference(s): {}",
                 ctx.failures.join("; ")
             ),
-            "Export the missing environment variables or mount the referenced file:// secret files before starting Hallow.",
+            "Export the missing environment variables, mount the referenced file:// secret files, or correct [secrets] before starting Hallow.",
         );
     }
     if !ctx.warnings.is_empty() {
@@ -1121,7 +1168,7 @@ Max locked memory         unlimited            unlimited            bytes
 
         // Also cover run_doctor + CheckStatus Display + fmt_bytes / fmt_limit_bytes / probe_dir_write error
         let report = run_doctor(&HallowConfig::default());
-        assert_eq!(report.checks.len(), 7);
+        assert_eq!(report.checks.len(), 9);
         assert_eq!(format!("{}", CheckStatus::Pass), "pass");
         assert_eq!(format!("{}", CheckStatus::Warn), "warn");
         assert_eq!(format!("{}", CheckStatus::Fail), "fail");
@@ -1440,12 +1487,12 @@ Max locked memory         unlimited            unlimited            bytes
         env.fips_compiled = true;
         let rep_ok = run_doctor_with_env(&ok_cfg, &env);
         assert!(!rep_ok.has_failures());
-        assert_eq!(rep_ok.pass_count(), 7);
+        assert_eq!(rep_ok.pass_count(), 9);
         assert_eq!(rep_ok.warn_count(), 0);
         assert_eq!(rep_ok.fail_count(), 0);
         assert!(!rep_ok.render_text().contains("demo-token-value"));
         let json = rep_ok.to_json();
-        assert!(json.starts_with("{\"ok\":true,\"pass\":7,\"warn\":0,\"fail\":0,\"checks\":["));
+        assert!(json.starts_with("{\"ok\":true,\"pass\":9,\"warn\":0,\"fail\":0,\"checks\":["));
         assert!(!json.contains("demo-token-value"));
 
         // 2. Unreadable / empty TLS + broken secret references -> Fail + text/json rendering
@@ -1505,5 +1552,13 @@ Max locked memory         unlimited            unlimited            bytes
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mem_total_is_read_in_bytes() {
+        let raw = "MemFree:  1 kB\nMemTotal:       16123456 kB\nBuffers: 2 kB\n";
+        assert_eq!(parse_mem_total(raw), Some(16_123_456 * 1024));
+        assert_eq!(parse_mem_total("MemFree: 1 kB\n"), None);
+        assert_eq!(parse_mem_total("MemTotal: many kB\n"), None);
     }
 }

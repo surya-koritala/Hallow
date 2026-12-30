@@ -1,0 +1,2133 @@
+{
+  "id": "keeper",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "keeper/assets/logs/keeper_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"share\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"app_uid\" : \"Dm_l4bk34Rj62ef-XUPv3g\",\n    \"audit_event\" : \"ext_share_added\",\n    \"remote_address\" : \"10.10.10.10\",\n    \"category\" : \"share\",\n    \"client_version\" : \"Web App.17.2.2\",\n    \"enterprise_id\" : 260753,\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"xakemaukubri-2168@company.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"app_uid\\\":\\\"Dm_l4bk34Rj62ef-XUPv3g\\\",\\\"audit_event\\\":\\\"ext_share_added\\\",\\\"remote_address\\\":\\\"10.10.10.10\\\",\\\"category\\\":\\\"share\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"xakemaukubri-2168@company.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "ext_share_added",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "share",
+          "name": "ext_share_added"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 8,
+          "activity_name": "Share",
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Web Resources Activity",
+          "class_uid": 6001,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "ext_share_added",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "web_resources": [
+            {
+              "name": "ext_share_added",
+              "uid": "Dm_l4bk34Rj62ef-XUPv3g"
+            }
+          ]
+        },
+        "record_uid": "Dm_l4bk34Rj62ef-XUPv3g",
+        "remote_address": "10.10.10.10",
+        "service": "share",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "xakemaukubri-2168@company.com",
+        "usr": {
+          "email": "xakemaukubri-2168@company.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"app_uid\":\"Dm_l4bk34Rj62ef-XUPv3g\",\"audit_event\":\"ext_share_added\",\"remote_address\":\"10.10.10.10\",\"category\":\"share\",\"client_version\":\"Web App.17.2.2\",\"username\":\"xakemaukubri-2168@company.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "share",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"share\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"app_uid\" : \"Dm_l4bk34Rj62ef-XUPv3g\",\n    \"audit_event\" : \"ext_share_expired\",\n    \"category\" : \"share\",\n    \"client_version\" : \"Server.0.0.0\",\n    \"enterprise_id\" : 260753,\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"xakemaukubri-2168@company.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"app_uid\\\":\\\"Dm_l4bk34Rj62ef-XUPv3g\\\",\\\"audit_event\\\":\\\"ext_share_expired\\\",\\\"category\\\":\\\"share\\\",\\\"client_version\\\":\\\"Server.0.0.0\\\",\\\"username\\\":\\\"xakemaukubri-2168@company.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "ext_share_expired",
+        "client_version": "Server.0.0.0",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "share",
+          "name": "ext_share_expired"
+        },
+        "hostname": "keepersecurity.com",
+        "ocsf": {
+          "activity_id": 4,
+          "activity_name": "Delete",
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Web Resources Activity",
+          "class_uid": 6001,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "ext_share_expired",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Server.0.0.0"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "web_resources": [
+            {
+              "name": "ext_share_expired",
+              "uid": "Dm_l4bk34Rj62ef-XUPv3g"
+            }
+          ]
+        },
+        "record_uid": "Dm_l4bk34Rj62ef-XUPv3g",
+        "service": "share",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "xakemaukubri-2168@company.com",
+        "usr": {
+          "email": "xakemaukubri-2168@company.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"app_uid\":\"Dm_l4bk34Rj62ef-XUPv3g\",\"audit_event\":\"ext_share_expired\",\"category\":\"share\",\"client_version\":\"Server.0.0.0\",\"username\":\"xakemaukubri-2168@company.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "share",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"share\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"app_uid\" : \"L2Dbp4JkF8m-qPgwU1yFwQ\",\n    \"audit_event\" : \"ext_share_access\",\n    \"remote_address\" : \"10.10.10.10\",\n    \"category\" : \"share\",\n    \"client_version\" : \"SecretsManager/JS.16.6.2\",\n    \"enterprise_id\" : 261822,\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"graucakafamme-1489@company.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"app_uid\\\":\\\"L2Dbp4JkF8m-qPgwU1yFwQ\\\",\\\"audit_event\\\":\\\"ext_share_access\\\",\\\"remote_address\\\":\\\"10.10.10.10\\\",\\\"category\\\":\\\"share\\\",\\\"client_version\\\":\\\"SecretsManager/JS.16.6.2\\\",\\\"username\\\":\\\"graucakafamme-1489@company.com\\\",\\\"enterprise_id\\\":261822}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "ext_share_access",
+        "client_version": "SecretsManager/JS.16.6.2",
+        "enterprise_id": 261822,
+        "evt": {
+          "category": "share",
+          "name": "ext_share_access"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Read",
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Web Resources Activity",
+          "class_uid": 6001,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "ext_share_access",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "SecretsManager/JS.16.6.2"
+            },
+            "tenant_uid": "261822",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "web_resources": [
+            {
+              "name": "ext_share_access",
+              "uid": "L2Dbp4JkF8m-qPgwU1yFwQ"
+            }
+          ]
+        },
+        "record_uid": "L2Dbp4JkF8m-qPgwU1yFwQ",
+        "remote_address": "10.10.10.10",
+        "service": "share",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "graucakafamme-1489@company.com",
+        "usr": {
+          "email": "graucakafamme-1489@company.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"app_uid\":\"L2Dbp4JkF8m-qPgwU1yFwQ\",\"audit_event\":\"ext_share_access\",\"remote_address\":\"10.10.10.10\",\"category\":\"share\",\"client_version\":\"SecretsManager/JS.16.6.2\",\"username\":\"graucakafamme-1489@company.com\",\"enterprise_id\":261822}",
+      "expected_status": null,
+      "expected_service": "share",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"share\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"app_uid\" : \"L2Dbp4JkF8m-qPgwU1yFwQ\",\n    \"audit_event\" : \"ext_share_connected\",\n    \"remote_address\" : \"10.10.10.10\",\n    \"category\" : \"share\",\n    \"client_version\" : \"SecretsManager/JS.16.6.2\",\n    \"enterprise_id\" : 261822,\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"graucakafamme-1489@company.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"app_uid\\\":\\\"L2Dbp4JkF8m-qPgwU1yFwQ\\\",\\\"audit_event\\\":\\\"ext_share_connected\\\",\\\"remote_address\\\":\\\"10.10.10.10\\\",\\\"category\\\":\\\"share\\\",\\\"client_version\\\":\\\"SecretsManager/JS.16.6.2\\\",\\\"username\\\":\\\"graucakafamme-1489@company.com\\\",\\\"enterprise_id\\\":261822}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "ext_share_connected",
+        "client_version": "SecretsManager/JS.16.6.2",
+        "enterprise_id": 261822,
+        "evt": {
+          "category": "share",
+          "name": "ext_share_connected"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Read",
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Web Resources Activity",
+          "class_uid": 6001,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "ext_share_connected",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "SecretsManager/JS.16.6.2"
+            },
+            "tenant_uid": "261822",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "web_resources": [
+            {
+              "name": "ext_share_connected",
+              "uid": "L2Dbp4JkF8m-qPgwU1yFwQ"
+            }
+          ]
+        },
+        "record_uid": "L2Dbp4JkF8m-qPgwU1yFwQ",
+        "remote_address": "10.10.10.10",
+        "service": "share",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "graucakafamme-1489@company.com",
+        "usr": {
+          "email": "graucakafamme-1489@company.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"app_uid\":\"L2Dbp4JkF8m-qPgwU1yFwQ\",\"audit_event\":\"ext_share_connected\",\"remote_address\":\"10.10.10.10\",\"category\":\"share\",\"client_version\":\"SecretsManager/JS.16.6.2\",\"username\":\"graucakafamme-1489@company.com\",\"enterprise_id\":261822}",
+      "expected_status": null,
+      "expected_service": "share",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"share\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"app_uid\" : \"L2Dbp4JkF8m-qPgwU1yFwQ\",\n    \"audit_event\" : \"ext_share_removed\",\n    \"remote_address\" : \"10.10.10.10\",\n    \"category\" : \"share\",\n    \"client_version\" : \"Web App.17.2.2\",\n    \"enterprise_id\" : 261822,\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"graucakafamme-1489@company.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"app_uid\\\":\\\"L2Dbp4JkF8m-qPgwU1yFwQ\\\",\\\"audit_event\\\":\\\"ext_share_removed\\\",\\\"remote_address\\\":\\\"10.10.10.10\\\",\\\"category\\\":\\\"share\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"graucakafamme-1489@company.com\\\",\\\"enterprise_id\\\":261822}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "ext_share_removed",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 261822,
+        "evt": {
+          "category": "share",
+          "name": "ext_share_removed"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 4,
+          "activity_name": "Delete",
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Web Resources Activity",
+          "class_uid": 6001,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "ext_share_removed",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "261822",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "web_resources": [
+            {
+              "name": "ext_share_removed",
+              "uid": "L2Dbp4JkF8m-qPgwU1yFwQ"
+            }
+          ]
+        },
+        "record_uid": "L2Dbp4JkF8m-qPgwU1yFwQ",
+        "remote_address": "10.10.10.10",
+        "service": "share",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "graucakafamme-1489@company.com",
+        "usr": {
+          "email": "graucakafamme-1489@company.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"app_uid\":\"L2Dbp4JkF8m-qPgwU1yFwQ\",\"audit_event\":\"ext_share_removed\",\"remote_address\":\"10.10.10.10\",\"category\":\"share\",\"client_version\":\"Web App.17.2.2\",\"username\":\"graucakafamme-1489@company.com\",\"enterprise_id\":261822}",
+      "expected_status": null,
+      "expected_service": "share",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"security\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"pending_added_to_role\",\n    \"role_id\" : \"1119925607333893\",\n    \"remote_address\" : \"10.10.10.10\",\n    \"category\" : \"security\",\n    \"client_version\" : \"EMConsole.17.3.0\",\n    \"enterprise_id\" : 260753,\n    \"value\" : \"beiprogohefre-9771@company.com\",\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"xakemaukubri-2168@company.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"pending_added_to_role\\\",\\\"role_id\\\":\\\"1119925607333893\\\",\\\"remote_address\\\":\\\"10.10.10.10\\\",\\\"category\\\":\\\"security\\\",\\\"client_version\\\":\\\"EMConsole.17.3.0\\\",\\\"value\\\":\\\"beiprogohefre-9771@company.com\\\",\\\"username\\\":\\\"xakemaukubri-2168@company.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "pending_added_to_role",
+        "client_version": "EMConsole.17.3.0",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "security",
+          "name": "pending_added_to_role"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Assign Privileges",
+          "actor": {
+            "user": {
+              "email_addr": "xakemaukubri-2168@company.com",
+              "name": "xakemaukubri-2168@company.com"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "User Access Management",
+          "class_uid": 3005,
+          "metadata": {
+            "event_code": "pending_added_to_role",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "EMConsole.17.3.0"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "privileges": [
+            "1119925607333893"
+          ],
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "user": {
+            "email_addr": "beiprogohefre-9771@company.com",
+            "name": "beiprogohefre-9771@company.com",
+            "type": "User",
+            "type_id": 1
+          }
+        },
+        "remote_address": "10.10.10.10",
+        "role_id": "1119925607333893",
+        "service": "security",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "to_username": "beiprogohefre-9771@company.com",
+        "username": "xakemaukubri-2168@company.com",
+        "usr": {
+          "email": "xakemaukubri-2168@company.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"pending_added_to_role\",\"role_id\":\"1119925607333893\",\"remote_address\":\"10.10.10.10\",\"category\":\"security\",\"client_version\":\"EMConsole.17.3.0\",\"value\":\"beiprogohefre-9771@company.com\",\"username\":\"xakemaukubri-2168@company.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "security",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"security\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"pending_removed_from_role\",\n    \"role_id\" : \"261822/1124516927373322\",\n    \"remote_address\" : \"10.10.10.10\",\n    \"category\" : \"security\",\n    \"client_version\" : \"EMConsole.17.3.0\",\n    \"enterprise_id\" : 261822,\n    \"value\" : \"feuddinemeiyi-3706@company.com\",\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"graucakafamme-1489@company.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"pending_removed_from_role\\\",\\\"role_id\\\":\\\"261822/1124516927373322\\\",\\\"remote_address\\\":\\\"10.10.10.10\\\",\\\"category\\\":\\\"security\\\",\\\"client_version\\\":\\\"EMConsole.17.3.0\\\",\\\"value\\\":\\\"feuddinemeiyi-3706@company.com\\\",\\\"username\\\":\\\"graucakafamme-1489@company.com\\\",\\\"enterprise_id\\\":261822}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "pending_removed_from_role",
+        "client_version": "EMConsole.17.3.0",
+        "enterprise_id": 261822,
+        "evt": {
+          "category": "security",
+          "name": "pending_removed_from_role"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Revoke Privileges",
+          "actor": {
+            "user": {
+              "email_addr": "graucakafamme-1489@company.com",
+              "name": "graucakafamme-1489@company.com"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "User Access Management",
+          "class_uid": 3005,
+          "metadata": {
+            "event_code": "pending_removed_from_role",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "EMConsole.17.3.0"
+            },
+            "tenant_uid": "261822",
+            "version": "1.5.0"
+          },
+          "privileges": [
+            "261822/1124516927373322"
+          ],
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "user": {
+            "email_addr": "feuddinemeiyi-3706@company.com",
+            "name": "feuddinemeiyi-3706@company.com",
+            "type": "User",
+            "type_id": 1
+          }
+        },
+        "remote_address": "10.10.10.10",
+        "role_id": "261822/1124516927373322",
+        "service": "security",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "to_username": "feuddinemeiyi-3706@company.com",
+        "username": "graucakafamme-1489@company.com",
+        "usr": {
+          "email": "graucakafamme-1489@company.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"pending_removed_from_role\",\"role_id\":\"261822/1124516927373322\",\"remote_address\":\"10.10.10.10\",\"category\":\"security\",\"client_version\":\"EMConsole.17.3.0\",\"value\":\"feuddinemeiyi-3706@company.com\",\"username\":\"graucakafamme-1489@company.com\",\"enterprise_id\":261822}",
+      "expected_status": null,
+      "expected_service": "security",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"security\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"vault_transferred\",\n    \"from_username\" : 20365479,\n    \"remote_address\" : \"10.10.10.10\",\n    \"category\" : \"security\",\n    \"client_version\" : \"EMConsole.17.3.0\",\n    \"enterprise_id\" : 261822,\n    \"to_username\" : \"zigedducrouqua-5815@company.com\",\n    \"email\" : \"feuddinemeiyi-3706@company.com\",\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"graucakafamme-1489@company.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"vault_transferred\\\",\\\"from_username\\\":20365479,\\\"remote_address\\\":\\\"10.10.10.10\\\",\\\"category\\\":\\\"security\\\",\\\"client_version\\\":\\\"EMConsole.17.3.0\\\",\\\"to_username\\\":\\\"zigedducrouqua-5815@company.com\\\",\\\"email\\\":\\\"feuddinemeiyi-3706@company.com\\\",\\\"username\\\":\\\"graucakafamme-1489@company.com\\\",\\\"enterprise_id\\\":261822}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "vault_transferred",
+        "client_version": "EMConsole.17.3.0",
+        "enterprise_id": 261822,
+        "evt": {
+          "category": "security",
+          "name": "vault_transferred"
+        },
+        "from_user": "feuddinemeiyi-3706@company.com",
+        "from_username": 20365479,
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 5,
+          "activity_name": "Move",
+          "actor": {
+            "user": {
+              "email_addr": "graucakafamme-1489@company.com",
+              "name": "graucakafamme-1489@company.com"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Entity Management",
+          "class_uid": 3004,
+          "entity": {
+            "name": "vault_transferred",
+            "type": "User",
+            "type_id": 2,
+            "user": {
+              "email_addr": "feuddinemeiyi-3706@company.com",
+              "name": "feuddinemeiyi-3706@company.com"
+            }
+          },
+          "entity_result": {
+            "type": "User",
+            "type_id": 2,
+            "user": {
+              "email_addr": "zigedducrouqua-5815@company.com",
+              "name": "zigedducrouqua-5815@company.com"
+            }
+          },
+          "metadata": {
+            "event_code": "vault_transferred",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "EMConsole.17.3.0"
+            },
+            "tenant_uid": "261822",
+            "version": "1.5.0"
+          },
+          "severity": "Medium",
+          "severity_id": 3,
+          "src_endpoint": {
+            "ip": "10.10.10.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772
+        },
+        "remote_address": "10.10.10.10",
+        "service": "security",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "to_user": "zigedducrouqua-5815@company.com",
+        "username": "graucakafamme-1489@company.com",
+        "usr": {
+          "email": "graucakafamme-1489@company.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"vault_transferred\",\"from_username\":20365479,\"remote_address\":\"10.10.10.10\",\"category\":\"security\",\"client_version\":\"EMConsole.17.3.0\",\"to_username\":\"zigedducrouqua-5815@company.com\",\"email\":\"feuddinemeiyi-3706@company.com\",\"username\":\"graucakafamme-1489@company.com\",\"enterprise_id\":261822}",
+      "expected_status": null,
+      "expected_service": "security",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\": \"keepersecurity.com\",\n  \"service\": \"rotation\",\n  \"source\": \"keeper\",\n  \"additionalProperties\": {\n    \"record_uid\": \"Rec1006AbCdEfGhIjKlMn\",\n    \"audit_event\": \"record_rotation_scheduled_fail\",\n    \"remote_address\": \"192.0.2.10\",\n    \"category\": \"rotation\",\n    \"client_version\": \"Web App.17.2.2\",\n    \"username\": \"user1@example.com\",\n    \"enterprise_id\": 260753,\n    \"timestamp\": \"2025-06-11T12:04:14.772Z\"\n  },\n  \"message\": \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"record_uid\\\":\\\"Rec1006AbCdEfGhIjKlMn\\\",\\\"audit_event\\\":\\\"record_rotation_scheduled_fail\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"rotation\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"user1@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "record_rotation_scheduled_fail",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "rotation",
+          "name": "record_rotation_scheduled_fail"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "record_rotation_scheduled_fail",
+          "actor": {
+            "user": {
+              "email_addr": "user1@example.com",
+              "name": "user1@example.com"
+            }
+          },
+          "api": {
+            "operation": "record_rotation_scheduled_fail",
+            "service": {
+              "name": "rotation"
+            }
+          },
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "API Activity",
+          "class_uid": 6003,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "record_rotation_scheduled_fail",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Failure",
+          "status_id": 2,
+          "time": 1749643454772
+        },
+        "record_uid": "Rec1006AbCdEfGhIjKlMn",
+        "remote_address": "192.0.2.10",
+        "service": "rotation",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"record_uid\":\"Rec1006AbCdEfGhIjKlMn\",\"audit_event\":\"record_rotation_scheduled_fail\",\"remote_address\":\"192.0.2.10\",\"category\":\"rotation\",\"client_version\":\"Web App.17.2.2\",\"username\":\"user1@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "rotation",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\": \"keepersecurity.com\",\n  \"service\": \"reporting\",\n  \"source\": \"keeper\",\n  \"additionalProperties\": {\n    \"app_uid\": \"App2003AbCdEfGhIjKlMn\",\n    \"audit_event\": \"compliance_report_downloaded\",\n    \"remote_address\": \"192.0.2.10\",\n    \"category\": \"reporting\",\n    \"client_version\": \"Web App.17.2.2\",\n    \"username\": \"user1@example.com\",\n    \"enterprise_id\": 260753,\n    \"timestamp\": \"2025-06-11T12:04:14.772Z\"\n  },\n  \"message\": \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"app_uid\\\":\\\"App2003AbCdEfGhIjKlMn\\\",\\\"audit_event\\\":\\\"compliance_report_downloaded\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"reporting\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"user1@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "app_uid": "App2003AbCdEfGhIjKlMn",
+        "audit_event": "compliance_report_downloaded",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "reporting",
+          "name": "compliance_report_downloaded"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Read",
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Web Resources Activity",
+          "class_uid": 6001,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "compliance_report_downloaded",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "web_resources": [
+            {
+              "name": "compliance_report_downloaded",
+              "uid": "App2003AbCdEfGhIjKlMn"
+            }
+          ]
+        },
+        "remote_address": "192.0.2.10",
+        "service": "reporting",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"app_uid\":\"App2003AbCdEfGhIjKlMn\",\"audit_event\":\"compliance_report_downloaded\",\"remote_address\":\"192.0.2.10\",\"category\":\"reporting\",\"client_version\":\"Web App.17.2.2\",\"username\":\"user1@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "reporting",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\": \"keepersecurity.com\",\n  \"service\": \"security\",\n  \"source\": \"keeper\",\n  \"additionalProperties\": {\n    \"record_uid\": \"Rec2004AbCdEfGhIjKlMn\",\n    \"audit_event\": \"bw_record_high_risk\",\n    \"remote_address\": \"192.0.2.10\",\n    \"category\": \"security\",\n    \"client_version\": \"Web App.17.2.2\",\n    \"username\": \"user1@example.com\",\n    \"enterprise_id\": 260753,\n    \"timestamp\": \"2025-06-11T12:04:14.772Z\"\n  },\n  \"message\": \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"record_uid\\\":\\\"Rec2004AbCdEfGhIjKlMn\\\",\\\"audit_event\\\":\\\"bw_record_high_risk\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"security\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"user1@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "bw_record_high_risk",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "security",
+          "name": "bw_record_high_risk"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "category_name": "Findings",
+          "category_uid": 2,
+          "class_name": "Detection Finding",
+          "class_uid": 2004,
+          "finding_info": {
+            "title": "bw_record_high_risk",
+            "uid": "Rec2004AbCdEfGhIjKlMn"
+          },
+          "is_alert": true,
+          "metadata": {
+            "event_code": "bw_record_high_risk",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "risk_level": "High",
+          "risk_level_id": 3,
+          "severity": "High",
+          "severity_id": 4,
+          "status": "New",
+          "status_id": 1,
+          "time": 1749643454772
+        },
+        "record_uid": "Rec2004AbCdEfGhIjKlMn",
+        "remote_address": "192.0.2.10",
+        "service": "security",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"record_uid\":\"Rec2004AbCdEfGhIjKlMn\",\"audit_event\":\"bw_record_high_risk\",\"remote_address\":\"192.0.2.10\",\"category\":\"security\",\"client_version\":\"Web App.17.2.2\",\"username\":\"user1@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "security",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\": \"keepersecurity.com\",\n  \"service\": \"user\",\n  \"source\": \"keeper\",\n  \"additionalProperties\": {\n    \"to_username\": \"newuser@example.com\",\n    \"audit_event\": \"create_user\",\n    \"remote_address\": \"192.0.2.10\",\n    \"category\": \"user\",\n    \"client_version\": \"Web App.17.2.2\",\n    \"username\": \"user1@example.com\",\n    \"enterprise_id\": 260753,\n    \"timestamp\": \"2025-06-11T12:04:14.772Z\"\n  },\n  \"message\": \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"to_username\\\":\\\"newuser@example.com\\\",\\\"audit_event\\\":\\\"create_user\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"user\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"user1@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "create_user",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "user",
+          "name": "create_user"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "actor": {
+            "user": {
+              "email_addr": "user1@example.com",
+              "name": "user1@example.com"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Account Change",
+          "class_uid": 3001,
+          "metadata": {
+            "event_code": "create_user",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "user": {
+            "email_addr": "newuser@example.com",
+            "name": "newuser@example.com",
+            "type": "User",
+            "type_id": 1
+          }
+        },
+        "remote_address": "192.0.2.10",
+        "service": "user",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "to_username": "newuser@example.com",
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"to_username\":\"newuser@example.com\",\"audit_event\":\"create_user\",\"remote_address\":\"192.0.2.10\",\"category\":\"user\",\"client_version\":\"Web App.17.2.2\",\"username\":\"user1@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "user",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\": \"keepersecurity.com\",\n  \"service\": \"login\",\n  \"source\": \"keeper\",\n  \"additionalProperties\": {\n    \"audit_event\": \"login_console\",\n    \"remote_address\": \"192.0.2.10\",\n    \"category\": \"login\",\n    \"client_version\": \"Web App.17.2.2\",\n    \"username\": \"user1@example.com\",\n    \"enterprise_id\": 260753,\n    \"timestamp\": \"2025-06-11T12:04:14.772Z\"\n  },\n  \"message\": \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"login_console\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"login\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"user1@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "login_console",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "login",
+          "name": "login_console"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Logon",
+          "actor": {
+            "user": {
+              "email_addr": "user1@example.com",
+              "name": "user1@example.com"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Authentication",
+          "class_uid": 3002,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "login_console",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "user": {
+            "email_addr": "user1@example.com",
+            "name": "user1@example.com"
+          }
+        },
+        "remote_address": "192.0.2.10",
+        "service": "login",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"login_console\",\"remote_address\":\"192.0.2.10\",\"category\":\"login\",\"client_version\":\"Web App.17.2.2\",\"username\":\"user1@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "login",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\": \"keepersecurity.com\",\n  \"service\": \"team\",\n  \"source\": \"keeper\",\n  \"additionalProperties\": {\n    \"team_uid\": \"Team3006AbCdEfGhIjKl\",\n    \"role_id\": 42,\n    \"to_username\": \"member@example.com\",\n    \"audit_event\": \"added_to_team\",\n    \"remote_address\": \"192.0.2.10\",\n    \"category\": \"team\",\n    \"client_version\": \"Web App.17.2.2\",\n    \"username\": \"user1@example.com\",\n    \"enterprise_id\": 260753,\n    \"timestamp\": \"2025-06-11T12:04:14.772Z\"\n  },\n  \"message\": \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"team_uid\\\":\\\"Team3006AbCdEfGhIjKl\\\",\\\"role_id\\\":42,\\\"to_username\\\":\\\"member@example.com\\\",\\\"audit_event\\\":\\\"added_to_team\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"team\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"user1@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "added_to_team",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "team",
+          "name": "added_to_team"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 3,
+          "activity_name": "Add User",
+          "actor": {
+            "user": {
+              "email_addr": "user1@example.com",
+              "name": "user1@example.com"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Group Management",
+          "class_uid": 3006,
+          "group": {
+            "uid": "Team3006AbCdEfGhIjKl"
+          },
+          "metadata": {
+            "event_code": "added_to_team",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "user": {
+            "email_addr": "member@example.com",
+            "name": "member@example.com",
+            "type": "User",
+            "type_id": 1
+          }
+        },
+        "remote_address": "192.0.2.10",
+        "role_id": 42,
+        "service": "team",
+        "source": "keeper",
+        "team_uid": "Team3006AbCdEfGhIjKl",
+        "timestamp": 1749643454772,
+        "to_username": "member@example.com",
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"team_uid\":\"Team3006AbCdEfGhIjKl\",\"role_id\":42,\"to_username\":\"member@example.com\",\"audit_event\":\"added_to_team\",\"remote_address\":\"192.0.2.10\",\"category\":\"team\",\"client_version\":\"Web App.17.2.2\",\"username\":\"user1@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "team",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\": \"keepersecurity.com\",\n  \"service\": \"enterprise\",\n  \"source\": \"keeper\",\n  \"additionalProperties\": {\n    \"audit_event\": \"enterprise_2fa_disabled_by_admin\",\n    \"remote_address\": \"192.0.2.10\",\n    \"category\": \"enterprise\",\n    \"client_version\": \"Web App.17.2.2\",\n    \"username\": \"user1@example.com\",\n    \"enterprise_id\": 260753,\n    \"timestamp\": \"2025-06-11T12:04:14.772Z\"\n  },\n  \"message\": \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"enterprise_2fa_disabled_by_admin\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"enterprise\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"user1@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "enterprise_2fa_disabled_by_admin",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "enterprise",
+          "name": "enterprise_2fa_disabled_by_admin"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "enterprise_2fa_disabled_by_admin",
+          "actor": {
+            "user": {
+              "email_addr": "user1@example.com",
+              "name": "user1@example.com"
+            }
+          },
+          "api": {
+            "operation": "enterprise_2fa_disabled_by_admin",
+            "service": {
+              "name": "enterprise"
+            }
+          },
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "API Activity",
+          "class_uid": 6003,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "enterprise_2fa_disabled_by_admin",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772
+        },
+        "remote_address": "192.0.2.10",
+        "service": "enterprise",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"enterprise_2fa_disabled_by_admin\",\"remote_address\":\"192.0.2.10\",\"category\":\"enterprise\",\"client_version\":\"Web App.17.2.2\",\"username\":\"user1@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "enterprise",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\": \"keepersecurity.com\",\n  \"service\": \"web\",\n  \"source\": \"keeper\",\n  \"additionalProperties\": {\n    \"audit_event\": \"fast_fill\",\n    \"remote_address\": \"192.0.2.10\",\n    \"category\": \"web\",\n    \"client_version\": \"Web App.17.2.2\",\n    \"username\": \"user1@example.com\",\n    \"enterprise_id\": 260753,\n    \"timestamp\": \"2025-06-11T12:04:14.772Z\"\n  },\n  \"message\": \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"fast_fill\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"web\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"user1@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "fast_fill",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "web",
+          "name": "fast_fill"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Read",
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Web Resources Activity",
+          "class_uid": 6001,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "fast_fill",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "web_resources": [
+            {
+              "name": "fast_fill"
+            }
+          ]
+        },
+        "remote_address": "192.0.2.10",
+        "service": "web",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"fast_fill\",\"remote_address\":\"192.0.2.10\",\"category\":\"web\",\"client_version\":\"Web App.17.2.2\",\"username\":\"user1@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "web",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\": \"keepersecurity.com\",\n  \"service\": \"pam\",\n  \"source\": \"keeper\",\n  \"additionalProperties\": {\n    \"service\": \"ssh-agent\",\n    \"audit_event\": \"ssh_agent_started\",\n    \"remote_address\": \"192.0.2.10\",\n    \"category\": \"pam\",\n    \"client_version\": \"Web App.17.2.2\",\n    \"username\": \"user1@example.com\",\n    \"enterprise_id\": 260753,\n    \"timestamp\": \"2025-06-11T12:04:14.772Z\"\n  },\n  \"message\": \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"service\\\":\\\"ssh-agent\\\",\\\"audit_event\\\":\\\"ssh_agent_started\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"pam\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"user1@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "ssh_agent_started",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "pam",
+          "name": "ssh_agent_started"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 3,
+          "activity_name": "Start",
+          "app": {
+            "name": "ssh_agent"
+          },
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Application Lifecycle",
+          "class_uid": 6002,
+          "metadata": {
+            "event_code": "ssh_agent_started",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772
+        },
+        "remote_address": "192.0.2.10",
+        "service": "ssh-agent",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"service\":\"ssh-agent\",\"audit_event\":\"ssh_agent_started\",\"remote_address\":\"192.0.2.10\",\"category\":\"pam\",\"client_version\":\"Web App.17.2.2\",\"username\":\"user1@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "ssh-agent",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\": \"keepersecurity.com\",\n  \"service\": \"api\",\n  \"source\": \"keeper\",\n  \"additionalProperties\": {\n    \"service\": \"secrets-manager\",\n    \"audit_event\": \"app_client_access\",\n    \"remote_address\": \"192.0.2.10\",\n    \"category\": \"api\",\n    \"client_version\": \"Web App.17.2.2\",\n    \"username\": \"user1@example.com\",\n    \"enterprise_id\": 260753,\n    \"timestamp\": \"2025-06-11T12:04:14.772Z\"\n  },\n  \"message\": \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"service\\\":\\\"secrets-manager\\\",\\\"audit_event\\\":\\\"app_client_access\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"api\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"user1@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "app_client_access",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "api",
+          "name": "app_client_access"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Read",
+          "actor": {
+            "user": {
+              "email_addr": "user1@example.com",
+              "name": "user1@example.com"
+            }
+          },
+          "api": {
+            "operation": "app_client_access",
+            "service": {
+              "name": "secrets-manager"
+            }
+          },
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "API Activity",
+          "class_uid": 6003,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "app_client_access",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772
+        },
+        "remote_address": "192.0.2.10",
+        "service": "secrets-manager",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"service\":\"secrets-manager\",\"audit_event\":\"app_client_access\",\"remote_address\":\"192.0.2.10\",\"category\":\"api\",\"client_version\":\"Web App.17.2.2\",\"username\":\"user1@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "secrets-manager",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\": \"keepersecurity.com\",\n  \"service\": \"record\",\n  \"source\": \"keeper\",\n  \"additionalProperties\": {\n    \"record_uid\": \"Rec6005AbCdEfGhIjKlMn\",\n    \"shared_folder_uid\": \"Sf6005AbCdEfGhIjKlMn\",\n    \"audit_event\": \"record_add\",\n    \"remote_address\": \"192.0.2.10\",\n    \"category\": \"record\",\n    \"client_version\": \"Web App.17.2.2\",\n    \"username\": \"user1@example.com\",\n    \"enterprise_id\": 260753,\n    \"timestamp\": \"2025-06-11T12:04:14.772Z\"\n  },\n  \"message\": \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"record_uid\\\":\\\"Rec6005AbCdEfGhIjKlMn\\\",\\\"shared_folder_uid\\\":\\\"Sf6005AbCdEfGhIjKlMn\\\",\\\"audit_event\\\":\\\"record_add\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"record\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"user1@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "record_add",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "record",
+          "name": "record_add"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Web Resources Activity",
+          "class_uid": 6001,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "record_add",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "web_resources": [
+            {
+              "name": "record_add",
+              "uid": "Rec6005AbCdEfGhIjKlMn"
+            }
+          ]
+        },
+        "record_uid": "Rec6005AbCdEfGhIjKlMn",
+        "remote_address": "192.0.2.10",
+        "service": "record",
+        "shared_folder_uid": "Sf6005AbCdEfGhIjKlMn",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"record_uid\":\"Rec6005AbCdEfGhIjKlMn\",\"shared_folder_uid\":\"Sf6005AbCdEfGhIjKlMn\",\"audit_event\":\"record_add\",\"remote_address\":\"192.0.2.10\",\"category\":\"record\",\"client_version\":\"Web App.17.2.2\",\"username\":\"user1@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "record",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\": \"keepersecurity.com\",\n  \"service\": \"discovery\",\n  \"source\": \"keeper\",\n  \"additionalProperties\": {\n    \"audit_event\": \"discovery_job_started\",\n    \"remote_address\": \"192.0.2.10\",\n    \"category\": \"discovery\",\n    \"client_version\": \"Web App.17.2.2\",\n    \"username\": \"user1@example.com\",\n    \"enterprise_id\": 260753,\n    \"timestamp\": \"2025-06-11T12:04:14.772Z\"\n  },\n  \"message\": \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"discovery_job_started\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"discovery\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"user1@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "discovery_job_started",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "discovery",
+          "name": "discovery_job_started"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Started",
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Scan Activity",
+          "class_uid": 6007,
+          "metadata": {
+            "event_code": "discovery_job_started",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "scan": {
+            "name": "Discovery Job",
+            "type": "Manual",
+            "type_id": 1
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772
+        },
+        "remote_address": "192.0.2.10",
+        "service": "discovery",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"discovery_job_started\",\"remote_address\":\"192.0.2.10\",\"category\":\"discovery\",\"client_version\":\"Web App.17.2.2\",\"username\":\"user1@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "discovery",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"keeper_ai\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"keeper_ai_critical_risk_level_detected\",\n    \"remote_address\" : \"192.0.2.10\",\n    \"category\" : \"keeper_ai\",\n    \"client_version\" : \"Web App.17.2.2\",\n    \"enterprise_id\" : 260753,\n    \"record_uid\" : \"AICR000000000000000001\",\n    \"username\" : \"alice@example.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:00:00.000Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"keeper_ai_critical_risk_level_detected\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"keeper_ai\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"record_uid\\\":\\\"AICR000000000000000001\\\",\\\"username\\\":\\\"alice@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "keeper_ai_critical_risk_level_detected",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "keeper_ai",
+          "name": "keeper_ai_critical_risk_level_detected"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "category_name": "Findings",
+          "category_uid": 2,
+          "class_name": "Detection Finding",
+          "class_uid": 2004,
+          "finding_info": {
+            "title": "keeper_ai_critical_risk_level_detected",
+            "uid": "AICR000000000000000001"
+          },
+          "is_alert": true,
+          "metadata": {
+            "event_code": "keeper_ai_critical_risk_level_detected",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "risk_level": "Critical",
+          "risk_level_id": 4,
+          "severity": "Critical",
+          "severity_id": 5,
+          "status": "New",
+          "status_id": 1,
+          "time": 1749643200000
+        },
+        "record_uid": "AICR000000000000000001",
+        "remote_address": "192.0.2.10",
+        "service": "keeper_ai",
+        "source": "keeper",
+        "timestamp": 1749643200000,
+        "username": "alice@example.com",
+        "usr": {
+          "email": "alice@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:00:00.000Z keepersecurity.com keeper - - - {\"audit_event\":\"keeper_ai_critical_risk_level_detected\",\"remote_address\":\"192.0.2.10\",\"category\":\"keeper_ai\",\"client_version\":\"Web App.17.2.2\",\"record_uid\":\"AICR000000000000000001\",\"username\":\"alice@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "keeper_ai",
+      "expected_timestamp": 1749643200000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"vault\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"file_attachment_downloaded\",\n    \"remote_address\" : \"192.0.2.11\",\n    \"category\" : \"vault\",\n    \"client_version\" : \"Web App.17.2.2\",\n    \"enterprise_id\" : 260753,\n    \"record_uid\" : \"RECatt0000000000000001\",\n    \"attachment_id\" : \"ATT0000000000000000001\",\n    \"username\" : \"bob@example.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:01:00.000Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"file_attachment_downloaded\\\",\\\"remote_address\\\":\\\"192.0.2.11\\\",\\\"category\\\":\\\"vault\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"record_uid\\\":\\\"RECatt0000000000000001\\\",\\\"attachment_id\\\":\\\"ATT0000000000000000001\\\",\\\"username\\\":\\\"bob@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "attachment_id": "ATT0000000000000000001",
+        "audit_event": "file_attachment_downloaded",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "vault",
+          "name": "file_attachment_downloaded"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.11"
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Read",
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Web Resources Activity",
+          "class_uid": 6001,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "file_attachment_downloaded",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.0.2.11"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643260000,
+          "web_resources": [
+            {
+              "name": "file_attachment_downloaded",
+              "uid": "RECatt0000000000000001"
+            }
+          ]
+        },
+        "record_uid": "RECatt0000000000000001",
+        "remote_address": "192.0.2.11",
+        "service": "vault",
+        "source": "keeper",
+        "timestamp": 1749643260000,
+        "username": "bob@example.com",
+        "usr": {
+          "email": "bob@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:01:00.000Z keepersecurity.com keeper - - - {\"audit_event\":\"file_attachment_downloaded\",\"remote_address\":\"192.0.2.11\",\"category\":\"vault\",\"client_version\":\"Web App.17.2.2\",\"record_uid\":\"RECatt0000000000000001\",\"attachment_id\":\"ATT0000000000000000001\",\"username\":\"bob@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "vault",
+      "expected_timestamp": 1749643260000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"pam\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"pam_gateway_online\",\n    \"remote_address\" : \"192.0.2.12\",\n    \"category\" : \"pam\",\n    \"client_version\" : \"Web App.17.2.2\",\n    \"enterprise_id\" : 260753,\n    \"gateway_uid\" : \"GW00000000000000000001\",\n    \"username\" : \"carol@example.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:02:00.000Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"pam_gateway_online\\\",\\\"remote_address\\\":\\\"192.0.2.12\\\",\\\"category\\\":\\\"pam\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"gateway_uid\\\":\\\"GW00000000000000000001\\\",\\\"username\\\":\\\"carol@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "pam_gateway_online",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "pam",
+          "name": "pam_gateway_online"
+        },
+        "gateway_uid": "GW00000000000000000001",
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.12"
+          }
+        },
+        "ocsf": {
+          "activity_id": 3,
+          "activity_name": "Start",
+          "app": {
+            "name": "pam_gateway"
+          },
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Application Lifecycle",
+          "class_uid": 6002,
+          "metadata": {
+            "event_code": "pam_gateway_online",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643320000
+        },
+        "remote_address": "192.0.2.12",
+        "service": "pam",
+        "source": "keeper",
+        "timestamp": 1749643320000,
+        "username": "carol@example.com",
+        "usr": {
+          "email": "carol@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:02:00.000Z keepersecurity.com keeper - - - {\"audit_event\":\"pam_gateway_online\",\"remote_address\":\"192.0.2.12\",\"category\":\"pam\",\"client_version\":\"Web App.17.2.2\",\"gateway_uid\":\"GW00000000000000000001\",\"username\":\"carol@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "pam",
+      "expected_timestamp": 1749643320000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"keeper_ai\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"keeper_ai_recording_disabled\",\n    \"category\" : \"keeper_ai\",\n    \"client_version\" : \"Web App.17.2.2\",\n    \"enterprise_id\" : 260753,\n    \"username\" : \"dave@example.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:03:00.000Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"keeper_ai_recording_disabled\\\",\\\"category\\\":\\\"keeper_ai\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"username\\\":\\\"dave@example.com\\\",\\\"enterprise_id\\\":260753}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "keeper_ai_recording_disabled",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "keeper_ai",
+          "name": "keeper_ai_recording_disabled"
+        },
+        "hostname": "keepersecurity.com",
+        "ocsf": {
+          "activity_id": 0,
+          "activity_name": "Unknown",
+          "category_uid": 0,
+          "class_name": "Base Event",
+          "class_uid": 0,
+          "metadata": {
+            "event_code": "keeper_ai_recording_disabled",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Unknown",
+          "status_id": 0,
+          "time": 1749643380000
+        },
+        "service": "keeper_ai",
+        "source": "keeper",
+        "timestamp": 1749643380000,
+        "username": "dave@example.com",
+        "usr": {
+          "email": "dave@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:03:00.000Z keepersecurity.com keeper - - - {\"audit_event\":\"keeper_ai_recording_disabled\",\"category\":\"keeper_ai\",\"client_version\":\"Web App.17.2.2\",\"username\":\"dave@example.com\",\"enterprise_id\":260753}",
+      "expected_status": null,
+      "expected_service": "keeper_ai",
+      "expected_timestamp": 1749643380000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"role\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"role_created\",\n    \"role_id\" : \"1119925607333893\",\n    \"remote_address\" : \"192.0.2.10\",\n    \"category\" : \"role\",\n    \"client_version\" : \"EMConsole.17.3.0\",\n    \"enterprise_id\" : 260753,\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"admin@example.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"role_created\\\",\\\"role_id\\\":\\\"1119925607333893\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"role\\\",\\\"client_version\\\":\\\"EMConsole.17.3.0\\\",\\\"enterprise_id\\\":260753,\\\"username\\\":\\\"admin@example.com\\\"}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "role_created",
+        "client_version": "EMConsole.17.3.0",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "role",
+          "name": "role_created"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "actor": {
+            "user": {
+              "email_addr": "admin@example.com",
+              "name": "admin@example.com"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Entity Management",
+          "class_uid": 3004,
+          "entity": {
+            "name": "role_created",
+            "policy": {
+              "uid": "1119925607333893"
+            },
+            "type": "Policy",
+            "type_id": 5
+          },
+          "metadata": {
+            "event_code": "role_created",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "EMConsole.17.3.0"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Medium",
+          "severity_id": 3,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772
+        },
+        "remote_address": "192.0.2.10",
+        "role_id": "1119925607333893",
+        "service": "role",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "admin@example.com",
+        "usr": {
+          "email": "admin@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"role_created\",\"role_id\":\"1119925607333893\",\"remote_address\":\"192.0.2.10\",\"category\":\"role\",\"client_version\":\"EMConsole.17.3.0\",\"enterprise_id\":260753,\"username\":\"admin@example.com\"}",
+      "expected_status": null,
+      "expected_service": "role",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"security\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"device_approved\",\n    \"remote_address\" : \"192.0.2.10\",\n    \"category\" : \"security\",\n    \"client_version\" : \"Web App.17.2.2\",\n    \"enterprise_id\" : 260753,\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"admin@example.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"device_approved\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"security\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"enterprise_id\\\":260753,\\\"username\\\":\\\"admin@example.com\\\"}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "device_approved",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "security",
+          "name": "device_approved"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 3,
+          "activity_name": "Update",
+          "actor": {
+            "user": {
+              "email_addr": "admin@example.com",
+              "name": "admin@example.com"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Entity Management",
+          "class_uid": 3004,
+          "entity": {
+            "name": "device_approved",
+            "type": "Device",
+            "type_id": 1
+          },
+          "metadata": {
+            "event_code": "device_approved",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Medium",
+          "severity_id": 3,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772
+        },
+        "remote_address": "192.0.2.10",
+        "service": "security",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "admin@example.com",
+        "usr": {
+          "email": "admin@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"device_approved\",\"remote_address\":\"192.0.2.10\",\"category\":\"security\",\"client_version\":\"Web App.17.2.2\",\"enterprise_id\":260753,\"username\":\"admin@example.com\"}",
+      "expected_status": null,
+      "expected_service": "security",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"login\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"login_failure\",\n    \"remote_address\" : \"192.0.2.10\",\n    \"category\" : \"login\",\n    \"client_version\" : \"Web App.17.2.2\",\n    \"enterprise_id\" : 260753,\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"user1@example.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"login_failure\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"login\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"enterprise_id\\\":260753,\\\"username\\\":\\\"user1@example.com\\\"}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "login_failure",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "login",
+          "name": "login_failure"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Logon",
+          "actor": {
+            "user": {
+              "email_addr": "user1@example.com",
+              "name": "user1@example.com"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Authentication",
+          "class_uid": 3002,
+          "dst_endpoint": {
+            "hostname": "keepersecurity.com"
+          },
+          "metadata": {
+            "event_code": "login_failure",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Failure",
+          "status_id": 2,
+          "time": 1749643454772,
+          "user": {
+            "email_addr": "user1@example.com",
+            "name": "user1@example.com"
+          }
+        },
+        "remote_address": "192.0.2.10",
+        "service": "login",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"login_failure\",\"remote_address\":\"192.0.2.10\",\"category\":\"login\",\"client_version\":\"Web App.17.2.2\",\"enterprise_id\":260753,\"username\":\"user1@example.com\"}",
+      "expected_status": null,
+      "expected_service": "login",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"security\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"bw_record_resolved\",\n    \"record_uid\" : \"Rec2004ResolvedAbCd\",\n    \"remote_address\" : \"192.0.2.10\",\n    \"category\" : \"security\",\n    \"client_version\" : \"Web App.17.2.2\",\n    \"enterprise_id\" : 260753,\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"user1@example.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"bw_record_resolved\\\",\\\"record_uid\\\":\\\"Rec2004ResolvedAbCd\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"security\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"enterprise_id\\\":260753,\\\"username\\\":\\\"user1@example.com\\\"}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "bw_record_resolved",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "security",
+          "name": "bw_record_resolved"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "category_name": "Findings",
+          "category_uid": 2,
+          "class_name": "Detection Finding",
+          "class_uid": 2004,
+          "finding_info": {
+            "title": "bw_record_resolved",
+            "uid": "Rec2004ResolvedAbCd"
+          },
+          "is_alert": true,
+          "metadata": {
+            "event_code": "bw_record_resolved",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "risk_level": "Info",
+          "risk_level_id": 0,
+          "severity": "Low",
+          "severity_id": 2,
+          "status": "Resolved",
+          "status_id": 4,
+          "time": 1749643454772
+        },
+        "record_uid": "Rec2004ResolvedAbCd",
+        "remote_address": "192.0.2.10",
+        "service": "security",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"bw_record_resolved\",\"record_uid\":\"Rec2004ResolvedAbCd\",\"remote_address\":\"192.0.2.10\",\"category\":\"security\",\"client_version\":\"Web App.17.2.2\",\"enterprise_id\":260753,\"username\":\"user1@example.com\"}",
+      "expected_status": null,
+      "expected_service": "security",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"security\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"bw_record_ignored\",\n    \"record_uid\" : \"Rec2004IgnoredEfGh\",\n    \"remote_address\" : \"192.0.2.10\",\n    \"category\" : \"security\",\n    \"client_version\" : \"Web App.17.2.2\",\n    \"enterprise_id\" : 260753,\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"username\" : \"user1@example.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"bw_record_ignored\\\",\\\"record_uid\\\":\\\"Rec2004IgnoredEfGh\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"security\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"enterprise_id\\\":260753,\\\"username\\\":\\\"user1@example.com\\\"}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "bw_record_ignored",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "security",
+          "name": "bw_record_ignored"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "category_name": "Findings",
+          "category_uid": 2,
+          "class_name": "Detection Finding",
+          "class_uid": 2004,
+          "finding_info": {
+            "title": "bw_record_ignored",
+            "uid": "Rec2004IgnoredEfGh"
+          },
+          "is_alert": true,
+          "metadata": {
+            "event_code": "bw_record_ignored",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "risk_level": "Info",
+          "risk_level_id": 0,
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Suppressed",
+          "status_id": 3,
+          "time": 1749643454772
+        },
+        "record_uid": "Rec2004IgnoredEfGh",
+        "remote_address": "192.0.2.10",
+        "service": "security",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"bw_record_ignored\",\"record_uid\":\"Rec2004IgnoredEfGh\",\"remote_address\":\"192.0.2.10\",\"category\":\"security\",\"client_version\":\"Web App.17.2.2\",\"enterprise_id\":260753,\"username\":\"user1@example.com\"}",
+      "expected_status": null,
+      "expected_service": "security",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostname\" : \"keepersecurity.com\",\n  \"service\" : \"security\",\n  \"source\" : \"keeper\",\n  \"additionalProperties\" : {\n    \"audit_event\" : \"set_two_factor_on\",\n    \"remote_address\" : \"192.0.2.10\",\n    \"category\" : \"security\",\n    \"client_version\" : \"Web App.17.2.2\",\n    \"enterprise_id\" : 260753,\n    \"timestamp\" : \"2025-06-11T12:04:14.772Z\",\n    \"to_username\" : \"user1@example.com\",\n    \"username\" : \"user1@example.com\"\n  },\n  \"message\" : \"<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\\\"audit_event\\\":\\\"set_two_factor_on\\\",\\\"remote_address\\\":\\\"192.0.2.10\\\",\\\"category\\\":\\\"security\\\",\\\"client_version\\\":\\\"Web App.17.2.2\\\",\\\"enterprise_id\\\":260753,\\\"to_username\\\":\\\"user1@example.com\\\",\\\"username\\\":\\\"user1@example.com\\\"}\"\n}",
+      "expected_custom": {
+        "additionalProperties": "",
+        "audit_event": "set_two_factor_on",
+        "client_version": "Web App.17.2.2",
+        "enterprise_id": 260753,
+        "evt": {
+          "category": "security",
+          "name": "set_two_factor_on"
+        },
+        "hostname": "keepersecurity.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.0.2.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 10,
+          "activity_name": "MFA Factor Enable",
+          "actor": {
+            "user": {
+              "email_addr": "user1@example.com",
+              "name": "user1@example.com"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Account Change",
+          "class_uid": 3001,
+          "metadata": {
+            "event_code": "set_two_factor_on",
+            "product": {
+              "name": "Keeper",
+              "vendor_name": "Keeper Security",
+              "version": "Web App.17.2.2"
+            },
+            "tenant_uid": "260753",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.0.2.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1749643454772,
+          "user": {
+            "email_addr": "user1@example.com",
+            "name": "user1@example.com",
+            "type": "User",
+            "type_id": 1
+          }
+        },
+        "remote_address": "192.0.2.10",
+        "service": "security",
+        "source": "keeper",
+        "timestamp": 1749643454772,
+        "to_username": "user1@example.com",
+        "username": "user1@example.com",
+        "usr": {
+          "email": "user1@example.com"
+        }
+      },
+      "expected_message": "<165>1 2025-06-11T12:04:14.772Z keepersecurity.com keeper - - - {\"audit_event\":\"set_two_factor_on\",\"remote_address\":\"192.0.2.10\",\"category\":\"security\",\"client_version\":\"Web App.17.2.2\",\"enterprise_id\":260753,\"to_username\":\"user1@example.com\",\"username\":\"user1@example.com\"}",
+      "expected_status": null,
+      "expected_service": "security",
+      "expected_timestamp": 1749643454772,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

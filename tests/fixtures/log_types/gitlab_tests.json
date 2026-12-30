@@ -1,0 +1,1145 @@
+{
+  "id": "gitlab",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "gitlab/assets/logs/gitlab_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2019-06-18_08:29:19.19738 level=info ts=2019-06-18T08:29:19.197296937Z caller=cluster.go:649 component=cluster msg=\"gossip settled; proceeding\" elapsed=10.013689387s",
+      "expected_custom": {
+        "component": "cluster",
+        "elapsed": 10013,
+        "gitlab_date": 1560846559197,
+        "level": "info"
+      },
+      "expected_message": "gossip settled; proceeding",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2019-06-17_17:20:03.46097 time=\"2019-06-17T17:20:03Z\" level=info msg=\"finished unary call with code OK\" correlation_id=0562c8b6-b3a6-45a7-a1ba-50d2a9c4f48f grpc.code=OK grpc.meta.auth_version=v2 grpc.meta.client_name=gitlab-sidekiq grpc.method=Check grpc.request.deadline=\"2019-06-17T17:20:13Z\" grpc.request.fullMethod=/grpc.health.v1.Health/Check grpc.service=grpc.health.v1.Health grpc.start_time=\"2019-06-17T17:20:03Z\" grpc.time_ms=0.062 peer.address=@ span.kind=server system=grpc",
+      "expected_custom": {
+        "correlation_id": "0562c8b6-b3a6-45a7-a1ba-50d2a9c4f48f",
+        "gitlab_date": 1560792003460,
+        "grpc": {
+          "code": "OK",
+          "meta": {
+            "auth_version": "v2",
+            "client_name": "gitlab-sidekiq"
+          },
+          "method": "Check",
+          "request": {
+            "deadline": "2019-06-17T17:20:13Z",
+            "fullMethod": "/grpc.health.v1.Health/Check"
+          },
+          "service": "grpc.health.v1.Health",
+          "start_time": "2019-06-17T17:20:03Z",
+          "time_ms": 0.062
+        },
+        "level": "info",
+        "peer": {
+          "address": "@"
+        },
+        "span": {
+          "kind": "server"
+        },
+        "system": "grpc",
+        "time": "2019-06-17T17:20:03Z"
+      },
+      "expected_message": "finished unary call with code OK",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1560792003000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"severity\" : \"INFO\",\n  \"author_name\" : \"John Doe4\",\n  \"entity_type\" : \"Project\",\n  \"change\" : \"visibility\",\n  \"target_type\" : \"Project\",\n  \"from\" : \"Private\",\n  \"target_id\" : 2,\n  \"time\" : \"2018-10-17T17:38:22.523Z\",\n  \"to\" : \"Public\",\n  \"author_id\" : 3,\n  \"entity_id\" : 2,\n  \"target_details\" : \"namespace2/project2\"\n}",
+      "expected_custom": {
+        "author_id": 3,
+        "author_name": "John Doe4",
+        "change": "visibility",
+        "entity_id": 2,
+        "entity_type": "Project",
+        "from": "Private",
+        "severity": "INFO",
+        "target_details": "namespace2/project2",
+        "target_id": 2,
+        "target_type": "Project",
+        "time": "2018-10-17T17:38:22.523Z",
+        "to": "Public"
+      },
+      "expected_message": "{\n  \"severity\" : \"INFO\",\n  \"author_name\" : \"John Doe4\",\n  \"entity_type\" : \"Project\",\n  \"change\" : \"visibility\",\n  \"target_type\" : \"Project\",\n  \"from\" : \"Private\",\n  \"target_id\" : 2,\n  \"time\" : \"2018-10-17T17:38:22.523Z\",\n  \"to\" : \"Public\",\n  \"author_id\" : 3,\n  \"entity_id\" : 2,\n  \"target_details\" : \"namespace2/project2\"\n}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1539797902523,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"severity\" : \"INFO\",\n  \"method\" : \"GET\",\n  \"queue_duration\" : 100.31,\n  \"ip\" : \"::1\",\n  \"params\" : [ {\n    \"value\" : \"git-upload-pack\",\n    \"key\" : \"action\"\n  }, {\n    \"value\" : \"_any\",\n    \"key\" : \"changes\"\n  }, {\n    \"value\" : \"secret\",\n    \"key\" : \"key_id\"\n  }, {\n    \"value\" : \"[FILTERED]\",\n    \"key\" : \"secret_token\"\n  } ],\n  \"ua\" : \"Ruby\",\n  \"duration\" : 709.08,\n  \"path\" : \"/api/v4/projects\",\n  \"view\" : 694.49,\n  \"route\" : \"/api/:version/projects\",\n  \"user_id\" : 1,\n  \"host\" : \"localhost\",\n  \"gitaly_calls\" : 30,\n  \"time\" : \"2018-10-29T12:49:42.123Z\",\n  \"db\" : 14.59,\n  \"gitaly_duration\" : 5.36,\n  \"status\" : 200,\n  \"username\" : \"root\"\n}",
+      "expected_custom": {
+        "activerecord": 14.59,
+        "duration": 709080000.0,
+        "gitaly_calls": 30,
+        "gitaly_duration": 5360000.0,
+        "http": {
+          "method": "GET",
+          "status_category": "OK",
+          "status_code": 200,
+          "url_details": {
+            "host": "localhost",
+            "path": "/api/v4/projects"
+          },
+          "useragent_details": {
+            "browser": {
+              "family": "Other"
+            },
+            "device": {
+              "category": "Other",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Other"
+            }
+          }
+        },
+        "network": {
+          "client": {
+            "ip": "::1"
+          }
+        },
+        "params": [
+          {
+            "key": "action",
+            "value": "git-upload-pack"
+          },
+          {
+            "key": "changes",
+            "value": "_any"
+          },
+          {
+            "key": "key_id",
+            "value": "secret"
+          },
+          {
+            "key": "secret_token",
+            "value": "[FILTERED]"
+          }
+        ],
+        "queue_duration": 100310000.0,
+        "route": "/api/:version/projects",
+        "severity": "INFO",
+        "time": "2018-10-29T12:49:42.123Z",
+        "ua": "Ruby",
+        "user_id": 1,
+        "username": "root",
+        "views": 694.49
+      },
+      "expected_message": "{\n  \"severity\" : \"INFO\",\n  \"method\" : \"GET\",\n  \"queue_duration\" : 100.31,\n  \"ip\" : \"::1\",\n  \"params\" : [ {\n    \"value\" : \"git-upload-pack\",\n    \"key\" : \"action\"\n  }, {\n    \"value\" : \"_any\",\n    \"key\" : \"changes\"\n  }, {\n    \"value\" : \"secret\",\n    \"key\" : \"key_id\"\n  }, {\n    \"value\" : \"[FILTERED]\",\n    \"key\" : \"secret_token\"\n  } ],\n  \"ua\" : \"Ruby\",\n  \"duration\" : 709.08,\n  \"path\" : \"/api/v4/projects\",\n  \"view\" : 694.49,\n  \"route\" : \"/api/:version/projects\",\n  \"user_id\" : 1,\n  \"host\" : \"localhost\",\n  \"gitaly_calls\" : 30,\n  \"time\" : \"2018-10-29T12:49:42.123Z\",\n  \"db\" : 14.59,\n  \"gitaly_duration\" : 5.36,\n  \"status\" : 200,\n  \"username\" : \"root\"\n}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1540817382123,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"severity\" : \"INFO\",\n  \"method\" : \"GET\",\n  \"queue_duration\" : 181.05,\n  \"ip\" : \"127.0.0.1, 127.0.0.1\",\n  \"ua\" : \"curl/7.59.0-DEV\",\n  \"duration\" : 74.52,\n  \"path\" : \"/api/v4\",\n  \"view\" : 74.52,\n  \"route\" : \"/api/:version/*path\",\n  \"host\" : \"localhost\",\n  \"gitaly_calls\" : 0,\n  \"correlation_id\" : \"cEk9obejpWa\",\n  \"time\" : \"2019-06-16T19:07:06.633Z\",\n  \"db\" : 0,\n  \"gitaly_duration\" : 0,\n  \"status\" : 404\n}",
+      "expected_custom": {
+        "activerecord": 0,
+        "correlation_id": "cEk9obejpWa",
+        "duration": 74520000.0,
+        "gitaly_calls": 0,
+        "gitaly_duration": 0.0,
+        "http": {
+          "method": "GET",
+          "status_category": "warning",
+          "status_code": 404,
+          "url_details": {
+            "host": "localhost",
+            "path": "/api/v4"
+          },
+          "useragent_details": {
+            "browser": {
+              "family": "curl",
+              "major": "7",
+              "minor": "59",
+              "patch": "0"
+            },
+            "device": {
+              "category": "Other",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Other"
+            }
+          }
+        },
+        "network": {
+          "client": {
+            "ip": "127.0.0.1, 127.0.0.1"
+          }
+        },
+        "queue_duration": 181050000.0,
+        "route": "/api/:version/*path",
+        "severity": "INFO",
+        "time": "2019-06-16T19:07:06.633Z",
+        "ua": "curl/7.59.0-DEV",
+        "views": 74.52
+      },
+      "expected_message": "{\n  \"severity\" : \"INFO\",\n  \"method\" : \"GET\",\n  \"queue_duration\" : 181.05,\n  \"ip\" : \"127.0.0.1, 127.0.0.1\",\n  \"ua\" : \"curl/7.59.0-DEV\",\n  \"duration\" : 74.52,\n  \"path\" : \"/api/v4\",\n  \"view\" : 74.52,\n  \"route\" : \"/api/:version/*path\",\n  \"host\" : \"localhost\",\n  \"gitaly_calls\" : 0,\n  \"correlation_id\" : \"cEk9obejpWa\",\n  \"time\" : \"2019-06-16T19:07:06.633Z\",\n  \"db\" : 0,\n  \"gitaly_duration\" : 0,\n  \"status\" : 404\n}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1560712026633,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "June 16, 2019 16:43: User \"Administrator\" (admin@example.com) was created",
+      "expected_custom": {
+        "date": 1560703380000
+      },
+      "expected_message": "User \"Administrator\" (admin@example.com) was created",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1560703380000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "October 06, 2014 11:56: Documentcloud created a new project \"Documentcloud / Underscore\"",
+      "expected_custom": {
+        "date": 1412596560000
+      },
+      "expected_message": "Documentcloud created a new project \"Documentcloud / Underscore\"",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1412596560000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"duration\" : 7,\n  \"complexity\" : 181,\n  \"variables\" : {\n    \"a\" : 1,\n    \"b\" : 2\n  },\n  \"depth\" : 1,\n  \"query_string\" : \"query IntrospectionQuery{__schema {queryType { name },mutationType { name }}}...(etc)\"\n}",
+      "expected_custom": {
+        "complexity": 181,
+        "depth": 1,
+        "duration": 7000000.0,
+        "query_string": "query IntrospectionQuery{__schema {queryType { name },mutationType { name }}}...(etc)",
+        "variables": {
+          "a": 1,
+          "b": 2
+        }
+      },
+      "expected_message": "{\n  \"duration\" : 7,\n  \"complexity\" : 181,\n  \"variables\" : {\n    \"a\" : 1,\n    \"b\" : 2\n  },\n  \"depth\" : 1,\n  \"query_string\" : \"query IntrospectionQuery{__schema {queryType { name },mutationType { name }}}...(etc)\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"severity\" : \"ERROR\",\n  \"exception\" : \"Kubeclient::ResourceNotFoundError\",\n  \"service\" : \"Clusters::Applications::InstallService\",\n  \"correlation_id\" : \"nPmuX4PVPJ5\",\n  \"error_code\" : 404,\n  \"time\" : \"2019-01-17T07:52:42.806Z\",\n  \"message\" : \"the server could not find the requested resource\",\n  \"app_id\" : 12,\n  \"project_ids\" : [ 41 ]\n}",
+      "expected_custom": {
+        "app_id": 12,
+        "correlation_id": "nPmuX4PVPJ5",
+        "error_code": 404,
+        "exception": "Kubeclient::ResourceNotFoundError",
+        "project_ids": [
+          41
+        ],
+        "service": "Clusters::Applications::InstallService",
+        "severity": "ERROR",
+        "time": "2019-01-17T07:52:42.806Z"
+      },
+      "expected_message": "the server could not find the requested resource",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1547711562806,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"controller\" : \"Projects::IssuesController\",\n  \"method\" : \"GET\",\n  \"queue_duration\" : 112.47,\n  \"format\" : \"html\",\n  \"params\" : [ {\n    \"value\" : \"param_value\",\n    \"key\" : \"param_key\"\n  } ],\n  \"duration\" : 229.03,\n  \"path\" : \"/gitlab/gitlab-ce/issues/1234\",\n  \"view\" : 174.07,\n  \"remote_ip\" : \"18.245.0.1\",\n  \"user_id\" : 1,\n  \"gitaly_calls\" : 76,\n  \"action\" : \"show\",\n  \"time\" : \"2017-08-08T20:15:54.821Z\",\n  \"db\" : 13.24,\n  \"gitaly_duration\" : 7.41,\n  \"status\" : 200,\n  \"username\" : \"admin\"\n}",
+      "expected_custom": {
+        "action": "show",
+        "activerecord": 13.24,
+        "controller": "Projects::IssuesController",
+        "duration": 229030000.0,
+        "format": "html",
+        "gitaly_calls": 76,
+        "gitaly_duration": 7410000.0,
+        "http": {
+          "method": "GET",
+          "status_category": "OK",
+          "status_code": 200,
+          "url_details": {
+            "path": "/gitlab/gitlab-ce/issues/1234"
+          }
+        },
+        "network": {
+          "client": {
+            "ip": "18.245.0.1"
+          }
+        },
+        "params": [
+          {
+            "key": "param_key",
+            "value": "param_value"
+          }
+        ],
+        "queue_duration": 112470000.0,
+        "time": "2017-08-08T20:15:54.821Z",
+        "user_id": 1,
+        "username": "admin",
+        "views": 174.07
+      },
+      "expected_message": "{\n  \"controller\" : \"Projects::IssuesController\",\n  \"method\" : \"GET\",\n  \"queue_duration\" : 112.47,\n  \"format\" : \"html\",\n  \"params\" : [ {\n    \"value\" : \"param_value\",\n    \"key\" : \"param_key\"\n  } ],\n  \"duration\" : 229.03,\n  \"path\" : \"/gitlab/gitlab-ce/issues/1234\",\n  \"view\" : 174.07,\n  \"remote_ip\" : \"18.245.0.1\",\n  \"user_id\" : 1,\n  \"gitaly_calls\" : 76,\n  \"action\" : \"show\",\n  \"time\" : \"2017-08-08T20:15:54.821Z\",\n  \"db\" : 13.24,\n  \"gitaly_duration\" : 7.41,\n  \"status\" : 200,\n  \"username\" : \"admin\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1502223354821,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"controller\" : \"HelpController\",\n  \"method\" : \"GET\",\n  \"queue_duration\" : 15.31,\n  \"format\" : \"*/*\",\n  \"ua\" : \"curl/7.59.0-DEV\",\n  \"duration\" : 236.74,\n  \"path\" : \"/help\",\n  \"view\" : 231.71,\n  \"remote_ip\" : \"127.0.0.1\",\n  \"action\" : \"index\",\n  \"correlation_id\" : \"8X8j3VVM024\",\n  \"time\" : \"2019-06-16T16:49:06.463Z\",\n  \"db\" : 0.59,\n  \"status\" : 200\n}",
+      "expected_custom": {
+        "action": "index",
+        "activerecord": 0.59,
+        "controller": "HelpController",
+        "correlation_id": "8X8j3VVM024",
+        "duration": 236740000.0,
+        "format": "*/*",
+        "http": {
+          "method": "GET",
+          "status_category": "OK",
+          "status_code": 200,
+          "url_details": {
+            "path": "/help"
+          },
+          "useragent_details": {
+            "browser": {
+              "family": "curl",
+              "major": "7",
+              "minor": "59",
+              "patch": "0"
+            },
+            "device": {
+              "category": "Other",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Other"
+            }
+          }
+        },
+        "network": {
+          "client": {
+            "ip": "127.0.0.1"
+          }
+        },
+        "queue_duration": 15310000.0,
+        "time": "2019-06-16T16:49:06.463Z",
+        "ua": "curl/7.59.0-DEV",
+        "views": 231.71
+      },
+      "expected_message": "{\n  \"controller\" : \"HelpController\",\n  \"method\" : \"GET\",\n  \"queue_duration\" : 15.31,\n  \"format\" : \"*/*\",\n  \"ua\" : \"curl/7.59.0-DEV\",\n  \"duration\" : 236.74,\n  \"path\" : \"/help\",\n  \"view\" : 231.71,\n  \"remote_ip\" : \"127.0.0.1\",\n  \"action\" : \"index\",\n  \"correlation_id\" : \"8X8j3VVM024\",\n  \"time\" : \"2019-06-16T16:49:06.463Z\",\n  \"db\" : 0.59,\n  \"status\" : 200\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1560703746463,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Started GET \"/-/metrics\" for 127.0.0.1 at 2019-06-17 13:40:27 +0000 Processing by MetricsController#index as HTML Completed 200 OK in 30ms (Views: 1.4ms | ActiveRecord: 2.5ms)",
+      "expected_custom": {
+        "action": "index",
+        "activerecord": 2500000.0,
+        "controller": "MetricsController",
+        "date_access": 1560778827000,
+        "duration": 30000000.0,
+        "format": "HTML",
+        "http": {
+          "method": "GET",
+          "status_category": "OK",
+          "status_code": 200,
+          "url": "/-/metrics",
+          "url_details": {
+            "path": "/-/metrics"
+          }
+        },
+        "network": {
+          "client": {
+            "ip": "127.0.0.1"
+          }
+        },
+        "views": 1400000.0
+      },
+      "expected_message": "Started GET \"/-/metrics\" for 127.0.0.1 at 2019-06-17 13:40:27 +0000 Processing by MetricsController#index as HTML Completed 200 OK in 30ms (Views: 1.4ms | ActiveRecord: 2.5ms)",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1560778827000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Started GET \"/gitlabhq/yaml_db/tree/master\" for 168.111.56.1 at 2015-02-12 19:34:53 +0200 Processing by Projects::TreeController#show as HTML Parameters: {\"project_id\"=>\"gitlabhq/yaml_db\", \"id\"=>\"master\"} ... [CUT OUT] Namespaces\".\"created_at\" DESC, \"namespaces\".\"id\" DESC LIMIT 1 [[\"id\", 26]] Rendered layouts/_page.html.haml (32.9ms) Completed 200 OK in 166ms (Views: 117.4ms | ActiveRecord: 27.2ms)",
+      "expected_custom": {
+        "action": "show",
+        "activerecord": 27200000.0,
+        "class": "Projects",
+        "controller": "TreeController",
+        "date_access": 1423762493000,
+        "details": "Parameters: {\"project_id\"=>\"gitlabhq/yaml_db\", \"id\"=>\"master\"} ... [CUT OUT] Namespaces\".\"created_at\" DESC, \"namespaces\".\"id\" DESC LIMIT 1 [[\"id\", 26]] Rendered layouts/_page.html.haml (32.9ms) ",
+        "duration": 166000000.0,
+        "format": "HTML",
+        "http": {
+          "method": "GET",
+          "status_category": "OK",
+          "status_code": 200,
+          "url": "/gitlabhq/yaml_db/tree/master",
+          "url_details": {
+            "path": "/gitlabhq/yaml_db/tree/master"
+          }
+        },
+        "network": {
+          "client": {
+            "ip": "168.111.56.1"
+          }
+        },
+        "views": 117400000.0
+      },
+      "expected_message": "Started GET \"/gitlabhq/yaml_db/tree/master\" for 168.111.56.1 at 2015-02-12 19:34:53 +0200 Processing by Projects::TreeController#show as HTML Parameters: {\"project_id\"=>\"gitlabhq/yaml_db\", \"id\"=>\"master\"} ... [CUT OUT] Namespaces\".\"created_at\" DESC, \"namespaces\".\"id\" DESC LIMIT 1 [[\"id\", 26]] Rendered layouts/_page.html.haml (32.9ms) Completed 200 OK in 166ms (Views: 117.4ms | ActiveRecord: 27.2ms)",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1423762493000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2019-06-17_10:30:10.79384 2019-06-17T10:30:10.793Z 1332 TID-oujf7ktz4 PagesDomainVerificationCronWorker JID-ca8a29fc8d6a1d933812e510 INFO: start",
+      "expected_custom": {
+        "gitlab_date": 1560767410793,
+        "level": "INFO",
+        "logger": {
+          "thread_id": "oujf7ktz4"
+        },
+        "pid": 1332,
+        "sidekiq": {
+          "class": "PagesDomainVerificationCronWorker",
+          "jobid": "ca8a29fc8d6a1d933812e510"
+        },
+        "timestamp": 1560767410793
+      },
+      "expected_message": "2019-06-17_10:30:10.79384 2019-06-17T10:30:10.793Z 1332 TID-oujf7ktz4 PagesDomainVerificationCronWorker JID-ca8a29fc8d6a1d933812e510 INFO: start",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2019-06-17_10:30:10.80225 2019-06-17T10:30:10.802Z 1332 TID-oujf7ktz4 PagesDomainVerificationCronWorker JID-ca8a29fc8d6a1d933812e510 INFO: done: 0.008 sec",
+      "expected_custom": {
+        "duration": 8000000.0,
+        "gitlab_date": 1560767410802,
+        "level": "INFO",
+        "logger": {
+          "thread_id": "oujf7ktz4"
+        },
+        "pid": 1332,
+        "sidekiq": {
+          "class": "PagesDomainVerificationCronWorker",
+          "jobid": "ca8a29fc8d6a1d933812e510"
+        },
+        "timestamp": 1560767410802
+      },
+      "expected_message": "2019-06-17_10:30:10.80225 2019-06-17T10:30:10.802Z 1332 TID-oujf7ktz4 PagesDomainVerificationCronWorker JID-ca8a29fc8d6a1d933812e510 INFO: done: 0.008 sec",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2019-06-17_10:33:46.56889 2019-06-17T10:33:46.568Z 1332 TID-oujf7ktz4 INFO: Cleaning working queues",
+      "expected_custom": {
+        "gitlab_date": 1560767626568,
+        "level": "INFO",
+        "logger": {
+          "thread_id": "oujf7ktz4"
+        },
+        "pid": 1332,
+        "timestamp": 1560767626568
+      },
+      "expected_message": "2019-06-17_10:33:46.56889 2019-06-17T10:33:46.568Z 1332 TID-oujf7ktz4 INFO: Cleaning working queues",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2019-06-17 12:18:36] 127.0.0.1 - - [17/Jun/2019:12:18:36 UTC] \"GET /metrics HTTP/1.1\" 200 3700 \"-\" \"Prometheus/2.8.1\"",
+      "expected_custom": {
+        "date_access": 1560773916000,
+        "gitlab_date": 1560773916000,
+        "http": {
+          "method": "GET",
+          "referer": "-",
+          "status_category": "OK",
+          "status_code": 200,
+          "url": "/metrics",
+          "url_details": {
+            "path": "/metrics"
+          },
+          "useragent": "Prometheus/2.8.1",
+          "useragent_details": {
+            "browser": {
+              "family": "Other"
+            },
+            "device": {
+              "category": "Other",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Other"
+            }
+          },
+          "version": "1.1"
+        },
+        "network": {
+          "bytes_written": 3700,
+          "client": {
+            "ip": "127.0.0.1"
+          }
+        }
+      },
+      "expected_message": "[2019-06-17 12:18:36] 127.0.0.1 - - [17/Jun/2019:12:18:36 UTC] \"GET /metrics HTTP/1.1\" 200 3700 \"-\" \"Prometheus/2.8.1\"",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1560773916000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2019-06-17 12:18:36] 127.0.0.1 - frank [13/Jul/2016:10:55:36 UTC] \"GET /apache_pb.gif HTTP/1.0\" 200 2326",
+      "expected_custom": {
+        "date_access": 1468407336000,
+        "gitlab_date": 1560773916000,
+        "http": {
+          "auth": "frank",
+          "method": "GET",
+          "status_category": "OK",
+          "status_code": 200,
+          "url": "/apache_pb.gif",
+          "url_details": {
+            "path": "/apache_pb.gif"
+          },
+          "version": "1.0"
+        },
+        "network": {
+          "bytes_written": 2326,
+          "client": {
+            "ip": "127.0.0.1"
+          }
+        }
+      },
+      "expected_message": "[2019-06-17 12:18:36] 127.0.0.1 - frank [13/Jul/2016:10:55:36 UTC] \"GET /apache_pb.gif HTTP/1.0\" 200 2326",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1468407336000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2019-06-17 12:18:36] 127.0.0.1 - frank [13/Jul/2016:10:55:36 UTC] \"GET /apache_pb.gif HTTP/1.0\" 200 2326",
+      "expected_custom": {
+        "date_access": 1468407336000,
+        "gitlab_date": 1560773916000,
+        "http": {
+          "auth": "frank",
+          "method": "GET",
+          "status_category": "OK",
+          "status_code": 200,
+          "url": "/apache_pb.gif",
+          "url_details": {
+            "path": "/apache_pb.gif"
+          },
+          "version": "1.0"
+        },
+        "network": {
+          "bytes_written": 2326,
+          "client": {
+            "ip": "127.0.0.1"
+          }
+        }
+      },
+      "expected_message": "[2019-06-17 12:18:36] 127.0.0.1 - frank [13/Jul/2016:10:55:36 UTC] \"GET /apache_pb.gif HTTP/1.0\" 200 2326",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1468407336000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2019-06-17 12:18:36] 172.17.0.1 - - [06/Jan/2017:16:16:37 UTC] \"GET /datadoghq/company?test=var1%20Pl HTTP/1.1\" 404 612 \"http://www.perdu.com/\" \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/55.0.2883.87 Safari/537.36\" \"-\"",
+      "expected_custom": {
+        "date_access": 1483719397000,
+        "gitlab_date": 1560773916000,
+        "http": {
+          "method": "GET",
+          "referer": "http://www.perdu.com/",
+          "status_category": "warning",
+          "status_code": 404,
+          "url": "/datadoghq/company?test=var1%20Pl",
+          "url_details": {
+            "path": "/datadoghq/company",
+            "queryString": {
+              "test": "var1%20Pl"
+            }
+          },
+          "useragent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/55.0.2883.87 Safari/537.36",
+          "useragent_details": {
+            "browser": {
+              "family": "Chrome",
+              "major": "55",
+              "minor": "0",
+              "patch": "2883",
+              "patch_minor": "87"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Linux"
+            }
+          },
+          "version": "1.1"
+        },
+        "network": {
+          "bytes_written": 612,
+          "client": {
+            "ip": "172.17.0.1"
+          }
+        }
+      },
+      "expected_message": "[2019-06-17 12:18:36] 172.17.0.1 - - [06/Jan/2017:16:16:37 UTC] \"GET /datadoghq/company?test=var1%20Pl HTTP/1.1\" 404 612 \"http://www.perdu.com/\" \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/55.0.2883.87 Safari/537.36\" \"-\"",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1483719397000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2019-06-17 12:18:36] 172.17.0.1 - - [06/Jan/2017:16:16:37 UTC] \"GET /datadoghq/company?test=var1%20Pl HTTP/1.1\" 200 612 \"http://www.perdu.com/\" \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/55.0.2883.87 Safari/537.36\" \"-\" those are random characters",
+      "expected_custom": {
+        "date_access": 1483719397000,
+        "gitlab_date": 1560773916000,
+        "http": {
+          "method": "GET",
+          "referer": "http://www.perdu.com/",
+          "status_category": "OK",
+          "status_code": 200,
+          "url": "/datadoghq/company?test=var1%20Pl",
+          "url_details": {
+            "path": "/datadoghq/company",
+            "queryString": {
+              "test": "var1%20Pl"
+            }
+          },
+          "useragent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/55.0.2883.87 Safari/537.36",
+          "useragent_details": {
+            "browser": {
+              "family": "Chrome",
+              "major": "55",
+              "minor": "0",
+              "patch": "2883",
+              "patch_minor": "87"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Linux"
+            }
+          },
+          "version": "1.1"
+        },
+        "network": {
+          "bytes_written": 612,
+          "client": {
+            "ip": "172.17.0.1"
+          }
+        }
+      },
+      "expected_message": "[2019-06-17 12:18:36] 172.17.0.1 - - [06/Jan/2017:16:16:37 UTC] \"GET /datadoghq/company?test=var1%20Pl HTTP/1.1\" 200 612 \"http://www.perdu.com/\" \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/55.0.2883.87 Safari/537.36\" \"-\" those are random characters",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1483719397000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "time=\"2019-06-18T00:20:10+00:00\" level=info msg=\"finished HTTP request\" duration=0.005772722 gitaly_embedded=true method=POST pid=15570 url=\"http://127.0.0.1:8080/api/v4/internal/pre_receive\"",
+      "expected_custom": {
+        "duration": 5772722.0,
+        "gitaly_embedded": true,
+        "http": {
+          "method": "POST",
+          "url_details": {
+            "host": "127.0.0.1",
+            "path": "/api/v4/internal/pre_receive",
+            "port": 8080,
+            "scheme": "http"
+          }
+        },
+        "level": "info",
+        "pid": 15570,
+        "time": "2019-06-18T00:20:10+00:00",
+        "url": "http://127.0.0.1:8080/api/v4/internal/pre_receive"
+      },
+      "expected_message": "finished HTTP request",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1560817210000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2019-06-18_08:28:31.80790 time=\"2019-06-18T08:28:31Z\" level=info msg=Starting version=\"gitlab-workhorse v8.7.0-20190610.161452\"",
+      "expected_custom": {
+        "gitlab_date": 1560846511807,
+        "level": "info",
+        "time": "2019-06-18T08:28:31Z",
+        "version": "gitlab-workhorse v8.7.0-20190610.161452"
+      },
+      "expected_message": "Starting",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1560846511000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I, [2015-02-13T06:14:46.680381 #9047]  INFO -- : Refreshing Gem list",
+      "expected_custom": {
+        "date": 1423808086680,
+        "level": "INFO",
+        "logger": {
+          "thread_id": "9047"
+        }
+      },
+      "expected_message": "I, [2015-02-13T06:14:46.680381 #9047]  INFO -- : Refreshing Gem list",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1423808086680,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I, [1999-03-03T02:34:24.895701 #19074]  INFO -- : Started GET \"/api/v1/example/query\" for 123.123.123.123 at 1999-03-03 02:34:24 +0000 Processing by MyCheck::CheckController#index as JSON Completed 200 OK in 41ms (Views: 0.2ms | ActiveRecord: 6.2ms)",
+      "expected_custom": {
+        "action": "index",
+        "activerecord": 6.2,
+        "class": "MyCheck",
+        "controller": "CheckController",
+        "date": 920428464895,
+        "date_access": 920428464000,
+        "duration": 41000000.0,
+        "format": "JSON",
+        "http": {
+          "method": "GET",
+          "status_category": "OK",
+          "status_code": 200,
+          "url": "/api/v1/example/query",
+          "url_details": {
+            "path": "/api/v1/example/query"
+          }
+        },
+        "level": "INFO",
+        "logger": {
+          "thread_id": "19074"
+        },
+        "network": {
+          "client": {
+            "ip": "123.123.123.123"
+          }
+        },
+        "views": 0.2
+      },
+      "expected_message": "I, [1999-03-03T02:34:24.895701 #19074]  INFO -- : Started GET \"/api/v1/example/query\" for 123.123.123.123 at 1999-03-03 02:34:24 +0000 Processing by MyCheck::CheckController#index as JSON Completed 200 OK in 41ms (Views: 0.2ms | ActiveRecord: 6.2ms)",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 920428464895,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I, [1999-03-03T02:34:24.895701 #19074]  INFO -- Main: Some error.",
+      "expected_custom": {
+        "date": 920428464895,
+        "level": "INFO",
+        "logger": {
+          "name": "Main",
+          "thread_id": "19074"
+        }
+      },
+      "expected_message": "I, [1999-03-03T02:34:24.895701 #19074]  INFO -- Main: Some error.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 920428464895,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "method=GET path=/jobs/833552.json format=json controller=jobs action=show status=200 duration=58.33 view=40.43 db=15.26",
+      "expected_custom": {
+        "action": "show",
+        "activerecord": 15.26,
+        "controller": "jobs",
+        "duration": 58330000000.0,
+        "format": "json",
+        "http": {
+          "method": "GET",
+          "status_category": "OK",
+          "status_code": 200,
+          "url_details": {
+            "path": "/jobs/833552.json"
+          }
+        },
+        "views": 40.43
+      },
+      "expected_message": "method=GET path=/jobs/833552.json format=json controller=jobs action=show status=200 duration=58.33 view=40.43 db=15.26",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I, [1999-03-03T02:34:24.895701 #19074]  INFO -- : Completed 200 OK in 41ms (Views: 0.2ms | ActiveRecord: 6.2ms)",
+      "expected_custom": {
+        "active_directory": {
+          "process_status": "Completed"
+        },
+        "activerecord": 6.2,
+        "date": 920428464895,
+        "duration": 41000000.0,
+        "http": {
+          "status_category": "OK",
+          "status_code": 200
+        },
+        "level": "INFO",
+        "logger": {
+          "thread_id": "19074"
+        },
+        "views": 0.2
+      },
+      "expected_message": "I, [1999-03-03T02:34:24.895701 #19074]  INFO -- : Completed 200 OK in 41ms (Views: 0.2ms | ActiveRecord: 6.2ms)",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 920428464895,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I, [2019-06-18T15:18:18.173873 #648]  INFO -- : listening on addr=127.0.0.1:8080 fd=21",
+      "expected_custom": {
+        "addr": "127.0.0.1:8080",
+        "date": 1560871098173,
+        "fd": 21,
+        "level": "INFO",
+        "logger": {
+          "thread_id": "648"
+        }
+      },
+      "expected_message": "I, [2019-06-18T15:18:18.173873 #648]  INFO -- : listening on addr=127.0.0.1:8080 fd=21",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1560871098173,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I, [1999-03-03T02:34:24.895701 #19074]  INFO -- : Started GET \"/api/v1/example/query\" for 123.123.123.123 at 1999-03-03 02:34:24+0000",
+      "expected_custom": {
+        "active_directory": {
+          "process_status": "Started"
+        },
+        "date": 920428464895,
+        "http": {
+          "method": "GET",
+          "url_details": {
+            "path": "/api/v1/example/query"
+          }
+        },
+        "level": "INFO",
+        "logger": {
+          "thread_id": "19074"
+        },
+        "network": {
+          "client": {
+            "ip": "123.123.123.123"
+          }
+        }
+      },
+      "expected_message": "I, [1999-03-03T02:34:24.895701 #19074]  INFO -- : Started GET \"/api/v1/example/query\" for 123.123.123.123 at 1999-03-03 02:34:24+0000",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 920428464895,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I, [1999-03-03T02:34:24.895701 #19074]  INFO -- : Processing by MyCheck::CheckController#index as JSON",
+      "expected_custom": {
+        "active_directory": {
+          "process_status": "Processing"
+        },
+        "date": 920428464895,
+        "level": "INFO",
+        "logger": {
+          "thread_id": "19074"
+        },
+        "processor": "MyCheck::CheckController#index"
+      },
+      "expected_message": "I, [1999-03-03T02:34:24.895701 #19074]  INFO -- : Processing by MyCheck::CheckController#index as JSON",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 920428464895,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I, [2018-06-27T08:01:52.991728 #1]  INFO -- : Received: {\"action\":\"cancel\",\"order\":{\"id\":1234567,\"timestamp\":153012312}}",
+      "expected_custom": {
+        "action": "cancel",
+        "date": 1530086512991,
+        "level": "INFO",
+        "logger": {
+          "thread_id": "1"
+        },
+        "order": {
+          "id": 1234567,
+          "timestamp": 153012312
+        }
+      },
+      "expected_message": "I, [2018-06-27T08:01:52.991728 #1]  INFO -- : Received: {\"action\":\"cancel\",\"order\":{\"id\":1234567,\"timestamp\":153012312}}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1530086512991,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "E, [2015-10-21T22:12:52.402356 #50] ERROR -- : reaped #<Process::Status: pid 305 SIGKILL (signal 9)> worker=2",
+      "expected_custom": {
+        "date": 1445465572402,
+        "error": {
+          "message": "Process::Status: pid 305 SIGKILL (signal 9)"
+        },
+        "level": "ERROR",
+        "logger": {
+          "thread_id": "50"
+        },
+        "worker": 2
+      },
+      "expected_message": "E, [2015-10-21T22:12:52.402356 #50] ERROR -- : reaped #<Process::Status: pid 305 SIGKILL (signal 9)> worker=2",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1445465572402,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "D, [2019-06-18T00:13:22.160544 #1310] DEBUG -- : waiting 31.0s after suspend/hibernation",
+      "expected_custom": {
+        "date": 1560816802160,
+        "level": "DEBUG",
+        "logger": {
+          "thread_id": "1310"
+        }
+      },
+      "expected_message": "D, [2019-06-18T00:13:22.160544 #1310] DEBUG -- : waiting 31.0s after suspend/hibernation",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1560816802160,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I, [2019-06-18T15:18:18.345105 #819]  INFO -- : worker=0 ready",
+      "expected_custom": {
+        "date": 1560871098345,
+        "level": "INFO",
+        "logger": {
+          "thread_id": "819"
+        },
+        "worker": 0
+      },
+      "expected_message": "I, [2019-06-18T15:18:18.345105 #819]  INFO -- : worker=0 ready",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1560871098345,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2022-10-05T07:59:30.904Z pid=64 tid=a0tc class=Ci::RefDeleteUnlockArtifactsWorker jid=39a3193a8e0f66844f802029 elapsed=0.012 INFO: done",
+      "expected_custom": {
+        "duration": 12000000.0,
+        "level": "INFO",
+        "logger": {
+          "thread_id": "a0tc"
+        },
+        "pid": 64,
+        "sidekiq": {
+          "class": "Ci::RefDeleteUnlockArtifactsWorker",
+          "jobid": "39a3193a8e0f66844f802029"
+        },
+        "timestamp": 1664956770904
+      },
+      "expected_message": "2022-10-05T07:59:30.904Z pid=64 tid=a0tc class=Ci::RefDeleteUnlockArtifactsWorker jid=39a3193a8e0f66844f802029 elapsed=0.012 INFO: done",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2022-10-04T12:27:55.010Z pid=65 tid=s5cg9 class=BuildHooksWorker jid=21b448f228c0a5cc1152d144 INFO: start",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "thread_id": "s5cg9"
+        },
+        "pid": 65,
+        "sidekiq": {
+          "class": "BuildHooksWorker",
+          "jobid": "21b448f228c0a5cc1152d144"
+        },
+        "timestamp": 1664886475010
+      },
+      "expected_message": "2022-10-04T12:27:55.010Z pid=65 tid=s5cg9 class=BuildHooksWorker jid=21b448f228c0a5cc1152d144 INFO: start",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026-03-08T15:08:33.635990Z 01E {\"event\": \"pikepdf C++ to Python logger bridge initialized\", \"level\": \"info\", \"timestamp\": \"2026-03-08T15:08:33.628330Z\", \"logger\": \"pikepdf._core\", \"file\": \"<frozen importlib._bootstrap>:488\", \"TraceId\": \"0\", \"SpanId\": \"0\", \"service_environment\": \"test-docker\"}",
+      "expected_custom": {
+        "SpanId": "0",
+        "TraceId": "0",
+        "date": 1772982513635,
+        "event": "pikepdf C++ to Python logger bridge initialized",
+        "file": "<frozen importlib._bootstrap>:488",
+        "level": "info",
+        "logger": "pikepdf._core",
+        "service_environment": "test-docker",
+        "stream_number": "01",
+        "stream_type": "E",
+        "timestamp": "2026-03-08T15:08:33.628330Z"
+      },
+      "expected_message": "2026-03-08T15:08:33.635990Z 01E {\"event\": \"pikepdf C++ to Python logger bridge initialized\", \"level\": \"info\", \"timestamp\": \"2026-03-08T15:08:33.628330Z\", \"logger\": \"pikepdf._core\", \"file\": \"<frozen importlib._bootstrap>:488\", \"TraceId\": \"0\", \"SpanId\": \"0\", \"service_environment\": \"test-docker\"}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1772982513635,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026-03-08T15:08:37.699056Z 01E {\"event\": \"Creating database. Use `-v/--verbose` to see all logs\", \"logger\": \"app.cli\", \"level\": \"info\", \"timestamp\": \"2026-03-08T15:08:37.698374Z\", \"TraceId\": \"0\", \"SpanId\": \"0\", \"service_environment\": \"test-docker\"}",
+      "expected_custom": {
+        "SpanId": "0",
+        "TraceId": "0",
+        "date": 1772982517699,
+        "event": "Creating database. Use `-v/--verbose` to see all logs",
+        "level": "info",
+        "logger": "app.cli",
+        "service_environment": "test-docker",
+        "stream_number": "01",
+        "stream_type": "E",
+        "timestamp": "2026-03-08T15:08:37.698374Z"
+      },
+      "expected_message": "2026-03-08T15:08:37.699056Z 01E {\"event\": \"Creating database. Use `-v/--verbose` to see all logs\", \"logger\": \"app.cli\", \"level\": \"info\", \"timestamp\": \"2026-03-08T15:08:37.698374Z\", \"TraceId\": \"0\", \"SpanId\": \"0\", \"service_environment\": \"test-docker\"}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1772982517699,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026-03-08T15:08:47.505749Z 01E {\"customer_fk_count\": 73, \"customer_col_count\": 49, \"customer_endpoint_count\": 251, \"event\": \"shared money stats\", \"pg_backend_pid\": 71, \"logger\": \"__main__\", \"level\": \"info\", \"timestamp\": \"2026-03-08T15:08:47.505258Z\", \"TraceId\": \"0\", \"SpanId\": \"0\", \"service_environment\": \"test-docker\"}",
+      "expected_custom": {
+        "SpanId": "0",
+        "TraceId": "0",
+        "customer_col_count": 49,
+        "customer_endpoint_count": 251,
+        "customer_fk_count": 73,
+        "date": 1772982527505,
+        "event": "shared money stats",
+        "level": "info",
+        "logger": "__main__",
+        "pg_backend_pid": 71,
+        "service_environment": "test-docker",
+        "stream_number": "01",
+        "stream_type": "E",
+        "timestamp": "2026-03-08T15:08:47.505258Z"
+      },
+      "expected_message": "2026-03-08T15:08:47.505749Z 01E {\"customer_fk_count\": 73, \"customer_col_count\": 49, \"customer_endpoint_count\": 251, \"event\": \"shared money stats\", \"pg_backend_pid\": 71, \"logger\": \"__main__\", \"level\": \"info\", \"timestamp\": \"2026-03-08T15:08:47.505258Z\", \"TraceId\": \"0\", \"SpanId\": \"0\", \"service_environment\": \"test-docker\"}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1772982527505,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

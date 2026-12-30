@@ -1,0 +1,47 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+      http:
+        endpoint: 0.0.0.0:4318
+  filelog:
+    include: [/var/log/pods/*/*/*.log]
+    exclude: [/var/log/pods/kube-system_*/*/*.log]
+    start_at: beginning
+    operators:
+      - type: container
+      - type: json_parser
+        parse_from: body
+  hostmetrics:
+    collection_interval: 30s
+    scrapers: {cpu: {}, memory: {}}
+processors:
+  memory_limiter: {check_interval: 1s, limit_mib: 512}
+  batch: {}
+  resource:
+    attributes:
+      - {key: env, value: prod, action: upsert}
+  filter/drop_debug:
+    logs:
+      log_record:
+        - severity_number < SEVERITY_NUMBER_INFO
+        - 'attributes["path"] == "/health"'
+  attributes/pii:
+    actions:
+      - {key: password, action: delete}
+      - {key: user_email, action: hash}
+extensions:
+  bearertokenauth: {token: "${env:TOKEN}"}
+exporters:
+  otlp/tempo: {endpoint: "tempo:4317", tls: {insecure: true}}
+  otlphttp/vendor:
+    endpoint: https://otlp.vendor.example
+    auth: {authenticator: bearertokenauth}
+  prometheusremotewrite: {endpoint: "http://mimir/api/v1/push"}
+  debug: {}
+service:
+  extensions: [bearertokenauth]
+  pipelines:
+    traces: {receivers: [otlp], processors: [memory_limiter, batch], exporters: [otlp/tempo]}
+    metrics: {receivers: [otlp, hostmetrics], processors: [batch], exporters: [prometheusremotewrite]}
+    logs: {receivers: [otlp, filelog], processors: [memory_limiter, filter/drop_debug, attributes/pii, resource, batch], exporters: [otlphttp/vendor, debug]}

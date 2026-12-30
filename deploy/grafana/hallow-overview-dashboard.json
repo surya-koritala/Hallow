@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "Production observability overview for Hallow: OTLP tail-sampling, Drain log folding, cardinality firewall, multi-protocol source ingress, destination routing & DLQ, cold Parquet lake compression, PII firewall, and async external enrichment.",
+  "description": "Production observability overview for Hallow: OTLP tail-sampling, logs held back, cardinality firewall, multi-protocol source ingress, destination routing & DLQ, cold Parquet lake compression, PII firewall, and async external enrichment.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -110,7 +110,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Percentage of healthy traces dropped by tail-sampling and noisy logs folded by Drain before hot vendor export.",
+      "description": "Percentage of healthy traces dropped by tail-sampling and of logs that only the archive got, because they are like others before them.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -171,7 +171,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "100 * (sum(rate(hallow_traces_decided_total{job=~\"$job\",instance=~\"$instance\",reason=~\"dropped_healthy|early_evicted_healthy\"}[5m])) + sum(rate(hallow_logs_folded_suppressed_total{job=~\"$job\",instance=~\"$instance\"}[5m]))) / clamp_min(sum(rate(hallow_traces_decided_total{job=~\"$job\",instance=~\"$instance\"}[5m])) + sum(rate(hallow_logs_ingested_total{job=~\"$job\",instance=~\"$instance\"}[5m])), 1e-9)",
+          "expr": "100 * (sum(rate(hallow_traces_decided_total{job=~\"$job\",instance=~\"$instance\",reason=~\"dropped_healthy|early_evicted_healthy\"}[5m])) + sum(rate(hallow_logs_held_back_total{job=~\"$job\",instance=~\"$instance\"}[5m]))) / clamp_min(sum(rate(hallow_traces_decided_total{job=~\"$job\",instance=~\"$instance\"}[5m])) + sum(rate(hallow_logs_ingested_total{job=~\"$job\",instance=~\"$instance\"}[5m])), 1e-9)",
           "legendFormat": "Hot Volume Reduction",
           "range": true,
           "refId": "A"
@@ -271,7 +271,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "In-flight traces buffered in arena shards and active Drain log folding templates.",
+      "description": "In-flight traces buffered in arena shards and known patterns of logs.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -333,8 +333,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(hallow_logs_templates_active{job=~\"$job\",instance=~\"$instance\"})",
-          "legendFormat": "Active Log Templates",
+          "expr": "sum(hallow_log_patterns{job=~\"$job\",instance=~\"$instance\"})",
+          "legendFormat": "Known Log Patterns",
           "range": true,
           "refId": "B"
         }
@@ -782,7 +782,7 @@
       },
       "id": 102,
       "panels": [],
-      "title": "Tail Sampling, Drain Log Folding & Cardinality Firewall",
+      "title": "Tail Sampling, New Logs & Cardinality Firewall",
       "type": "row"
     },
     {
@@ -877,7 +877,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Drain log template folding pipeline: immediately passed logs, folded/suppressed repetitive records, emitted template summaries, and template evictions.",
+      "description": "Logs that came in, logs that only the archive got because they are like others before them (routes with only_new = true), and patterns that had to make room for new ones.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -950,8 +950,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(hallow_logs_emitted_immediate_total{job=~\"$job\",instance=~\"$instance\"}[5m]))",
-          "legendFormat": "Immediate Emitted",
+          "expr": "sum(rate(hallow_logs_ingested_total{job=~\"$job\",instance=~\"$instance\"}[5m]))",
+          "legendFormat": "Received",
           "range": true,
           "refId": "A"
         },
@@ -961,8 +961,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(hallow_logs_folded_suppressed_total{job=~\"$job\",instance=~\"$instance\"}[5m]))",
-          "legendFormat": "Folded Suppressed",
+          "expr": "sum(rate(hallow_logs_held_back_total{job=~\"$job\",instance=~\"$instance\"}[5m]))",
+          "legendFormat": "Only archived",
           "range": true,
           "refId": "B"
         },
@@ -972,24 +972,13 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(hallow_logs_summaries_emitted_total{job=~\"$job\",instance=~\"$instance\"}[5m]))",
-          "legendFormat": "Summaries Emitted",
-          "range": true,
-          "refId": "C"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(hallow_logs_templates_evicted_total{job=~\"$job\",instance=~\"$instance\"}[5m]))",
-          "legendFormat": "Templates Evicted",
+          "expr": "sum(rate(hallow_log_patterns_evicted_total{job=~\"$job\",instance=~\"$instance\"}[5m]))",
+          "legendFormat": "Patterns that made room",
           "range": true,
           "refId": "D"
         }
       ],
-      "title": "Log Folding: Immediate vs Suppressed vs Summaries",
+      "title": "Logs: Received vs Only Archived",
       "type": "timeseries"
     },
     {

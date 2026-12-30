@@ -1,0 +1,69 @@
+{
+  "id": "fly_io",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "fly_io/assets/logs/fly_io_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"fly\" : {\n    \"app\" : {\n      \"instance\" : \"32882401c3294\",\n      \"name\" : \"datadog-agent-example\"\n    },\n    \"region\" : \"ewr\"\n  },\n  \"log\" : {\n    \"level\" : \"info\"\n  },\n  \"host\" : \"32882401c3294\",\n  \"env\" : \"flyenv\",\n  \"event\" : {\n    \"provider\" : \"app\"\n  },\n  \"message\" : \"2024-07-17 15:12:03 UTC | TRACE | INFO | (pkg/trace/info/stats.go:98 in LogAndResetStats) | [lang:python lang_version:3.8.19 interpreter:CPython tracer_version:2.8.5 endpoint_version:v0.5 service:fly-io-django-example-app] -> traces received: 2, traces filtered: 0, traces amount: 7118 bytes, events extracted: 0, events sampled: 0\",\n  \"ddsource\" : \"fly_io\",\n  \"timestamp\" : \"2024-07-17T15:12:03.753496132Z\"\n}",
+      "expected_custom": {
+        "ddsource": "fly_io",
+        "env": "flyenv",
+        "event": {
+          "provider": "app"
+        },
+        "fly": {
+          "app": {
+            "instance": "32882401c3294",
+            "name": "datadog-agent-example"
+          },
+          "region": "ewr"
+        },
+        "host": "32882401c3294",
+        "log": {
+          "level": "info"
+        },
+        "timestamp": "2024-07-17T15:12:03.753496132Z"
+      },
+      "expected_message": "2024-07-17 15:12:03 UTC | TRACE | INFO | (pkg/trace/info/stats.go:98 in LogAndResetStats) | [lang:python lang_version:3.8.19 interpreter:CPython tracer_version:2.8.5 endpoint_version:v0.5 service:fly-io-django-example-app] -> traces received: 2, traces filtered: 0, traces amount: 7118 bytes, events extracted: 0, events sampled: 0",
+      "expected_status": "info",
+      "expected_service": "datadog-agent-example",
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE",
+        "env:flyenv"
+      ]
+    },
+    {
+      "sample": "{\n  \"fly\" : {\n    \"app\" : {\n      \"instance\" : \"32882401c3294\",\n      \"name\" : \"fly-io-django-example-app\"\n    },\n    \"region\" : \"ewr\"\n  },\n  \"log\" : {\n    \"level\" : \"info\"\n  },\n  \"host\" : \"32882401c3294\",\n  \"env\" : \"flyenv\",\n  \"event\" : {\n    \"provider\" : \"app\"\n  },\n  \"message\" : \"2024-07-17 15:11:03,197 ERROR [django.security.DisallowedHost] [exception.py:124] [dd.service=fly-io-django-example-app dd.env=flyenv dd.version=1.0.0 dd.trace_id=11819940765089042102 dd.span_id=9075026360387080219] - Invalid HTTP_HOST header: 'localhost:8000'. You may need to add 'localhost' to ALLOWED_HOSTS.\",\n  \"ddsource\" : \"fly_io\",\n  \"timestamp\" : \"2024-07-17T15:11:03.197750866Z\"\n}",
+      "expected_custom": {
+        "ddsource": "fly_io",
+        "env": "flyenv",
+        "event": {
+          "provider": "app"
+        },
+        "fly": {
+          "app": {
+            "instance": "32882401c3294",
+            "name": "fly-io-django-example-app"
+          },
+          "region": "ewr"
+        },
+        "host": "32882401c3294",
+        "log": {
+          "level": "info"
+        },
+        "timestamp": "2024-07-17T15:11:03.197750866Z"
+      },
+      "expected_message": "2024-07-17 15:11:03,197 ERROR [django.security.DisallowedHost] [exception.py:124] [dd.service=fly-io-django-example-app dd.env=flyenv dd.version=1.0.0 dd.trace_id=11819940765089042102 dd.span_id=9075026360387080219] - Invalid HTTP_HOST header: 'localhost:8000'. You may need to add 'localhost' to ALLOWED_HOSTS.",
+      "expected_status": "info",
+      "expected_service": "fly-io-django-example-app",
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE",
+        "env:flyenv"
+      ]
+    }
+  ]
+}

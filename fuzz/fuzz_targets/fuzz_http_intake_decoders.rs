@@ -1,11 +1,13 @@
 #![no_main]
 
 use hallow::sources::decompress_http_body;
+use hallow::sources::elastic::decode_elastic_bulk;
 use hallow::sources::extra_protocols::decode_wef_xml_events;
 use hallow::sources::http_intake::{
-    decode_datadog_logs, decode_datadog_series, decode_elastic_bulk, decode_loki_push,
-    decode_splunk_hec_events, decode_splunk_hec_raw, decode_webhook_payload,
+    decode_datadog_logs, decode_datadog_series, decode_splunk_hec_events, decode_splunk_hec_raw,
+    decode_webhook_payload,
 };
+use hallow::sources::loki::{decode_loki_protobuf, decode_loki_push};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_DECOMP: usize = 64 * 1024;
@@ -41,6 +43,7 @@ fuzz_target!(|data: &[u8]| {
         }
         5 => {
             let _ = std::hint::black_box(decode_loki_push(payload, "loki"));
+            let _ = std::hint::black_box(decode_loki_protobuf(payload, MAX_DECOMP, "loki"));
         }
         6 => {
             // Covers generic HTTP webhooks, CloudEvents, and Azure EventGrid JSON arrays.

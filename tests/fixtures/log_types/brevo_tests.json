@@ -1,0 +1,709 @@
+{
+  "id": "brevo",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "brevo/assets/logs/brevo_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n\"date_sent\" : \"2020-10-09 00:00:00\",\n\"segment_ids\" : [ 1, 10 ],\n\"date_event\" : \"2020-10-09 00:00:00\",\n\"campaign name\" : \"My First Campaign\",\n\"ts_sent\" : 1604933619,\n\"camp_id\" : 1,\n\"id\" : 11111,\n\"tag\" : \"\",\n\"event\" : \"opened\",\n\"ts_event\" : 1604933737,\n\"email\" : \"example@domain.com\",\n\"ts\" : 1604937337\n}",
+      "input_service": "marketing-events",
+      "expected_custom": {
+        "brevo": {
+          "camp_id": 1
+        },
+        "campaign name": "My First Campaign",
+        "date_event": "2020-10-09 00:00:00",
+        "date_sent": "2020-10-09 00:00:00",
+        "evt": {
+          "name": "opened"
+        },
+        "id": 11111,
+        "segment_ids": [
+          1,
+          10
+        ],
+        "status": "info",
+        "tag": "",
+        "timestamp": 1604933737000.0,
+        "ts": 1604937337,
+        "ts_event": 1604933737,
+        "ts_sent": 1604933619,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"date_sent\" : \"2020-10-09 00:00:00\",\n  \"segment_ids\" : [ 1, 10 ],\n  \"date_event\" : \"2020-10-09 00:00:00\",\n  \"campaign name\" : \"My First Campaign\",\n  \"ts_sent\" : 1604933619,\n  \"camp_id\" : 1,\n  \"id\" : 11111,\n  \"tag\" : \"\",\n  \"event\" : \"opened\",\n  \"ts_event\" : 1604933737,\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604937337\n}",
+      "expected_status": "info",
+      "expected_service": "marketing-events",
+      "expected_timestamp": 1604933737000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date_sent\" : \"2020-10-09 00:00:00\",\n  \"campaign name\" : \"My First Campaign\",\n  \"ts_event\" : 1604933737,\n  \"URL\" : \"https://myCampaignUrl.net\",\n  \"segment_ids\" : [ 1, 10 ],\n  \"date_event\" : \"2020-10-09 00:00:00\",\n  \"ts_sent\" : 1604933619,\n  \"camp_id\" : 1,\n  \"id\" : 11111,\n  \"tag\" : \"\",\n  \"event\" : \"click\",\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604937337\n}",
+      "input_service": "marketing-events",
+      "expected_custom": {
+        "brevo": {
+          "camp_id": 1
+        },
+        "campaign name": "My First Campaign",
+        "date_event": "2020-10-09 00:00:00",
+        "date_sent": "2020-10-09 00:00:00",
+        "evt": {
+          "name": "click"
+        },
+        "http": {
+          "url": "https://myCampaignUrl.net",
+          "url_details": {
+            "host": "mycampaignurl.net",
+            "path": "",
+            "scheme": "https"
+          }
+        },
+        "id": 11111,
+        "segment_ids": [
+          1,
+          10
+        ],
+        "status": "info",
+        "tag": "",
+        "timestamp": 1604933737000.0,
+        "ts": 1604937337,
+        "ts_event": 1604933737,
+        "ts_sent": 1604933619,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"date_sent\" : \"2020-10-09 00:00:00\",\n  \"campaign name\" : \"My First Campaign\",\n  \"ts_event\" : 1604933737,\n  \"URL\" : \"https://myCampaignUrl.net\",\n  \"segment_ids\" : [ 1, 10 ],\n  \"date_event\" : \"2020-10-09 00:00:00\",\n  \"ts_sent\" : 1604933619,\n  \"camp_id\" : 1,\n  \"id\" : 11111,\n  \"tag\" : \"\",\n  \"event\" : \"click\",\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604937337\n}",
+      "expected_status": "info",
+      "expected_service": "marketing-events",
+      "expected_timestamp": 1604933737000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"reason\" : \"deferred\",\n  \"date_sent\" : \"2020-10-09 00:00:00\",\n  \"campaign name\" : \"My First Campaign\",\n  \"ts_event\" : 1604933737,\n  \"sending_ip\" : \"10.10.10.10\",\n  \"date_event\" : \"2020-10-09 00:00:00\",\n  \"ts_sent\" : 1604933619,\n  \"camp_id\" : 1,\n  \"id\" : 11111,\n  \"tag\" : \"\",\n  \"event\" : \"hard_bounce\",\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604937337\n}",
+      "input_service": "marketing-events",
+      "expected_custom": {
+        "brevo": {
+          "camp_id": 1
+        },
+        "campaign name": "My First Campaign",
+        "date_event": "2020-10-09 00:00:00",
+        "date_sent": "2020-10-09 00:00:00",
+        "evt": {
+          "name": "hard_bounce"
+        },
+        "id": 11111,
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "reason": "deferred",
+        "status": "error",
+        "tag": "",
+        "timestamp": 1604933737000.0,
+        "ts": 1604937337,
+        "ts_event": 1604933737,
+        "ts_sent": 1604933619,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"reason\" : \"deferred\",\n  \"date_sent\" : \"2020-10-09 00:00:00\",\n  \"campaign name\" : \"My First Campaign\",\n  \"ts_event\" : 1604933737,\n  \"sending_ip\" : \"10.10.10.10\",\n  \"date_event\" : \"2020-10-09 00:00:00\",\n  \"ts_sent\" : 1604933619,\n  \"camp_id\" : 1,\n  \"id\" : 11111,\n  \"tag\" : \"\",\n  \"event\" : \"hard_bounce\",\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604937337\n}",
+      "expected_status": "error",
+      "expected_service": "marketing-events",
+      "expected_timestamp": 1604933737000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"reason\" : \"deferred\",\n  \"date_sent\" : \"2020-10-09 00:00:00\",\n  \"campaign name\" : \"My First Campaign\",\n  \"ts_event\" : 1604933737,\n  \"sending_ip\" : \"10.10.10.10\",\n  \"date_event\" : \"2020-10-09 00:00:00\",\n  \"ts_sent\" : 1604933619,\n  \"camp_id\" : 1,\n  \"id\" : 11111,\n  \"tag\" : \"\",\n  \"event\" : \"soft_bounce\",\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604937337\n}",
+      "input_service": "marketing-events",
+      "expected_custom": {
+        "brevo": {
+          "camp_id": 1
+        },
+        "campaign name": "My First Campaign",
+        "date_event": "2020-10-09 00:00:00",
+        "date_sent": "2020-10-09 00:00:00",
+        "evt": {
+          "name": "soft_bounce"
+        },
+        "id": 11111,
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "reason": "deferred",
+        "status": "warning",
+        "tag": "",
+        "timestamp": 1604933737000.0,
+        "ts": 1604937337,
+        "ts_event": 1604933737,
+        "ts_sent": 1604933619,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"reason\" : \"deferred\",\n  \"date_sent\" : \"2020-10-09 00:00:00\",\n  \"campaign name\" : \"My First Campaign\",\n  \"ts_event\" : 1604933737,\n  \"sending_ip\" : \"10.10.10.10\",\n  \"date_event\" : \"2020-10-09 00:00:00\",\n  \"ts_sent\" : 1604933619,\n  \"camp_id\" : 1,\n  \"id\" : 11111,\n  \"tag\" : \"\",\n  \"event\" : \"soft_bounce\",\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604937337\n}",
+      "expected_status": "warn",
+      "expected_service": "marketing-events",
+      "expected_timestamp": 1604933737000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date_sent\" : \"2020-10-09 00:00:00\",\n  \"sending_ip\" : \"10.10.10.10\",\n  \"date_event\" : \"2020-10-09 00:00:00\",\n  \"campaign name\" : \"My First Campaign\",\n  \"ts_sent\" : 1604933619,\n  \"camp_id\" : 1,\n  \"id\" : 11111,\n  \"tag\" : \"\",\n  \"event\" : \"delivered\",\n  \"ts_event\" : 1604933737,\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604937337\n}",
+      "input_service": "marketing-events",
+      "expected_custom": {
+        "brevo": {
+          "camp_id": 1
+        },
+        "campaign name": "My First Campaign",
+        "date_event": "2020-10-09 00:00:00",
+        "date_sent": "2020-10-09 00:00:00",
+        "evt": {
+          "name": "delivered"
+        },
+        "id": 11111,
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "status": "Success",
+        "tag": "",
+        "timestamp": 1604933737000.0,
+        "ts": 1604937337,
+        "ts_event": 1604933737,
+        "ts_sent": 1604933619,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"date_sent\" : \"2020-10-09 00:00:00\",\n  \"sending_ip\" : \"10.10.10.10\",\n  \"date_event\" : \"2020-10-09 00:00:00\",\n  \"campaign name\" : \"My First Campaign\",\n  \"ts_sent\" : 1604933619,\n  \"camp_id\" : 1,\n  \"id\" : 11111,\n  \"tag\" : \"\",\n  \"event\" : \"delivered\",\n  \"ts_event\" : 1604933737,\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604937337\n}",
+      "expected_status": "ok",
+      "expected_service": "marketing-events",
+      "expected_timestamp": 1604933737000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date_sent\" : \"2020-10-09 00:00:00\",\n  \"list_id\" : [ 3, 42 ],\n  \"campaign name\" : \"My First Campaign\",\n  \"ts_event\" : 1604933737,\n  \"segment_ids\" : [ 1, 10 ],\n  \"sending_ip\" : \"10.10.10.10\",\n  \"date_event\" : \"2020-10-09 00:00:00\",\n  \"ts_sent\" : 1604933619,\n  \"camp_id\" : 1,\n  \"id\" : 11111,\n  \"tag\" : \"\",\n  \"event\" : \"unsubscribe\",\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604937337\n}",
+      "input_service": "marketing-events",
+      "expected_custom": {
+        "brevo": {
+          "camp_id": 1
+        },
+        "campaign name": "My First Campaign",
+        "date_event": "2020-10-09 00:00:00",
+        "date_sent": "2020-10-09 00:00:00",
+        "evt": {
+          "name": "unsubscribe"
+        },
+        "id": 11111,
+        "list_id": [
+          3,
+          42
+        ],
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "segment_ids": [
+          1,
+          10
+        ],
+        "status": "warning",
+        "tag": "",
+        "timestamp": 1604933737000.0,
+        "ts": 1604937337,
+        "ts_event": 1604933737,
+        "ts_sent": 1604933619,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"date_sent\" : \"2020-10-09 00:00:00\",\n  \"list_id\" : [ 3, 42 ],\n  \"campaign name\" : \"My First Campaign\",\n  \"ts_event\" : 1604933737,\n  \"segment_ids\" : [ 1, 10 ],\n  \"sending_ip\" : \"10.10.10.10\",\n  \"date_event\" : \"2020-10-09 00:00:00\",\n  \"ts_sent\" : 1604933619,\n  \"camp_id\" : 1,\n  \"id\" : 11111,\n  \"tag\" : \"\",\n  \"event\" : \"unsubscribe\",\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604937337\n}",
+      "expected_status": "warn",
+      "expected_service": "marketing-events",
+      "expected_timestamp": 1604933737000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"subject\" : \"My first Transactional\",\n  \"contact_id\" : 8,\n  \"ts_event\" : 1604933654,\n  \"tags\" : [ \"transac_messages\" ],\n  \"mirror_link\" : \"https://app-smtp.brevo.com/log/preview/22-ab68-900d1x9152c\",\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"2022283@abx.abc.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"request\",\n  \"ts_epoch\" : 1604933654,\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604933619\n}",
+      "input_service": "transactional-events",
+      "expected_custom": {
+        "X-Mailin-custom": "some_custom_header",
+        "contact_id": 8,
+        "date": "2020-10-09 00:00:00",
+        "evt": {
+          "name": "request"
+        },
+        "id": 11111,
+        "message-id": "2022283@abx.abc.com",
+        "mirror_link": "https://app-smtp.brevo.com/log/preview/22-ab68-900d1x9152c",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "status": "info",
+        "subject": "My first Transactional",
+        "tags": [
+          "transac_messages"
+        ],
+        "template_id": 22,
+        "timestamp": 1604933654,
+        "ts": 1604933619,
+        "ts_event": 1604933654,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"subject\" : \"My first Transactional\",\n  \"contact_id\" : 8,\n  \"ts_event\" : 1604933654,\n  \"tags\" : [ \"transac_messages\" ],\n  \"mirror_link\" : \"https://app-smtp.brevo.com/log/preview/22-ab68-900d1x9152c\",\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"2022283@abx.abc.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"request\",\n  \"ts_epoch\" : 1604933654,\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604933619\n}",
+      "expected_status": "info",
+      "expected_service": "transactional-events",
+      "expected_timestamp": 1604933654,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"subject\" : \"My first Transactional\",\n  \"link\" : \"https://abdomain.com/product\",\n  \"device_used\" : \"DESKTOP\",\n  \"contact_id\" : 8,\n  \"ts_event\" : 1604933654,\n  \"tags\" : [ \"transac_messages\" ],\n  \"mirror_link\" : \"https://app-smtp.brevo.com/log/preview/jj\",\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"2022283@abx.abc.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"click\",\n  \"ts_epoch\" : 1604933654,\n  \"email\" : \"example@domain.com\",\n  \"user_agent\" : \"Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)\",\n  \"ts\" : 1604933619\n}",
+      "input_service": "transactional-events",
+      "expected_custom": {
+        "X-Mailin-custom": "some_custom_header",
+        "contact_id": 8,
+        "date": "2020-10-09 00:00:00",
+        "device_used": "DESKTOP",
+        "evt": {
+          "name": "click"
+        },
+        "http": {
+          "url": "https://abdomain.com/product",
+          "url_details": {
+            "host": "abdomain.com",
+            "path": "/product",
+            "scheme": "https"
+          },
+          "useragent": "Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)",
+          "useragent_details": {
+            "browser": {
+              "family": "GmailImageProxy"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "XP"
+            }
+          }
+        },
+        "id": 11111,
+        "message-id": "2022283@abx.abc.com",
+        "mirror_link": "https://app-smtp.brevo.com/log/preview/jj",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "status": "info",
+        "subject": "My first Transactional",
+        "tags": [
+          "transac_messages"
+        ],
+        "template_id": 22,
+        "timestamp": 1604933654,
+        "ts": 1604933619,
+        "ts_event": 1604933654,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"subject\" : \"My first Transactional\",\n  \"link\" : \"https://abdomain.com/product\",\n  \"device_used\" : \"DESKTOP\",\n  \"contact_id\" : 8,\n  \"ts_event\" : 1604933654,\n  \"tags\" : [ \"transac_messages\" ],\n  \"mirror_link\" : \"https://app-smtp.brevo.com/log/preview/jj\",\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"2022283@abx.abc.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"click\",\n  \"ts_epoch\" : 1604933654,\n  \"email\" : \"example@domain.com\",\n  \"user_agent\" : \"Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)\",\n  \"ts\" : 1604933619\n}",
+      "expected_status": "info",
+      "expected_service": "transactional-events",
+      "expected_timestamp": 1604933654,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"reason\" : \"spam\",\n  \"subject\" : \"My first Transactional\",\n  \"ts_event\" : 1604933654,\n  \"tags\" : [ \"transac_messages\" ],\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"2022283@abx.abc.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"deferred\",\n  \"ts_epoch\" : 1604933654,\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604933619\n}",
+      "input_service": "transactional-events",
+      "expected_custom": {
+        "X-Mailin-custom": "some_custom_header",
+        "date": "2020-10-09 00:00:00",
+        "evt": {
+          "name": "deferred"
+        },
+        "id": 11111,
+        "message-id": "2022283@abx.abc.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "reason": "spam",
+        "status": "warning",
+        "subject": "My first Transactional",
+        "tags": [
+          "transac_messages"
+        ],
+        "template_id": 22,
+        "timestamp": 1604933654,
+        "ts": 1604933619,
+        "ts_event": 1604933654,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"reason\" : \"spam\",\n  \"subject\" : \"My first Transactional\",\n  \"ts_event\" : 1604933654,\n  \"tags\" : [ \"transac_messages\" ],\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"2022283@abx.abc.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"deferred\",\n  \"ts_epoch\" : 1604933654,\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604933619\n}",
+      "expected_status": "warn",
+      "expected_service": "transactional-events",
+      "expected_timestamp": 1604933654,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date\" : \"2024-10-03 11:29:38\",\n  \"reason\" : \"sent\",\n  \"subject\" : \"test\",\n  \"ts_event\" : 1727935178,\n  \"sending_ip\" : \"10.10.10.10\",\n  \"service\" : \"transactional-events\",\n  \"message-id\" : \"<20.21@s-ry.mn.fr>\",\n  \"template_id\" : 27,\n  \"id\" : 1141551,\n  \"tag\" : \"\",\n  \"event\" : \"delivered\",\n  \"ts_epoch\" : 1727935178000,\n  \"email\" : \"abc@test.com\",\n  \"ts\" : 1727935178,\n  \"sender_email\" : \"abc@test.py\"\n}",
+      "input_service": "transactional-events",
+      "expected_custom": {
+        "date": "2024-10-03 11:29:38",
+        "evt": {
+          "name": "delivered"
+        },
+        "id": 1141551,
+        "message-id": "<20.21@s-ry.mn.fr>",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "reason": "sent",
+        "sender_email": "abc@test.py",
+        "service": "transactional-events",
+        "status": "Success",
+        "subject": "test",
+        "tag": "",
+        "template_id": 27,
+        "timestamp": 1727935178000,
+        "ts": 1727935178,
+        "ts_event": 1727935178,
+        "usr": {
+          "email": "abc@test.com"
+        }
+      },
+      "expected_message": "{\n  \"date\" : \"2024-10-03 11:29:38\",\n  \"reason\" : \"sent\",\n  \"subject\" : \"test\",\n  \"ts_event\" : 1727935178,\n  \"sending_ip\" : \"10.10.10.10\",\n  \"service\" : \"transactional-events\",\n  \"message-id\" : \"<20.21@s-ry.mn.fr>\",\n  \"template_id\" : 27,\n  \"id\" : 1141551,\n  \"tag\" : \"\",\n  \"event\" : \"delivered\",\n  \"ts_epoch\" : 1727935178000,\n  \"email\" : \"abc@test.com\",\n  \"ts\" : 1727935178,\n  \"sender_email\" : \"abc@test.py\"\n}",
+      "expected_status": "ok",
+      "expected_service": "transactional-events",
+      "expected_timestamp": 1727935178000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date\" : \"2024-10-03 11:30:46\",\n  \"reason\" : \"Unable to find MX of domain jbsjjsd.com\",\n  \"subject\" : \"test\",\n  \"ts_event\" : 1727935246,\n  \"sending_ip\" : \"10.10.10.10\",\n  \"service\" : \"transactional-events\",\n  \"message-id\" : \"<20.211@s-rey.mn.r>\",\n  \"template_id\" : 27,\n  \"id\" : 1141551,\n  \"tag\" : \"\",\n  \"event\" : \"soft_bounce\",\n  \"ts_epoch\" : 1727935246000,\n  \"email\" : \"adss@jbsjjsd.com\",\n  \"ts\" : 1727935246,\n  \"sender_email\" : \"test@abc.com\"\n}",
+      "input_service": "transactional-events",
+      "expected_custom": {
+        "date": "2024-10-03 11:30:46",
+        "evt": {
+          "name": "soft_bounce"
+        },
+        "id": 1141551,
+        "message-id": "<20.211@s-rey.mn.r>",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "reason": "Unable to find MX of domain jbsjjsd.com",
+        "sender_email": "test@abc.com",
+        "service": "transactional-events",
+        "status": "warning",
+        "subject": "test",
+        "tag": "",
+        "template_id": 27,
+        "timestamp": 1727935246000,
+        "ts": 1727935246,
+        "ts_event": 1727935246,
+        "usr": {
+          "email": "adss@jbsjjsd.com"
+        }
+      },
+      "expected_message": "{\n  \"date\" : \"2024-10-03 11:30:46\",\n  \"reason\" : \"Unable to find MX of domain jbsjjsd.com\",\n  \"subject\" : \"test\",\n  \"ts_event\" : 1727935246,\n  \"sending_ip\" : \"10.10.10.10\",\n  \"service\" : \"transactional-events\",\n  \"message-id\" : \"<20.211@s-rey.mn.r>\",\n  \"template_id\" : 27,\n  \"id\" : 1141551,\n  \"tag\" : \"\",\n  \"event\" : \"soft_bounce\",\n  \"ts_epoch\" : 1727935246000,\n  \"email\" : \"adss@jbsjjsd.com\",\n  \"ts\" : 1727935246,\n  \"sender_email\" : \"test@abc.com\"\n}",
+      "expected_status": "warn",
+      "expected_service": "transactional-events",
+      "expected_timestamp": 1727935246000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"subject\" : \"My first Transactional\",\n  \"device_used\" : \"DESKTOP\",\n  \"contact_id\" : 8,\n  \"ts_event\" : 1604933654,\n  \"tags\" : [ \"transac_messages\" ],\n  \"mirror_link\" : \"https://app-smtp.brevo.com/log/preview/1a2000f4-4e33-23aa-ab68-900d1x9152c\",\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"2022283@abx.abc.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"unique_opened\",\n  \"ts_epoch\" : 1604933623,\n  \"email\" : \"example@domain.com\",\n  \"user_agent\" : \"Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)\",\n  \"ts\" : 1604933619\n}",
+      "input_service": "transactional-events",
+      "expected_custom": {
+        "X-Mailin-custom": "some_custom_header",
+        "contact_id": 8,
+        "date": "2020-10-09 00:00:00",
+        "device_used": "DESKTOP",
+        "evt": {
+          "name": "unique_opened"
+        },
+        "http": {
+          "useragent": "Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)",
+          "useragent_details": {
+            "browser": {
+              "family": "GmailImageProxy"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "XP"
+            }
+          }
+        },
+        "id": 11111,
+        "message-id": "2022283@abx.abc.com",
+        "mirror_link": "https://app-smtp.brevo.com/log/preview/1a2000f4-4e33-23aa-ab68-900d1x9152c",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "status": "info",
+        "subject": "My first Transactional",
+        "tags": [
+          "transac_messages"
+        ],
+        "template_id": 22,
+        "timestamp": 1604933623,
+        "ts": 1604933619,
+        "ts_event": 1604933654,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"subject\" : \"My first Transactional\",\n  \"device_used\" : \"DESKTOP\",\n  \"contact_id\" : 8,\n  \"ts_event\" : 1604933654,\n  \"tags\" : [ \"transac_messages\" ],\n  \"mirror_link\" : \"https://app-smtp.brevo.com/log/preview/1a2000f4-4e33-23aa-ab68-900d1x9152c\",\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"2022283@abx.abc.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"unique_opened\",\n  \"ts_epoch\" : 1604933623,\n  \"email\" : \"example@domain.com\",\n  \"user_agent\" : \"Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)\",\n  \"ts\" : 1604933619\n}",
+      "expected_status": "info",
+      "expected_service": "transactional-events",
+      "expected_timestamp": 1604933623,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"subject\" : \"My first Transactional\",\n  \"message-id\" : \"2022283@abx.abc.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"blocked\",\n  \"ts_epoch\" : 1604933623,\n  \"ts_event\" : 1604933654,\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604933619,\n  \"tags\" : [ \"transac_messages\" ]\n}",
+      "input_service": "transactional-events",
+      "expected_custom": {
+        "X-Mailin-custom": "some_custom_header",
+        "date": "2020-10-09 00:00:00",
+        "evt": {
+          "name": "blocked"
+        },
+        "id": 11111,
+        "message-id": "2022283@abx.abc.com",
+        "status": "error",
+        "subject": "My first Transactional",
+        "tags": [
+          "transac_messages"
+        ],
+        "template_id": 22,
+        "timestamp": 1604933623,
+        "ts": 1604933619,
+        "ts_event": 1604933654,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"subject\" : \"My first Transactional\",\n  \"message-id\" : \"2022283@abx.abc.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"blocked\",\n  \"ts_epoch\" : 1604933623,\n  \"ts_event\" : 1604933654,\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604933619,\n  \"tags\" : [ \"transac_messages\" ]\n}",
+      "expected_status": "error",
+      "expected_service": "transactional-events",
+      "expected_timestamp": 1604933623,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"subject\" : \"My first Transactional\",\n  \"device_used\" : \"DESKTOP\",\n  \"contact_id\" : 8,\n  \"ts_event\" : 1604933654,\n  \"tags\" : [ \"transac_messages\" ],\n  \"mirror_link\" : \"https://app-smtp.brevo.com/log\",\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"2022283@abx.abc.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"opened\",\n  \"ts_epoch\" : 1604933623,\n  \"email\" : \"example@domain.com\",\n  \"user_agent\" : \"Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)\",\n  \"ts\" : 1604933619\n}",
+      "input_service": "transactional-events",
+      "expected_custom": {
+        "X-Mailin-custom": "some_custom_header",
+        "contact_id": 8,
+        "date": "2020-10-09 00:00:00",
+        "device_used": "DESKTOP",
+        "evt": {
+          "name": "opened"
+        },
+        "http": {
+          "useragent": "Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)",
+          "useragent_details": {
+            "browser": {
+              "family": "GmailImageProxy"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "XP"
+            }
+          }
+        },
+        "id": 11111,
+        "message-id": "2022283@abx.abc.com",
+        "mirror_link": "https://app-smtp.brevo.com/log",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "status": "info",
+        "subject": "My first Transactional",
+        "tags": [
+          "transac_messages"
+        ],
+        "template_id": 22,
+        "timestamp": 1604933623,
+        "ts": 1604933619,
+        "ts_event": 1604933654,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"subject\" : \"My first Transactional\",\n  \"device_used\" : \"DESKTOP\",\n  \"contact_id\" : 8,\n  \"ts_event\" : 1604933654,\n  \"tags\" : [ \"transac_messages\" ],\n  \"mirror_link\" : \"https://app-smtp.brevo.com/log\",\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"2022283@abx.abc.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"opened\",\n  \"ts_epoch\" : 1604933623,\n  \"email\" : \"example@domain.com\",\n  \"user_agent\" : \"Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)\",\n  \"ts\" : 1604933619\n}",
+      "expected_status": "info",
+      "expected_service": "transactional-events",
+      "expected_timestamp": 1604933623,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"reason\" : \"server is down\",\n  \"subject\" : \"My first Transactional\",\n  \"ts_event\" : 1604933654,\n  \"tags\" : [ \"transac_messages\" ],\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"12.5787683@abc.domain.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"hard_bounce\",\n  \"ts_epoch\" : 1604933653,\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604933619\n}",
+      "input_service": "transactional-events",
+      "expected_custom": {
+        "X-Mailin-custom": "some_custom_header",
+        "date": "2020-10-09 00:00:00",
+        "evt": {
+          "name": "hard_bounce"
+        },
+        "id": 11111,
+        "message-id": "12.5787683@abc.domain.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "reason": "server is down",
+        "status": "error",
+        "subject": "My first Transactional",
+        "tags": [
+          "transac_messages"
+        ],
+        "template_id": 22,
+        "timestamp": 1604933653,
+        "ts": 1604933619,
+        "ts_event": 1604933654,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"reason\" : \"server is down\",\n  \"subject\" : \"My first Transactional\",\n  \"ts_event\" : 1604933654,\n  \"tags\" : [ \"transac_messages\" ],\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"12.5787683@abc.domain.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"event\" : \"hard_bounce\",\n  \"ts_epoch\" : 1604933653,\n  \"email\" : \"example@domain.com\",\n  \"ts\" : 1604933619\n}",
+      "expected_status": "error",
+      "expected_service": "transactional-events",
+      "expected_timestamp": 1604933653,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"subject\" : \"My first transactional\",\n  \"device_used\" : \"MOBILE\",\n  \"contact_id\" : 8,\n  \"ts_event\" : 1604933654,\n  \"mirror_link\" : \"https://app-smtp.brevo.com/log/preview/1a200\",\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"201798300811.5787683@abs.domain.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"tag\" : \"[\\\"transactionalTag\\\"]\",\n  \"event\" : \"unsubscribed\",\n  \"ts_epoch\" : 1604933623,\n  \"email\" : \"example@domain.com\",\n  \"user_agent\" : \"Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)\",\n  \"ts\" : 1604933619\n}",
+      "input_service": "transactional-events",
+      "expected_custom": {
+        "X-Mailin-custom": "some_custom_header",
+        "contact_id": 8,
+        "date": "2020-10-09 00:00:00",
+        "device_used": "MOBILE",
+        "evt": {
+          "name": "unsubscribed"
+        },
+        "http": {
+          "useragent": "Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)",
+          "useragent_details": {
+            "browser": {
+              "family": "GmailImageProxy"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "XP"
+            }
+          }
+        },
+        "id": 11111,
+        "message-id": "201798300811.5787683@abs.domain.com",
+        "mirror_link": "https://app-smtp.brevo.com/log/preview/1a200",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "status": "warning",
+        "subject": "My first transactional",
+        "tag": "[\"transactionalTag\"]",
+        "template_id": 22,
+        "timestamp": 1604933623,
+        "ts": 1604933619,
+        "ts_event": 1604933654,
+        "usr": {
+          "email": "example@domain.com"
+        }
+      },
+      "expected_message": "{\n  \"date\" : \"2020-10-09 00:00:00\",\n  \"X-Mailin-custom\" : \"some_custom_header\",\n  \"subject\" : \"My first transactional\",\n  \"device_used\" : \"MOBILE\",\n  \"contact_id\" : 8,\n  \"ts_event\" : 1604933654,\n  \"mirror_link\" : \"https://app-smtp.brevo.com/log/preview/1a200\",\n  \"sending_ip\" : \"10.10.10.10\",\n  \"message-id\" : \"201798300811.5787683@abs.domain.com\",\n  \"template_id\" : 22,\n  \"id\" : 11111,\n  \"tag\" : \"[\\\"transactionalTag\\\"]\",\n  \"event\" : \"unsubscribed\",\n  \"ts_epoch\" : 1604933623,\n  \"email\" : \"example@domain.com\",\n  \"user_agent\" : \"Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)\",\n  \"ts\" : 1604933619\n}",
+      "expected_status": "warn",
+      "expected_service": "transactional-events",
+      "expected_timestamp": 1604933623,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

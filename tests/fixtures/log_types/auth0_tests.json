@@ -1,0 +1,647 @@
+{
+  "id": "auth0",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "auth0/assets/logs/auth0_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"log_id\" : \"90020200123T15145913700000000000000000000000000000000000\",\n  \"data\" : {\n    \"date\" : \"2020-01-23T15:14:59.137Z\",\n    \"log_id\" : \"90020200123T15145913700000000000000000000000000000000000\",\n    \"user_name\" : \"cleveráguila\",\n    \"ip\" : \"79.153.77.39\",\n    \"description\" : \"waaaaa\",\n    \"strategy_type\" : \"database\",\n    \"type\" : \"feoobft\",\n    \"client_id\" : \"61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1\",\n    \"hostname\" : \"awesome.bisonte.auth0.com\",\n    \"connection_id\" : \"con_DFOp2K6Ysya1y2OP\",\n    \"user_id\" : \"auth0|61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1\",\n    \"connection\" : \"great-pollo\",\n    \"details\" : \"whatever...\",\n    \"strategy\" : \"auth0\",\n    \"client_name\" : \"greatballena\",\n    \"tenant\" : \"datadog\",\n    \"user_agent\" : \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36\"\n  }\n}",
+      "expected_custom": {
+        "data": {
+          "client_id": "61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1",
+          "client_name": "greatballena",
+          "connection": "great-pollo",
+          "connection_id": "con_DFOp2K6Ysya1y2OP",
+          "date": "2020-01-23T15:14:59.137Z",
+          "description": "waaaaa",
+          "details": "whatever...",
+          "hostname": "awesome.bisonte.auth0.com",
+          "ip": "79.153.77.39",
+          "log_id": "90020200123T15145913700000000000000000000000000000000000",
+          "strategy": "auth0",
+          "strategy_type": "database",
+          "tenant": "datadog",
+          "type": "feoobft",
+          "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36",
+          "user_id": "auth0|61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1",
+          "user_name": "cleveráguila"
+        },
+        "evt": {
+          "name": "failed_exchange_password_and_oob_challenge_for_access_token"
+        },
+        "http": {
+          "useragent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36",
+          "useragent_details": {
+            "browser": {
+              "family": "Chrome",
+              "major": "71",
+              "minor": "0",
+              "patch": "3578",
+              "patch_minor": "98"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "10"
+            }
+          }
+        },
+        "log_id": "90020200123T15145913700000000000000000000000000000000000",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "79.153.77.39"
+          }
+        },
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "feoobft",
+          "actor": {
+            "app_name": "greatballena",
+            "app_uid": "61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1",
+            "user": {
+              "name": "cleveráguila",
+              "uid": "auth0|61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Authentication",
+          "class_uid": 3002,
+          "dst_endpoint": {
+            "hostname": "awesome.bisonte.auth0.com"
+          },
+          "http_request": {
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36"
+          },
+          "metadata": {
+            "event_code": "feoobft",
+            "product": {
+              "name": "Auth0",
+              "vendor_name": "Auth0 Log Events"
+            },
+            "profiles": [
+              "datetime"
+            ],
+            "uid": "90020200123T15145913700000000000000000000000000000000000",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "79.153.77.39"
+          },
+          "status": "Failure",
+          "status_id": 2,
+          "time": 1579792499137,
+          "time_dt": "2020-01-23T15:14:59.137Z",
+          "type_uid": 300299,
+          "user": {
+            "name": "cleveráguila",
+            "uid": "auth0|61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1"
+          }
+        },
+        "usr": {
+          "id": "auth0|61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1",
+          "name": "cleveráguila"
+        }
+      },
+      "expected_message": "Failed exchange of Password and OOB Challenge for Access Token",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1579792499137,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"log_id\" : \"90020200123T15145913700000000000000000000000000000000000\",\n  \"data\" : {\n    \"date\" : \"2020-01-23T15:14:59.137Z\",\n    \"description\" : \"Auth0 has launched a new admin update\",\n    \"type\" : \"admin_update_launch\"\n  }\n}",
+      "expected_custom": {
+        "data": {
+          "date": "2020-01-23T15:14:59.137Z",
+          "type": "admin_update_launch"
+        },
+        "evt": {
+          "name": "auth0_update_launched"
+        },
+        "log_id": "90020200123T15145913700000000000000000000000000000000000",
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "admin_update_launch",
+          "category_name": "Uncategorized",
+          "category_uid": 0,
+          "class_name": "Base Event",
+          "class_uid": 0,
+          "metadata": {
+            "event_code": "admin_update_launch",
+            "product": {
+              "name": "Auth0",
+              "vendor_name": "Auth0 Log Events"
+            },
+            "profiles": [
+              "datetime"
+            ],
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "time": 1579792499137,
+          "time_dt": "2020-01-23T15:14:59.137Z",
+          "type_uid": 99
+        }
+      },
+      "expected_message": "Auth0 has launched a new admin update",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1579792499137,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"log_id\" : \"90020200123T15145913700000000000000000000000000000000000\",\n  \"data\" : {\n    \"date\" : \"2020-01-23T15:14:59.137Z\",\n    \"description\" : \"Auth0 has detected a failed login\",\n    \"type\" : \"f\"\n  }\n}",
+      "expected_custom": {
+        "data": {
+          "date": "2020-01-23T15:14:59.137Z",
+          "type": "f"
+        },
+        "evt": {
+          "category": "authentication",
+          "name": "failed_login",
+          "outcome": "failure"
+        },
+        "log_id": "90020200123T15145913700000000000000000000000000000000000",
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "f",
+          "category_name": "Uncategorized",
+          "category_uid": 0,
+          "class_name": "Base Event",
+          "class_uid": 0,
+          "metadata": {
+            "event_code": "f",
+            "product": {
+              "name": "Auth0",
+              "vendor_name": "Auth0 Log Events"
+            },
+            "profiles": [
+              "datetime"
+            ],
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "time": 1579792499137,
+          "time_dt": "2020-01-23T15:14:59.137Z",
+          "type_uid": 99
+        }
+      },
+      "expected_message": "Auth0 has detected a failed login",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1579792499137,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"log_id\" : \"90020200123T15145913700000000000000000000000000000000000\",\n  \"data\" : {\n    \"date\" : \"2020-01-23T15:14:59.137Z\",\n    \"description\" : \"Auth0 has detected a successful signup\",\n    \"type\" : \"ss\"\n  }\n}",
+      "expected_custom": {
+        "data": {
+          "date": "2020-01-23T15:14:59.137Z",
+          "description": "Auth0 has detected a successful signup",
+          "type": "ss"
+        },
+        "evt": {
+          "category": "authentication",
+          "name": "success_signup",
+          "outcome": "success"
+        },
+        "log_id": "90020200123T15145913700000000000000000000000000000000000",
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "ss",
+          "category_name": "Uncategorized",
+          "category_uid": 0,
+          "class_name": "Base Event",
+          "class_uid": 0,
+          "metadata": {
+            "event_code": "ss",
+            "product": {
+              "name": "Auth0",
+              "vendor_name": "Auth0 Log Events"
+            },
+            "profiles": [
+              "datetime"
+            ],
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "time": 1579792499137,
+          "time_dt": "2020-01-23T15:14:59.137Z",
+          "type_uid": 99
+        }
+      },
+      "expected_message": "Successful Signup",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1579792499137,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"log_id\" : \"90020200123T15145913700000000000000000000000000000000000\",\n  \"data\" : {\n    \"date\" : \"2025-05-07T09:01:59.137Z\",\n    \"log_id\" : \"90020200123T15145913700000000000000000000000000000000000\",\n    \"$event_schema\" : {\n      \"version\" : \"1.0.0\"\n    },\n    \"user_name\" : \"clever@test.com\",\n    \"ip\" : \"79.153.77.39\",\n    \"description\" : \"waaaaa\",\n    \"strategy_type\" : \"database\",\n    \"type\" : \"s\",\n    \"client_id\" : \"61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1\",\n    \"hostname\" : \"awesome.bisonte.auth0.com\",\n    \"connection_id\" : \"con_DFOp2K6Ysya1y2OP\",\n    \"user_id\" : \"auth0|61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1\",\n    \"connection\" : \"great-pollo\",\n    \"details\" : \"whatever...\",\n    \"strategy\" : \"auth0\",\n    \"client_name\" : \"greatballena\",\n    \"tenant\" : \"datadog\",\n    \"user_agent\" : \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36\"\n  }\n}",
+      "expected_custom": {
+        "data": {
+          "$event_schema": {
+            "version": "1.0.0"
+          },
+          "client_id": "61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1",
+          "client_name": "greatballena",
+          "connection": "great-pollo",
+          "connection_id": "con_DFOp2K6Ysya1y2OP",
+          "date": "2025-05-07T09:01:59.137Z",
+          "description": "waaaaa",
+          "details": "whatever...",
+          "hostname": "awesome.bisonte.auth0.com",
+          "ip": "79.153.77.39",
+          "log_id": "90020200123T15145913700000000000000000000000000000000000",
+          "strategy": "auth0",
+          "strategy_type": "database",
+          "tenant": "datadog",
+          "type": "s",
+          "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36",
+          "user_id": "auth0|61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1",
+          "user_name": "clever@test.com"
+        },
+        "evt": {
+          "category": "authentication",
+          "name": "success_login",
+          "outcome": "success"
+        },
+        "http": {
+          "useragent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36",
+          "useragent_details": {
+            "browser": {
+              "family": "Chrome",
+              "major": "71",
+              "minor": "0",
+              "patch": "3578",
+              "patch_minor": "98"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "10"
+            }
+          }
+        },
+        "log_id": "90020200123T15145913700000000000000000000000000000000000",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "79.153.77.39"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Logon",
+          "actor": {
+            "app_name": "greatballena",
+            "app_uid": "61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1",
+            "user": {
+              "name": "clever@test.com",
+              "uid": "auth0|61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Authentication",
+          "class_uid": 3002,
+          "dst_endpoint": {
+            "hostname": "awesome.bisonte.auth0.com"
+          },
+          "http_request": {
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36"
+          },
+          "metadata": {
+            "event_code": "s",
+            "log_version": "1.0.0",
+            "product": {
+              "name": "Auth0",
+              "vendor_name": "Auth0 Log Events"
+            },
+            "profiles": [
+              "datetime"
+            ],
+            "uid": "90020200123T15145913700000000000000000000000000000000000",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "79.153.77.39"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1746608519137,
+          "time_dt": "2025-05-07T09:01:59.137Z",
+          "type_uid": 300201,
+          "user": {
+            "name": "clever@test.com",
+            "uid": "auth0|61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1"
+          }
+        },
+        "usr": {
+          "id": "auth0|61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1",
+          "name": "clever@test.com"
+        }
+      },
+      "expected_message": "Successful login event.",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1746608519137,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"log_id\" : \"90020200123T15145913700000000000000000000000000000000000\",\n  \"data\" : {\n    \"date\" : \"2025-05-07T09:01:59.137Z\",\n    \"log_id\" : \"90020200123T15145913700000000000000000000000000000000000\",\n    \"$event_schema\" : {\n      \"version\" : \"1.0.0\"\n    },\n    \"user_name\" : \"\",\n    \"ip\" : \"79.153.77.39\",\n    \"description\" : \"user_id: bdf8b733-f7q1-4fq1-9723-edcd437q96q1\",\n    \"strategy_type\" : \"database\",\n    \"type\" : \"sdu\",\n    \"client_id\" : \"61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1\",\n    \"hostname\" : \"awesome.bisonte.auth0.com\",\n    \"connection_id\" : \"con_DFOp2K6Ysya1y2OP\",\n    \"user_id\" : \"\",\n    \"connection\" : \"great-pollo\",\n    \"details\" : \"whatever...\",\n    \"strategy\" : \"auth0\",\n    \"client_name\" : \"greatballena\",\n    \"tenant\" : \"datadog\",\n    \"user_agent\" : \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36\"\n  }\n}",
+      "expected_custom": {
+        "data": {
+          "$event_schema": {
+            "version": "1.0.0"
+          },
+          "client_id": "61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1",
+          "client_name": "greatballena",
+          "connection": "great-pollo",
+          "connection_id": "con_DFOp2K6Ysya1y2OP",
+          "date": "2025-05-07T09:01:59.137Z",
+          "description": "user_id: bdf8b733-f7q1-4fq1-9723-edcd437q96q1",
+          "details": "whatever...",
+          "hostname": "awesome.bisonte.auth0.com",
+          "ip": "79.153.77.39",
+          "log_id": "90020200123T15145913700000000000000000000000000000000000",
+          "strategy": "auth0",
+          "strategy_type": "database",
+          "tenant": "datadog",
+          "type": "sdu",
+          "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36",
+          "user_id": "",
+          "user_name": ""
+        },
+        "evt": {
+          "name": "success_user_deletion"
+        },
+        "http": {
+          "useragent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36",
+          "useragent_details": {
+            "browser": {
+              "family": "Chrome",
+              "major": "71",
+              "minor": "0",
+              "patch": "3578",
+              "patch_minor": "98"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "10"
+            }
+          }
+        },
+        "log_id": "90020200123T15145913700000000000000000000000000000000000",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "79.153.77.39"
+          }
+        },
+        "ocsf": {
+          "activity_id": 6,
+          "activity_name": "Delete",
+          "actor": {
+            "app_name": "greatballena",
+            "app_uid": "61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1",
+            "user": {
+              "name": "",
+              "uid": ""
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Account Change",
+          "class_uid": 3001,
+          "http_request": {
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36"
+          },
+          "metadata": {
+            "event_code": "sdu",
+            "log_version": "1.0.0",
+            "product": {
+              "name": "Auth0",
+              "vendor_name": "Auth0 Log Events"
+            },
+            "profiles": [
+              "datetime"
+            ],
+            "uid": "90020200123T15145913700000000000000000000000000000000000",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "79.153.77.39"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1746608519137,
+          "time_dt": "2025-05-07T09:01:59.137Z",
+          "type_uid": 300106,
+          "user": {
+            "uid": "bdf8b733-f7q1-4fq1-9723-edcd437q96q1"
+          }
+        },
+        "usr": {
+          "id": "",
+          "name": ""
+        }
+      },
+      "expected_message": "User successfully deleted",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1746608519137,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"log_id\" : \"90020200123T15145913700000000000000000000000000000000000\",\n  \"data\" : {\n    \"date\" : \"2025-05-07T09:01:59.137Z\",\n    \"log_id\" : \"90020200123T15145913700000000000000000000000000000000000\",\n    \"$event_schema\" : {\n      \"version\" : \"1.0.0\"\n    },\n    \"user_name\" : \"\",\n    \"ip\" : \"79.153.77.39\",\n    \"description\" : \"user_id: bdf8b733-f7q1-4fq1-9723-edcd437q96q1\",\n    \"strategy_type\" : \"database\",\n    \"type\" : \"sapi\",\n    \"client_id\" : \"61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1\",\n    \"hostname\" : \"awesome.bisonte.auth0.com\",\n    \"connection_id\" : \"con_DFOp2K6Ysya1y2OP\",\n    \"user_id\" : \"\",\n    \"connection\" : \"great-pollo\",\n    \"details\" : {\n      \"request\" : {\n        \"path\" : \"/api/v2/users/auth01111/refresh-tokens\",\n        \"method\" : \"delete\",\n        \"auth\" : {\n          \"credentials\" : {\n            \"scopes\" : [ \"read:client_grants\" ]\n          },\n          \"strategy\" : \"jwt\"\n        },\n        \"ip\" : \"1.1.1.1\",\n        \"channel\" : \"api\",\n        \"userAgent\" : \"node\"\n      },\n      \"response\" : {\n        \"statusCode\" : 202\n      }\n    },\n    \"strategy\" : \"auth0\",\n    \"client_name\" : \"greatballena\",\n    \"tenant\" : \"datadog\",\n    \"user_agent\" : \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36\"\n  }\n}",
+      "expected_custom": {
+        "data": {
+          "$event_schema": {
+            "version": "1.0.0"
+          },
+          "client_id": "61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1",
+          "client_name": "greatballena",
+          "connection": "great-pollo",
+          "connection_id": "con_DFOp2K6Ysya1y2OP",
+          "date": "2025-05-07T09:01:59.137Z",
+          "details": {
+            "request": {
+              "auth": {
+                "credentials": {
+                  "scopes": [
+                    "read:client_grants"
+                  ]
+                },
+                "strategy": "jwt"
+              },
+              "channel": "api",
+              "ip": "1.1.1.1",
+              "method": "delete",
+              "path": "/api/v2/users/auth01111/refresh-tokens",
+              "userAgent": "node"
+            },
+            "response": {
+              "statusCode": 202
+            }
+          },
+          "hostname": "awesome.bisonte.auth0.com",
+          "ip": "79.153.77.39",
+          "log_id": "90020200123T15145913700000000000000000000000000000000000",
+          "strategy": "auth0",
+          "strategy_type": "database",
+          "tenant": "datadog",
+          "type": "sapi",
+          "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36",
+          "user_id": "",
+          "user_name": ""
+        },
+        "evt": {
+          "name": "success_api_operation"
+        },
+        "http": {
+          "useragent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36",
+          "useragent_details": {
+            "browser": {
+              "family": "Chrome",
+              "major": "71",
+              "minor": "0",
+              "patch": "3578",
+              "patch_minor": "98"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "10"
+            }
+          }
+        },
+        "log_id": "90020200123T15145913700000000000000000000000000000000000",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "79.153.77.39"
+          }
+        },
+        "ocsf": {
+          "activity_id": 4,
+          "activity_name": "Delete",
+          "actor": {
+            "app_name": "greatballena",
+            "app_uid": "61PIEqk9Hd4hXJFZhoBZ5bNmN349coz1",
+            "user": {
+              "name": "",
+              "uid": ""
+            }
+          },
+          "api": {
+            "operation": "sapi",
+            "request": {
+              "data": {
+                "auth": {
+                  "credentials": {
+                    "scopes": [
+                      "read:client_grants"
+                    ]
+                  },
+                  "strategy": "jwt"
+                },
+                "channel": "api",
+                "ip": "1.1.1.1",
+                "method": "delete",
+                "path": "/api/v2/users/auth01111/refresh-tokens",
+                "userAgent": "node"
+              },
+              "uid": "unknown"
+            },
+            "response": {
+              "data": {
+                "statusCode": 202
+              }
+            }
+          },
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "API Activity",
+          "class_uid": 6003,
+          "http_request": {
+            "http_method": "DELETE",
+            "url": {
+              "path": "/api/v2/users/auth01111/refresh-tokens"
+            },
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36"
+          },
+          "metadata": {
+            "event_code": "sapi",
+            "log_version": "1.0.0",
+            "product": {
+              "name": "Auth0",
+              "vendor_name": "Auth0 Log Events"
+            },
+            "profiles": [
+              "datetime"
+            ],
+            "uid": "90020200123T15145913700000000000000000000000000000000000",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "79.153.77.39"
+          },
+          "time": 1746608519137,
+          "time_dt": "2025-05-07T09:01:59.137Z",
+          "type_uid": 600304
+        },
+        "usr": {
+          "id": "",
+          "name": ""
+        }
+      },
+      "expected_message": "user_id: bdf8b733-f7q1-4fq1-9723-edcd437q96q1",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1746608519137,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "id": "vllm",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "vllm/assets/logs/vllm_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "INFO 06-11-2024 21:02:01 cpu_executor.py:72] # CPU blocks: 7281",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "lineno": 72,
+          "name": "cpu_executor.py"
+        },
+        "timestamp": 1718139721000
+      },
+      "expected_message": "# CPU blocks: 7281",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1718139721000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

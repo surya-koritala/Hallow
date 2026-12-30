@@ -1,0 +1,54 @@
+{
+  "id": "tekton",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "tekton/assets/logs/tekton_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"severity\" : \"info\",\n  \"duration\" : 0.002798625,\n  \"caller\" : \"controller/controller.go:550\",\n  \"logger\" : \"tekton-pipelines-controller\",\n  \"commit\" : \"876b81e\",\n  \"message\" : \"Reconcile succeeded\",\n  \"timestamp\" : \"2024-02-28T08:15:18.164Z\",\n  \"knative\" : {\n    \"dev/kind\" : \"tekton.dev\",\n    \"dev/traceid\" : \"f9171cbc-d40e-4bb8-912a-8781b387cd97\",\n    \"dev/controller\" : \"github.com.tektoncd.pipeline.pkg.reconciler.taskrun.Reconciler\",\n    \"dev/key\" : \"tekton-pipelines/hello-task-run\"\n  }\n}",
+      "expected_custom": {
+        "caller": "controller/controller.go:550",
+        "commit": "876b81e",
+        "duration": 0.002798625,
+        "knative": {
+          "dev/controller": "github.com.tektoncd.pipeline.pkg.reconciler.taskrun.Reconciler",
+          "dev/key": "tekton-pipelines/hello-task-run",
+          "dev/kind": "tekton.dev"
+        },
+        "logger": "tekton-pipelines-controller",
+        "severity": "info",
+        "timestamp": "2024-02-28T08:15:18.164Z"
+      },
+      "expected_message": "Reconcile succeeded",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1709108118164,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"severity\" : \"info\",\n  \"caller\" : \"taskrun/taskrun.go:144\",\n  \"logger\" : \"tekton-pipelines-controller\",\n  \"commit\" : \"876b81e\",\n  \"message\" : \"taskrun done : hello-task-run \\n\",\n  \"timestamp\" : \"2024-02-28T08:15:18.161Z\",\n  \"knative\" : {\n    \"dev/kind\" : \"tekton.dev.TaskRun\",\n    \"dev/traceid\" : \"f9171cbc-d40e-4bb8-912a-8781b387cd97\",\n    \"dev/controller\" : \"github.com.tektoncd.pipeline.pkg.reconciler.taskrun.Reconciler\",\n    \"dev/key\" : \"tekton-pipelines/hello-task-run\"\n  }\n}",
+      "expected_custom": {
+        "caller": "taskrun/taskrun.go:144",
+        "commit": "876b81e",
+        "knative": {
+          "dev/controller": "github.com.tektoncd.pipeline.pkg.reconciler.taskrun.Reconciler",
+          "dev/key": "tekton-pipelines/hello-task-run",
+          "dev/kind": "tekton.dev.TaskRun"
+        },
+        "logger": "tekton-pipelines-controller",
+        "severity": "info",
+        "timestamp": "2024-02-28T08:15:18.161Z"
+      },
+      "expected_message": "taskrun done : hello-task-run \n",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1709108118161,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

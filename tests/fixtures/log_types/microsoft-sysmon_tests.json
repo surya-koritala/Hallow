@@ -1,0 +1,2607 @@
+{
+  "id": "microsoft-sysmon",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "microsoft_sysmon/assets/logs/microsoft-sysmon_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"level\" : \"Information\",\n  \"Event\" : {\n    \"xmlns\" : \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\" : {\n      \"Data\" : {\n        \"User\" : \"NT AUTHORITY\\\\NETWORK SERVICE\",\n        \"Image\" : \"C:\\\\Windows\\\\System32\\\\svchost.exe\",\n        \"SourceHostname\" : \"-\",\n        \"SourcePort\" : \"5353\",\n        \"DestinationPort\" : \"5353\",\n        \"DestinationHostname\" : \"-\",\n        \"ProcessGuid\" : \"{ac9e6aaa-ab97-67d2-1a00-000000001500}\",\n        \"DestinationPortName\" : \"-\",\n        \"SourcePortName\" : \"-\",\n        \"UtcTime\" : \"2025-03-18 11:53:54.968\",\n        \"DestinationIp\" : \"fe80:0:0:0:1958:16a1:813f:bbe8\",\n        \"Initiated\" : \"false\",\n        \"SourceIp\" : \"ff02:0:0:0:0:0:0:fb\",\n        \"SourceIsIpv6\" : \"true\",\n        \"DestinationIsIpv6\" : \"true\",\n        \"ProcessId\" : \"1400\",\n        \"Protocol\" : \"udp\",\n        \"RuleName\" : \"technique_id=T1571,technique_name=Non-Standard Port\"\n      }\n    },\n    \"System\" : {\n      \"Correlation\" : \"\",\n      \"Task\" : \"3\",\n      \"Keywords\" : \"0x8000000000000000\",\n      \"Channel\" : \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\" : \"Info\",\n      \"Security\" : {\n        \"UserID\" : \"S-1-5-18\"\n      },\n      \"Provider\" : {\n        \"Guid\" : \"{5770385f-c22a-43e0-bf4c-06f5698ffbd9}\",\n        \"Name\" : \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\" : {\n        \"SystemTime\" : \"2025-03-18T11:53:57.0797708Z\"\n      },\n      \"EventRecordID\" : \"126015\",\n      \"Execution\" : {\n        \"ThreadID\" : \"4860\",\n        \"ProcessID\" : \"3340\"\n      },\n      \"Version\" : \"5\",\n      \"Computer\" : \"zero-test.zeroad.local\",\n      \"EventID\" : \"3\",\n      \"Level\" : \"4\"\n    }\n  },\n  \"message\" : \"Network connection detected:\\r\\nRuleName: technique_id=T1571,technique_name=Non-Standard Port\\r\\nUtcTime: 2025-03-18 11:53:54.968\\r\\nProcessGuid: {ac9e6aaa-ab97-67d2-1a00-000000001500}\\r\\nProcessId: 1400\\r\\nImage: C:\\\\Windows\\\\System32\\\\svchost.exe\\r\\nUser: NT AUTHORITY\\\\NETWORK SERVICE\\r\\nProtocol: udp\\r\\nInitiated: false\\r\\nSourceIsIpv6: true\\r\\nSourceIp: ff02:0:0:0:0:0:0:fb\\r\\nSourceHostname: -\\r\\nSourcePort: 5353\\r\\nSourcePortName: -\\r\\nDestinationIsIpv6: true\\r\\nDestinationIp: fe80:0:0:0:1958:16a1:813f:bbe8\\r\\nDestinationHostname: -\\r\\nDestinationPort: 5353\\r\\nDestinationPortName: -\"\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "DestinationHostname": "-",
+              "DestinationIp": "fe80:0:0:0:1958:16a1:813f:bbe8",
+              "DestinationIsIpv6": "true",
+              "DestinationPort": "5353",
+              "DestinationPortName": "-",
+              "Image": "C:\\Windows\\System32\\svchost.exe",
+              "Initiated": "false",
+              "ProcessGuid": "{ac9e6aaa-ab97-67d2-1a00-000000001500}",
+              "ProcessId": "1400",
+              "Protocol": "udp",
+              "RuleName": "technique_id=T1571,technique_name=Non-Standard Port",
+              "SourceHostname": "-",
+              "SourceIp": "ff02:0:0:0:0:0:0:fb",
+              "SourceIsIpv6": "true",
+              "SourcePort": "5353",
+              "SourcePortName": "-",
+              "User": "NT AUTHORITY\\NETWORK SERVICE",
+              "UtcTime": "2025-03-18 11:53:54.968"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "zero-test.zeroad.local",
+            "Correlation": "",
+            "EventID": "3",
+            "EventRecordID": "126015",
+            "Execution": {
+              "ProcessID": "3340",
+              "ThreadID": "4860"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "3",
+            "TimeCreated": {
+              "SystemTime": "2025-03-18T11:53:57.0797708Z"
+            },
+            "Version": "5"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "3"
+        },
+        "level": "Information",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "ff02:0:0:0:0:0:0:fb",
+            "port": "5353"
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "fe80:0:0:0:1958:16a1:813f:bbe8",
+            "port": "5353"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Open",
+          "actor": {
+            "process": {
+              "cpid": "ac9e6aaa-ab97-67d2-1a00-000000001500",
+              "file": {
+                "name": "svchost.exe",
+                "path": "C:\\Windows\\System32\\svchost.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "svchost.exe",
+              "pid": 1400,
+              "uid": "ac9e6aaa-ab97-67d2-1a00-000000001500"
+            },
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "NETWORK SERVICE",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "attacks": [
+            {
+              "technique": {
+                "name": "Non-Standard Port",
+                "uid": "T1571"
+              }
+            }
+          ],
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "Network Activity",
+          "class_uid": 4001,
+          "connection_info": {
+            "direction": "Inbound",
+            "direction_id": 1,
+            "protocol_name": "udp",
+            "protocol_num": 17,
+            "protocol_ver": "Internet Protocol version 6 (IPv6)",
+            "protocol_ver_id": 6
+          },
+          "device": {
+            "hostname": "zero-test.zeroad.local",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "dst_endpoint": {
+            "ip": "fe80:0:0:0:1958:16a1:813f:bbe8",
+            "port": 5353
+          },
+          "message": "Network connection detected",
+          "metadata": {
+            "event_code": "3",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "5",
+            "original_time": "2025-03-18T11:53:57.0797708Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "126015",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "ff02:0:0:0:0:0:0:fb",
+            "port": 5353
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1742298837079
+        },
+        "title": "Network connection detected",
+        "usr": {
+          "name": "NT AUTHORITY\\NETWORK SERVICE"
+        }
+      },
+      "expected_message": "Network connection detected:\r\nRuleName: technique_id=T1571,technique_name=Non-Standard Port\r\nUtcTime: 2025-03-18 11:53:54.968\r\nProcessGuid: {ac9e6aaa-ab97-67d2-1a00-000000001500}\r\nProcessId: 1400\r\nImage: C:\\Windows\\System32\\svchost.exe\r\nUser: NT AUTHORITY\\NETWORK SERVICE\r\nProtocol: udp\r\nInitiated: false\r\nSourceIsIpv6: true\r\nSourceIp: ff02:0:0:0:0:0:0:fb\r\nSourceHostname: -\r\nSourcePort: 5353\r\nSourcePortName: -\r\nDestinationIsIpv6: true\r\nDestinationIp: fe80:0:0:0:1958:16a1:813f:bbe8\r\nDestinationHostname: -\r\nDestinationPort: 5353\r\nDestinationPortName: -",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1742298837079,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"level\" : \"Information\",\n  \"Event\" : {\n    \"xmlns\" : \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\" : {\n      \"Data\" : {\n        \"User\" : \"ZEROAD\\\\ddagentuser\",\n        \"ProcessId\" : \"6556\",\n        \"Image\" : \"C:\\\\Program Files\\\\Datadog\\\\Datadog Agent\\\\bin\\\\agent.exe\",\n        \"QueryStatus\" : \"0\",\n        \"ProcessGuid\" : \"{ac9e6aaa-ac1b-67d2-d100-000000001500}\",\n        \"QueryResults\" : \"type: 5 alb-logs-http-agent-shard0-1513124509.us-east-1.elb.amazonaws.com;2600:1f18:24e6:b901:bc25:8af3:b8c5:379f;2600:1f18:24e6:b900:6c95:a871:b291:a0c2;2600:1f18:24e6:b900:5514:23e8:c81c:ac65;2600:1f18:24e6:b900:954f:416b:a2f9:3e09;2600:1f18:24e6:b902:2717:60a2:f762:a702;2600:1f18:24e6:b902:8791:4c2d:6b6c:aabb;2600:1f18:24e6:b900:4e3a:a924:af85:cda6;2600:1f18:24e6:b901:b3c6:a361:fb6d:7502;::ffff:3.233.144.0;::ffff:3.233.144.52;::ffff:3.233.144.38;::ffff:3.233.144.98;::ffff:3.233.144.113;::ffff:3.233.144.39;::ffff:3.233.144.51;::ffff:3.233.144.97;\",\n        \"RuleName\" : \"-\",\n        \"QueryName\" : \"agent-http-intake.logs.datadoghq.com.\",\n        \"UtcTime\" : \"2025-03-18 11:54:05.278\"\n      }\n    },\n    \"System\" : {\n      \"Correlation\" : \"\",\n      \"Task\" : \"22\",\n      \"Keywords\" : \"0x8000000000000000\",\n      \"Channel\" : \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\" : \"Info\",\n      \"Security\" : {\n        \"UserID\" : \"S-1-5-18\"\n      },\n      \"Provider\" : {\n        \"Guid\" : \"{5770385f-c22a-43e0-bf4c-06f5698ffbd9}\",\n        \"Name\" : \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\" : {\n        \"SystemTime\" : \"2025-03-18T11:54:07.3147754Z\"\n      },\n      \"EventRecordID\" : \"126021\",\n      \"Execution\" : {\n        \"ThreadID\" : \"4876\",\n        \"ProcessID\" : \"3340\"\n      },\n      \"Version\" : \"5\",\n      \"Computer\" : \"zero-test.zeroad.local\",\n      \"EventID\" : \"22\",\n      \"Level\" : \"4\"\n    }\n  },\n  \"message\" : \"Dns query:\\r\\nRuleName: -\\r\\nUtcTime: 2025-03-18 11:54:05.278\\r\\nProcessGuid: {ac9e6aaa-ac1b-67d2-d100-000000001500}\\r\\nProcessId: 6556\\r\\nQueryName: agent-http-intake.logs.datadoghq.com.\\r\\nQueryStatus: 0\\r\\nQueryResults: type: 5 alb-logs-http-agent-shard0-1513124509.us-east-1.elb.amazonaws.com;2600:1f18:24e6:b901:bc25:8af3:b8c5:379f;2600:1f18:24e6:b900:6c95:a871:b291:a0c2;2600:1f18:24e6:b900:5514:23e8:c81c:ac65;2600:1f18:24e6:b900:954f:416b:a2f9:3e09;2600:1f18:24e6:b902:2717:60a2:f762:a702;2600:1f18:24e6:b902:8791:4c2d:6b6c:aabb;2600:1f18:24e6:b900:4e3a:a924:af85:cda6;2600:1f18:24e6:b901:b3c6:a361:fb6d:7502;::ffff:3.233.144.0;::ffff:3.233.144.52;::ffff:3.233.144.38;::ffff:3.233.144.98;::ffff:3.233.144.113;::ffff:3.233.144.39;::ffff:3.233.144.51;::ffff:3.233.144.97;\\r\\nImage: C:\\\\Program Files\\\\Datadog\\\\Datadog Agent\\\\bin\\\\agent.exe\\r\\nUser: ZEROAD\\\\ddagentuser\"\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "Image": "C:\\Program Files\\Datadog\\Datadog Agent\\bin\\agent.exe",
+              "ProcessGuid": "{ac9e6aaa-ac1b-67d2-d100-000000001500}",
+              "ProcessId": "6556",
+              "QueryName": "agent-http-intake.logs.datadoghq.com.",
+              "QueryResults": "type: 5 alb-logs-http-agent-shard0-1513124509.us-east-1.elb.amazonaws.com;2600:1f18:24e6:b901:bc25:8af3:b8c5:379f;2600:1f18:24e6:b900:6c95:a871:b291:a0c2;2600:1f18:24e6:b900:5514:23e8:c81c:ac65;2600:1f18:24e6:b900:954f:416b:a2f9:3e09;2600:1f18:24e6:b902:2717:60a2:f762:a702;2600:1f18:24e6:b902:8791:4c2d:6b6c:aabb;2600:1f18:24e6:b900:4e3a:a924:af85:cda6;2600:1f18:24e6:b901:b3c6:a361:fb6d:7502;::ffff:3.233.144.0;::ffff:3.233.144.52;::ffff:3.233.144.38;::ffff:3.233.144.98;::ffff:3.233.144.113;::ffff:3.233.144.39;::ffff:3.233.144.51;::ffff:3.233.144.97;",
+              "QueryStatus": "0",
+              "RuleName": "-",
+              "User": "ZEROAD\\ddagentuser",
+              "UtcTime": "2025-03-18 11:54:05.278"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "zero-test.zeroad.local",
+            "Correlation": "",
+            "EventID": "22",
+            "EventRecordID": "126021",
+            "Execution": {
+              "ProcessID": "3340",
+              "ThreadID": "4876"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "22",
+            "TimeCreated": {
+              "SystemTime": "2025-03-18T11:54:07.3147754Z"
+            },
+            "Version": "5"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "dns": {
+          "answer": {
+            "name": "type: 5 alb-logs-http-agent-shard0-1513124509.us-east-1.elb.amazonaws.com;2600:1f18:24e6:b901:bc25:8af3:b8c5:379f;2600:1f18:24e6:b900:6c95:a871:b291:a0c2;2600:1f18:24e6:b900:5514:23e8:c81c:ac65;2600:1f18:24e6:b900:954f:416b:a2f9:3e09;2600:1f18:24e6:b902:2717:60a2:f762:a702;2600:1f18:24e6:b902:8791:4c2d:6b6c:aabb;2600:1f18:24e6:b900:4e3a:a924:af85:cda6;2600:1f18:24e6:b901:b3c6:a361:fb6d:7502;::ffff:3.233.144.0;::ffff:3.233.144.52;::ffff:3.233.144.38;::ffff:3.233.144.98;::ffff:3.233.144.113;::ffff:3.233.144.39;::ffff:3.233.144.51;::ffff:3.233.144.97;"
+          },
+          "question": {
+            "name": "agent-http-intake.logs.datadoghq.com."
+          }
+        },
+        "evt": {
+          "id": "22"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Query",
+          "actor": {
+            "process": {
+              "cpid": "ac9e6aaa-ac1b-67d2-d100-000000001500",
+              "file": {
+                "name": "agent.exe",
+                "path": "C:\\Program Files\\Datadog\\Datadog Agent\\bin\\agent.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "agent.exe",
+              "pid": 6556,
+              "uid": "ac9e6aaa-ac1b-67d2-d100-000000001500"
+            },
+            "user": {
+              "domain": "ZEROAD",
+              "name": "ddagentuser",
+              "type": "User",
+              "type_id": 1
+            }
+          },
+          "answers": [
+            {
+              "rdata": "type: 5 alb-logs-http-agent-shard0-1513124509.us-east-1.elb.amazonaws.com"
+            },
+            {
+              "rdata": "2600:1f18:24e6:b901:bc25:8af3:b8c5:379f"
+            },
+            {
+              "rdata": "2600:1f18:24e6:b900:6c95:a871:b291:a0c2"
+            },
+            {
+              "rdata": "2600:1f18:24e6:b900:5514:23e8:c81c:ac65"
+            },
+            {
+              "rdata": "2600:1f18:24e6:b900:954f:416b:a2f9:3e09"
+            },
+            {
+              "rdata": "2600:1f18:24e6:b902:2717:60a2:f762:a702"
+            },
+            {
+              "rdata": "2600:1f18:24e6:b902:8791:4c2d:6b6c:aabb"
+            },
+            {
+              "rdata": "2600:1f18:24e6:b900:4e3a:a924:af85:cda6"
+            },
+            {
+              "rdata": "2600:1f18:24e6:b901:b3c6:a361:fb6d:7502"
+            },
+            {
+              "rdata": "::ffff:3.233.144.0"
+            },
+            {
+              "rdata": "::ffff:3.233.144.52"
+            },
+            {
+              "rdata": "::ffff:3.233.144.38"
+            },
+            {
+              "rdata": "::ffff:3.233.144.98"
+            },
+            {
+              "rdata": "::ffff:3.233.144.113"
+            },
+            {
+              "rdata": "::ffff:3.233.144.39"
+            },
+            {
+              "rdata": "::ffff:3.233.144.51"
+            },
+            {
+              "rdata": "::ffff:3.233.144.97"
+            }
+          ],
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "DNS Activity",
+          "class_uid": 4003,
+          "device": {
+            "hostname": "zero-test.zeroad.local",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "message": "Dns query",
+          "metadata": {
+            "event_code": "22",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "5",
+            "original_time": "2025-03-18T11:54:07.3147754Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "126021",
+            "version": "1.5.0"
+          },
+          "query": {
+            "hostname": "agent-http-intake.logs.datadoghq.com"
+          },
+          "rcode": "NoError",
+          "rcode_id": 0,
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "hostname": "zero-test.zeroad.local",
+            "uid": "zero-test.zeroad.local"
+          },
+          "status": "Success",
+          "status_code": "0",
+          "status_id": 1,
+          "time": 1742298847314
+        },
+        "title": "Dns query executed",
+        "usr": {
+          "name": "ZEROAD\\ddagentuser"
+        }
+      },
+      "expected_message": "Dns query:\r\nRuleName: -\r\nUtcTime: 2025-03-18 11:54:05.278\r\nProcessGuid: {ac9e6aaa-ac1b-67d2-d100-000000001500}\r\nProcessId: 6556\r\nQueryName: agent-http-intake.logs.datadoghq.com.\r\nQueryStatus: 0\r\nQueryResults: type: 5 alb-logs-http-agent-shard0-1513124509.us-east-1.elb.amazonaws.com;2600:1f18:24e6:b901:bc25:8af3:b8c5:379f;2600:1f18:24e6:b900:6c95:a871:b291:a0c2;2600:1f18:24e6:b900:5514:23e8:c81c:ac65;2600:1f18:24e6:b900:954f:416b:a2f9:3e09;2600:1f18:24e6:b902:2717:60a2:f762:a702;2600:1f18:24e6:b902:8791:4c2d:6b6c:aabb;2600:1f18:24e6:b900:4e3a:a924:af85:cda6;2600:1f18:24e6:b901:b3c6:a361:fb6d:7502;::ffff:3.233.144.0;::ffff:3.233.144.52;::ffff:3.233.144.38;::ffff:3.233.144.98;::ffff:3.233.144.113;::ffff:3.233.144.39;::ffff:3.233.144.51;::ffff:3.233.144.97;\r\nImage: C:\\Program Files\\Datadog\\Datadog Agent\\bin\\agent.exe\r\nUser: ZEROAD\\ddagentuser",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1742298847314,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"Process Create:\\r\\nRuleName: -\\r\\nUtcTime: 2026-09-15 19:19:10.780\\r\\nProcessGuid: {115ac6cb-3c58-fd84-6ec5-c07ff6908e53}\\r\\nProcessId: 9488\\r\\nImage: C:\\\\Program Files\\\\Datadog\\\\Datadog Agent\\\\bin\\\\datadog-installer.exe\\r\\nFileVersion: 7.77.0.0\\r\\nDescription: Datadog Installer\\r\\nProduct: Datadog Installer\\r\\nCompany: Datadog, Inc.\\r\\nOriginalFileName: datadog-installer.exe\\r\\nCommandLine: \\\"C:\\\\Program Files\\\\Datadog\\\\Datadog Agent\\\\bin\\\\datadog-installer.exe\\\" get-states\\r\\nCurrentDirectory: C:\\\\Program Files\\\\Datadog\\\\Datadog Agent\\\\bin\\\\\\r\\nUser: NT AUTHORITY\\\\SYSTEM\\r\\nLogonGuid: {1201af82-3a0a-4fe0-5170-cff294dc13fc}\\r\\nLogonId: 0x3E7\\r\\nTerminalSessionId: 0\\r\\nIntegrityLevel: System\\r\\nHashes: MD5=C11969C60C3B97DF608CF40102433B36,SHA256=BB5B0886FDE0AE7E4BA3D380036F3C8BE51BE4EEECB2D918B534A9E25BE16A22,IMPHASH=490E34DDDEFF47A04862310B7DAC70CB\\r\\nParentProcessGuid: {0a3eced4-9c8b-e3e6-93af-8a68f77282bd}\\r\\nParentProcessId: 3552\\r\\nParentImage: C:\\\\Program Files\\\\Datadog\\\\Datadog Agent\\\\bin\\\\datadog-installer.exe\\r\\nParentCommandLine: \\\"C:\\\\Program Files\\\\Datadog\\\\Datadog Agent\\\\bin\\\\datadog-installer.exe\\\" run\\r\\nParentUser: NT AUTHORITY\\\\SYSTEM\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"Company\": \"Datadog, Inc.\",\n        \"ParentImage\": \"C:\\\\Program Files\\\\Datadog\\\\Datadog Agent\\\\bin\\\\datadog-installer.exe\",\n        \"Description\": \"Datadog Installer\",\n        \"LogonGuid\": \"{1201af82-3a0a-4fe0-5170-cff294dc13fc}\",\n        \"OriginalFileName\": \"datadog-installer.exe\",\n        \"IntegrityLevel\": \"System\",\n        \"TerminalSessionId\": \"0\",\n        \"ParentProcessId\": \"3552\",\n        \"ParentUser\": \"NT AUTHORITY\\\\SYSTEM\",\n        \"Product\": \"Datadog Installer\",\n        \"Image\": \"C:\\\\Program Files\\\\Datadog\\\\Datadog Agent\\\\bin\\\\datadog-installer.exe\",\n        \"ProcessGuid\": \"{115ac6cb-3c58-fd84-6ec5-c07ff6908e53}\",\n        \"UtcTime\": \"2026-09-15 19:19:10.780\",\n        \"CurrentDirectory\": \"C:\\\\Program Files\\\\Datadog\\\\Datadog Agent\\\\bin\\\\\",\n        \"CommandLine\": \"\\\"C:\\\\Program Files\\\\Datadog\\\\Datadog Agent\\\\bin\\\\datadog-installer.exe\\\" get-states\",\n        \"Hashes\": \"MD5=C11969C60C3B97DF608CF40102433B36,SHA256=BB5B0886FDE0AE7E4BA3D380036F3C8BE51BE4EEECB2D918B534A9E25BE16A22,IMPHASH=490E34DDDEFF47A04862310B7DAC70CB\",\n        \"FileVersion\": \"7.77.0.0\",\n        \"ProcessId\": \"9488\",\n        \"ParentCommandLine\": \"\\\"C:\\\\Program Files\\\\Datadog\\\\Datadog Agent\\\\bin\\\\datadog-installer.exe\\\" run\",\n        \"ParentProcessGuid\": \"{0a3eced4-9c8b-e3e6-93af-8a68f77282bd}\",\n        \"LogonId\": \"0x3e7\",\n        \"RuleName\": \"-\",\n        \"User\": \"NT AUTHORITY\\\\SYSTEM\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"1\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385f-c22a-43e0-bf4c-06f5698ffbd9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-15T19:19:10.7997027Z\"\n      },\n      \"EventRecordID\": \"3565630\",\n      \"Execution\": {\n        \"ThreadID\": \"4544\",\n        \"ProcessID\": \"3168\"\n      },\n      \"Version\": \"5\",\n      \"Computer\": \"HOST-101.example1.com\",\n      \"Level\": \"4\",\n      \"EventID\": \"1\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "CommandLine": "\"C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe\" get-states",
+              "Company": "Datadog, Inc.",
+              "CurrentDirectory": "C:\\Program Files\\Datadog\\Datadog Agent\\bin\\",
+              "Description": "Datadog Installer",
+              "FileVersion": "7.77.0.0",
+              "Hashes": "MD5=C11969C60C3B97DF608CF40102433B36,SHA256=BB5B0886FDE0AE7E4BA3D380036F3C8BE51BE4EEECB2D918B534A9E25BE16A22,IMPHASH=490E34DDDEFF47A04862310B7DAC70CB",
+              "Image": "C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe",
+              "IntegrityLevel": "System",
+              "LogonGuid": "{1201af82-3a0a-4fe0-5170-cff294dc13fc}",
+              "LogonId": "0x3e7",
+              "OriginalFileName": "datadog-installer.exe",
+              "ParentCommandLine": "\"C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe\" run",
+              "ParentImage": "C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe",
+              "ParentProcessGuid": "{0a3eced4-9c8b-e3e6-93af-8a68f77282bd}",
+              "ParentProcessId": "3552",
+              "ParentUser": "NT AUTHORITY\\SYSTEM",
+              "ProcessGuid": "{115ac6cb-3c58-fd84-6ec5-c07ff6908e53}",
+              "ProcessId": "9488",
+              "Product": "Datadog Installer",
+              "RuleName": "-",
+              "TerminalSessionId": "0",
+              "User": "NT AUTHORITY\\SYSTEM",
+              "UtcTime": "2026-09-15 19:19:10.780"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-101.example1.com",
+            "Correlation": "",
+            "EventID": "1",
+            "EventRecordID": "3565630",
+            "Execution": {
+              "ProcessID": "3168",
+              "ThreadID": "4544"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "1",
+            "TimeCreated": {
+              "SystemTime": "2026-09-15T19:19:10.7997027Z"
+            },
+            "Version": "5"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "1"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Launch",
+          "actor": {
+            "process": {
+              "cpid": "0a3eced4-9c8b-e3e6-93af-8a68f77282bd",
+              "file": {
+                "name": "datadog-installer.exe",
+                "path": "C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "datadog-installer.exe",
+              "pid": 3552,
+              "uid": "0a3eced4-9c8b-e3e6-93af-8a68f77282bd"
+            },
+            "session": {
+              "uid": "0x3e7",
+              "uuid": "1201af82-3a0a-4fe0-5170-cff294dc13fc"
+            },
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "Process Activity",
+          "class_uid": 1007,
+          "device": {
+            "hostname": "HOST-101.example1.com",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "message": "Process Create",
+          "metadata": {
+            "event_code": "1",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "5",
+            "original_time": "2026-09-15T19:19:10.7997027Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "3565630",
+            "version": "1.5.0"
+          },
+          "process": {
+            "cmd_line": "\"C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe\" get-states",
+            "cpid": "115ac6cb-3c58-fd84-6ec5-c07ff6908e53",
+            "file": {
+              "hashes": [
+                {
+                  "algorithm": "MD5",
+                  "algorithm_id": 1,
+                  "value": "C11969C60C3B97DF608CF40102433B36"
+                },
+                {
+                  "algorithm": "SHA-256",
+                  "algorithm_id": 3,
+                  "value": "BB5B0886FDE0AE7E4BA3D380036F3C8BE51BE4EEECB2D918B534A9E25BE16A22"
+                }
+              ],
+              "name": "datadog-installer.exe",
+              "path": "C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe",
+              "type": "Regular File",
+              "type_id": 1
+            },
+            "integrity": "System",
+            "integrity_id": 5,
+            "name": "datadog-installer.exe",
+            "parent_process": {
+              "cmd_line": "\"C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe\" run",
+              "cpid": "0a3eced4-9c8b-e3e6-93af-8a68f77282bd",
+              "file": {
+                "name": "datadog-installer.exe",
+                "path": "C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "datadog-installer.exe",
+              "pid": 3552,
+              "uid": "0a3eced4-9c8b-e3e6-93af-8a68f77282bd"
+            },
+            "pid": 9488,
+            "uid": "115ac6cb-3c58-fd84-6ec5-c07ff6908e53",
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            },
+            "working_directory": "C:\\Program Files\\Datadog\\Datadog Agent\\bin\\"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789499950799
+        },
+        "title": "Process created",
+        "usr": {
+          "name": "NT AUTHORITY\\SYSTEM"
+        }
+      },
+      "expected_message": "Process Create:\r\nRuleName: -\r\nUtcTime: 2026-09-15 19:19:10.780\r\nProcessGuid: {115ac6cb-3c58-fd84-6ec5-c07ff6908e53}\r\nProcessId: 9488\r\nImage: C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe\r\nFileVersion: 7.77.0.0\r\nDescription: Datadog Installer\r\nProduct: Datadog Installer\r\nCompany: Datadog, Inc.\r\nOriginalFileName: datadog-installer.exe\r\nCommandLine: \"C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe\" get-states\r\nCurrentDirectory: C:\\Program Files\\Datadog\\Datadog Agent\\bin\\\r\nUser: NT AUTHORITY\\SYSTEM\r\nLogonGuid: {1201af82-3a0a-4fe0-5170-cff294dc13fc}\r\nLogonId: 0x3E7\r\nTerminalSessionId: 0\r\nIntegrityLevel: System\r\nHashes: MD5=C11969C60C3B97DF608CF40102433B36,SHA256=BB5B0886FDE0AE7E4BA3D380036F3C8BE51BE4EEECB2D918B534A9E25BE16A22,IMPHASH=490E34DDDEFF47A04862310B7DAC70CB\r\nParentProcessGuid: {0a3eced4-9c8b-e3e6-93af-8a68f77282bd}\r\nParentProcessId: 3552\r\nParentImage: C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe\r\nParentCommandLine: \"C:\\Program Files\\Datadog\\Datadog Agent\\bin\\datadog-installer.exe\" run\r\nParentUser: NT AUTHORITY\\SYSTEM",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789499950799,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"File creation time changed:\\r\\nRuleName: \\r\\nUtcTime: 2026-09-14 16:15:44.698\\r\\nProcessGuid: {f8e3dd70-6ecb-5245-4c50-82af09e88a08}\\r\\nProcessId: 8728\\r\\nImage: C:\\\\Users\\\\user1\\\\AppData\\\\Local\\\\Apps\\\\SharePointMigrationTool\\\\SPMT\\\\CefSharp.BrowserSubprocess.exe\\r\\nTargetFilename: C:\\\\Users\\\\user1\\\\AppData\\\\Local\\\\CefSharp\\\\Cache_732\\\\Default\\\\Network\\\\a67e90ec-30bc-65d5-7594-e68e791fa9ad.tmp\\r\\nCreationUtcTime: 2026-09-14 16:15:07.382\\r\\nPreviousCreationUtcTime: 2026-09-14 16:15:44.688\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"PreviousCreationUtcTime\": \"2026-09-14 16:15:44.688\",\n        \"ProcessId\": \"8728\",\n        \"CreationUtcTime\": \"2026-09-14 16:15:07.382\",\n        \"Image\": \"C:\\\\Users\\\\user1\\\\AppData\\\\Local\\\\Apps\\\\SharePointMigrationTool\\\\SPMT\\\\CefSharp.BrowserSubprocess.exe\",\n        \"TargetFilename\": \"C:\\\\Users\\\\user1\\\\AppData\\\\Local\\\\CefSharp\\\\Cache_732\\\\Default\\\\Network\\\\a67e90ec-30bc-65d5-7594-e68e791fa9ad.tmp\",\n        \"ProcessGuid\": \"{f8e3dd70-6ecb-5245-4c50-82af09e88a08}\",\n        \"UtcTime\": \"2026-09-14 16:15:44.698\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"2\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385f-c22a-43e0-bf4c-06f5698ffbd9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-14T16:15:44.699238000Z\"\n      },\n      \"EventRecordID\": \"12648340\",\n      \"Execution\": {\n        \"ThreadID\": \"4664\",\n        \"ProcessID\": \"3156\"\n      },\n      \"Version\": \"4\",\n      \"Computer\": \"HOST-301.example3.com\",\n      \"Level\": \"4\",\n      \"EventID\": \"2\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "CreationUtcTime": "2026-09-14 16:15:07.382",
+              "Image": "C:\\Users\\user1\\AppData\\Local\\Apps\\SharePointMigrationTool\\SPMT\\CefSharp.BrowserSubprocess.exe",
+              "PreviousCreationUtcTime": "2026-09-14 16:15:44.688",
+              "ProcessGuid": "{f8e3dd70-6ecb-5245-4c50-82af09e88a08}",
+              "ProcessId": "8728",
+              "TargetFilename": "C:\\Users\\user1\\AppData\\Local\\CefSharp\\Cache_732\\Default\\Network\\a67e90ec-30bc-65d5-7594-e68e791fa9ad.tmp",
+              "UtcTime": "2026-09-14 16:15:44.698"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-301.example3.com",
+            "Correlation": "",
+            "EventID": "2",
+            "EventRecordID": "12648340",
+            "Execution": {
+              "ProcessID": "3156",
+              "ThreadID": "4664"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "2",
+            "TimeCreated": {
+              "SystemTime": "2026-09-14T16:15:44.699238000Z"
+            },
+            "Version": "4"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "2"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 6,
+          "activity_name": "Set Attributes",
+          "actor": {
+            "process": {
+              "cpid": "f8e3dd70-6ecb-5245-4c50-82af09e88a08",
+              "file": {
+                "name": "CefSharp.BrowserSubprocess.exe",
+                "path": "C:\\Users\\user1\\AppData\\Local\\Apps\\SharePointMigrationTool\\SPMT\\CefSharp.BrowserSubprocess.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "CefSharp.BrowserSubprocess.exe",
+              "pid": 8728,
+              "uid": "f8e3dd70-6ecb-5245-4c50-82af09e88a08"
+            }
+          },
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "File System Activity",
+          "class_uid": 1001,
+          "device": {
+            "hostname": "HOST-301.example3.com",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "file": {
+            "created_time": 1789402507382,
+            "name": "a67e90ec-30bc-65d5-7594-e68e791fa9ad.tmp",
+            "parent_folder": "C:\\Users\\user1\\AppData\\Local\\CefSharp\\Cache_732\\Default\\Network",
+            "path": "C:\\Users\\user1\\AppData\\Local\\CefSharp\\Cache_732\\Default\\Network\\a67e90ec-30bc-65d5-7594-e68e791fa9ad.tmp",
+            "type": "Regular File",
+            "type_id": 1
+          },
+          "message": "File creation time changed",
+          "metadata": {
+            "event_code": "2",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "4",
+            "original_time": "2026-09-14T16:15:44.699238000Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "12648340",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789402544699
+        },
+        "title": "File creation time changed"
+      },
+      "expected_message": "File creation time changed:\r\nRuleName: \r\nUtcTime: 2026-09-14 16:15:44.698\r\nProcessGuid: {f8e3dd70-6ecb-5245-4c50-82af09e88a08}\r\nProcessId: 8728\r\nImage: C:\\Users\\user1\\AppData\\Local\\Apps\\SharePointMigrationTool\\SPMT\\CefSharp.BrowserSubprocess.exe\r\nTargetFilename: C:\\Users\\user1\\AppData\\Local\\CefSharp\\Cache_732\\Default\\Network\\a67e90ec-30bc-65d5-7594-e68e791fa9ad.tmp\r\nCreationUtcTime: 2026-09-14 16:15:07.382\r\nPreviousCreationUtcTime: 2026-09-14 16:15:44.688",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789402544699,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"Sysmon service state changed:\\r\\nUtcTime: 2026-09-14 16:58:40.783\\r\\nState: Started\\r\\nVersion: 14.13\\r\\nSchemaVersion: 4.83\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"SchemaVersion\": \"4.83\",\n        \"Version\": \"14.13\",\n        \"State\": \"Started\",\n        \"UtcTime\": \"2026-09-14 16:58:40.783\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"Sysmon service state changed\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385f-c22a-43e0-bf4c-06f5698ffbd9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-14T16:58:40.792814800Z\"\n      },\n      \"EventRecordID\": \"22441737\",\n      \"Execution\": {\n        \"ThreadID\": \"5444\",\n        \"ProcessID\": \"3420\"\n      },\n      \"Version\": \"3\",\n      \"Computer\": \"HOST-108.example1.com\",\n      \"Level\": \"4\",\n      \"EventID\": \"4\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "SchemaVersion": "4.83",
+              "State": "Started",
+              "UtcTime": "2026-09-14 16:58:40.783",
+              "Version": "14.13"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-108.example1.com",
+            "Correlation": "",
+            "EventID": "4",
+            "EventRecordID": "22441737",
+            "Execution": {
+              "ProcessID": "3420",
+              "ThreadID": "5444"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "Sysmon service state changed",
+            "TimeCreated": {
+              "SystemTime": "2026-09-14T16:58:40.792814800Z"
+            },
+            "Version": "3"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "4"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 6,
+          "activity_name": "Start",
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "Event Log Activity",
+          "class_uid": 1008,
+          "device": {
+            "hostname": "HOST-108.example1.com",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "log_name": "Microsoft-Windows-Sysmon/Operational",
+          "log_provider": "Microsoft-Windows-Sysmon",
+          "log_type": "OS",
+          "log_type_id": 1,
+          "message": "Sysmon service state changed",
+          "metadata": {
+            "event_code": "4",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "3",
+            "original_time": "2026-09-14T16:58:40.792814800Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}",
+                "version": "14.13"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host"
+            ],
+            "uid": "22441737",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789405120792
+        },
+        "title": "Sysmon service state changed"
+      },
+      "expected_message": "Sysmon service state changed:\r\nUtcTime: 2026-09-14 16:58:40.783\r\nState: Started\r\nVersion: 14.13\r\nSchemaVersion: 4.83",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789405120792,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"Process terminated:\\r\\nRuleName: -\\r\\nUtcTime: 2026-09-15 19:19:19.467\\r\\nProcessGuid: {706a18e7-c672-1297-8e9a-42f0fdf3f46f}\\r\\nProcessId: 5764\\r\\nImage: C:\\\\Windows\\\\System32\\\\conhost.exe\\r\\nUser: NT AUTHORITY\\\\SYSTEM\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"ProcessId\": \"5764\",\n        \"Image\": \"C:\\\\Windows\\\\System32\\\\conhost.exe\",\n        \"ProcessGuid\": \"{706a18e7-c672-1297-8e9a-42f0fdf3f46f}\",\n        \"RuleName\": \"-\",\n        \"UtcTime\": \"2026-09-15 19:19:19.467\",\n        \"User\": \"NT AUTHORITY\\\\SYSTEM\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"5\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385f-c22a-43e0-bf4c-06f5698ffbd9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-15T19:19:19.4675939Z\"\n      },\n      \"EventRecordID\": \"75837\",\n      \"Execution\": {\n        \"ThreadID\": \"6344\",\n        \"ProcessID\": \"4000\"\n      },\n      \"Version\": \"3\",\n      \"Computer\": \"HOST-402.example4.local\",\n      \"Level\": \"4\",\n      \"EventID\": \"5\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "Image": "C:\\Windows\\System32\\conhost.exe",
+              "ProcessGuid": "{706a18e7-c672-1297-8e9a-42f0fdf3f46f}",
+              "ProcessId": "5764",
+              "RuleName": "-",
+              "User": "NT AUTHORITY\\SYSTEM",
+              "UtcTime": "2026-09-15 19:19:19.467"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-402.example4.local",
+            "Correlation": "",
+            "EventID": "5",
+            "EventRecordID": "75837",
+            "Execution": {
+              "ProcessID": "4000",
+              "ThreadID": "6344"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "5",
+            "TimeCreated": {
+              "SystemTime": "2026-09-15T19:19:19.4675939Z"
+            },
+            "Version": "3"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "5"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Terminate",
+          "actor": {
+            "process": {
+              "cpid": "706a18e7-c672-1297-8e9a-42f0fdf3f46f",
+              "file": {
+                "name": "conhost.exe",
+                "path": "C:\\Windows\\System32\\conhost.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "conhost.exe",
+              "pid": 5764,
+              "uid": "706a18e7-c672-1297-8e9a-42f0fdf3f46f"
+            },
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "Process Activity",
+          "class_uid": 1007,
+          "device": {
+            "hostname": "HOST-402.example4.local",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "message": "Process terminated",
+          "metadata": {
+            "event_code": "5",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "3",
+            "original_time": "2026-09-15T19:19:19.4675939Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "75837",
+            "version": "1.5.0"
+          },
+          "process": {
+            "cpid": "706a18e7-c672-1297-8e9a-42f0fdf3f46f",
+            "file": {
+              "name": "conhost.exe",
+              "path": "C:\\Windows\\System32\\conhost.exe",
+              "type": "Regular File",
+              "type_id": 1
+            },
+            "integrity": "Unknown",
+            "integrity_id": 0,
+            "name": "conhost.exe",
+            "pid": 5764,
+            "uid": "706a18e7-c672-1297-8e9a-42f0fdf3f46f",
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789499959467
+        },
+        "title": "Process terminated",
+        "usr": {
+          "name": "NT AUTHORITY\\SYSTEM"
+        }
+      },
+      "expected_message": "Process terminated:\r\nRuleName: -\r\nUtcTime: 2026-09-15 19:19:19.467\r\nProcessGuid: {706a18e7-c672-1297-8e9a-42f0fdf3f46f}\r\nProcessId: 5764\r\nImage: C:\\Windows\\System32\\conhost.exe\r\nUser: NT AUTHORITY\\SYSTEM",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789499959467,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"Driver loaded:\\r\\nRuleName: -\\r\\nUtcTime: 2026-09-14 16:58:14.769\\r\\nImageLoaded: C:\\\\Windows\\\\System32\\\\drivers\\\\ena.sys\\r\\nHashes: MD5=8104CE1688B4C1EC2B682C532972D636,SHA256=4EFD432D0AED31A5D88578D71B5837A5FF386C782AF0D592DE8F3315F80A255D,IMPHASH=B96827074A6CE7E1FF7DB78AD1B35897\\r\\nSigned: true\\r\\nSignature: Amazon Web Services, Inc.\\r\\nSignatureStatus: Valid\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"SignatureStatus\": \"Valid\",\n        \"ImageLoaded\": \"C:\\\\Windows\\\\System32\\\\drivers\\\\ena.sys\",\n        \"Hashes\": \"MD5=8104CE1688B4C1EC2B682C532972D636,SHA256=4EFD432D0AED31A5D88578D71B5837A5FF386C782AF0D592DE8F3315F80A255D,IMPHASH=B96827074A6CE7E1FF7DB78AD1B35897\",\n        \"Signed\": \"true\",\n        \"Signature\": \"Amazon Web Services, Inc.\",\n        \"RuleName\": \"-\",\n        \"UtcTime\": \"2026-09-14 16:58:14.769\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"6\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385f-c22a-43e0-bf4c-06f5698ffbd9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-14T16:58:43.424979200Z\"\n      },\n      \"EventRecordID\": \"22441955\",\n      \"Execution\": {\n        \"ThreadID\": \"5452\",\n        \"ProcessID\": \"3420\"\n      },\n      \"Version\": \"4\",\n      \"Computer\": \"HOST-108.example1.com\",\n      \"Level\": \"4\",\n      \"EventID\": \"6\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "Hashes": "MD5=8104CE1688B4C1EC2B682C532972D636,SHA256=4EFD432D0AED31A5D88578D71B5837A5FF386C782AF0D592DE8F3315F80A255D,IMPHASH=B96827074A6CE7E1FF7DB78AD1B35897",
+              "ImageLoaded": "C:\\Windows\\System32\\drivers\\ena.sys",
+              "RuleName": "-",
+              "Signature": "Amazon Web Services, Inc.",
+              "SignatureStatus": "Valid",
+              "Signed": "true",
+              "UtcTime": "2026-09-14 16:58:14.769"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-108.example1.com",
+            "Correlation": "",
+            "EventID": "6",
+            "EventRecordID": "22441955",
+            "Execution": {
+              "ProcessID": "3420",
+              "ThreadID": "5452"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "6",
+            "TimeCreated": {
+              "SystemTime": "2026-09-14T16:58:43.424979200Z"
+            },
+            "Version": "4"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "6"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Load",
+          "actor": {
+            "invoked_by": "Windows kernel"
+          },
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "Kernel Extension Activity",
+          "class_uid": 1002,
+          "device": {
+            "hostname": "HOST-108.example1.com",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "driver": {
+            "file": {
+              "hashes": [
+                {
+                  "algorithm": "MD5",
+                  "algorithm_id": 1,
+                  "value": "8104CE1688B4C1EC2B682C532972D636"
+                },
+                {
+                  "algorithm": "SHA-256",
+                  "algorithm_id": 3,
+                  "value": "4EFD432D0AED31A5D88578D71B5837A5FF386C782AF0D592DE8F3315F80A255D"
+                }
+              ],
+              "name": "ena.sys",
+              "path": "C:\\Windows\\System32\\drivers\\ena.sys",
+              "signature": {
+                "algorithm": "Authenticode",
+                "algorithm_id": 4,
+                "state": "Valid",
+                "state_id": 1
+              },
+              "type": "Regular File",
+              "type_id": 1
+            }
+          },
+          "message": "Driver loaded",
+          "metadata": {
+            "event_code": "6",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "4",
+            "original_time": "2026-09-14T16:58:43.424979200Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "22441955",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789405123424
+        },
+        "title": "Driver loaded"
+      },
+      "expected_message": "Driver loaded:\r\nRuleName: -\r\nUtcTime: 2026-09-14 16:58:14.769\r\nImageLoaded: C:\\Windows\\System32\\drivers\\ena.sys\r\nHashes: MD5=8104CE1688B4C1EC2B682C532972D636,SHA256=4EFD432D0AED31A5D88578D71B5837A5FF386C782AF0D592DE8F3315F80A255D,IMPHASH=B96827074A6CE7E1FF7DB78AD1B35897\r\nSigned: true\r\nSignature: Amazon Web Services, Inc.\r\nSignatureStatus: Valid",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789405123424,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"Image loaded:\\r\\nRuleName: technique_id=T1047,technique_name=Windows Management Instrumentation\\r\\nUtcTime: 2026-09-15 19:15:18.024\\r\\nProcessGuid: {04D75546-2F24-359A-7D89-77EF083C9B7A}\\r\\nProcessId: 5756\\r\\nImage: C:\\\\Program Files\\\\Huntress\\\\HuntressAgent.exe\\r\\nImageLoaded: C:\\\\Windows\\\\System32\\\\wbem\\\\wmiutils.dll\\r\\nFileVersion: 10.0.14393.4169 (rs1_release.210107-1130)\\r\\nDescription: WMI\\r\\nProduct: Microsoft\\u00ae Windows\\u00ae Operating System\\r\\nCompany: Microsoft Corporation\\r\\nOriginalFileName: wmiutils.dll\\r\\nHashes: SHA1=A46DDC1EB4C9D2507D83A0FF53556F679A9DBA24,MD5=5179B0DEF3AB5CAC3BA02316AF1B6B40,SHA256=FA4112CB0D1A133C41FD001F958F0BE930BB49072BF97A3D765AEA8DB841ABC4,IMPHASH=EE3767E8CDC80CCB91A8FC0A7407A4A9\\r\\nSigned: true\\r\\nSignature: Microsoft Windows\\r\\nSignatureStatus: Valid\\r\\nUser: NT AUTHORITY\\\\SYSTEM\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"SignatureStatus\": \"Valid\",\n        \"Company\": \"Microsoft Corporation\",\n        \"Description\": \"WMI\",\n        \"OriginalFileName\": \"wmiutils.dll\",\n        \"Signed\": \"true\",\n        \"Product\": \"Microsoft\\u00ae Windows\\u00ae Operating System\",\n        \"Image\": \"C:\\\\Program Files\\\\Huntress\\\\HuntressAgent.exe\",\n        \"ProcessGuid\": \"{04D75546-2F24-359A-7D89-77EF083C9B7A}\",\n        \"UtcTime\": \"2026-09-15 19:15:18.024\",\n        \"ImageLoaded\": \"C:\\\\Windows\\\\System32\\\\wbem\\\\wmiutils.dll\",\n        \"Hashes\": \"SHA1=A46DDC1EB4C9D2507D83A0FF53556F679A9DBA24,MD5=5179B0DEF3AB5CAC3BA02316AF1B6B40,SHA256=FA4112CB0D1A133C41FD001F958F0BE930BB49072BF97A3D765AEA8DB841ABC4,IMPHASH=EE3767E8CDC80CCB91A8FC0A7407A4A9\",\n        \"FileVersion\": \"10.0.14393.4169 (rs1_release.210107-1130)\",\n        \"Signature\": \"Microsoft Windows\",\n        \"ProcessId\": \"5756\",\n        \"RuleName\": \"technique_id=T1047,technique_name=Windows Management Instrumentation\",\n        \"User\": \"NT AUTHORITY\\\\SYSTEM\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"7\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385F-C22A-43E0-BF4C-06F5698FFBD9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-15T19:15:18.025545700Z\"\n      },\n      \"EventRecordID\": \"98105984\",\n      \"Execution\": {\n        \"ThreadID\": \"5692\",\n        \"ProcessID\": \"1652\"\n      },\n      \"Version\": \"3\",\n      \"Computer\": \"HOST-201.example2.org\",\n      \"Level\": \"4\",\n      \"EventID\": \"7\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "Company": "Microsoft Corporation",
+              "Description": "WMI",
+              "FileVersion": "10.0.14393.4169 (rs1_release.210107-1130)",
+              "Hashes": "SHA1=A46DDC1EB4C9D2507D83A0FF53556F679A9DBA24,MD5=5179B0DEF3AB5CAC3BA02316AF1B6B40,SHA256=FA4112CB0D1A133C41FD001F958F0BE930BB49072BF97A3D765AEA8DB841ABC4,IMPHASH=EE3767E8CDC80CCB91A8FC0A7407A4A9",
+              "Image": "C:\\Program Files\\Huntress\\HuntressAgent.exe",
+              "ImageLoaded": "C:\\Windows\\System32\\wbem\\wmiutils.dll",
+              "OriginalFileName": "wmiutils.dll",
+              "ProcessGuid": "{04D75546-2F24-359A-7D89-77EF083C9B7A}",
+              "ProcessId": "5756",
+              "Product": "Microsoft® Windows® Operating System",
+              "RuleName": "technique_id=T1047,technique_name=Windows Management Instrumentation",
+              "Signature": "Microsoft Windows",
+              "SignatureStatus": "Valid",
+              "Signed": "true",
+              "User": "NT AUTHORITY\\SYSTEM",
+              "UtcTime": "2026-09-15 19:15:18.024"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-201.example2.org",
+            "Correlation": "",
+            "EventID": "7",
+            "EventRecordID": "98105984",
+            "Execution": {
+              "ProcessID": "1652",
+              "ThreadID": "5692"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "7",
+            "TimeCreated": {
+              "SystemTime": "2026-09-15T19:15:18.025545700Z"
+            },
+            "Version": "3"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "7"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Load",
+          "actor": {
+            "process": {
+              "cpid": "04d75546-2f24-359a-7d89-77ef083c9b7a",
+              "file": {
+                "name": "HuntressAgent.exe",
+                "path": "C:\\Program Files\\Huntress\\HuntressAgent.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "HuntressAgent.exe",
+              "pid": 5756,
+              "uid": "04d75546-2f24-359a-7d89-77ef083c9b7a"
+            },
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "attacks": [
+            {
+              "technique": {
+                "name": "Windows Management Instrumentation",
+                "uid": "T1047"
+              }
+            }
+          ],
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "Module Activity",
+          "class_uid": 1005,
+          "device": {
+            "hostname": "HOST-201.example2.org",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "message": "Image loaded",
+          "metadata": {
+            "event_code": "7",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "3",
+            "original_time": "2026-09-15T19:15:18.025545700Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "98105984",
+            "version": "1.5.0"
+          },
+          "module": {
+            "file": {
+              "company_name": "Microsoft Corporation",
+              "hashes": [
+                {
+                  "algorithm": "MD5",
+                  "algorithm_id": 1,
+                  "value": "5179B0DEF3AB5CAC3BA02316AF1B6B40"
+                },
+                {
+                  "algorithm": "SHA-1",
+                  "algorithm_id": 2,
+                  "value": "A46DDC1EB4C9D2507D83A0FF53556F679A9DBA24"
+                },
+                {
+                  "algorithm": "SHA-256",
+                  "algorithm_id": 3,
+                  "value": "FA4112CB0D1A133C41FD001F958F0BE930BB49072BF97A3D765AEA8DB841ABC4"
+                }
+              ],
+              "internal_name": "wmiutils.dll",
+              "name": "wmiutils.dll",
+              "path": "C:\\Windows\\System32\\wbem\\wmiutils.dll",
+              "signature": {
+                "algorithm": "Authenticode",
+                "algorithm_id": 4,
+                "state": "Valid",
+                "state_id": 1
+              },
+              "type": "Regular File",
+              "type_id": 1,
+              "version": "10.0.14393.4169 (rs1_release.210107-1130)"
+            },
+            "load_type": "Standard",
+            "load_type_id": 1
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789499718025
+        },
+        "title": "Image loaded",
+        "usr": {
+          "name": "NT AUTHORITY\\SYSTEM"
+        }
+      },
+      "expected_message": "Image loaded:\r\nRuleName: technique_id=T1047,technique_name=Windows Management Instrumentation\r\nUtcTime: 2026-09-15 19:15:18.024\r\nProcessGuid: {04D75546-2F24-359A-7D89-77EF083C9B7A}\r\nProcessId: 5756\r\nImage: C:\\Program Files\\Huntress\\HuntressAgent.exe\r\nImageLoaded: C:\\Windows\\System32\\wbem\\wmiutils.dll\r\nFileVersion: 10.0.14393.4169 (rs1_release.210107-1130)\r\nDescription: WMI\r\nProduct: Microsoft® Windows® Operating System\r\nCompany: Microsoft Corporation\r\nOriginalFileName: wmiutils.dll\r\nHashes: SHA1=A46DDC1EB4C9D2507D83A0FF53556F679A9DBA24,MD5=5179B0DEF3AB5CAC3BA02316AF1B6B40,SHA256=FA4112CB0D1A133C41FD001F958F0BE930BB49072BF97A3D765AEA8DB841ABC4,IMPHASH=EE3767E8CDC80CCB91A8FC0A7407A4A9\r\nSigned: true\r\nSignature: Microsoft Windows\r\nSignatureStatus: Valid\r\nUser: NT AUTHORITY\\SYSTEM",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789499718025,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"CreateRemoteThread detected:\\r\\nRuleName: -\\r\\nUtcTime: 2026-09-15 17:13:44.839\\r\\nSourceProcessGuid: {aeae2975-109b-1ad4-509a-f5ed26b1c713}\\r\\nSourceProcessId: 14072\\r\\nSourceImage: C:\\\\Windows\\\\System32\\\\dwm.exe\\r\\nTargetProcessGuid: {67dfebc3-15c7-7c8a-f429-fcf59430b281}\\r\\nTargetProcessId: 8828\\r\\nTargetImage: C:\\\\Windows\\\\System32\\\\csrss.exe\\r\\nNewThreadId: 5784\\r\\nStartAddress: 0xFFFFAB9598298DF0\\r\\nStartModule: -\\r\\nStartFunction: -\\r\\nSourceUser: Window Manager\\\\DWM-18\\r\\nTargetUser: NT AUTHORITY\\\\SYSTEM\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"NewThreadId\": \"5784\",\n        \"SourceImage\": \"C:\\\\Windows\\\\System32\\\\dwm.exe\",\n        \"SourceProcessGuid\": \"{aeae2975-109b-1ad4-509a-f5ed26b1c713}\",\n        \"SourceProcessId\": \"14072\",\n        \"StartModule\": \"-\",\n        \"StartAddress\": \"0xFFFFAB9598298DF0\",\n        \"TargetUser\": \"NT AUTHORITY\\\\SYSTEM\",\n        \"UtcTime\": \"2026-09-15 17:13:44.839\",\n        \"TargetProcessId\": \"8828\",\n        \"SourceUser\": \"Window Manager\\\\DWM-18\",\n        \"StartFunction\": \"-\",\n        \"TargetImage\": \"C:\\\\Windows\\\\System32\\\\csrss.exe\",\n        \"RuleName\": \"-\",\n        \"TargetProcessGuid\": \"{67dfebc3-15c7-7c8a-f429-fcf59430b281}\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"8\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385f-c22a-43e0-bf4c-06f5698ffbd9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-15T17:13:44.8510187Z\"\n      },\n      \"EventRecordID\": \"2493789\",\n      \"Execution\": {\n        \"ThreadID\": \"6876\",\n        \"ProcessID\": \"3424\"\n      },\n      \"Version\": \"2\",\n      \"Computer\": \"HOST-401.example4.local\",\n      \"Level\": \"4\",\n      \"EventID\": \"8\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "NewThreadId": "5784",
+              "RuleName": "-",
+              "SourceImage": "C:\\Windows\\System32\\dwm.exe",
+              "SourceProcessGuid": "{aeae2975-109b-1ad4-509a-f5ed26b1c713}",
+              "SourceProcessId": "14072",
+              "SourceUser": "Window Manager\\DWM-18",
+              "StartAddress": "0xFFFFAB9598298DF0",
+              "StartFunction": "-",
+              "StartModule": "-",
+              "TargetImage": "C:\\Windows\\System32\\csrss.exe",
+              "TargetProcessGuid": "{67dfebc3-15c7-7c8a-f429-fcf59430b281}",
+              "TargetProcessId": "8828",
+              "TargetUser": "NT AUTHORITY\\SYSTEM",
+              "UtcTime": "2026-09-15 17:13:44.839"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-401.example4.local",
+            "Correlation": "",
+            "EventID": "8",
+            "EventRecordID": "2493789",
+            "Execution": {
+              "ProcessID": "3424",
+              "ThreadID": "6876"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "8",
+            "TimeCreated": {
+              "SystemTime": "2026-09-15T17:13:44.8510187Z"
+            },
+            "Version": "2"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "8"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 4,
+          "activity_name": "Inject",
+          "actor": {
+            "process": {
+              "cpid": "aeae2975-109b-1ad4-509a-f5ed26b1c713",
+              "file": {
+                "name": "dwm.exe",
+                "path": "C:\\Windows\\System32\\dwm.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "dwm.exe",
+              "pid": 14072,
+              "uid": "aeae2975-109b-1ad4-509a-f5ed26b1c713"
+            },
+            "user": {
+              "domain": "Window Manager",
+              "name": "DWM-18",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "Process Activity",
+          "class_uid": 1007,
+          "device": {
+            "hostname": "HOST-401.example4.local",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "injection_type": "Remote Thread",
+          "injection_type_id": 1,
+          "message": "CreateRemoteThread detected",
+          "metadata": {
+            "event_code": "8",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "2",
+            "original_time": "2026-09-15T17:13:44.8510187Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "2493789",
+            "version": "1.5.0"
+          },
+          "process": {
+            "cpid": "67dfebc3-15c7-7c8a-f429-fcf59430b281",
+            "file": {
+              "name": "csrss.exe",
+              "path": "C:\\Windows\\System32\\csrss.exe",
+              "type": "Regular File",
+              "type_id": 1
+            },
+            "integrity": "Unknown",
+            "integrity_id": 0,
+            "name": "csrss.exe",
+            "pid": 8828,
+            "tid": 5784,
+            "uid": "67dfebc3-15c7-7c8a-f429-fcf59430b281",
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789492424851
+        },
+        "title": "CreateRemoteThread detected"
+      },
+      "expected_message": "CreateRemoteThread detected:\r\nRuleName: -\r\nUtcTime: 2026-09-15 17:13:44.839\r\nSourceProcessGuid: {aeae2975-109b-1ad4-509a-f5ed26b1c713}\r\nSourceProcessId: 14072\r\nSourceImage: C:\\Windows\\System32\\dwm.exe\r\nTargetProcessGuid: {67dfebc3-15c7-7c8a-f429-fcf59430b281}\r\nTargetProcessId: 8828\r\nTargetImage: C:\\Windows\\System32\\csrss.exe\r\nNewThreadId: 5784\r\nStartAddress: 0xFFFFAB9598298DF0\r\nStartModule: -\r\nStartFunction: -\r\nSourceUser: Window Manager\\DWM-18\r\nTargetUser: NT AUTHORITY\\SYSTEM",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789492424851,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"Process accessed:\\r\\nRuleName: technique_id=T1055.001,technique_name=Dynamic-link Library Injection\\r\\nUtcTime: 2026-09-15 19:18:58.878\\r\\nSourceProcessGUID: {6DFD4602-CC3F-525D-91DA-942BF2F44203}\\r\\nSourceProcessId: 7736\\r\\nSourceThreadId: 5716\\r\\nSourceImage: C:\\\\Program Files (x86)\\\\example2orgserversfe72b5-6.0.1901\\\\NinjaRMMAgent.exe\\r\\nTargetProcessGUID: {AC2C8155-8B8D-F6D7-A58A-40E3AEC4FAA1}\\r\\nTargetProcessId: 3848\\r\\nTargetImage: C:\\\\Program Files (x86)\\\\example2orgserversfe72b5-6.0.1901\\\\NinjaRMMAgentPatcher.exe\\r\\nGrantedAccess: 0x1410\\r\\nCallTrace: C:\\\\Windows\\\\SYSTEM32\\ntdll.dll+a68f4|C:\\\\Windows\\\\System32\\\\wow64.dll+124f4|C:\\\\Windows\\\\System32\\\\wow64.dll+6e75|C:\\\\Windows\\\\System32\\\\wow64cpu.dll+1d07|C:\\\\Windows\\\\System32\\\\wow64.dll+1bf87|C:\\\\Windows\\\\System32\\\\wow64.dll+cba0|C:\\\\Windows\\\\SYSTEM32\\ntdll.dll+78b80|C:\\\\Windows\\\\SYSTEM32\\ntdll.dll+7874e|C:\\\\Windows\\\\SYSTEM32\\ntdll.dll+6f33c(wow64)|C:\\\\Windows\\\\System32\\\\KERNELBASE.dll+c76d8(wow64)|C:\\\\Program Files (x86)\\\\example2orgserversfe72b5-6.0.1901\\\\NinjaRMMAgent.exe+4812ab|C:\\\\Program Files (x86)\\\\example2orgserversfe72b5-6.0.1901\\\\NinjaRMMAgent.exe+2b296e|UNKNOWN(000000007E0B42C9)\\r\\nSourceUser: NT AUTHORITY\\\\SYSTEM\\r\\nTargetUser: NT AUTHORITY\\\\SYSTEM\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"GrantedAccess\": \"0x1410\",\n        \"SourceImage\": \"C:\\\\Program Files (x86)\\\\example2orgserversfe72b5-6.0.1901\\\\NinjaRMMAgent.exe\",\n        \"SourceProcessId\": \"7736\",\n        \"SourceProcessGUID\": \"{6DFD4602-CC3F-525D-91DA-942BF2F44203}\",\n        \"TargetUser\": \"NT AUTHORITY\\\\SYSTEM\",\n        \"UtcTime\": \"2026-09-15 19:18:58.878\",\n        \"TargetProcessId\": \"3848\",\n        \"SourceUser\": \"NT AUTHORITY\\\\SYSTEM\",\n        \"SourceThreadId\": \"5716\",\n        \"TargetImage\": \"C:\\\\Program Files (x86)\\\\example2orgserversfe72b5-6.0.1901\\\\NinjaRMMAgentPatcher.exe\",\n        \"CallTrace\": \"C:\\\\Windows\\\\SYSTEM32\\\\ntdll.dll+a68f4|C:\\\\Windows\\\\System32\\\\wow64.dll+124f4|C:\\\\Windows\\\\System32\\\\wow64.dll+6e75|C:\\\\Windows\\\\System32\\\\wow64cpu.dll+1d07|C:\\\\Windows\\\\System32\\\\wow64.dll+1bf87|C:\\\\Windows\\\\System32\\\\wow64.dll+cba0|C:\\\\Windows\\\\SYSTEM32\\\\ntdll.dll+78b80|C:\\\\Windows\\\\SYSTEM32\\\\ntdll.dll+7874e|C:\\\\Windows\\\\SYSTEM32\\\\ntdll.dll+6f33c(wow64)|C:\\\\Windows\\\\System32\\\\KERNELBASE.dll+c76d8(wow64)|C:\\\\Program Files (x86)\\\\example2orgserversfe72b5-6.0.1901\\\\NinjaRMMAgent.exe+4812ab|C:\\\\Program Files (x86)\\\\example2orgserversfe72b5-6.0.1901\\\\NinjaRMMAgent.exe+2b296e|UNKNOWN(000000007E0B42C9)\",\n        \"RuleName\": \"technique_id=T1055.001,technique_name=Dynamic-link Library Injection\",\n        \"TargetProcessGUID\": \"{AC2C8155-8B8D-F6D7-A58A-40E3AEC4FAA1}\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"10\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385F-C22A-43E0-BF4C-06F5698FFBD9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-15T19:18:58.879353300Z\"\n      },\n      \"EventRecordID\": \"98106623\",\n      \"Execution\": {\n        \"ThreadID\": \"5692\",\n        \"ProcessID\": \"1652\"\n      },\n      \"Version\": \"3\",\n      \"Computer\": \"HOST-201.example2.org\",\n      \"Level\": \"4\",\n      \"EventID\": \"10\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "CallTrace": "C:\\Windows\\SYSTEM32\\ntdll.dll+a68f4|C:\\Windows\\System32\\wow64.dll+124f4|C:\\Windows\\System32\\wow64.dll+6e75|C:\\Windows\\System32\\wow64cpu.dll+1d07|C:\\Windows\\System32\\wow64.dll+1bf87|C:\\Windows\\System32\\wow64.dll+cba0|C:\\Windows\\SYSTEM32\\ntdll.dll+78b80|C:\\Windows\\SYSTEM32\\ntdll.dll+7874e|C:\\Windows\\SYSTEM32\\ntdll.dll+6f33c(wow64)|C:\\Windows\\System32\\KERNELBASE.dll+c76d8(wow64)|C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgent.exe+4812ab|C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgent.exe+2b296e|UNKNOWN(000000007E0B42C9)",
+              "GrantedAccess": "0x1410",
+              "RuleName": "technique_id=T1055.001,technique_name=Dynamic-link Library Injection",
+              "SourceImage": "C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgent.exe",
+              "SourceProcessGUID": "{6DFD4602-CC3F-525D-91DA-942BF2F44203}",
+              "SourceProcessId": "7736",
+              "SourceThreadId": "5716",
+              "SourceUser": "NT AUTHORITY\\SYSTEM",
+              "TargetImage": "C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgentPatcher.exe",
+              "TargetProcessGUID": "{AC2C8155-8B8D-F6D7-A58A-40E3AEC4FAA1}",
+              "TargetProcessId": "3848",
+              "TargetUser": "NT AUTHORITY\\SYSTEM",
+              "UtcTime": "2026-09-15 19:18:58.878"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-201.example2.org",
+            "Correlation": "",
+            "EventID": "10",
+            "EventRecordID": "98106623",
+            "Execution": {
+              "ProcessID": "1652",
+              "ThreadID": "5692"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "10",
+            "TimeCreated": {
+              "SystemTime": "2026-09-15T19:18:58.879353300Z"
+            },
+            "Version": "3"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "10"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 3,
+          "activity_name": "Open",
+          "actor": {
+            "process": {
+              "cpid": "6dfd4602-cc3f-525d-91da-942bf2f44203",
+              "file": {
+                "name": "NinjaRMMAgent.exe",
+                "path": "C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgent.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "NinjaRMMAgent.exe",
+              "pid": 7736,
+              "tid": 5716,
+              "uid": "6dfd4602-cc3f-525d-91da-942bf2f44203"
+            },
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "attacks": [
+            {
+              "technique": {
+                "name": "Dynamic-link Library Injection",
+                "uid": "T1055.001"
+              }
+            }
+          ],
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "Process Activity",
+          "class_uid": 1007,
+          "device": {
+            "hostname": "HOST-201.example2.org",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "message": "Process accessed",
+          "metadata": {
+            "event_code": "10",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "3",
+            "original_time": "2026-09-15T19:18:58.879353300Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "98106623",
+            "version": "1.5.0"
+          },
+          "process": {
+            "cpid": "ac2c8155-8b8d-f6d7-a58a-40e3aec4faa1",
+            "file": {
+              "name": "NinjaRMMAgentPatcher.exe",
+              "path": "C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgentPatcher.exe",
+              "type": "Regular File",
+              "type_id": 1
+            },
+            "integrity": "Unknown",
+            "integrity_id": 0,
+            "name": "NinjaRMMAgentPatcher.exe",
+            "pid": 3848,
+            "uid": "ac2c8155-8b8d-f6d7-a58a-40e3aec4faa1",
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789499938879
+        },
+        "title": "Process accessed"
+      },
+      "expected_message": "Process accessed:\r\nRuleName: technique_id=T1055.001,technique_name=Dynamic-link Library Injection\r\nUtcTime: 2026-09-15 19:18:58.878\r\nSourceProcessGUID: {6DFD4602-CC3F-525D-91DA-942BF2F44203}\r\nSourceProcessId: 7736\r\nSourceThreadId: 5716\r\nSourceImage: C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgent.exe\r\nTargetProcessGUID: {AC2C8155-8B8D-F6D7-A58A-40E3AEC4FAA1}\r\nTargetProcessId: 3848\r\nTargetImage: C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgentPatcher.exe\r\nGrantedAccess: 0x1410\r\nCallTrace: C:\\Windows\\SYSTEM32\ntdll.dll+a68f4|C:\\Windows\\System32\\wow64.dll+124f4|C:\\Windows\\System32\\wow64.dll+6e75|C:\\Windows\\System32\\wow64cpu.dll+1d07|C:\\Windows\\System32\\wow64.dll+1bf87|C:\\Windows\\System32\\wow64.dll+cba0|C:\\Windows\\SYSTEM32\ntdll.dll+78b80|C:\\Windows\\SYSTEM32\ntdll.dll+7874e|C:\\Windows\\SYSTEM32\ntdll.dll+6f33c(wow64)|C:\\Windows\\System32\\KERNELBASE.dll+c76d8(wow64)|C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgent.exe+4812ab|C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgent.exe+2b296e|UNKNOWN(000000007E0B42C9)\r\nSourceUser: NT AUTHORITY\\SYSTEM\r\nTargetUser: NT AUTHORITY\\SYSTEM",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789499938879,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"File created:\\r\\nRuleName: technique_id=T1574.010,technique_name=Services File Permissions Weakness\\r\\nUtcTime: 2026-09-15 19:19:09.459\\r\\nProcessGuid: {7E7B91BC-A965-5DC7-AA94-AFFD753150AE}\\r\\nProcessId: 1036\\r\\nImage: C:\\\\Windows\\\\System32\\\\svchost.exe\\r\\nTargetFilename: C:\\\\Windows\\\\System32\\\\LogFiles\\\\Sum\\\\Svctmp.log\\r\\nCreationUtcTime: 2025-07-10 00:36:43.600\\r\\nUser: NT AUTHORITY\\\\SYSTEM\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"ProcessId\": \"1036\",\n        \"CreationUtcTime\": \"2025-07-10 00:36:43.600\",\n        \"Image\": \"C:\\\\Windows\\\\System32\\\\svchost.exe\",\n        \"TargetFilename\": \"C:\\\\Windows\\\\System32\\\\LogFiles\\\\Sum\\\\Svctmp.log\",\n        \"ProcessGuid\": \"{7E7B91BC-A965-5DC7-AA94-AFFD753150AE}\",\n        \"RuleName\": \"technique_id=T1574.010,technique_name=Services File Permissions Weakness\",\n        \"UtcTime\": \"2026-09-15 19:19:09.459\",\n        \"User\": \"NT AUTHORITY\\\\SYSTEM\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"11\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385F-C22A-43E0-BF4C-06F5698FFBD9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-15T19:19:09.460156200Z\"\n      },\n      \"EventRecordID\": \"116841144\",\n      \"Execution\": {\n        \"ThreadID\": \"5644\",\n        \"ProcessID\": \"4264\"\n      },\n      \"Version\": \"2\",\n      \"Computer\": \"HOST-202.example2.org\",\n      \"Level\": \"4\",\n      \"EventID\": \"11\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "CreationUtcTime": "2025-07-10 00:36:43.600",
+              "Image": "C:\\Windows\\System32\\svchost.exe",
+              "ProcessGuid": "{7E7B91BC-A965-5DC7-AA94-AFFD753150AE}",
+              "ProcessId": "1036",
+              "RuleName": "technique_id=T1574.010,technique_name=Services File Permissions Weakness",
+              "TargetFilename": "C:\\Windows\\System32\\LogFiles\\Sum\\Svctmp.log",
+              "User": "NT AUTHORITY\\SYSTEM",
+              "UtcTime": "2026-09-15 19:19:09.459"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-202.example2.org",
+            "Correlation": "",
+            "EventID": "11",
+            "EventRecordID": "116841144",
+            "Execution": {
+              "ProcessID": "4264",
+              "ThreadID": "5644"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "11",
+            "TimeCreated": {
+              "SystemTime": "2026-09-15T19:19:09.460156200Z"
+            },
+            "Version": "2"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "11"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "actor": {
+            "process": {
+              "cpid": "7e7b91bc-a965-5dc7-aa94-affd753150ae",
+              "file": {
+                "name": "svchost.exe",
+                "path": "C:\\Windows\\System32\\svchost.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "svchost.exe",
+              "pid": 1036,
+              "uid": "7e7b91bc-a965-5dc7-aa94-affd753150ae"
+            },
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "attacks": [
+            {
+              "technique": {
+                "name": "Services File Permissions Weakness",
+                "uid": "T1574.010"
+              }
+            }
+          ],
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "File System Activity",
+          "class_uid": 1001,
+          "device": {
+            "hostname": "HOST-202.example2.org",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "file": {
+            "created_time": 1752107803600,
+            "name": "Svctmp.log",
+            "parent_folder": "C:\\Windows\\System32\\LogFiles\\Sum",
+            "path": "C:\\Windows\\System32\\LogFiles\\Sum\\Svctmp.log",
+            "type": "Regular File",
+            "type_id": 1
+          },
+          "message": "File created",
+          "metadata": {
+            "event_code": "11",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "2",
+            "original_time": "2026-09-15T19:19:09.460156200Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "116841144",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789499949460
+        },
+        "title": "File created",
+        "usr": {
+          "name": "NT AUTHORITY\\SYSTEM"
+        }
+      },
+      "expected_message": "File created:\r\nRuleName: technique_id=T1574.010,technique_name=Services File Permissions Weakness\r\nUtcTime: 2026-09-15 19:19:09.459\r\nProcessGuid: {7E7B91BC-A965-5DC7-AA94-AFFD753150AE}\r\nProcessId: 1036\r\nImage: C:\\Windows\\System32\\svchost.exe\r\nTargetFilename: C:\\Windows\\System32\\LogFiles\\Sum\\Svctmp.log\r\nCreationUtcTime: 2025-07-10 00:36:43.600\r\nUser: NT AUTHORITY\\SYSTEM",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789499949460,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"Registry object added or deleted:\\r\\nRuleName: -\\r\\nEventType: DeleteKey\\r\\nUtcTime: 2026-09-15 18:37:24.832\\r\\nProcessGuid: {dc682858-8dd7-7855-87d3-6a46673abc2b}\\r\\nProcessId: 3320\\r\\nImage: C:\\\\ProgramData\\\\Microsoft\\\\Windows Defender\\\\Platform\\\\4.18.26080.3-0\\\\MsMpEng.exe\\r\\nTargetObject: HKLM\\\\SOFTWARE\\\\Microsoft\\\\Windows Defender\\\\Features\\\\Controls\\r\\nUser: NT AUTHORITY\\\\SYSTEM\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"EventType\": \"DeleteKey\",\n        \"ProcessId\": \"3320\",\n        \"Image\": \"C:\\\\ProgramData\\\\Microsoft\\\\Windows Defender\\\\Platform\\\\4.18.26080.3-0\\\\MsMpEng.exe\",\n        \"ProcessGuid\": \"{dc682858-8dd7-7855-87d3-6a46673abc2b}\",\n        \"RuleName\": \"-\",\n        \"TargetObject\": \"HKLM\\\\SOFTWARE\\\\Microsoft\\\\Windows Defender\\\\Features\\\\Controls\",\n        \"UtcTime\": \"2026-09-15 18:37:24.832\",\n        \"User\": \"NT AUTHORITY\\\\SYSTEM\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"12\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385f-c22a-43e0-bf4c-06f5698ffbd9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-15T18:37:24.8328083Z\"\n      },\n      \"EventRecordID\": \"5753481\",\n      \"Execution\": {\n        \"ThreadID\": \"5172\",\n        \"ProcessID\": \"3188\"\n      },\n      \"Version\": \"2\",\n      \"Computer\": \"HOST-302.example3.com\",\n      \"Level\": \"4\",\n      \"EventID\": \"12\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "EventType": "DeleteKey",
+              "Image": "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.26080.3-0\\MsMpEng.exe",
+              "ProcessGuid": "{dc682858-8dd7-7855-87d3-6a46673abc2b}",
+              "ProcessId": "3320",
+              "RuleName": "-",
+              "TargetObject": "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Features\\Controls",
+              "User": "NT AUTHORITY\\SYSTEM",
+              "UtcTime": "2026-09-15 18:37:24.832"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-302.example3.com",
+            "Correlation": "",
+            "EventID": "12",
+            "EventRecordID": "5753481",
+            "Execution": {
+              "ProcessID": "3188",
+              "ThreadID": "5172"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "12",
+            "TimeCreated": {
+              "SystemTime": "2026-09-15T18:37:24.8328083Z"
+            },
+            "Version": "2"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "12"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "Registry object added or deleted",
+          "actor": {
+            "process": {
+              "cpid": "dc682858-8dd7-7855-87d3-6a46673abc2b",
+              "file": {
+                "name": "MsMpEng.exe",
+                "path": "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.26080.3-0\\MsMpEng.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "MsMpEng.exe",
+              "pid": 3320,
+              "uid": "dc682858-8dd7-7855-87d3-6a46673abc2b"
+            },
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "category_uid": 0,
+          "class_name": "Base Event",
+          "class_uid": 0,
+          "device": {
+            "hostname": "HOST-302.example3.com",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "message": "Registry object added or deleted",
+          "metadata": {
+            "event_code": "12",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "2",
+            "original_time": "2026-09-15T18:37:24.8328083Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host"
+            ],
+            "uid": "5753481",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Unknown",
+          "status_id": 0,
+          "time": 1789497444832
+        },
+        "title": "Registry object added or deleted",
+        "usr": {
+          "name": "NT AUTHORITY\\SYSTEM"
+        }
+      },
+      "expected_message": "Registry object added or deleted:\r\nRuleName: -\r\nEventType: DeleteKey\r\nUtcTime: 2026-09-15 18:37:24.832\r\nProcessGuid: {dc682858-8dd7-7855-87d3-6a46673abc2b}\r\nProcessId: 3320\r\nImage: C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.26080.3-0\\MsMpEng.exe\r\nTargetObject: HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Features\\Controls\r\nUser: NT AUTHORITY\\SYSTEM",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789497444832,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"Registry value set:\\r\\nRuleName: -\\r\\nEventType: SetValue\\r\\nUtcTime: 2026-09-15 19:18:49.005\\r\\nProcessGuid: {0F98219D-B516-4189-8C29-AEC5BF56E7CF}\\r\\nProcessId: 1456\\r\\nImage: C:\\\\Windows\\\\system32\\\\wbem\\\\WmiApSrv.exe\\r\\nTargetObject: HKLM\\\\System\\\\CurrentControlSet\\\\Services\\\\WmiApRpl\\\\Performance\\\\PerfIniFile\\r\\nDetails: WmiApRpl.ini\\r\\nUser: NT AUTHORITY\\\\SYSTEM\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"Details\": \"WmiApRpl.ini\",\n        \"EventType\": \"SetValue\",\n        \"ProcessId\": \"1456\",\n        \"Image\": \"C:\\\\Windows\\\\system32\\\\wbem\\\\WmiApSrv.exe\",\n        \"ProcessGuid\": \"{0F98219D-B516-4189-8C29-AEC5BF56E7CF}\",\n        \"RuleName\": \"-\",\n        \"TargetObject\": \"HKLM\\\\System\\\\CurrentControlSet\\\\Services\\\\WmiApRpl\\\\Performance\\\\PerfIniFile\",\n        \"UtcTime\": \"2026-09-15 19:18:49.005\",\n        \"User\": \"NT AUTHORITY\\\\SYSTEM\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"13\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385F-C22A-43E0-BF4C-06F5698FFBD9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-15T19:18:49.005707800Z\"\n      },\n      \"EventRecordID\": \"98106474\",\n      \"Execution\": {\n        \"ThreadID\": \"5692\",\n        \"ProcessID\": \"1652\"\n      },\n      \"Version\": \"2\",\n      \"Computer\": \"HOST-201.example2.org\",\n      \"Level\": \"4\",\n      \"EventID\": \"13\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "Details": "WmiApRpl.ini",
+              "EventType": "SetValue",
+              "Image": "C:\\Windows\\system32\\wbem\\WmiApSrv.exe",
+              "ProcessGuid": "{0F98219D-B516-4189-8C29-AEC5BF56E7CF}",
+              "ProcessId": "1456",
+              "RuleName": "-",
+              "TargetObject": "HKLM\\System\\CurrentControlSet\\Services\\WmiApRpl\\Performance\\PerfIniFile",
+              "User": "NT AUTHORITY\\SYSTEM",
+              "UtcTime": "2026-09-15 19:18:49.005"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-201.example2.org",
+            "Correlation": "",
+            "EventID": "13",
+            "EventRecordID": "98106474",
+            "Execution": {
+              "ProcessID": "1652",
+              "ThreadID": "5692"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "13",
+            "TimeCreated": {
+              "SystemTime": "2026-09-15T19:18:49.005707800Z"
+            },
+            "Version": "2"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "13"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "Registry value set",
+          "actor": {
+            "process": {
+              "cpid": "0f98219d-b516-4189-8c29-aec5bf56e7cf",
+              "file": {
+                "name": "WmiApSrv.exe",
+                "path": "C:\\Windows\\system32\\wbem\\WmiApSrv.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "WmiApSrv.exe",
+              "pid": 1456,
+              "uid": "0f98219d-b516-4189-8c29-aec5bf56e7cf"
+            },
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "category_uid": 0,
+          "class_name": "Base Event",
+          "class_uid": 0,
+          "device": {
+            "hostname": "HOST-201.example2.org",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "message": "Registry value set",
+          "metadata": {
+            "event_code": "13",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "2",
+            "original_time": "2026-09-15T19:18:49.005707800Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host"
+            ],
+            "uid": "98106474",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Unknown",
+          "status_id": 0,
+          "time": 1789499929005
+        },
+        "title": "Registry value set",
+        "usr": {
+          "name": "NT AUTHORITY\\SYSTEM"
+        }
+      },
+      "expected_message": "Registry value set:\r\nRuleName: -\r\nEventType: SetValue\r\nUtcTime: 2026-09-15 19:18:49.005\r\nProcessGuid: {0F98219D-B516-4189-8C29-AEC5BF56E7CF}\r\nProcessId: 1456\r\nImage: C:\\Windows\\system32\\wbem\\WmiApSrv.exe\r\nTargetObject: HKLM\\System\\CurrentControlSet\\Services\\WmiApRpl\\Performance\\PerfIniFile\r\nDetails: WmiApRpl.ini\r\nUser: NT AUTHORITY\\SYSTEM",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789499929005,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"level\" : \"Information\",\n  \"Event\" : {\n    \"xmlns\" : \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\" : {\n      \"Data\" : {\n        \"Contents\" : \"[ZoneTransfer]  ZoneId=3  ReferrerUrl=https://www.example-saas.com/example1/d/gateway.htmld?reloadToken=da20c7701de02f75e22a0772ef8dea87d306234e14abd2eaa127c18982cab37a  HostUrl=https://www.example-saas.com/example1/doc-ready/0key.xlsx?docName=Balance_Sheet_-_example1_-_12_Month.xlsx&instance-id=1422%241579\",\n        \"User\" : \"NT AUTHORITY\\\\SYSTEM\",\n        \"ProcessId\" : \"4\",\n        \"CreationUtcTime\" : \"2026-09-15 17:59:12.125\",\n        \"Hash\" : \"MD5=B1FB6148B5BD8C2221449011AC99CA4C,SHA256=B20AEC4607745FD3EF456582D55AF5B69E9631AFEB5407AA08495E0B74F7620F,IMPHASH=00000000000000000000000000000000\",\n        \"Image\" : \"System\",\n        \"TargetFilename\" : \"D:\\\\Files\\\\Corp_Share\\\\Finance&Administration_Department\\\\Accounting\\\\accounting\\\\2026\\\\08 August\\\\Financials\\\\Report Downloads\\\\Balance_Sheet_-_example1_-_12_Month (63).xlsx:Zone.Identifier\",\n        \"ProcessGuid\" : \"{8BE822ED-D22F-87F9-914B-FAF280DD7C15}\",\n        \"RuleName\" : \"-\",\n        \"UtcTime\" : \"2026-09-15 17:59:16.302\"\n      }\n    },\n    \"System\" : {\n      \"Correlation\" : \"\",\n      \"Task\" : \"15\",\n      \"Keywords\" : \"0x8000000000000000\",\n      \"Channel\" : \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\" : \"Info\",\n      \"Security\" : {\n        \"UserID\" : \"S-1-5-18\"\n      },\n      \"Provider\" : {\n        \"Guid\" : \"{5770385F-C22A-43E0-BF4C-06F5698FFBD9}\",\n        \"Name\" : \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\" : {\n        \"SystemTime\" : \"2026-09-15T17:59:16.308447400Z\"\n      },\n      \"EventRecordID\" : \"8106597\",\n      \"Execution\" : {\n        \"ThreadID\" : \"3676\",\n        \"ProcessID\" : \"2384\"\n      },\n      \"Version\" : \"2\",\n      \"Computer\" : \"HOST-103.example1.com\",\n      \"EventID\" : \"15\",\n      \"Level\" : \"4\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "Contents": "[ZoneTransfer]  ZoneId=3  ReferrerUrl=https://www.example-saas.com/example1/d/gateway.htmld?reloadToken=da20c7701de02f75e22a0772ef8dea87d306234e14abd2eaa127c18982cab37a  HostUrl=https://www.example-saas.com/example1/doc-ready/0key.xlsx?docName=Balance_Sheet_-_example1_-_12_Month.xlsx&instance-id=1422%241579",
+              "CreationUtcTime": "2026-09-15 17:59:12.125",
+              "Hash": "MD5=B1FB6148B5BD8C2221449011AC99CA4C,SHA256=B20AEC4607745FD3EF456582D55AF5B69E9631AFEB5407AA08495E0B74F7620F,IMPHASH=00000000000000000000000000000000",
+              "Image": "System",
+              "ProcessGuid": "{8BE822ED-D22F-87F9-914B-FAF280DD7C15}",
+              "ProcessId": "4",
+              "RuleName": "-",
+              "TargetFilename": "D:\\Files\\Corp_Share\\Finance&Administration_Department\\Accounting\\accounting\\2026\\08 August\\Financials\\Report Downloads\\Balance_Sheet_-_example1_-_12_Month (63).xlsx:Zone.Identifier",
+              "User": "NT AUTHORITY\\SYSTEM",
+              "UtcTime": "2026-09-15 17:59:16.302"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-103.example1.com",
+            "Correlation": "",
+            "EventID": "15",
+            "EventRecordID": "8106597",
+            "Execution": {
+              "ProcessID": "2384",
+              "ThreadID": "3676"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "15",
+            "TimeCreated": {
+              "SystemTime": "2026-09-15T17:59:16.308447400Z"
+            },
+            "Version": "2"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "15"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "actor": {
+            "process": {
+              "cpid": "8be822ed-d22f-87f9-914b-faf280dd7c15",
+              "name": "System",
+              "pid": 4,
+              "uid": "8be822ed-d22f-87f9-914b-faf280dd7c15"
+            },
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "File System Activity",
+          "class_uid": 1001,
+          "component": "Zone.Identifier",
+          "device": {
+            "hostname": "HOST-103.example1.com",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "file": {
+            "created_time": 1789495152125,
+            "hashes": [
+              {
+                "algorithm": "MD5",
+                "algorithm_id": 1,
+                "value": "B1FB6148B5BD8C2221449011AC99CA4C"
+              },
+              {
+                "algorithm": "SHA-256",
+                "algorithm_id": 3,
+                "value": "B20AEC4607745FD3EF456582D55AF5B69E9631AFEB5407AA08495E0B74F7620F"
+              }
+            ],
+            "name": "Balance_Sheet_-_example1_-_12_Month (63).xlsx",
+            "parent_folder": "D:\\Files\\Corp_Share\\Finance&Administration_Department\\Accounting\\accounting\\2026\\08 August\\Financials\\Report Downloads",
+            "path": "D:\\Files\\Corp_Share\\Finance&Administration_Department\\Accounting\\accounting\\2026\\08 August\\Financials\\Report Downloads\\Balance_Sheet_-_example1_-_12_Month (63).xlsx",
+            "type": "Regular File",
+            "type_id": 1
+          },
+          "message": "File stream created",
+          "metadata": {
+            "event_code": "15",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "2",
+            "original_time": "2026-09-15T17:59:16.308447400Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "8106597",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789495156308
+        },
+        "title": "File stream created",
+        "usr": {
+          "name": "NT AUTHORITY\\SYSTEM"
+        }
+      },
+      "expected_message": "{\n  \"level\" : \"Information\",\n  \"Event\" : {\n    \"xmlns\" : \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\" : {\n      \"Data\" : {\n        \"Contents\" : \"[ZoneTransfer]  ZoneId=3  ReferrerUrl=https://www.example-saas.com/example1/d/gateway.htmld?reloadToken=da20c7701de02f75e22a0772ef8dea87d306234e14abd2eaa127c18982cab37a  HostUrl=https://www.example-saas.com/example1/doc-ready/0key.xlsx?docName=Balance_Sheet_-_example1_-_12_Month.xlsx&instance-id=1422%241579\",\n        \"User\" : \"NT AUTHORITY\\\\SYSTEM\",\n        \"ProcessId\" : \"4\",\n        \"CreationUtcTime\" : \"2026-09-15 17:59:12.125\",\n        \"Hash\" : \"MD5=B1FB6148B5BD8C2221449011AC99CA4C,SHA256=B20AEC4607745FD3EF456582D55AF5B69E9631AFEB5407AA08495E0B74F7620F,IMPHASH=00000000000000000000000000000000\",\n        \"Image\" : \"System\",\n        \"TargetFilename\" : \"D:\\\\Files\\\\Corp_Share\\\\Finance&Administration_Department\\\\Accounting\\\\accounting\\\\2026\\\\08 August\\\\Financials\\\\Report Downloads\\\\Balance_Sheet_-_example1_-_12_Month (63).xlsx:Zone.Identifier\",\n        \"ProcessGuid\" : \"{8BE822ED-D22F-87F9-914B-FAF280DD7C15}\",\n        \"RuleName\" : \"-\",\n        \"UtcTime\" : \"2026-09-15 17:59:16.302\"\n      }\n    },\n    \"System\" : {\n      \"Correlation\" : \"\",\n      \"Task\" : \"15\",\n      \"Keywords\" : \"0x8000000000000000\",\n      \"Channel\" : \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\" : \"Info\",\n      \"Security\" : {\n        \"UserID\" : \"S-1-5-18\"\n      },\n      \"Provider\" : {\n        \"Guid\" : \"{5770385F-C22A-43E0-BF4C-06F5698FFBD9}\",\n        \"Name\" : \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\" : {\n        \"SystemTime\" : \"2026-09-15T17:59:16.308447400Z\"\n      },\n      \"EventRecordID\" : \"8106597\",\n      \"Execution\" : {\n        \"ThreadID\" : \"3676\",\n        \"ProcessID\" : \"2384\"\n      },\n      \"Version\" : \"2\",\n      \"Computer\" : \"HOST-103.example1.com\",\n      \"EventID\" : \"15\",\n      \"Level\" : \"4\"\n    }\n  }\n}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789495156308,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"Pipe Created:\\r\\nRuleName: -\\r\\nEventType: CreatePipe\\r\\nUtcTime: 2026-09-15 19:19:17.352\\r\\nProcessGuid: {6DFD4602-CC3F-525D-91DA-942BF2F44203}\\r\\nProcessId: 7736\\r\\nPipeName: \\\\qt-1E38-C829DDD9\\r\\nImage: C:\\\\Program Files (x86)\\\\example2orgserversfe72b5-6.0.1901\\\\NinjaRMMAgent.exe\\r\\nUser: NT AUTHORITY\\\\SYSTEM\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"EventType\": \"CreatePipe\",\n        \"PipeName\": \"\\\\qt-1E38-C829DDD9\",\n        \"ProcessId\": \"7736\",\n        \"Image\": \"C:\\\\Program Files (x86)\\\\example2orgserversfe72b5-6.0.1901\\\\NinjaRMMAgent.exe\",\n        \"ProcessGuid\": \"{6DFD4602-CC3F-525D-91DA-942BF2F44203}\",\n        \"RuleName\": \"-\",\n        \"UtcTime\": \"2026-09-15 19:19:17.352\",\n        \"User\": \"NT AUTHORITY\\\\SYSTEM\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"17\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385F-C22A-43E0-BF4C-06F5698FFBD9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-15T19:19:17.354141400Z\"\n      },\n      \"EventRecordID\": \"98106629\",\n      \"Execution\": {\n        \"ThreadID\": \"5692\",\n        \"ProcessID\": \"1652\"\n      },\n      \"Version\": \"1\",\n      \"Computer\": \"HOST-201.example2.org\",\n      \"Level\": \"4\",\n      \"EventID\": \"17\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "EventType": "CreatePipe",
+              "Image": "C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgent.exe",
+              "PipeName": "\\qt-1E38-C829DDD9",
+              "ProcessGuid": "{6DFD4602-CC3F-525D-91DA-942BF2F44203}",
+              "ProcessId": "7736",
+              "RuleName": "-",
+              "User": "NT AUTHORITY\\SYSTEM",
+              "UtcTime": "2026-09-15 19:19:17.352"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-201.example2.org",
+            "Correlation": "",
+            "EventID": "17",
+            "EventRecordID": "98106629",
+            "Execution": {
+              "ProcessID": "1652",
+              "ThreadID": "5692"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "17",
+            "TimeCreated": {
+              "SystemTime": "2026-09-15T19:19:17.354141400Z"
+            },
+            "Version": "1"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "17"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "actor": {
+            "process": {
+              "cpid": "6dfd4602-cc3f-525d-91da-942bf2f44203",
+              "file": {
+                "name": "NinjaRMMAgent.exe",
+                "path": "C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgent.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "NinjaRMMAgent.exe",
+              "pid": 7736,
+              "uid": "6dfd4602-cc3f-525d-91da-942bf2f44203"
+            },
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "File System Activity",
+          "class_uid": 1001,
+          "device": {
+            "hostname": "HOST-201.example2.org",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "file": {
+            "name": "qt-1E38-C829DDD9",
+            "path": "\\qt-1E38-C829DDD9",
+            "type": "Named Pipe",
+            "type_id": 6
+          },
+          "message": "Pipe Created",
+          "metadata": {
+            "event_code": "17",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "1",
+            "original_time": "2026-09-15T19:19:17.354141400Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "98106629",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789499957354
+        },
+        "title": "Named pipe created",
+        "usr": {
+          "name": "NT AUTHORITY\\SYSTEM"
+        }
+      },
+      "expected_message": "Pipe Created:\r\nRuleName: -\r\nEventType: CreatePipe\r\nUtcTime: 2026-09-15 19:19:17.352\r\nProcessGuid: {6DFD4602-CC3F-525D-91DA-942BF2F44203}\r\nProcessId: 7736\r\nPipeName: \\qt-1E38-C829DDD9\r\nImage: C:\\Program Files (x86)\\example2orgserversfe72b5-6.0.1901\\NinjaRMMAgent.exe\r\nUser: NT AUTHORITY\\SYSTEM",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789499957354,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"Pipe Connected:\\r\\nRuleName: -\\r\\nEventType: ConnectPipe\\r\\nUtcTime: 2026-09-15 18:37:09.261\\r\\nProcessGuid: {330ec367-de3d-130e-41b6-4a8d9ca805e1}\\r\\nProcessId: 3512\\r\\nPipeName: \\\\MICROSOFT##WID\\\\tsql\\\\query\\r\\nImage: C:\\\\Program Files\\\\Update Services\\\\Services\\\\WsusService.exe\\r\\nUser: NT AUTHORITY\\\\NETWORK SERVICE\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"EventType\": \"ConnectPipe\",\n        \"PipeName\": \"\\\\MICROSOFT##WID\\\\tsql\\\\query\",\n        \"ProcessId\": \"3512\",\n        \"Image\": \"C:\\\\Program Files\\\\Update Services\\\\Services\\\\WsusService.exe\",\n        \"ProcessGuid\": \"{330ec367-de3d-130e-41b6-4a8d9ca805e1}\",\n        \"RuleName\": \"-\",\n        \"UtcTime\": \"2026-09-15 18:37:09.261\",\n        \"User\": \"NT AUTHORITY\\\\NETWORK SERVICE\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"18\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385f-c22a-43e0-bf4c-06f5698ffbd9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-15T18:37:09.264616600Z\"\n      },\n      \"EventRecordID\": \"9788293\",\n      \"Execution\": {\n        \"ThreadID\": \"4852\",\n        \"ProcessID\": \"2104\"\n      },\n      \"Version\": \"1\",\n      \"Computer\": \"HOST-107.example1.com\",\n      \"Level\": \"4\",\n      \"EventID\": \"18\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "EventType": "ConnectPipe",
+              "Image": "C:\\Program Files\\Update Services\\Services\\WsusService.exe",
+              "PipeName": "\\MICROSOFT##WID\\tsql\\query",
+              "ProcessGuid": "{330ec367-de3d-130e-41b6-4a8d9ca805e1}",
+              "ProcessId": "3512",
+              "RuleName": "-",
+              "User": "NT AUTHORITY\\NETWORK SERVICE",
+              "UtcTime": "2026-09-15 18:37:09.261"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-107.example1.com",
+            "Correlation": "",
+            "EventID": "18",
+            "EventRecordID": "9788293",
+            "Execution": {
+              "ProcessID": "2104",
+              "ThreadID": "4852"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "18",
+            "TimeCreated": {
+              "SystemTime": "2026-09-15T18:37:09.264616600Z"
+            },
+            "Version": "1"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "18"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 14,
+          "activity_name": "Open",
+          "actor": {
+            "process": {
+              "cpid": "330ec367-de3d-130e-41b6-4a8d9ca805e1",
+              "file": {
+                "name": "WsusService.exe",
+                "path": "C:\\Program Files\\Update Services\\Services\\WsusService.exe",
+                "type": "Regular File",
+                "type_id": 1
+              },
+              "name": "WsusService.exe",
+              "pid": 3512,
+              "uid": "330ec367-de3d-130e-41b6-4a8d9ca805e1"
+            },
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "NETWORK SERVICE",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "File System Activity",
+          "class_uid": 1001,
+          "device": {
+            "hostname": "HOST-107.example1.com",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "file": {
+            "name": "query",
+            "parent_folder": "\\MICROSOFT##WID\\tsql",
+            "path": "\\MICROSOFT##WID\\tsql\\query",
+            "type": "Named Pipe",
+            "type_id": 6
+          },
+          "message": "Pipe Connected",
+          "metadata": {
+            "event_code": "18",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "1",
+            "original_time": "2026-09-15T18:37:09.264616600Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "9788293",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789497429264
+        },
+        "title": "Named pipe connected",
+        "usr": {
+          "name": "NT AUTHORITY\\NETWORK SERVICE"
+        }
+      },
+      "expected_message": "Pipe Connected:\r\nRuleName: -\r\nEventType: ConnectPipe\r\nUtcTime: 2026-09-15 18:37:09.261\r\nProcessGuid: {330ec367-de3d-130e-41b6-4a8d9ca805e1}\r\nProcessId: 3512\r\nPipeName: \\MICROSOFT##WID\\tsql\\query\r\nImage: C:\\Program Files\\Update Services\\Services\\WsusService.exe\r\nUser: NT AUTHORITY\\NETWORK SERVICE",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789497429264,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"File Delete archived:\\r\\nRuleName: Office documents\\r\\nUtcTime: 2026-09-15 19:19:20.603\\r\\nProcessGuid: {68BE1A78-0BCF-2845-99FA-BE3F814F7172}\\r\\nProcessId: 4\\r\\nUser: NT AUTHORITY\\\\SYSTEM\\r\\nImage: System\\r\\nTargetFilename: M:\\\\Home\\\\ddmarrat\\\\Scanned Documents\\\\Scan_0002.pdf\\r\\nHashes: SHA1=597E8465D6063188EF4F6C1D824EDF777C6BA1DB,MD5=D97286893E73EEABA5D27B4A4A1E4D16,SHA256=46D2AE1BE922E6F65241A3C6D2BBB8E8B7507503016221977B42A09A33B7A095,IMPHASH=00000000000000000000000000000000\\r\\nIsExecutable: false\\r\\nArchived: true\",\n  \"level\": \"Information\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"Hashes\": \"SHA1=597E8465D6063188EF4F6C1D824EDF777C6BA1DB,MD5=D97286893E73EEABA5D27B4A4A1E4D16,SHA256=46D2AE1BE922E6F65241A3C6D2BBB8E8B7507503016221977B42A09A33B7A095,IMPHASH=00000000000000000000000000000000\",\n        \"ProcessId\": \"4\",\n        \"Image\": \"System\",\n        \"TargetFilename\": \"M:\\\\Home\\\\ddmarrat\\\\Scanned Documents\\\\Scan_0002.pdf\",\n        \"IsExecutable\": \"false\",\n        \"ProcessGuid\": \"{68BE1A78-0BCF-2845-99FA-BE3F814F7172}\",\n        \"RuleName\": \"Office documents\",\n        \"Archived\": \"true\",\n        \"UtcTime\": \"2026-09-15 19:19:20.603\",\n        \"User\": \"NT AUTHORITY\\\\SYSTEM\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"23\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385F-C22A-43E0-BF4C-06F5698FFBD9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-15T19:19:20.604767400Z\"\n      },\n      \"EventRecordID\": \"41211315\",\n      \"Execution\": {\n        \"ThreadID\": \"4952\",\n        \"ProcessID\": \"3544\"\n      },\n      \"Version\": \"5\",\n      \"Computer\": \"HOST-203.example2.org\",\n      \"Level\": \"4\",\n      \"EventID\": \"23\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "Archived": "true",
+              "Hashes": "SHA1=597E8465D6063188EF4F6C1D824EDF777C6BA1DB,MD5=D97286893E73EEABA5D27B4A4A1E4D16,SHA256=46D2AE1BE922E6F65241A3C6D2BBB8E8B7507503016221977B42A09A33B7A095,IMPHASH=00000000000000000000000000000000",
+              "Image": "System",
+              "IsExecutable": "false",
+              "ProcessGuid": "{68BE1A78-0BCF-2845-99FA-BE3F814F7172}",
+              "ProcessId": "4",
+              "RuleName": "Office documents",
+              "TargetFilename": "M:\\Home\\ddmarrat\\Scanned Documents\\Scan_0002.pdf",
+              "User": "NT AUTHORITY\\SYSTEM",
+              "UtcTime": "2026-09-15 19:19:20.603"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-203.example2.org",
+            "Correlation": "",
+            "EventID": "23",
+            "EventRecordID": "41211315",
+            "Execution": {
+              "ProcessID": "3544",
+              "ThreadID": "4952"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "4",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "23",
+            "TimeCreated": {
+              "SystemTime": "2026-09-15T19:19:20.604767400Z"
+            },
+            "Version": "5"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "23"
+        },
+        "level": "Information",
+        "ocsf": {
+          "activity_id": 4,
+          "activity_name": "Delete",
+          "actor": {
+            "process": {
+              "cpid": "68be1a78-0bcf-2845-99fa-be3f814f7172",
+              "name": "System",
+              "pid": 4,
+              "uid": "68be1a78-0bcf-2845-99fa-be3f814f7172"
+            },
+            "user": {
+              "domain": "NT AUTHORITY",
+              "name": "SYSTEM",
+              "type": "System",
+              "type_id": 3
+            }
+          },
+          "category_name": "System Activity",
+          "category_uid": 1,
+          "class_name": "File System Activity",
+          "class_uid": 1001,
+          "device": {
+            "hostname": "HOST-203.example2.org",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "file": {
+            "hashes": [
+              {
+                "algorithm": "MD5",
+                "algorithm_id": 1,
+                "value": "D97286893E73EEABA5D27B4A4A1E4D16"
+              },
+              {
+                "algorithm": "SHA-1",
+                "algorithm_id": 2,
+                "value": "597E8465D6063188EF4F6C1D824EDF777C6BA1DB"
+              },
+              {
+                "algorithm": "SHA-256",
+                "algorithm_id": 3,
+                "value": "46D2AE1BE922E6F65241A3C6D2BBB8E8B7507503016221977B42A09A33B7A095"
+              }
+            ],
+            "name": "Scan_0002.pdf",
+            "parent_folder": "M:\\Home\\ddmarrat\\Scanned Documents",
+            "path": "M:\\Home\\ddmarrat\\Scanned Documents\\Scan_0002.pdf",
+            "type": "Regular File",
+            "type_id": 1
+          },
+          "message": "File Delete archived",
+          "metadata": {
+            "event_code": "23",
+            "labels": [
+              "Office documents"
+            ],
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "5",
+            "original_time": "2026-09-15T19:19:20.604767400Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host",
+              "security_control"
+            ],
+            "uid": "41211315",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_id": 1,
+          "time": 1789499960604
+        },
+        "title": "File Delete archived",
+        "usr": {
+          "name": "NT AUTHORITY\\SYSTEM"
+        }
+      },
+      "expected_message": "File Delete archived:\r\nRuleName: Office documents\r\nUtcTime: 2026-09-15 19:19:20.603\r\nProcessGuid: {68BE1A78-0BCF-2845-99FA-BE3F814F7172}\r\nProcessId: 4\r\nUser: NT AUTHORITY\\SYSTEM\r\nImage: System\r\nTargetFilename: M:\\Home\\ddmarrat\\Scanned Documents\\Scan_0002.pdf\r\nHashes: SHA1=597E8465D6063188EF4F6C1D824EDF777C6BA1DB,MD5=D97286893E73EEABA5D27B4A4A1E4D16,SHA256=46D2AE1BE922E6F65241A3C6D2BBB8E8B7507503016221977B42A09A33B7A095,IMPHASH=00000000000000000000000000000000\r\nIsExecutable: false\r\nArchived: true",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1789499960604,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"message\": \"Error report:\\r\\nUtcTime: 2026-09-14 16:58:02.195\\r\\nID: GetConfigurationOptions\\r\\nDescription: Failed to open service configuration with error 92 - Last error: The media is write protected.\",\n  \"level\": \"Error\",\n  \"Event\": {\n    \"xmlns\": \"http://schemas.microsoft.com/win/2004/08/events/event\",\n    \"EventData\": {\n      \"Data\": {\n        \"Description\": \"Failed to open service configuration with error 92 - Last error: The media is write protected.\",\n        \"ID\": \"GetConfigurationOptions\",\n        \"UtcTime\": \"2026-09-14 16:58:02.195\"\n      }\n    },\n    \"System\": {\n      \"Correlation\": \"\",\n      \"Task\": \"255\",\n      \"Keywords\": \"0x8000000000000000\",\n      \"Channel\": \"Microsoft-Windows-Sysmon/Operational\",\n      \"Opcode\": \"Info\",\n      \"Security\": {\n        \"UserID\": \"S-1-5-18\"\n      },\n      \"Provider\": {\n        \"Guid\": \"{5770385f-c22a-43e0-bf4c-06f5698ffbd9}\",\n        \"Name\": \"Microsoft-Windows-Sysmon\"\n      },\n      \"TimeCreated\": {\n        \"SystemTime\": \"2026-09-14T16:58:02.207176300Z\"\n      },\n      \"EventRecordID\": \"22441558\",\n      \"Execution\": {\n        \"ThreadID\": \"4440\",\n        \"ProcessID\": \"3484\"\n      },\n      \"Version\": \"3\",\n      \"Computer\": \"HOST-108.example1.com\",\n      \"Level\": \"2\",\n      \"EventID\": \"255\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Event": {
+          "EventData": {
+            "Data": {
+              "Description": "Failed to open service configuration with error 92 - Last error: The media is write protected.",
+              "ID": "GetConfigurationOptions",
+              "UtcTime": "2026-09-14 16:58:02.195"
+            }
+          },
+          "System": {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "Computer": "HOST-108.example1.com",
+            "Correlation": "",
+            "EventID": "255",
+            "EventRecordID": "22441558",
+            "Execution": {
+              "ProcessID": "3484",
+              "ThreadID": "4440"
+            },
+            "Keywords": "0x8000000000000000",
+            "Level": "2",
+            "Opcode": "Info",
+            "Provider": {
+              "Guid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}",
+              "Name": "Microsoft-Windows-Sysmon"
+            },
+            "Security": {
+              "UserID": "S-1-5-18"
+            },
+            "Task": "255",
+            "TimeCreated": {
+              "SystemTime": "2026-09-14T16:58:02.207176300Z"
+            },
+            "Version": "3"
+          },
+          "xmlns": "http://schemas.microsoft.com/win/2004/08/events/event"
+        },
+        "evt": {
+          "id": "255"
+        },
+        "level": "Error",
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "General Error",
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "Application Error",
+          "class_uid": 6008,
+          "device": {
+            "hostname": "HOST-108.example1.com",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100
+            },
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "message": "Failed to open service configuration with error 92 - Last error: The media is write protected.",
+          "metadata": {
+            "event_code": "255",
+            "log_name": "Microsoft-Windows-Sysmon/Operational",
+            "log_provider": "Microsoft-Windows-Sysmon",
+            "log_version": "3",
+            "original_time": "2026-09-14T16:58:02.207176300Z",
+            "product": {
+              "feature": {
+                "name": "Microsoft-Windows-Sysmon",
+                "uid": "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"
+              },
+              "name": "Sysmon",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host"
+            ],
+            "uid": "22441558",
+            "version": "1.5.0"
+          },
+          "severity": "High",
+          "severity_id": 4,
+          "status": "Failure",
+          "status_code": "GetConfigurationOptions",
+          "status_detail": "Failed to open service configuration with error 92 - Last error: The media is write protected.",
+          "status_id": 2,
+          "time": 1789405082207
+        },
+        "title": "Sysmon error"
+      },
+      "expected_message": "Error report:\r\nUtcTime: 2026-09-14 16:58:02.195\r\nID: GetConfigurationOptions\r\nDescription: Failed to open service configuration with error 92 - Last error: The media is write protected.",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1789405082207,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

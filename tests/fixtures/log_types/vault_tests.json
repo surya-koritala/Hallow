@@ -1,0 +1,112 @@
+{
+  "id": "vault",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "vault/assets/logs/vault_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2019-12-18T20:26:12.000Z [INFO]  core: security barrier not initialized",
+      "expected_custom": {
+        "level": "INFO",
+        "timestamp": 1576700772000,
+        "vault": {
+          "service": "core"
+        }
+      },
+      "expected_message": "security barrier not initialized",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1576700772000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2019-12-06T23:59:40.398Z [DEBUG] expiration: collecting leases",
+      "expected_custom": {
+        "level": "DEBUG",
+        "timestamp": 1575676780398,
+        "vault": {
+          "service": "expiration"
+        }
+      },
+      "expected_message": "collecting leases",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1575676780398,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2019-12-06T23:59:40.425Z [WARN]  no `api_addr` value specified in config or in VAULT_API_ADDR; falling back to detection if possible, but this value should be manually set",
+      "expected_custom": {
+        "level": "WARN",
+        "timestamp": 1575676780425
+      },
+      "expected_message": "no `api_addr` value specified in config or in VAULT_API_ADDR; falling back to detection if possible, but this value should be manually set",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1575676780425,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"request\" : {\n    \"client_token\" : \"hmac-sha256:6291b17ab99eb5bf3fd44a41d3a0bf0213976f26c72d12676b33408459a89885\",\n    \"path\" : \"sys/policies/acl/admin\",\n    \"data\" : {\n      \"policy\" : \"hmac-sha256:212744709e5a643a5ff4125160c26983f8dab537f60d166c2fac5b95547abc33\"\n    },\n    \"namespace\" : {\n      \"id\" : \"root\"\n    },\n    \"id\" : \"9adb5544-637f-3d42-9459-3684f5d21996\",\n    \"remote_address\" : \"127.0.0.1\",\n    \"client_token_accessor\" : \"hmac-sha256:2630a7b8e996b0c451db4924f32cec8793d0eb69609f777d89a5c8188a742f52\",\n    \"operation\" : \"update\"\n  },\n  \"auth\" : {\n    \"token_policies\" : [ \"root\" ],\n    \"client_token\" : \"hmac-sha256:6291b17ab99eb5bf3fd44a41d3a0bf0213976f26c72d12676b33408459a89885\",\n    \"accessor\" : \"hmac-sha256:2630a7b8e996b0c451db4924f32cec8793d0eb69609f777d89a5c8188a742f52\",\n    \"policies\" : [ \"root\" ],\n    \"display_name\" : \"root\",\n    \"token_type\" : \"service\"\n  },\n  \"time\" : \"2019-11-05T00:40:27.638711Z\",\n  \"type\" : \"request\"\n}",
+      "expected_custom": {
+        "auth": {
+          "accessor": "hmac-sha256:2630a7b8e996b0c451db4924f32cec8793d0eb69609f777d89a5c8188a742f52",
+          "client_token": "hmac-sha256:6291b17ab99eb5bf3fd44a41d3a0bf0213976f26c72d12676b33408459a89885",
+          "display_name": "root",
+          "policies": [
+            "root"
+          ],
+          "token_policies": [
+            "root"
+          ],
+          "token_type": "service"
+        },
+        "http": {
+          "method": "update",
+          "url_details": {
+            "path": "sys/policies/acl/admin"
+          }
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "127.0.0.1"
+          }
+        },
+        "request": {
+          "client_token": "hmac-sha256:6291b17ab99eb5bf3fd44a41d3a0bf0213976f26c72d12676b33408459a89885",
+          "client_token_accessor": "hmac-sha256:2630a7b8e996b0c451db4924f32cec8793d0eb69609f777d89a5c8188a742f52",
+          "data": {
+            "policy": "hmac-sha256:212744709e5a643a5ff4125160c26983f8dab537f60d166c2fac5b95547abc33"
+          },
+          "id": "9adb5544-637f-3d42-9459-3684f5d21996",
+          "namespace": {
+            "id": "root"
+          },
+          "operation": "update",
+          "path": "sys/policies/acl/admin",
+          "remote_address": "127.0.0.1"
+        },
+        "time": "2019-11-05T00:40:27.638711Z",
+        "type": "request",
+        "usr": {
+          "id": "root"
+        }
+      },
+      "expected_message": "{\n  \"request\" : {\n    \"client_token\" : \"hmac-sha256:6291b17ab99eb5bf3fd44a41d3a0bf0213976f26c72d12676b33408459a89885\",\n    \"path\" : \"sys/policies/acl/admin\",\n    \"data\" : {\n      \"policy\" : \"hmac-sha256:212744709e5a643a5ff4125160c26983f8dab537f60d166c2fac5b95547abc33\"\n    },\n    \"namespace\" : {\n      \"id\" : \"root\"\n    },\n    \"id\" : \"9adb5544-637f-3d42-9459-3684f5d21996\",\n    \"remote_address\" : \"127.0.0.1\",\n    \"client_token_accessor\" : \"hmac-sha256:2630a7b8e996b0c451db4924f32cec8793d0eb69609f777d89a5c8188a742f52\",\n    \"operation\" : \"update\"\n  },\n  \"auth\" : {\n    \"token_policies\" : [ \"root\" ],\n    \"client_token\" : \"hmac-sha256:6291b17ab99eb5bf3fd44a41d3a0bf0213976f26c72d12676b33408459a89885\",\n    \"accessor\" : \"hmac-sha256:2630a7b8e996b0c451db4924f32cec8793d0eb69609f777d89a5c8188a742f52\",\n    \"policies\" : [ \"root\" ],\n    \"display_name\" : \"root\",\n    \"token_type\" : \"service\"\n  },\n  \"time\" : \"2019-11-05T00:40:27.638711Z\",\n  \"type\" : \"request\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

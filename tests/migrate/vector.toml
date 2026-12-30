@@ -1,0 +1,64 @@
+data_dir = "/var/lib/vector"
+[sources.app]
+type = "file"
+include = ["/var/log/app/*.log"]
+exclude = ["/var/log/app/debug.log"]
+[sources.sys]
+type = "syslog"
+address = "0.0.0.0:514"
+mode = "tcp"
+[sources.kaf]
+type = "kafka"
+bootstrap_servers = "kafka:9092"
+topics = ["orders", "payments"]
+group_id = "vector"
+[transforms.parse]
+type = "remap"
+inputs = ["app"]
+source = '''
+. = parse_json!(.message)
+.env = "prod"
+if .status == 500 {
+  .level = "error"
+}
+del(.secret)
+'''
+[transforms.errors]
+type = "filter"
+inputs = ["parse", "sys"]
+condition = '.level == "error" || contains(string!(.msg), "fail")'
+[transforms.by_team]
+type = "route"
+inputs = ["kaf"]
+[transforms.by_team.route]
+pay = '.topic == "payments"'
+ord = '.topic == "orders"'
+[transforms.few]
+type = "sample"
+inputs = ["by_team._unmatched", "by_team.ord"]
+rate = 10
+[sinks.es]
+type = "elasticsearch"
+inputs = ["parse", "by_team.pay"]
+endpoints = ["https://es:9200"]
+bulk.index = "app-%Y-%m-%d"
+auth.strategy = "basic"
+auth.user = "u"
+auth.password = "${ES_PASS}"
+[sinks.s3]
+type = "aws_s3"
+inputs = ["app", "sys", "kaf"]
+bucket = "logs"
+region = "us-east-1"
+key_prefix = "raw/%Y/%m/%d/"
+encoding.codec = "json"
+[sinks.loki]
+type = "loki"
+inputs = ["errors", "few"]
+endpoint = "${LOKI_URL}"
+labels.app = "x"
+encoding.codec = "json"
+[sinks.show]
+type = "console"
+inputs = ["errors"]
+encoding.codec = "json"

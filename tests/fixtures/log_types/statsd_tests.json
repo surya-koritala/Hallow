@@ -1,0 +1,36 @@
+{
+  "id": "statsd",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "statsd/assets/logs/statsd_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "9 Oct 13:06:36 - DEBUG: debug message",
+      "expected_custom": {
+        "status": "DEBUG",
+        "timestamp": 24325596000
+      },
+      "expected_message": "debug message",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 24325596000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "8 Oct 16:55:56 - server is up INFO",
+      "expected_custom": {
+        "timestamp": 24252956000
+      },
+      "expected_message": "server is up INFO",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 24252956000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

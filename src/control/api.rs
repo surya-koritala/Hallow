@@ -1,25 +1,24 @@
 //! HTTP handlers the standalone console and the leader share: live capture,
 //! saved queries, connection tests and pack previews.
 
-use crate::control::preview::{CaptureFilter, LiveCaptureHub};
-use crate::control::worker::parse_u64_slice;
-use crate::control::{ControlBody, json_error, parse_query_params};
-use crate::destinations::push_json_str;
+use crate::config::HallowConfig;
+use crate::control::live::{CaptureFilter, LiveCaptureHub, Seen};
+use crate::control::{ControlBody, json_error, parse_query_params, ui_assets};
+use crate::destinations::{push_json_str, tryout};
 use crate::sources::collectors::{dry_run_collector, parse_collector_dry_run_request};
 use crate::sources::{mini_json, unix_now_ns};
-use bytes::{BufMut, Bytes, BytesMut};
-use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
+use bytes::Bytes;
+use http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
 use http::{Response, StatusCode};
-use http_body_util::BodyExt;
-use hyper::body::Incoming;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
-
-pub(crate) const MAX_API_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) const MAX_SAVED_QUERIES: usize = 200;
 
@@ -161,6 +160,15 @@ impl SavedQueryStore {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::format_list_json(&guard)
+    }
+
+    /// Where the saved query with this `id` reads.
+    pub fn source_of(&self, id: &str) -> Option<String> {
+        let items = self
+            .items
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        items.iter().find(|q| q.id == id).map(|q| q.source.clone())
     }
 
     /// Create or update a saved lake query from a JSON request body.
@@ -332,66 +340,59 @@ pub(crate) fn percent_decode_simple(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Serve `GET /api/v1/capture` filtered ring-buffer snapshot.
-pub fn handle_capture_snapshot(hub: &LiveCaptureHub, query: Option<&str>) -> Response<ControlBody> {
-    let q = parse_query_params(query);
-    let min_sev = q
-        .get("min_severity")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let max_ev = q
-        .get("max_events")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(100);
-    let filter = match CaptureFilter::parse(
-        q.get("signal").map(String::as_str),
-        q.get("service").map(String::as_str),
-        min_sev,
-        q.get("regex").map(String::as_str),
-        max_ev,
-    ) {
-        Ok(f) => f,
-        Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
-    };
-    json_resp(StatusCode::OK, hub.snapshot_json(&filter))
+/// What somebody wants to see of the live logs.
+#[derive(Debug)]
+pub struct LiveQuery {
+    pub filter: CaptureFilter,
+    /// The most events a second.
+    pub per_second: Option<u32>,
+    /// How long to wait for new events, instead of answering with recent ones.
+    pub wait: Option<Duration>,
 }
 
-/// Handle `POST /api/v1/capture` (toggle retention or emit synthetic/test events into ring).
-pub async fn handle_capture_control(hub: &LiveCaptureHub, body: Incoming) -> Response<ControlBody> {
-    let Ok(bytes) = read_body_bounded(body, MAX_API_BODY_BYTES).await else {
-        return json_resp(
-            StatusCode::BAD_REQUEST,
-            json_error("capture body too large"),
-        );
-    };
-    if !bytes.is_empty() {
-        let _ = mini_json::for_each_object_field(&bytes, |k, v| match k {
-            "always_tap" => hub.set_always_tap(v == b"true"),
-            "emit" => {
-                let mut sig = "logs".to_owned();
-                let mut svc = "manual".to_owned();
-                let mut sev = 9u8;
-                let mut msg = String::new();
-                let _ = mini_json::for_each_object_field(v, |ek, ev| match ek {
-                    "signal" => sig = mini_json::value_as_string(ev),
-                    "service" => svc = mini_json::value_as_string(ev),
-                    "severity" => sev = u8::try_from(parse_u64_slice(ev)).unwrap_or(9),
-                    "body" => msg = mini_json::value_as_string(ev),
-                    _ => {}
-                });
-                hub.set_always_tap(true);
-                hub.record_event(&sig, unix_now_ns(), &svc, sev, &msg, msg.len(), vec![]);
-            }
-            _ => {}
-        });
+impl LiveQuery {
+    const MAX_WAIT: Duration = Duration::from_secs(10);
+
+    /// # Errors
+    /// The answer to a query that is not valid.
+    pub fn parse(query: Option<&str>) -> Result<Self, Response<ControlBody>> {
+        let q = parse_query_params(query);
+        let text = |name: &str| q.get(name).map(String::as_str);
+        let filter = CaptureFilter::parse(
+            text("signal"),
+            text("service"),
+            text("min_severity")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            text("regex"),
+            text("max_events")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(100),
+        )
+        .map_err(|msg| json_resp(StatusCode::BAD_REQUEST, json_error(&msg)))?;
+        let wait = text("wait_ms").and_then(|s| s.parse().ok());
+        Ok(Self {
+            filter,
+            per_second: text("per_second").and_then(|s| s.parse().ok()),
+            wait: wait.map(|ms| Duration::from_millis(ms).min(Self::MAX_WAIT)),
+        })
     }
-    json_resp(
-        StatusCode::OK,
-        hub.snapshot_json(&CaptureFilter {
-            max_events: 100,
-            ..Default::default()
-        }),
-    )
+}
+
+/// Answer `GET /api/v1/capture`: recent events, or with `wait_ms` the next ones.
+pub async fn handle_capture_snapshot(
+    hub: &Arc<LiveCaptureHub>,
+    query: Option<&str>,
+) -> Response<ControlBody> {
+    let query = match LiveQuery::parse(query) {
+        Ok(query) => query,
+        Err(resp) => return resp,
+    };
+    let events = match query.wait {
+        Some(wait) => hub.collect(query.filter, wait).await,
+        None => hub.recent(&query.filter),
+    };
+    json_resp(StatusCode::OK, hub.events_json(&events))
 }
 
 /// Live connectivity probe outcome returned by `POST /api/v1/connections/test`.
@@ -402,6 +403,8 @@ pub struct ConnectionProbeResult {
     pub protocol: String,
     pub status_code: u16,
     pub message: String,
+    /// Whether a test log arrived, if one was sent.
+    pub delivered: Option<bool>,
 }
 
 impl ConnectionProbeResult {
@@ -414,6 +417,9 @@ impl ConnectionProbeResult {
         push_json_str(&mut out, &self.protocol);
         out.push_str(",\"message\":");
         push_json_str(&mut out, &self.message);
+        if let Some(delivered) = self.delivered {
+            let _ = write!(out, ",\"delivered\":{delivered}");
+        }
         out.push('}');
         out
     }
@@ -489,6 +495,7 @@ pub async fn probe_connection(kind: &str, endpoint: &str) -> ConnectionProbeResu
                 protocol: "invalid".to_owned(),
                 status_code: 0,
                 message: msg,
+                delivered: None,
             };
         }
     };
@@ -509,6 +516,7 @@ pub async fn probe_connection(kind: &str, endpoint: &str) -> ConnectionProbeResu
                 protocol: scheme.to_owned(),
                 status_code: 0,
                 message: format!("TCP connect to {addr} failed: {err}"),
+                delivered: None,
             };
         }
         Err(_) => {
@@ -518,6 +526,7 @@ pub async fn probe_connection(kind: &str, endpoint: &str) -> ConnectionProbeResu
                 protocol: scheme.to_owned(),
                 status_code: 0,
                 message: format!("Connection to {addr} timed out after 2500 ms"),
+                delivered: None,
             };
         }
     };
@@ -556,6 +565,7 @@ pub async fn probe_connection(kind: &str, endpoint: &str) -> ConnectionProbeResu
             protocol: "http".to_owned(),
             status_code,
             message,
+            delivered: None,
         };
     }
 
@@ -569,6 +579,7 @@ pub async fn probe_connection(kind: &str, endpoint: &str) -> ConnectionProbeResu
         },
         status_code: 0,
         message: format!("Socket reachable on {addr} ({latency_ms} ms)"),
+        delivered: None,
     }
 }
 
@@ -605,27 +616,6 @@ pub fn handle_pack_preview_body(body: &[u8]) -> Response<ControlBody> {
     }
 }
 
-/// Parse `POST /api/v1/packs/install` JSON body into `(pack_id, group, canary_pct)`.
-pub fn parse_pack_install_body(body: &[u8]) -> (String, String, u8) {
-    let mut id = String::new();
-    let mut group = "default".to_owned();
-    let mut canary_pct = 100u8;
-    let _ = mini_json::for_each_object_field(body, |k, v| match k {
-        "id" => id = mini_json::value_as_string(v),
-        "group" => {
-            let g = mini_json::value_as_string(v);
-            if !g.trim().is_empty() {
-                group = g;
-            }
-        }
-        "canary_pct" => {
-            canary_pct = u8::try_from(parse_u64_slice(v)).unwrap_or(100);
-        }
-        _ => {}
-    });
-    (id.trim().to_owned(), group, canary_pct)
-}
-
 /// Handle `POST /api/v1/collectors/test` body for both Leader and Standalone Worker.
 pub async fn handle_collector_test_body(body: &[u8]) -> (Response<ControlBody>, String) {
     let (cfg, max_records) = match parse_collector_dry_run_request(body) {
@@ -645,15 +635,79 @@ pub async fn handle_collector_test_body(body: &[u8]) -> (Response<ControlBody>, 
     (json_resp(StatusCode::OK, report.to_json()), summary)
 }
 
-/// Handle `POST /api/v1/connections/test` body for both Leader and Standalone Worker.
-pub async fn handle_connection_test_body(body: &[u8]) -> (Response<ControlBody>, String) {
-    let mut kind = String::new();
-    let mut endpoint = String::new();
-    let _ = mini_json::for_each_object_field(body, |k, v| match k {
-        "kind" => kind = mini_json::value_as_string(v),
-        "endpoint" => endpoint = mini_json::value_as_string(v),
-        _ => {}
-    });
+/// What someone asks for with `POST /api/v1/connections/test`.
+#[derive(Debug, Default)]
+pub(crate) struct ConnectionTest {
+    kind: String,
+    endpoint: String,
+    /// A destination as TOML, to send a test log to.
+    pub settings: String,
+    /// The name of a running destination, to send a test log to.
+    pub name: String,
+}
+
+impl ConnectionTest {
+    pub(crate) fn parse(body: &[u8]) -> Self {
+        let mut asked = Self::default();
+        let _ = mini_json::for_each_object_field(body, |k, v| {
+            let field = match k {
+                "kind" => &mut asked.kind,
+                "endpoint" => &mut asked.endpoint,
+                "settings" => &mut asked.settings,
+                "name" => &mut asked.name,
+                _ => return,
+            };
+            *field = mini_json::value_as_string(v);
+        });
+        asked
+    }
+
+    /// Whether a machine has to send a log, and not only look if there is an answer.
+    fn sends_a_log(&self) -> bool {
+        !self.settings.trim().is_empty() || !self.name.trim().is_empty()
+    }
+
+    async fn send_a_log(&self, running: &HallowConfig) -> ConnectionProbeResult {
+        let started = std::time::Instant::now();
+        let sent = match tryout::wanted(&self.settings, &self.name, &running.destinations) {
+            Ok(dest) => tryout::try_out(&dest, &running.secrets).await,
+            Err(e) => Err(e),
+        };
+        let took = started.elapsed().as_millis();
+        ConnectionProbeResult {
+            reachable: sent.is_ok(),
+            latency_ms: u64::try_from(took).unwrap_or(u64::MAX),
+            protocol: "log".to_owned(),
+            status_code: 0,
+            delivered: Some(sent.is_ok()),
+            message: sent.map_or_else(
+                |why| why,
+                |what| format!("a test {what} arrived ({took} ms)"),
+            ),
+        }
+    }
+}
+
+/// Handle `POST /api/v1/connections/test` on a machine and on the leader. Only a machine has
+/// `running` destinations and can send a test log.
+pub async fn handle_connection_test_body(
+    body: &[u8],
+    running: Option<&HallowConfig>,
+) -> (Response<ControlBody>, String) {
+    let asked = ConnectionTest::parse(body);
+    if asked.sends_a_log() {
+        let Some(running) = running else {
+            let msg = "none of the machines of this group is running, so nothing was sent";
+            return (
+                json_resp(StatusCode::BAD_REQUEST, json_error(msg)),
+                msg.to_owned(),
+            );
+        };
+        let res = Box::pin(asked.send_a_log(running)).await;
+        let summary = format!("delivered={} latency_ms={}", res.reachable, res.latency_ms);
+        return (json_resp(StatusCode::OK, res.to_json()), summary);
+    }
+    let ConnectionTest { kind, endpoint, .. } = asked;
     if endpoint.trim().is_empty() {
         return (
             json_resp(StatusCode::BAD_REQUEST, json_error("endpoint is required")),
@@ -671,94 +725,33 @@ pub async fn handle_connection_test_body(body: &[u8]) -> (Response<ControlBody>,
 }
 
 /// Serve real `text/event-stream` SSE (`GET /api/v1/capture/stream`) tapping live traffic.
-pub fn handle_capture_sse(hub: Arc<LiveCaptureHub>, query: Option<&str>) -> Response<ControlBody> {
-    let q = parse_query_params(query);
-    let min_sev = q
-        .get("min_severity")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let max_ev = q
-        .get("max_events")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200);
-    let filter = match CaptureFilter::parse(
-        q.get("signal").map(String::as_str),
-        q.get("service").map(String::as_str),
-        min_sev,
-        q.get("regex").map(String::as_str),
-        max_ev,
-    ) {
-        Ok(f) => f,
-        Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+pub fn handle_capture_sse(hub: &Arc<LiveCaptureHub>, query: Option<&str>) -> Response<ControlBody> {
+    let query = match LiveQuery::parse(query) {
+        Ok(query) => query,
+        Err(resp) => return resp,
     };
-
+    let hub = Arc::clone(hub);
     let (tx, rx) = mpsc::channel::<Bytes>(64);
     tokio::spawn(async move {
-        let (_guard, mut sub) = hub.subscribe();
-        let _ = tx
-            .send(Bytes::from_static(b": hallow live capture connected\n\n"))
-            .await;
-        // Flush any matching recent events from ring buffer first.
-        for ev in hub.snapshot(&filter) {
-            let frame = format!(
-                "id: {}\nevent: telemetry\ndata: {}\n\n",
-                ev.seq,
-                ev.to_json()
-            );
-            if tx.send(Bytes::from(frame)).await.is_err() {
-                return;
-            }
-        }
-        let mut keepalive = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(15),
-            Duration::from_secs(15),
-        );
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
+        let mut watch = hub.watch(query.filter, query.per_second);
+        let mut frame = ": connected\n\n".to_owned();
+        while tx.send(Bytes::from(frame)).await.is_ok() {
+            let seen = tokio::select! {
                 () = tx.closed() => break,
-                _ = keepalive.tick() => {
-                    if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
-                        break;
-                    }
+                seen = watch.next() => seen,
+            };
+            frame = match seen {
+                Seen::Event(event) => {
+                    let json = event.to_json();
+                    format!("id: {}\nevent: telemetry\ndata: {json}\n\n", event.seq)
                 }
-                recv = sub.recv() => {
-                    match recv {
-                        Ok(ev) => {
-                            if filter.matches(&ev) {
-                                let frame = format!(
-                                    "id: {}\nevent: telemetry\ndata: {}\n\n",
-                                    ev.seq,
-                                    ev.to_json()
-                                );
-                                if tx.send(Bytes::from(frame)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
+                Seen::Rate { came_in, more } => {
+                    format!("event: rate\ndata: {{\"came_in\":{came_in},\"more\":{more}}}\n\n")
                 }
-            }
+            };
         }
     });
-
     sse_resp(rx)
-}
-
-pub(crate) async fn read_body_bounded(mut body: Incoming, max: usize) -> Result<Bytes, ()> {
-    let mut buf = BytesMut::new();
-    while let Some(frame_res) = body.frame().await {
-        let frame = frame_res.map_err(|_| ())?;
-        if let Some(chunk) = frame.data_ref() {
-            if buf.len().saturating_add(chunk.len()) > max {
-                return Err(());
-            }
-            buf.put_slice(chunk);
-        }
-    }
-    Ok(buf.freeze())
 }
 
 /// Build a JSON `Response<ControlBody>`.
@@ -797,5 +790,31 @@ pub fn static_asset_resp(
     {
         resp.headers_mut().insert(http::header::ETAG, etag);
     }
+    protect(resp.headers_mut());
     resp
+}
+
+/// Tell the browser to run only the console's own code and never to show it inside another site.
+fn protect(headers: &mut http::HeaderMap) {
+    static POLICY: LazyLock<Option<HeaderValue>> = LazyLock::new(|| {
+        HeaderValue::from_str(&format!(
+            "default-src 'self'; script-src 'self'{}; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; \
+             frame-ancestors 'none'",
+            ui_assets::inline_script_hashes()
+        ))
+        .ok()
+    });
+    if let Some(policy) = POLICY.as_ref() {
+        headers.insert(CONTENT_SECURITY_POLICY, policy.clone());
+    }
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+}
+pub(crate) fn parse_u64_slice(raw: &[u8]) -> u64 {
+    std::str::from_utf8(raw)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
 }

@@ -1,0 +1,27 @@
+id: default
+groups: {}
+routes:
+  - id: health
+    name: Drop health checks
+    filter: "_raw.includes('GET /health')"
+    pipeline: devnull
+    output: devnull
+    final: true
+  - id: archive
+    name: Archive
+    filter: "true"
+    pipeline: passthru
+    output: lake
+    final: false
+  - id: web
+    name: Web logs
+    filter: "__inputId=='splunk_hec:in_hec' && !C.Net.cidrMatch('10.0.0.0/8', client_ip)"
+    pipeline: web
+    output: splunk
+    final: true
+  - id: rest
+    name: Everything else
+    filter: "true"
+    pipeline: passthru
+    output: default
+    final: true

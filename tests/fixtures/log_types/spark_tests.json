@@ -1,0 +1,81 @@
+{
+  "id": "spark",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "spark/assets/logs/spark_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2020-07-09 03:01:22 INFO  JobScheduler:54 - Started JobScheduler",
+      "expected_custom": {
+        "level": "INFO",
+        "line": 54,
+        "logger": {
+          "name": "JobScheduler"
+        },
+        "timestamp": 1594263682000
+      },
+      "expected_message": "Started JobScheduler",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1594263682000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-07-09 03:01:13 INFO  Master:54 - Starting Spark master at spark://spark-master:7077",
+      "expected_custom": {
+        "level": "INFO",
+        "line": 54,
+        "logger": {
+          "name": "Master"
+        },
+        "timestamp": 1594263673000
+      },
+      "expected_message": "Starting Spark master at spark://spark-master:7077",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1594263673000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-07-09 03:22:24 INFO  Worker:54 - Executor app-20200709030119-0000/379 finished with state EXITED message Command exited with code 1 exitStatus 1",
+      "expected_custom": {
+        "level": "INFO",
+        "line": 54,
+        "logger": {
+          "name": "Worker"
+        },
+        "timestamp": 1594264944000
+      },
+      "expected_message": "Executor app-20200709030119-0000/379 finished with state EXITED message Command exited with code 1 exitStatus 1",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1594264944000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-07-09 03:01:38 WARN  TaskSchedulerImpl:66 - Initial job has not accepted any resources; check your cluster UI to ensure that workers are registered and have sufficient resources",
+      "expected_custom": {
+        "level": "WARN",
+        "line": 66,
+        "logger": {
+          "name": "TaskSchedulerImpl"
+        },
+        "timestamp": 1594263698000
+      },
+      "expected_message": "Initial job has not accepted any resources; check your cluster UI to ensure that workers are registered and have sufficient resources",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1594263698000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

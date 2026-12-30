@@ -1,0 +1,206 @@
+{
+  "id": "datazoom",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "datazoom/assets/logs/datazoom_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"ad\" : {\n    \"ad_blocker\" : false\n  },\n  \"ops_metadata\" : {\n    \"client_ts_ms\" : \"1649345354892\"\n  },\n  \"event\" : {\n    \"type\" : \"error\"\n  }\n}",
+      "expected_custom": {
+        "ad": {
+          "ad_blocker": false
+        },
+        "event": {
+          "type": "error"
+        },
+        "ops_metadata": {
+          "client_ts_ms": "1649345354892"
+        }
+      },
+      "expected_message": "{\n  \"ad\" : {\n    \"ad_blocker\" : false\n  },\n  \"ops_metadata\" : {\n    \"client_ts_ms\" : \"1649345354892\"\n  },\n  \"event\" : {\n    \"type\" : \"error\"\n  }\n}",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1649345354892,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"connector_list\" : \"dz-connector-amplitude,dz-connector-bigquery,dz-connector-datadog,dz-connector-s3\",\n  \"geo_location\" : {\n    \"latitude\" : 10.3099,\n    \"region\" : \"Central Visayas\",\n    \"postal_code\" : \"6000\",\n    \"region_code\" : \"07\",\n    \"longitude\" : 123.893\n  },\n  \"ad\" : {\n    \"ad_blocker\" : false\n  },\n  \"user_details\" : {\n    \"app_session_id\" : \"52679c28-f558-4f5b-971e-1d4dec0e6795\",\n    \"app_session_start_ts_ms\" : 1649775327493,\n    \"content_session_id\" : \"26d0577c-c6b4-411b-bca8-1735e7a11cd4\",\n    \"user_agent\" : \"Mozilla/5.0 (Linux; Android 9; INE-LX2 Build/HUAWEIINE-LX2; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/99.0.4844.73 Mobile Safari/537.36\"\n  },\n  \"custom\" : {\n    \"contentAssetType\" : \"feature\",\n    \"director\" : \"\",\n    \"genreName\" : \"\",\n    \"contentId\" : \"touchyourheart-s001e046\",\n    \"contentTitle\" : \"S1E046 Episode 46\",\n    \"contentGroupId\" : \"touchyourheart\",\n    \"deviceID\" : \"8zJGoMFlHoF7wazo7lLVTX\",\n    \"episodeNumber\" : \"46\",\n    \"userId\" : \"807CCBEA-3E38-457F-B4E1-5B1C22381639\",\n    \"platform\" : \"AndroidApp\",\n    \"contentProvider\" : \"\",\n    \"contentGroupTitle\" : \"Touch Your Heart\",\n    \"cast\" : \"\",\n    \"amplitudeSessionId\" : 1649775306259\n  },\n  \"sampling\" : {\n    \"connector_sampling_rate\" : 100,\n    \"in_sample\" : true\n  },\n  \"dz_connector_id\" : \"dz-connector-datadog\",\n  \"video\" : {\n    \"media_type\" : \"content\",\n    \"title\" : \"\"\n  },\n  \"attempt\" : {\n    \"global_count\" : 0,\n    \"success\" : false,\n    \"local_count\" : 0,\n    \"terminal\" : false\n  },\n  \"network\" : {\n    \"asn_org\" : \"Smart Broadband, Inc\",\n    \"isp\" : \"Smart Broadband, Inc.\",\n    \"client\" : {\n      \"geoip\" : {\n        \"country\" : {\n          \"name\" : \"Philippines\",\n          \"iso_code\" : \"PH\"\n        },\n        \"city\" : {\n          \"name\" : \"Cebu City\"\n        }\n      },\n      \"ip\" : \"175.176.64.208\"\n    },\n    \"asn\" : \"AS10139 Smart Broadband, Inc.\"\n  },\n  \"event_id\" : \"52679c28-f558-4f5b-971e-1d4dec0e6795_00.01332\",\n  \"usr\" : {\n    \"id\" : \"807CCBEA-3E38-457F-B4E1-5B1C22381639\"\n  },\n  \"service\" : \"Shaka Player\",\n  \"connector_config_id\" : \"519b81a2-aa59-49fa-a600-73390ed7bc63\",\n  \"http\" : {\n    \"useragent_details\" : {\n      \"os\" : {\n        \"family\" : \"Android\"\n      },\n      \"browser\" : {\n        \"family\" : \"Chrome\"\n      }\n    }\n  },\n  \"ops_metadata\" : {\n    \"collector_platform\" : \"Web\",\n    \"msg_send_client_ts_ms\" : 1649778172976,\n    \"client_ts_ms\" : 1649778172517,\n    \"connector\" : \"Datadog\",\n    \"server_ts_offset_ms\" : -54782,\n    \"enriched\" : false,\n    \"duplicate\" : false,\n    \"collector\" : \"Shaka Player\",\n    \"customer\" : \"ABS-CBN Corporation\",\n    \"connector_config_name\" : \"Datazoom Debug\",\n    \"configuration_name\" : \"FlixForge Production 1\"\n  },\n  \"page\" : {\n    \"page_url\" : \"https://www.iwanttfc.com/?utm_source=android#!/search?phrase=Touc\",\n    \"dz_sdk_version\" : \"1.91\",\n    \"site_domain\" : \"www.iwanttfc.com\",\n    \"page_title\" : \"iWantTFC\",\n    \"referrer_url\" : \"\"\n  },\n  \"event\" : {\n    \"metrics\" : {\n      \"num_ad_plays\" : 0,\n      \"time_since_last_ad_break_start_ms\" : 0,\n      \"time_since_last_ad_completed_ms\" : 0,\n      \"event_count\" : 1333,\n      \"time_since_last_rendition_change_ms\" : 0,\n      \"time_since_last_heartbeat_ms\" : 250687,\n      \"playback_duration_ads_ms\" : 0,\n      \"time_since_last_milestone_content_ms\" : 0,\n      \"time_since_request_content_ms\" : 2269977,\n      \"num_errors_content\" : 0,\n      \"time_since_started_content_ms\" : 2258444,\n      \"player_viewable\" : false,\n      \"time_since_last_request_ad_ms\" : 0,\n      \"time_since_last_pause_ms\" : 10248,\n      \"stall_count_content\" : 0,\n      \"time_since_last_buffer_start_content_ms\" : 2269973,\n      \"engagement_duration_ms\" : 2845024,\n      \"time_since_last_started_ad_ms\" : 0,\n      \"player_state\" : \"playing\",\n      \"stall_duration_content_ms\" : 0,\n      \"buffer_duration_content_ms\" : 1164,\n      \"content_session_start_ts_ms\" : 1649775902540,\n      \"playback_duration_content_ms\" : 705014,\n      \"time_since_last_stall_start_content_ms\" : 0,\n      \"num_requests_content\" : 13,\n      \"num_content_plays\" : 13,\n      \"time_since_last_milestone_ad_ms\" : 0,\n      \"bandwidth_kbps\" : 10000,\n      \"playback_rate\" : 0,\n      \"num_errors_ads\" : 0,\n      \"time_since_last_buffer_start_ad_ms\" : 0,\n      \"volume_level_percent\" : 0,\n      \"time_since_last_seek_start_ms\" : 70349,\n      \"playback_duration_ms\" : 705014,\n      \"time_since_last_buffer_start_ms\" : 2269973,\n      \"buffer_duration_ms\" : 1164\n    },\n    \"type\" : \"resume\",\n    \"timestamp\" : 1649778119023\n  },\n  \"configuration_id\" : \"6febf53d-48e1-4f23-80c8-6198edd96cfa\",\n  \"device\" : {\n    \"device_id\" : \"ec7bf2e3-30c0-4509-84c7-8f5231099069\",\n    \"os_version\" : \"9\",\n    \"browser_width\" : 360,\n    \"cookies_enabled\" : true,\n    \"device_type\" : \"mobile\",\n    \"browser_version\" : \"4.0\",\n    \"browser_height\" : 710\n  },\n  \"customer_code\" : \"185960d8-ee34-47cb-994e-8b93d8562083\",\n  \"dzMessageType\" : \"player\",\n  \"player\" : {\n    \"subtitles\" : false,\n    \"player_version\" : \"v2.5.23\",\n    \"fullscreen\" : true,\n    \"player_name\" : \"Shaka Player\",\n    \"streaming_type\" : \"VOD\"\n  }\n}",
+      "expected_custom": {
+        "ad": {
+          "ad_blocker": false
+        },
+        "attempt": {
+          "global_count": 0,
+          "local_count": 0,
+          "success": false,
+          "terminal": false
+        },
+        "configuration_id": "6febf53d-48e1-4f23-80c8-6198edd96cfa",
+        "connector_config_id": "519b81a2-aa59-49fa-a600-73390ed7bc63",
+        "connector_list": "dz-connector-amplitude,dz-connector-bigquery,dz-connector-datadog,dz-connector-s3",
+        "custom": {
+          "amplitudeSessionId": 1649775306259,
+          "cast": "",
+          "contentAssetType": "feature",
+          "contentGroupId": "touchyourheart",
+          "contentGroupTitle": "Touch Your Heart",
+          "contentId": "touchyourheart-s001e046",
+          "contentProvider": "",
+          "contentTitle": "S1E046 Episode 46",
+          "deviceID": "8zJGoMFlHoF7wazo7lLVTX",
+          "director": "",
+          "episodeNumber": "46",
+          "genreName": "",
+          "platform": "AndroidApp",
+          "userId": "807CCBEA-3E38-457F-B4E1-5B1C22381639"
+        },
+        "customer_code": "185960d8-ee34-47cb-994e-8b93d8562083",
+        "device": {
+          "browser_height": 710,
+          "browser_version": "4.0",
+          "browser_width": 360,
+          "cookies_enabled": true,
+          "device_id": "ec7bf2e3-30c0-4509-84c7-8f5231099069",
+          "device_type": "mobile",
+          "os_version": "9"
+        },
+        "dzMessageType": "player",
+        "dz_connector_id": "dz-connector-datadog",
+        "event": {
+          "metrics": {
+            "bandwidth_kbps": 10000,
+            "buffer_duration_content_ms": 1164,
+            "buffer_duration_ms": 1164,
+            "content_session_start_ts_ms": 1649775902540,
+            "engagement_duration_ms": 2845024,
+            "event_count": 1333,
+            "num_ad_plays": 0,
+            "num_content_plays": 13,
+            "num_errors_ads": 0,
+            "num_errors_content": 0,
+            "num_requests_content": 13,
+            "playback_duration_ads_ms": 0,
+            "playback_duration_content_ms": 705014,
+            "playback_duration_ms": 705014,
+            "playback_rate": 0,
+            "player_state": "playing",
+            "player_viewable": false,
+            "stall_count_content": 0,
+            "stall_duration_content_ms": 0,
+            "time_since_last_ad_break_start_ms": 0,
+            "time_since_last_ad_completed_ms": 0,
+            "time_since_last_buffer_start_ad_ms": 0,
+            "time_since_last_buffer_start_content_ms": 2269973,
+            "time_since_last_buffer_start_ms": 2269973,
+            "time_since_last_heartbeat_ms": 250687,
+            "time_since_last_milestone_ad_ms": 0,
+            "time_since_last_milestone_content_ms": 0,
+            "time_since_last_pause_ms": 10248,
+            "time_since_last_rendition_change_ms": 0,
+            "time_since_last_request_ad_ms": 0,
+            "time_since_last_seek_start_ms": 70349,
+            "time_since_last_stall_start_content_ms": 0,
+            "time_since_last_started_ad_ms": 0,
+            "time_since_request_content_ms": 2269977,
+            "time_since_started_content_ms": 2258444,
+            "volume_level_percent": 0
+          },
+          "timestamp": 1649778119023,
+          "type": "resume"
+        },
+        "event_id": "52679c28-f558-4f5b-971e-1d4dec0e6795_00.01332",
+        "http": {
+          "useragent_details": {
+            "browser": {
+              "family": "Chrome"
+            },
+            "os": {
+              "family": "Android"
+            }
+          }
+        },
+        "network": {
+          "asn": "AS10139 Smart Broadband, Inc.",
+          "asn_org": "Smart Broadband, Inc",
+          "client": {
+            "geoip": {
+              "city": {
+                "name": "Cebu City"
+              },
+              "country": {
+                "iso_code": "PH",
+                "name": "Philippines"
+              },
+              "location": {
+                "latitude": 10.3099,
+                "longitude": 123.893
+              },
+              "postal_code": "6000",
+              "subdivision": {
+                "iso_code": "07",
+                "name": "Central Visayas"
+              }
+            },
+            "ip": "175.176.64.208"
+          },
+          "isp": "Smart Broadband, Inc."
+        },
+        "ops_metadata": {
+          "client_ts_ms": 1649778172517,
+          "collector": "Shaka Player",
+          "collector_platform": "Web",
+          "configuration_name": "FlixForge Production 1",
+          "connector": "Datadog",
+          "connector_config_name": "Datazoom Debug",
+          "customer": "ABS-CBN Corporation",
+          "duplicate": false,
+          "enriched": false,
+          "msg_send_client_ts_ms": 1649778172976,
+          "server_ts_offset_ms": -54782
+        },
+        "page": {
+          "dz_sdk_version": "1.91",
+          "page_title": "iWantTFC",
+          "page_url": "https://www.iwanttfc.com/?utm_source=android#!/search?phrase=Touc",
+          "referrer_url": "",
+          "site_domain": "www.iwanttfc.com"
+        },
+        "player": {
+          "fullscreen": true,
+          "player_name": "Shaka Player",
+          "player_version": "v2.5.23",
+          "streaming_type": "VOD",
+          "subtitles": false
+        },
+        "sampling": {
+          "connector_sampling_rate": 100,
+          "in_sample": true
+        },
+        "service": "Shaka Player",
+        "user_details": {
+          "app_session_id": "52679c28-f558-4f5b-971e-1d4dec0e6795",
+          "app_session_start_ts_ms": 1649775327493,
+          "content_session_id": "26d0577c-c6b4-411b-bca8-1735e7a11cd4",
+          "user_agent": "Mozilla/5.0 (Linux; Android 9; INE-LX2 Build/HUAWEIINE-LX2; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/99.0.4844.73 Mobile Safari/537.36"
+        },
+        "usr": {
+          "id": "807CCBEA-3E38-457F-B4E1-5B1C22381639"
+        },
+        "video": {
+          "media_type": "content",
+          "title": ""
+        }
+      },
+      "expected_message": "{\n  \"connector_list\" : \"dz-connector-amplitude,dz-connector-bigquery,dz-connector-datadog,dz-connector-s3\",\n  \"geo_location\" : {\n    \"latitude\" : 10.3099,\n    \"region\" : \"Central Visayas\",\n    \"postal_code\" : \"6000\",\n    \"region_code\" : \"07\",\n    \"longitude\" : 123.893\n  },\n  \"ad\" : {\n    \"ad_blocker\" : false\n  },\n  \"user_details\" : {\n    \"app_session_id\" : \"52679c28-f558-4f5b-971e-1d4dec0e6795\",\n    \"app_session_start_ts_ms\" : 1649775327493,\n    \"content_session_id\" : \"26d0577c-c6b4-411b-bca8-1735e7a11cd4\",\n    \"user_agent\" : \"Mozilla/5.0 (Linux; Android 9; INE-LX2 Build/HUAWEIINE-LX2; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/99.0.4844.73 Mobile Safari/537.36\"\n  },\n  \"custom\" : {\n    \"contentAssetType\" : \"feature\",\n    \"director\" : \"\",\n    \"genreName\" : \"\",\n    \"contentId\" : \"touchyourheart-s001e046\",\n    \"contentTitle\" : \"S1E046 Episode 46\",\n    \"contentGroupId\" : \"touchyourheart\",\n    \"deviceID\" : \"8zJGoMFlHoF7wazo7lLVTX\",\n    \"episodeNumber\" : \"46\",\n    \"userId\" : \"807CCBEA-3E38-457F-B4E1-5B1C22381639\",\n    \"platform\" : \"AndroidApp\",\n    \"contentProvider\" : \"\",\n    \"contentGroupTitle\" : \"Touch Your Heart\",\n    \"cast\" : \"\",\n    \"amplitudeSessionId\" : 1649775306259\n  },\n  \"sampling\" : {\n    \"connector_sampling_rate\" : 100,\n    \"in_sample\" : true\n  },\n  \"dz_connector_id\" : \"dz-connector-datadog\",\n  \"video\" : {\n    \"media_type\" : \"content\",\n    \"title\" : \"\"\n  },\n  \"attempt\" : {\n    \"global_count\" : 0,\n    \"success\" : false,\n    \"local_count\" : 0,\n    \"terminal\" : false\n  },\n  \"network\" : {\n    \"asn_org\" : \"Smart Broadband, Inc\",\n    \"isp\" : \"Smart Broadband, Inc.\",\n    \"client\" : {\n      \"geoip\" : {\n        \"country\" : {\n          \"name\" : \"Philippines\",\n          \"iso_code\" : \"PH\"\n        },\n        \"city\" : {\n          \"name\" : \"Cebu City\"\n        }\n      },\n      \"ip\" : \"175.176.64.208\"\n    },\n    \"asn\" : \"AS10139 Smart Broadband, Inc.\"\n  },\n  \"event_id\" : \"52679c28-f558-4f5b-971e-1d4dec0e6795_00.01332\",\n  \"usr\" : {\n    \"id\" : \"807CCBEA-3E38-457F-B4E1-5B1C22381639\"\n  },\n  \"service\" : \"Shaka Player\",\n  \"connector_config_id\" : \"519b81a2-aa59-49fa-a600-73390ed7bc63\",\n  \"http\" : {\n    \"useragent_details\" : {\n      \"os\" : {\n        \"family\" : \"Android\"\n      },\n      \"browser\" : {\n        \"family\" : \"Chrome\"\n      }\n    }\n  },\n  \"ops_metadata\" : {\n    \"collector_platform\" : \"Web\",\n    \"msg_send_client_ts_ms\" : 1649778172976,\n    \"client_ts_ms\" : 1649778172517,\n    \"connector\" : \"Datadog\",\n    \"server_ts_offset_ms\" : -54782,\n    \"enriched\" : false,\n    \"duplicate\" : false,\n    \"collector\" : \"Shaka Player\",\n    \"customer\" : \"ABS-CBN Corporation\",\n    \"connector_config_name\" : \"Datazoom Debug\",\n    \"configuration_name\" : \"FlixForge Production 1\"\n  },\n  \"page\" : {\n    \"page_url\" : \"https://www.iwanttfc.com/?utm_source=android#!/search?phrase=Touc\",\n    \"dz_sdk_version\" : \"1.91\",\n    \"site_domain\" : \"www.iwanttfc.com\",\n    \"page_title\" : \"iWantTFC\",\n    \"referrer_url\" : \"\"\n  },\n  \"event\" : {\n    \"metrics\" : {\n      \"num_ad_plays\" : 0,\n      \"time_since_last_ad_break_start_ms\" : 0,\n      \"time_since_last_ad_completed_ms\" : 0,\n      \"event_count\" : 1333,\n      \"time_since_last_rendition_change_ms\" : 0,\n      \"time_since_last_heartbeat_ms\" : 250687,\n      \"playback_duration_ads_ms\" : 0,\n      \"time_since_last_milestone_content_ms\" : 0,\n      \"time_since_request_content_ms\" : 2269977,\n      \"num_errors_content\" : 0,\n      \"time_since_started_content_ms\" : 2258444,\n      \"player_viewable\" : false,\n      \"time_since_last_request_ad_ms\" : 0,\n      \"time_since_last_pause_ms\" : 10248,\n      \"stall_count_content\" : 0,\n      \"time_since_last_buffer_start_content_ms\" : 2269973,\n      \"engagement_duration_ms\" : 2845024,\n      \"time_since_last_started_ad_ms\" : 0,\n      \"player_state\" : \"playing\",\n      \"stall_duration_content_ms\" : 0,\n      \"buffer_duration_content_ms\" : 1164,\n      \"content_session_start_ts_ms\" : 1649775902540,\n      \"playback_duration_content_ms\" : 705014,\n      \"time_since_last_stall_start_content_ms\" : 0,\n      \"num_requests_content\" : 13,\n      \"num_content_plays\" : 13,\n      \"time_since_last_milestone_ad_ms\" : 0,\n      \"bandwidth_kbps\" : 10000,\n      \"playback_rate\" : 0,\n      \"num_errors_ads\" : 0,\n      \"time_since_last_buffer_start_ad_ms\" : 0,\n      \"volume_level_percent\" : 0,\n      \"time_since_last_seek_start_ms\" : 70349,\n      \"playback_duration_ms\" : 705014,\n      \"time_since_last_buffer_start_ms\" : 2269973,\n      \"buffer_duration_ms\" : 1164\n    },\n    \"type\" : \"resume\",\n    \"timestamp\" : 1649778119023\n  },\n  \"configuration_id\" : \"6febf53d-48e1-4f23-80c8-6198edd96cfa\",\n  \"device\" : {\n    \"device_id\" : \"ec7bf2e3-30c0-4509-84c7-8f5231099069\",\n    \"os_version\" : \"9\",\n    \"browser_width\" : 360,\n    \"cookies_enabled\" : true,\n    \"device_type\" : \"mobile\",\n    \"browser_version\" : \"4.0\",\n    \"browser_height\" : 710\n  },\n  \"customer_code\" : \"185960d8-ee34-47cb-994e-8b93d8562083\",\n  \"dzMessageType\" : \"player\",\n  \"player\" : {\n    \"subtitles\" : false,\n    \"player_version\" : \"v2.5.23\",\n    \"fullscreen\" : true,\n    \"player_name\" : \"Shaka Player\",\n    \"streaming_type\" : \"VOD\"\n  }\n}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1649778172517,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

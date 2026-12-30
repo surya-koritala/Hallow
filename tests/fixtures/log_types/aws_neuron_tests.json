@@ -1,0 +1,90 @@
+{
+  "id": "aws_neuron",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "aws_neuron/assets/logs/aws_neuron_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "INFO:Neuron:Number of arithmetic operators (pre-compilation) before = 565, fused = 548, percent fused = 96.99%",
+      "expected_custom": {
+        "level": "INFO"
+      },
+      "expected_message": "Number of arithmetic operators (pre-compilation) before = 565, fused = 548, percent fused = 96.99%",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "INFO:Neuron: => aten::Int: 96",
+      "expected_custom": {
+        "count": 96,
+        "level": "INFO",
+        "operator": {
+          "library": "aten",
+          "type": "Int"
+        }
+      },
+      "expected_message": "aten::Int: 96",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "INFO:Neuron: => aten::embedding: 3 [not supported]",
+      "expected_custom": {
+        "count": 3,
+        "level": "INFO",
+        "not_compiled_msg": "not supported",
+        "operator": {
+          "library": "aten",
+          "type": "embedding"
+        }
+      },
+      "expected_message": "aten::embedding: 3 [not supported]",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2024-11-15 10:38:24.000103:  4938  ERROR ||NEURON_CC_WRAPPER||: Compilation failed for /tmp/ubuntu/neuroncc_compile_workdir/cf6cf570-d889-4a0c-a821-719e225d9bc8/model.MODULE_16150394314145281873+d7517139.hlo_module.pb after 0 retries.",
+      "expected_custom": {
+        "date": 1731667104000,
+        "level": "ERROR",
+        "pid": 4938
+      },
+      "expected_message": "||NEURON_CC_WRAPPER||: Compilation failed for /tmp/ubuntu/neuroncc_compile_workdir/cf6cf570-d889-4a0c-a821-719e225d9bc8/model.MODULE_16150394314145281873+d7517139.hlo_module.pb after 0 retries.",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2024-Nov-15 13:35:03.0879  6475:6475  ERROR   NRT:nrt_allocate_neuron_cores               NeuronCore(s) not available - Requested:16 Available:4",
+      "expected_custom": {
+        "date": 1731677703087,
+        "level": "ERROR",
+        "pid": 6475,
+        "tid": 6475
+      },
+      "expected_message": "  NRT:nrt_allocate_neuron_cores               NeuronCore(s) not available - Requested:16 Available:4",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,110 @@
+{
+  "id": "appomni",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "appomni/assets/logs/appomni_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"@timestamp\" : \"2025-01-23T21:05:49.315Z\",\n  \"appomni\" : {\n    \"alert\" : {\n      \"channel\" : \"prod\"\n    },\n    \"organization\" : {\n      \"id\" : 25\n    },\n    \"event\" : {\n      \"sortable_event_id\" : \"01JJAFRJ8345TFD7RSYPFG6HK4\",\n      \"sortable_ingest_id\" : \"01JJAG2QHJHEGBR2JJ5HPG46F4\",\n      \"id\" : \"5e2c0a65-5e08-56a3-8ff6-dd7614c4ea11\",\n      \"dataset\" : \"appomni_alert\"\n    }\n  },\n  \"related\" : {\n    \"identity\" : [ \"bb266b26-76a7-49b7-9c31-df989427453e\" ],\n    \"ip\" : [ \"174.85.87.80\" ],\n    \"services\" : {\n      \"id\" : [ 11169 ],\n      \"type\" : [ \"okta\" ]\n    },\n    \"event\" : [ \"6f63ac57-e033-50b3-979d-fd3d4d81f110\" ],\n    \"user\" : [ \"jtesarz@appomni.com\" ]\n  },\n  \"rule\" : {\n    \"name\" : \"MFA Modified for Admin User\",\n    \"ruleset\" : \"1423ff39-3250-4d53-aafb-142e740668bd\",\n    \"threat\" : {\n      \"framework\" : \"MITRE ATT&CK\",\n      \"technique\" : {\n        \"name\" : [ \"Account Manipulation\" ],\n        \"id\" : [ \"T1098\" ]\n      },\n      \"tactic\" : {\n        \"name\" : [ \"Persistence\" ],\n        \"id\" : [ \"TA0003\" ]\n      }\n    },\n    \"uuid\" : \"93075872-2e3f-401a-846c-7ad54dd30d07\",\n    \"version\" : \"1\"\n  },\n  \"event\" : {\n    \"severity\" : 3,\n    \"created\" : \"2025-01-23T21:11:22.418Z\",\n    \"kind\" : \"alert\"\n  },\n  \"message\" : \"MFA was modified for an admin user in 'Okta'\",\n  \"version\" : \"2.0.0\"\n}",
+      "expected_custom": {
+        "@timestamp": "2025-01-23T21:05:49.315Z",
+        "appomni": {
+          "alert": {
+            "channel": "prod"
+          },
+          "event": {
+            "id": "5e2c0a65-5e08-56a3-8ff6-dd7614c4ea11",
+            "kind": "alert",
+            "sortable_event_id": "01JJAFRJ8345TFD7RSYPFG6HK4",
+            "sortable_ingest_id": "01JJAG2QHJHEGBR2JJ5HPG46F4"
+          },
+          "evt": {
+            "severity": "Low"
+          },
+          "mitre": {
+            "attack": {
+              "framework": "MITRE ATT&CK",
+              "tactic": {
+                "id": [
+                  "TA0003"
+                ],
+                "name": [
+                  "Persistence"
+                ]
+              },
+              "technique": {
+                "id": [
+                  "T1098"
+                ],
+                "name": [
+                  "Account Manipulation"
+                ]
+              }
+            }
+          },
+          "organization": {
+            "id": 25
+          },
+          "related": {
+            "event": [
+              "6f63ac57-e033-50b3-979d-fd3d4d81f110"
+            ]
+          },
+          "rule": {
+            "name": "MFA Modified for Admin User"
+          }
+        },
+        "event": {
+          "created": "2025-01-23T21:11:22.418Z"
+        },
+        "logger": {
+          "name": "appomni_alert"
+        },
+        "network": {
+          "client": {
+            "ip": {
+              "ipAddress": {
+                "invalidAddress": "[174.85.87.80]"
+              }
+            }
+          }
+        },
+        "related": {
+          "identity": [
+            "bb266b26-76a7-49b7-9c31-df989427453e"
+          ],
+          "ip": [
+            "174.85.87.80"
+          ],
+          "services": {
+            "id": [
+              11169
+            ],
+            "type": [
+              "okta"
+            ]
+          }
+        },
+        "rule": {
+          "ruleset": "1423ff39-3250-4d53-aafb-142e740668bd",
+          "uuid": "93075872-2e3f-401a-846c-7ad54dd30d07",
+          "version": "1"
+        },
+        "usr": {
+          "name": [
+            "jtesarz@appomni.com"
+          ]
+        },
+        "version": "2.0.0"
+      },
+      "expected_message": "MFA was modified for an admin user in 'Okta'",
+      "expected_status": null,
+      "expected_service": "okta",
+      "expected_timestamp": 1737666349315,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

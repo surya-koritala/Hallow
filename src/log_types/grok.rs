@@ -1,0 +1,3602 @@
+//! Linear-time Grok compiler and evaluator targeting `regex-automata`.
+//!
+//! Supports both Datadog grok matcher syntax (including `supportRules`, `matchRules`,
+//! parameterized `regex(...)` / `date(...)` / `boolean(...)`, and post-capture filters
+//! such as `nullIf`, `scale`, `keyvalue`, `array`, `json`, `csv`, `querystring`,
+//! `lowercase`, `uppercase`, `integer`, `number`, `boolean`, `xml`, `rubyhash`) and
+//! Logstash `%{PATTERN:field[:type]}` syntax.
+//!
+//! All rules compile once at startup or live reload into linear-time
+//! [`regex_automata::meta::Regex`] automata. Unsupported constructs (such as
+//! backreferences or general lookbehinds) return a clear [`GrokError`] and are never
+//! silently skipped.
+
+use regex_automata::meta::Regex as MetaRegex;
+use regex_automata::util::captures::Captures;
+use regex_automata::util::syntax;
+use regex_automata::{Anchored, Input};
+use serde_json::{Map, Number, Value};
+use std::collections::{HashMap, HashSet};
+use std::fmt::{self, Write as _};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Maximum rule expansion depth to guard against cyclic or runaway support rules.
+const MAX_EXPANSION_DEPTH: usize = 32;
+
+/// Maximum regex NFA size in bytes when compiling complex grok rules (32 MiB).
+const MAX_NFA_SIZE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Return current UTC wall-clock time as epoch milliseconds.
+#[must_use]
+pub fn current_utc_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Error returned when compiling a Datadog or Logstash grok rule set fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrokError {
+    InvalidSyntax {
+        rule: String,
+        message: String,
+    },
+    UnknownMatcher {
+        rule: String,
+        matcher: String,
+    },
+    UnsupportedConstruct {
+        rule: String,
+        construct: String,
+    },
+    CyclicRule {
+        rule: String,
+    },
+    InvalidFilter {
+        rule: String,
+        filter: String,
+        message: String,
+    },
+    RegexCompile {
+        rule: String,
+        source: String,
+    },
+}
+
+impl fmt::Display for GrokError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSyntax { rule, message } => {
+                write!(f, "grok syntax error in rule '{rule}': {message}")
+            }
+            Self::UnknownMatcher { rule, matcher } => {
+                write!(f, "unknown grok matcher '{matcher}' in rule '{rule}'")
+            }
+            Self::UnsupportedConstruct { rule, construct } => {
+                write!(
+                    f,
+                    "unsupported regex construct '{construct}' in rule '{rule}'"
+                )
+            }
+            Self::CyclicRule { rule } => write!(f, "cyclic grok rule reference involving '{rule}'"),
+            Self::InvalidFilter {
+                rule,
+                filter,
+                message,
+            } => write!(
+                f,
+                "invalid grok filter '{filter}' in rule '{rule}': {message}"
+            ),
+            Self::RegexCompile { rule, source } => {
+                write!(f, "failed to compile regex for rule '{rule}': {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GrokError {}
+
+/// Value coercion implied by the matcher itself.
+#[derive(Debug, Clone)]
+enum MatcherKind {
+    Str,
+    Integer,
+    Number,
+    Boolean {
+        true_pat: Option<MetaRegex>,
+        false_pat: Option<MetaRegex>,
+    },
+    Date(DateFormat),
+}
+
+/// Post-capture Datadog / Logstash filter applied to a matched field.
+#[derive(Debug, Clone)]
+enum GrokFilter {
+    NullIf(String),
+    Lowercase,
+    Uppercase,
+    Integer,
+    Number,
+    Boolean,
+    Scale(f64),
+    Json,
+    Querystring,
+    Xml,
+    RubyHash,
+    KeyValue {
+        delim: String,
+        value_chars: String,
+        quote_chars: String,
+        pair_delim: String,
+    },
+    Array {
+        open: Option<char>,
+        close: Option<char>,
+        sep: String,
+    },
+    Csv {
+        headers: Vec<String>,
+        sep: char,
+        quote: char,
+    },
+}
+
+/// Mapping from a regex capture group index to an output attribute path and conversions.
+#[derive(Debug, Clone)]
+struct CaptureBinding {
+    group_idx: usize,
+    dest: Option<String>,
+    kind: MatcherKind,
+    filter: Option<GrokFilter>,
+}
+
+/// Zero-width assertion evaluated in linear time after the base `MetaRegex` matches.
+#[derive(Debug, Clone)]
+struct ZeroWidthGuard {
+    group_idx: usize,
+    negate: bool,
+    regex: MetaRegex,
+}
+
+/// Metadata about the matched grok rule, used by auto-detection to distinguish specific
+/// structural rules from generic catch-all rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrokMatchInfo<'a> {
+    pub rule_name: &'a str,
+    pub is_catch_all: bool,
+    pub has_literals: bool,
+    pub extracted_fields: usize,
+}
+
+/// One compiled grok rule (or variant for guarded optional branches).
+#[derive(Debug, Clone)]
+struct CompiledGrokRule {
+    name: String,
+    regex: MetaRegex,
+    bindings: Vec<CaptureBinding>,
+    guards: Vec<ZeroWidthGuard>,
+    literals: Vec<String>,
+    is_catch_all: bool,
+}
+
+/// Compiled linear-time Grok parser (Datadog or Logstash).
+#[derive(Debug, Clone)]
+pub struct CompiledGrokParser {
+    rules: Vec<CompiledGrokRule>,
+}
+
+impl CompiledGrokParser {
+    /// Compile Datadog `supportRules` and `matchRules` into linear-time `regex-automata` rules.
+    ///
+    /// # Errors
+    /// Returns [`GrokError`] on syntax errors, unknown matchers, cyclic references,
+    /// unsupported regex constructs, invalid filters, or regex compilation failures.
+    pub fn compile_datadog(support_rules: &str, match_rules: &str) -> Result<Self, GrokError> {
+        let mut rule_table: HashMap<String, String> = HashMap::new();
+        for (name, body) in parse_rule_block(support_rules)? {
+            rule_table.insert(name, body);
+        }
+
+        let match_defs = parse_rule_block(match_rules)?;
+        // Pre-populate match rules so earlier match rules can reference later match rules
+        // (e.g. `strimzi_raw_log` referencing `strimzi_k8s`).
+        for (name, body) in &match_defs {
+            rule_table
+                .entry(name.clone())
+                .or_insert_with(|| body.clone());
+        }
+        let mut compiled = Vec::with_capacity(match_defs.len());
+
+        for (name, body) in match_defs {
+            let variants = compile_datadog_rule(&name, &body, &rule_table)?;
+            compiled.extend(variants);
+        }
+
+        Ok(Self { rules: compiled })
+    }
+
+    /// Compile Logstash grok rules (`%{PATTERN}` / `%{PATTERN:field}` / `%{PATTERN:field:type}`).
+    ///
+    /// # Errors
+    /// Returns [`GrokError`] if any pattern is unknown, cyclic, or unsupported by linear-time regex.
+    pub fn compile_logstash(
+        extra_patterns: &[(String, String)],
+        rules: &[(String, String)],
+    ) -> Result<Self, GrokError> {
+        let mut table = logstash_builtin_patterns();
+        for (k, v) in extra_patterns {
+            table.insert(k.clone(), v.clone());
+        }
+        let mut compiled = Vec::with_capacity(rules.len());
+        for (name, pattern) in rules {
+            compiled.push(compile_logstash_rule(name, pattern, &table)?);
+        }
+        Ok(Self { rules: compiled })
+    }
+
+    /// Compile a single unnamed Logstash grok pattern.
+    ///
+    /// # Errors
+    /// Returns [`GrokError`] if the pattern fails to compile.
+    pub fn compile_single_logstash(pattern: &str) -> Result<Self, GrokError> {
+        Self::compile_logstash(&[], &[("rule".to_owned(), pattern.to_owned())])
+    }
+
+    /// The fields that the rules write.
+    pub fn fields(&self) -> impl Iterator<Item = &str> {
+        let bindings = self.rules.iter().flat_map(|rule| &rule.bindings);
+        bindings.filter_map(|b| b.dest.as_deref())
+    }
+
+    /// Number of compiled rule automata.
+    #[must_use]
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Collect constant literal substrings from all compiled rules for multi-pattern detection.
+    #[must_use]
+    pub fn anchor_literals(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for r in &self.rules {
+            for lit in &r.literals {
+                if seen.insert(lit.as_str()) {
+                    out.push(lit.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Parse `input` with the first matching rule, resolving yearless dates around the current UTC time.
+    #[must_use]
+    pub fn parse<'a>(&'a self, input: &str) -> Option<(&'a str, Map<String, Value>)> {
+        self.parse_at(input, current_utc_epoch_ms())
+    }
+
+    /// Parse `input` resolving yearless dates to the nearest date around `received_ms` (UTC epoch ms).
+    #[must_use]
+    pub fn parse_at<'a>(
+        &'a self,
+        input: &str,
+        received_ms: i64,
+    ) -> Option<(&'a str, Map<String, Value>)> {
+        let mut out = Map::new();
+        let name = self.parse_into(input, received_ms, &mut out)?;
+        Some((name, out))
+    }
+
+    /// Parse `input` into an existing `Map`, resolving yearless dates around `received_ms` (UTC epoch ms).
+    pub fn parse_into<'a>(
+        &'a self,
+        input: &str,
+        received_ms: i64,
+        out: &mut Map<String, Value>,
+    ) -> Option<&'a str> {
+        self.parse_into_detailed(input, received_ms, out)
+            .map(|info| info.rule_name)
+    }
+
+    /// Parse `input` into an existing `Map`, returning detailed rule metadata on match.
+    pub fn parse_into_detailed<'a>(
+        &'a self,
+        input: &str,
+        received_ms: i64,
+        out: &mut Map<String, Value>,
+    ) -> Option<GrokMatchInfo<'a>> {
+        let trimmed = input.trim_end_matches([' ', '\t', '\r', '\n']);
+        let search = Input::new(trimmed).anchored(Anchored::Yes);
+        for rule in &self.rules {
+            // Most rules do not fit, and to see that takes no captures.
+            if rule.regex.search_half(&search).is_none() {
+                continue;
+            }
+            let mut caps = rule.regex.create_captures();
+            rule.regex.captures(search.clone(), &mut caps);
+            if !caps.is_match() {
+                continue;
+            }
+            if !check_guards(trimmed, &caps, &rule.guards) {
+                continue;
+            }
+            let Some(extracted_fields) =
+                apply_bindings(trimmed, &caps, &rule.bindings, received_ms, out)
+            else {
+                continue;
+            };
+            return Some(GrokMatchInfo {
+                rule_name: rule.name.as_str(),
+                is_catch_all: rule.is_catch_all,
+                has_literals: !rule.literals.is_empty(),
+                extracted_fields,
+            });
+        }
+        None
+    }
+}
+
+fn check_guards(input: &str, caps: &Captures, guards: &[ZeroWidthGuard]) -> bool {
+    for g in guards {
+        let Some(span) = caps.get_group(g.group_idx) else {
+            continue;
+        };
+        let tail = &input[span.start..];
+        let matched = g.regex.is_match(Input::new(tail).anchored(Anchored::Yes));
+        if g.negate && matched {
+            return false;
+        }
+        if !g.negate && !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn apply_bindings(
+    input: &str,
+    caps: &Captures,
+    bindings: &[CaptureBinding],
+    received_ms: i64,
+    out: &mut Map<String, Value>,
+) -> Option<usize> {
+    // Stage into a temporary map so a failed date/integer/filter match doesn't pollute `out`
+    // if a later rule could match.
+    let mut staged = Map::new();
+    let mut replace_paths: Vec<String> = Vec::new();
+    for b in bindings {
+        let Some(span) = caps.get_group(b.group_idx) else {
+            continue;
+        };
+        let raw = &input[span.start..span.end];
+        let typed = coerce_matcher_value(raw, &b.kind, received_ms)?;
+        let final_val = match &b.filter {
+            Some(flt) => match apply_filter(typed, raw, flt) {
+                FilterOutcome::Value(v) => v,
+                FilterOutcome::Skip => continue,
+                FilterOutcome::Fail => return None,
+                FilterOutcome::MergeRoot(map) => {
+                    if let Some(dest) = &b.dest {
+                        if dest.is_empty() {
+                            merge_maps(&mut staged, map);
+                        } else {
+                            set_nested_value(&mut staged, dest, Value::Object(map));
+                            replace_paths.push(dest.clone());
+                        }
+                    } else {
+                        merge_maps(&mut staged, map);
+                    }
+                    continue;
+                }
+            },
+            None => typed,
+        };
+        if let Some(dest) = &b.dest
+            && !dest.is_empty()
+        {
+            if matches!(&final_val, Value::String(s) if s.is_empty()) {
+                continue;
+            }
+            set_nested_value(&mut staged, dest, final_val);
+        }
+    }
+    let extracted_count = staged.len();
+    for path in &replace_paths {
+        clear_nested_path(out, path);
+    }
+    merge_maps(out, staged);
+    Some(extracted_count)
+}
+
+fn coerce_matcher_value(raw: &str, kind: &MatcherKind, received_ms: i64) -> Option<Value> {
+    match kind {
+        MatcherKind::Str => Some(Value::String(raw.to_owned())),
+        MatcherKind::Integer => parse_int_value(raw).map(|i| Value::Number(Number::from(i))),
+        MatcherKind::Number => {
+            parse_float_value(raw).and_then(|f| Number::from_f64(f).map(Value::Number))
+        }
+        MatcherKind::Boolean {
+            true_pat,
+            false_pat,
+        } => {
+            if let Some(tp) = true_pat
+                && tp.is_match(Input::new(raw).anchored(Anchored::Yes))
+            {
+                return Some(Value::Bool(true));
+            }
+            if let Some(fp) = false_pat
+                && fp.is_match(Input::new(raw).anchored(Anchored::Yes))
+            {
+                return Some(Value::Bool(false));
+            }
+            if raw.eq_ignore_ascii_case("true") {
+                Some(Value::Bool(true))
+            } else if raw.eq_ignore_ascii_case("false") {
+                Some(Value::Bool(false))
+            } else {
+                None
+            }
+        }
+        MatcherKind::Date(fmt) => fmt
+            .parse_epoch_ms(raw, received_ms)
+            .map(|ms| Value::Number(Number::from(ms))),
+    }
+}
+
+fn parse_int_value(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return i64::from_str_radix(hex, 16).ok();
+    }
+    if let Ok(v) = s.parse::<i64>() {
+        return Some(v);
+    }
+    if let Ok(f) = s.parse::<f64>()
+        && f.is_finite()
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        return Some(f as i64);
+    }
+    None
+}
+
+fn parse_float_value(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.contains(',') {
+        let cleaned = s.replace(',', "");
+        cleaned.parse::<f64>().ok().filter(|f| f.is_finite())
+    } else {
+        s.parse::<f64>().ok().filter(|f| f.is_finite())
+    }
+}
+
+enum FilterOutcome {
+    Value(Value),
+    Skip,
+    Fail,
+    MergeRoot(Map<String, Value>),
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_filter(val: Value, raw: &str, filter: &GrokFilter) -> FilterOutcome {
+    match filter {
+        GrokFilter::NullIf(needle) => {
+            if raw == needle {
+                FilterOutcome::Skip
+            } else {
+                FilterOutcome::Value(val)
+            }
+        }
+        GrokFilter::Lowercase => match val {
+            Value::String(s) => FilterOutcome::Value(Value::String(s.to_lowercase())),
+            other => FilterOutcome::Value(other),
+        },
+        GrokFilter::Uppercase => match val {
+            Value::String(s) => FilterOutcome::Value(Value::String(s.to_uppercase())),
+            other => FilterOutcome::Value(other),
+        },
+        GrokFilter::Integer => parse_int_value(raw).map_or(FilterOutcome::Skip, |i| {
+            FilterOutcome::Value(Value::Number(Number::from(i)))
+        }),
+        GrokFilter::Number => parse_float_value(raw)
+            .and_then(Number::from_f64)
+            .map_or(FilterOutcome::Skip, |n| {
+                FilterOutcome::Value(Value::Number(n))
+            }),
+        GrokFilter::Boolean => {
+            if raw.eq_ignore_ascii_case("true") || raw == "1" {
+                FilterOutcome::Value(Value::Bool(true))
+            } else if raw.eq_ignore_ascii_case("false") || raw == "0" {
+                FilterOutcome::Value(Value::Bool(false))
+            } else {
+                FilterOutcome::Skip
+            }
+        }
+        GrokFilter::Scale(factor) => {
+            let scaled = match &val {
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        #[allow(clippy::cast_precision_loss)]
+                        let res = (i as f64) * factor;
+                        #[allow(clippy::cast_precision_loss)]
+                        let max_i64_f64 = i64::MAX as f64;
+                        if factor.fract() == 0.0 && res.is_finite() && res.abs() < max_i64_f64 {
+                            #[allow(clippy::cast_possible_truncation)]
+                            Some(Value::Number(Number::from(res.round() as i64)))
+                        } else {
+                            Number::from_f64(res).map(Value::Number)
+                        }
+                    } else {
+                        n.as_f64().and_then(|f| {
+                            let res = f * factor;
+                            Number::from_f64(res).map(Value::Number)
+                        })
+                    }
+                }
+                _ => parse_float_value(raw)
+                    .and_then(|f| Number::from_f64(f * factor).map(Value::Number)),
+            };
+            scaled.map_or(FilterOutcome::Skip, FilterOutcome::Value)
+        }
+        GrokFilter::Json => match serde_json::from_str::<Value>(raw.trim()) {
+            Ok(Value::Object(mut map)) => {
+                strip_empty_json_values(&mut map);
+                FilterOutcome::MergeRoot(map)
+            }
+            Ok(other) => FilterOutcome::Value(other),
+            Err(_) => FilterOutcome::Fail,
+        },
+        GrokFilter::Querystring => {
+            let map = parse_querystring_map(raw);
+            if map.is_empty() {
+                FilterOutcome::Skip
+            } else {
+                FilterOutcome::MergeRoot(map)
+            }
+        }
+        GrokFilter::KeyValue {
+            delim,
+            value_chars,
+            quote_chars,
+            pair_delim,
+        } => {
+            let map = parse_keyvalue_map(raw, delim, value_chars, quote_chars, pair_delim);
+            if map.is_empty() {
+                FilterOutcome::Skip
+            } else {
+                FilterOutcome::MergeRoot(map)
+            }
+        }
+        GrokFilter::Array { open, close, sep } => {
+            let mut s = raw.trim();
+            if let Some(o) = *open {
+                s = s.strip_prefix(o).unwrap_or(s);
+            }
+            if let Some(c) = *close {
+                s = s.strip_suffix(c).unwrap_or(s);
+            }
+            let s = s.trim();
+            if s.is_empty() {
+                return FilterOutcome::Skip;
+            }
+            let items: Vec<Value> = s
+                .split(sep.as_str())
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(|item| Value::String(strip_matching_quotes(item).to_owned()))
+                .collect();
+            FilterOutcome::Value(Value::Array(items))
+        }
+        GrokFilter::Csv {
+            headers,
+            sep,
+            quote,
+        } => {
+            let map = parse_csv_map(raw, headers, *sep, *quote);
+            if map.is_empty() {
+                FilterOutcome::Skip
+            } else {
+                FilterOutcome::MergeRoot(map)
+            }
+        }
+        GrokFilter::Xml => {
+            let map = parse_simple_xml_map(raw);
+            if map.is_empty() {
+                FilterOutcome::Skip
+            } else {
+                FilterOutcome::MergeRoot(map)
+            }
+        }
+        GrokFilter::RubyHash => {
+            let map = parse_ruby_hash_map(raw);
+            if map.is_empty() {
+                FilterOutcome::Skip
+            } else {
+                FilterOutcome::MergeRoot(map)
+            }
+        }
+    }
+}
+
+/// Set a dotted attribute path inside a nested JSON object, creating intermediate maps.
+pub fn set_nested_value(root: &mut Map<String, Value>, path: &str, value: Value) {
+    let mut parts = path.split('.').filter(|p| !p.is_empty()).peekable();
+    let mut cur = root;
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            cur.insert(part.to_owned(), value);
+            return;
+        }
+        let entry = cur
+            .entry(part.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(Map::new());
+        }
+        if let Value::Object(next_map) = entry {
+            cur = next_map;
+        } else {
+            return;
+        }
+    }
+}
+
+fn clear_nested_path(root: &mut Map<String, Value>, path: &str) {
+    let mut parts = path.split('.').filter(|p| !p.is_empty()).peekable();
+    let mut cur = root;
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            cur.remove(part);
+            return;
+        }
+        let Some(Value::Object(next)) = cur.get_mut(part) else {
+            return;
+        };
+        cur = next;
+    }
+}
+
+fn strip_empty_json_values(map: &mut Map<String, Value>) {
+    map.retain(|_, v| !v.is_null() && !matches!(v, Value::Array(a) if a.is_empty()));
+    for v in map.values_mut() {
+        if let Value::Object(child) = v {
+            strip_empty_json_values(child);
+        }
+    }
+}
+
+/// Recursively merge `src` into `dst` (right-biased on leaf conflicts).
+pub fn merge_maps(dst: &mut Map<String, Value>, src: Map<String, Value>) {
+    for (k, v) in src {
+        match (dst.get_mut(&k), v) {
+            (Some(Value::Object(dst_child)), Value::Object(src_child)) => {
+                merge_maps(dst_child, src_child);
+            }
+            (_, val) => {
+                dst.insert(k, val);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Rule Block Parsing
+// ============================================================================
+
+fn parse_rule_block(block: &str) -> Result<Vec<(String, String)>, GrokError> {
+    let mut out = Vec::new();
+    for raw_line in block.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(ws_idx) = line.find(|c: char| c.is_ascii_whitespace()) else {
+            return Err(GrokError::InvalidSyntax {
+                rule: line.to_owned(),
+                message: "expected '<rule_name> <pattern>'".to_owned(),
+            });
+        };
+        let name = line[..ws_idx].trim();
+        let pattern = line[ws_idx..].trim_start();
+        if name.is_empty() || pattern.is_empty() {
+            return Err(GrokError::InvalidSyntax {
+                rule: name.to_owned(),
+                message: "empty rule name or pattern".to_owned(),
+            });
+        }
+        out.push((name.to_owned(), pattern.to_owned()));
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Datadog Grok Compiler
+// ============================================================================
+
+struct CompileCtx<'a> {
+    rule_name: &'a str,
+    table: &'a HashMap<String, String>,
+    next_group: usize,
+    bindings: Vec<CaptureBinding>,
+    guards: Vec<ZeroWidthGuard>,
+    literals: Vec<String>,
+}
+
+fn compile_datadog_rule(
+    name: &str,
+    body: &str,
+    table: &HashMap<String, String>,
+) -> Result<Vec<CompiledGrokRule>, GrokError> {
+    // Inline any support rules that contain negative lookahead `(?!)` before checking
+    // for guarded optional branches `(?:... (?!...) ...)?` so rules like postgres `_pg_body`
+    // expand cleanly into linear-time variants.
+    let pre_inlined = inline_nla_support_rules(body, table, 0);
+    let expanded_variants = split_guarded_optional_variants(&pre_inlined);
+    let mut results = Vec::with_capacity(expanded_variants.len());
+
+    for variant_body in expanded_variants {
+        let mut ctx = CompileCtx {
+            rule_name: name,
+            table,
+            next_group: 1,
+            bindings: Vec::new(),
+            guards: Vec::new(),
+            literals: Vec::new(),
+        };
+        let mut stack = HashSet::new();
+        stack.insert(name.to_owned());
+        let expanded = expand_datadog_pattern(&variant_body, &mut ctx, &mut stack, 0)?;
+        let anchored = format!("^(?:{expanded})$");
+        let regex = compile_meta_regex(name, &anchored)?;
+        let is_catch_all = probe_is_catch_all(&regex, &ctx.guards);
+        results.push(CompiledGrokRule {
+            name: name.to_owned(),
+            regex,
+            bindings: ctx.bindings,
+            guards: ctx.guards,
+            literals: ctx.literals,
+            is_catch_all,
+        });
+    }
+    Ok(results)
+}
+
+/// Synthetic generic log lines used once at compile time to flag catch-all grok rules
+/// (rules that accept generic text, syslog, JSON, key-value, CSV, or CLF access logs
+/// without requiring format-specific markers).
+const GENERIC_LOG_PROBES: &[&str] = &[
+    "hello world",
+    "2026-01-01T00:00:00Z INFO hello world",
+    "2026-01-01T00:00:00.000Z INFO hello world",
+    "2026-01-01 00:00:00 INFO hello world",
+    "2026-01-01 00:00:00,000 INFO hello world",
+    "2026/01/01 00:00:00 [info] hello world",
+    "[2026-01-01 00:00:00] INFO hello world",
+    "Jan  1 00:00:00 host app[123]: hello world",
+    "<134>Jan  1 00:00:00 host app[123]: hello world",
+    "<134>1 2026-01-01T00:00:00Z host app 123 - - hello world",
+    "<134>2026-01-01T00:00:00Z host app: hello world",
+    r#"{"message":"hello","level":"info","timestamp":1700000000000,"status":"ok"}"#,
+    "{\n  \"message\" : \"hello\",\n  \"level\" : \"info\",\n  \"timestamp\" : 1700000000000\n}",
+    "key1=val1 key2=val2 key3=val3",
+    r#"127.0.0.1 - frank [13/Jul/2016:10:55:36 +0000] "GET /index.html HTTP/1.1" 200 1234 "-" "Mozilla/5.0""#,
+    r#"127.0.0.1 - frank "GET /index.html HTTP/1.1" 200"#,
+    "1,2,3,4,5,6,7,8,9,10",
+    "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p",
+    "I0101 00:00:00.000000       1 main.go:10] hello world",
+];
+
+fn probe_is_catch_all(regex: &MetaRegex, guards: &[ZeroWidthGuard]) -> bool {
+    let mut caps = regex.create_captures();
+    for &probe in GENERIC_LOG_PROBES {
+        caps.clear();
+        regex.captures(Input::new(probe).anchored(Anchored::Yes), &mut caps);
+        if caps.is_match() && check_guards(probe, &caps, guards) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rule_contains_nla(name: &str, table: &HashMap<String, String>, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let Some(body) = table.get(name) else {
+        return false;
+    };
+    if body.contains("(?!") {
+        return true;
+    }
+    let Ok(toks) = tokenize_grok_pattern(body, name) else {
+        return false;
+    };
+    toks.iter().any(|t| match t {
+        GrokToken::Matcher(inv) if inv.args.is_none() => {
+            rule_contains_nla(&inv.name, table, depth + 1)
+        }
+        _ => false,
+    })
+}
+
+fn inline_nla_support_rules(body: &str, table: &HashMap<String, String>, depth: usize) -> String {
+    if depth > 8 {
+        return body.to_owned();
+    }
+    let Ok(toks) = tokenize_grok_pattern(body, "inline") else {
+        return body.to_owned();
+    };
+    let mut changed = false;
+    let mut out = String::with_capacity(body.len());
+    for tok in toks {
+        match tok {
+            GrokToken::Raw(r) => out.push_str(&r),
+            GrokToken::Matcher(inv)
+                if inv.args.is_none()
+                    && inv.dest.is_none()
+                    && inv.filter.is_none()
+                    && rule_contains_nla(&inv.name, table, 0) =>
+            {
+                if let Some(sub) = table.get(&inv.name) {
+                    changed = true;
+                    out.push_str(&inline_nla_support_rules(sub, table, depth + 1));
+                }
+            }
+            GrokToken::Matcher(inv) => {
+                out.push_str("%{");
+                out.push_str(&inv.name);
+                if let Some(a) = &inv.args {
+                    out.push('(');
+                    out.push_str(a);
+                    out.push(')');
+                }
+                if let Some(d) = &inv.dest {
+                    out.push(':');
+                    out.push_str(d);
+                }
+                if let Some(f) = &inv.filter {
+                    out.push(':');
+                    out.push_str(f);
+                }
+                out.push('}');
+            }
+        }
+    }
+    if changed { out } else { body.to_owned() }
+}
+
+/// If `body` contains an optional non-capturing group `(?:... (?!...) ...)?` (directly or
+/// inside a simple rule), expand into `[with_required_group, without_group]` so zero-width
+/// negative lookahead guards preserve exact optionality in linear time.
+fn split_guarded_optional_variants(body: &str) -> Vec<String> {
+    // Quick check before scanning.
+    if !body.contains("(?!") {
+        return vec![body.to_owned()];
+    }
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i..].starts_with(b"(?:")
+            && let Some(close) = find_matching_paren(body, i)
+            && bytes.get(close + 1) == Some(&b'?')
+            && body[i..=close].contains("(?!")
+        {
+            let with_branch = format!("{}{}{}", &body[..i], &body[i..=close], &body[close + 2..]);
+            let without_branch = format!("{}{}", &body[..i], &body[close + 2..]);
+            return vec![with_branch, without_branch];
+        }
+        i += 1;
+    }
+    vec![body.to_owned()]
+}
+
+/// `pattern` with classes such as `\d` and `\w` that only have ASCII letters, as in the engines the
+/// patterns were written for. Those of Unicode take a hundred times the memory.
+fn ascii_classes(pattern: &str) -> String {
+    const SPACE: &str = r"\t\n\x0B\f\r ";
+    let mut out = String::with_capacity(pattern.len() * 2);
+    let mut depth = 0usize;
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let class = chars.next().unwrap_or('\\');
+                let (not, members) = match class {
+                    'd' => ("", "0-9"),
+                    'w' => ("", "0-9A-Za-z_"),
+                    's' => ("", SPACE),
+                    'D' => ("^", "0-9"),
+                    'W' => ("^", "0-9A-Za-z_"),
+                    'S' => ("^", SPACE),
+                    'b' if depth == 0 => {
+                        out.push_str(r"(?-u:\b)");
+                        continue;
+                    }
+                    _ => {
+                        out.extend(['\\', class]);
+                        continue;
+                    }
+                };
+                if depth > 0 && not.is_empty() {
+                    out.push_str(members);
+                } else {
+                    let _ = write!(out, "[{not}{members}]");
+                }
+            }
+            '[' => {
+                depth += 1;
+                out.push(c);
+                out.extend(chars.next_if_eq(&'^'));
+                // (a bracket that stands first is only a bracket)
+                if chars.next_if_eq(&']').is_some() {
+                    out.push_str(r"\]");
+                }
+            }
+            ']' => {
+                depth = depth.saturating_sub(1);
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn compile_meta_regex(rule_name: &str, pattern: &str) -> Result<MetaRegex, GrokError> {
+    MetaRegex::builder()
+        .configure(MetaRegex::config().nfa_size_limit(Some(MAX_NFA_SIZE_BYTES)))
+        .syntax(
+            syntax::Config::new()
+                .unicode(true)
+                .dot_matches_new_line(true),
+        )
+        .build(&ascii_classes(pattern))
+        .map_err(|e| {
+            let detail = match e.syntax_error() {
+                Some(se) => se.to_string(),
+                None => e.to_string(),
+            };
+            GrokError::RegexCompile {
+                rule: rule_name.to_owned(),
+                source: format!("{detail} [pattern={pattern}]"),
+            }
+        })
+}
+
+fn expand_datadog_pattern(
+    pattern: &str,
+    ctx: &mut CompileCtx<'_>,
+    stack: &mut HashSet<String>,
+    depth: usize,
+) -> Result<String, GrokError> {
+    if depth > MAX_EXPANSION_DEPTH {
+        return Err(GrokError::CyclicRule {
+            rule: ctx.rule_name.to_owned(),
+        });
+    }
+    // First, split the pattern into raw regex segments and `%{...}` matcher tokens so we can
+    // inspect adjacent text when safely lowering trailing positive lookaheads.
+    let tokens = tokenize_grok_pattern(pattern, ctx.rule_name)?;
+    let mut out = String::with_capacity(pattern.len() * 2);
+
+    for idx in 0..tokens.len() {
+        match &tokens[idx] {
+            GrokToken::Raw(raw) => {
+                collect_anchor_literals(raw, &mut ctx.literals);
+                let next_raw = tokens.get(idx + 1).and_then(GrokToken::as_raw);
+                let prev_raw = idx
+                    .checked_sub(1)
+                    .and_then(|p| tokens.get(p))
+                    .and_then(GrokToken::as_raw);
+                // Datadog grok matchers are atomic: `%{regex("[^.]*")}` followed by bare `.`
+                // can only match a literal `.` (since atomic `[^.]*` consumes all non-dot chars).
+                let adjusted_raw;
+                let effective_raw = if raw.starts_with('.')
+                    && !raw.starts_with(".*")
+                    && !raw.starts_with(".+")
+                    && !raw.starts_with(".?")
+                    && idx > 0
+                    && matches!(
+                        &tokens[idx - 1],
+                        GrokToken::Matcher(m) if m.name == "regex" && m.args.as_deref() == Some("\"[^.]*\"")
+                    ) {
+                    adjusted_raw = format!("\\.{raw_rest}", raw_rest = &raw[1..]);
+                    adjusted_raw.as_str()
+                } else {
+                    raw.as_str()
+                };
+                let lowered = lower_raw_regex(effective_raw, prev_raw, next_raw, ctx)?;
+                out.push_str(&lowered);
+            }
+            GrokToken::Matcher(inv) => {
+                let prev_raw = idx
+                    .checked_sub(1)
+                    .and_then(|p| tokens.get(p))
+                    .and_then(GrokToken::as_raw);
+                let next_raw = tokens.get(idx + 1).and_then(GrokToken::as_raw);
+                let frag = expand_datadog_matcher(inv, prev_raw, next_raw, ctx, stack, depth)?;
+                out.push_str(&frag);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+struct MatcherInvocation {
+    name: String,
+    args: Option<String>,
+    dest: Option<String>,
+    filter: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum GrokToken {
+    Raw(String),
+    Matcher(MatcherInvocation),
+}
+
+impl GrokToken {
+    fn as_raw(&self) -> Option<&str> {
+        match self {
+            Self::Raw(s) => Some(s.as_str()),
+            Self::Matcher(_) => None,
+        }
+    }
+}
+
+fn tokenize_grok_pattern(pattern: &str, rule_name: &str) -> Result<Vec<GrokToken>, GrokError> {
+    let mut tokens = Vec::new();
+    let mut raw = String::new();
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            raw.push('\\');
+            let ch = pattern[i + 1..].chars().next().unwrap_or(' ');
+            raw.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'%' && bytes.get(i + 1) == Some(&b'{') {
+            if !raw.is_empty() {
+                tokens.push(GrokToken::Raw(std::mem::take(&mut raw)));
+            }
+            let (inv, end_idx) = parse_matcher_invocation(pattern, i, rule_name)?;
+            tokens.push(GrokToken::Matcher(inv));
+            i = end_idx;
+            continue;
+        }
+        let ch = pattern[i..].chars().next().unwrap_or(' ');
+        raw.push(ch);
+        i += ch.len_utf8();
+    }
+    if !raw.is_empty() {
+        tokens.push(GrokToken::Raw(raw));
+    }
+    Ok(tokens)
+}
+
+fn parse_matcher_invocation(
+    pattern: &str,
+    start: usize,
+    rule_name: &str,
+) -> Result<(MatcherInvocation, usize), GrokError> {
+    // Starts at `%{`; skip optional Datadog atomic prefix `?>` (e.g. `%{?>notSpace:db.severity}`).
+    let mut i = start + 2;
+    let bytes = pattern.as_bytes();
+    if bytes.get(i) == Some(&b'?') && bytes.get(i + 1) == Some(&b'>') {
+        i += 2;
+    }
+
+    // Parse matcher name: `[A-Za-z0-9_.-]+`
+    let name_start = i;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-'))
+    {
+        i += 1;
+    }
+    if i == name_start {
+        return Err(GrokError::InvalidSyntax {
+            rule: rule_name.to_owned(),
+            message: format!("empty matcher name at byte {start}"),
+        });
+    }
+    let name = pattern[name_start..i].to_owned();
+
+    // Optional `(args)`
+    let args = if bytes.get(i) == Some(&b'(') {
+        let close =
+            find_matching_paren_quoted(pattern, i).ok_or_else(|| GrokError::InvalidSyntax {
+                rule: rule_name.to_owned(),
+                message: format!("unclosed '(' in matcher '{name}'"),
+            })?;
+        let arg_str = pattern[i + 1..close].to_owned();
+        i = close + 1;
+        Some(arg_str)
+    } else {
+        None
+    };
+
+    // Optional `:dest` and `:filter`
+    let mut dest = None;
+    let mut filter = None;
+
+    if bytes.get(i) == Some(&b':') {
+        i += 1;
+        let dest_start = i;
+        while i < bytes.len() && bytes[i] != b':' && bytes[i] != b'}' {
+            i += 1;
+        }
+        dest = Some(pattern[dest_start..i].trim().to_owned());
+
+        if bytes.get(i) == Some(&b':') {
+            i += 1;
+            let flt_start = i;
+            let close_brace =
+                find_closing_brace_quoted(pattern, i).ok_or_else(|| GrokError::InvalidSyntax {
+                    rule: rule_name.to_owned(),
+                    message: format!("unclosed '{{' in filter of matcher '{name}'"),
+                })?;
+            filter = Some(pattern[flt_start..close_brace].trim().to_owned());
+            i = close_brace;
+        }
+    }
+
+    // Skip optional whitespace inside `%{name }` (from YAML folded block scalars).
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+
+    if bytes.get(i) != Some(&b'}') {
+        return Err(GrokError::InvalidSyntax {
+            rule: rule_name.to_owned(),
+            message: format!("expected '}}' closing matcher '{name}' at byte {i}"),
+        });
+    }
+    Ok((
+        MatcherInvocation {
+            name,
+            args,
+            dest,
+            filter,
+        },
+        i + 1,
+    ))
+}
+
+fn find_matching_paren_quoted(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => in_quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_brace_quoted(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut paren_depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => in_quote = Some(b),
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'}' if paren_depth == 0 => return Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn expand_datadog_matcher(
+    inv: &MatcherInvocation,
+    prev_raw: Option<&str>,
+    next_raw: Option<&str>,
+    ctx: &mut CompileCtx<'_>,
+    stack: &mut HashSet<String>,
+    depth: usize,
+) -> Result<String, GrokError> {
+    let parsed_filter = match &inv.filter {
+        Some(f) if !f.is_empty() => Some(parse_datadog_filter(f, ctx.rule_name)?),
+        _ => None,
+    };
+
+    // Check user-defined support/match rules first (Datadog allows overriding names, though rarely).
+    if inv.args.is_none()
+        && let Some(rule_body) = ctx.table.get(&inv.name)
+    {
+        if !stack.insert(inv.name.clone()) {
+            return Err(GrokError::CyclicRule {
+                rule: inv.name.clone(),
+            });
+        }
+        // If caller attaches a destination or filter to a support rule invocation, wrap in a
+        // capture group so the whole match is captured too.
+        let wants_capture = inv.dest.is_some() || parsed_filter.is_some();
+        let group_idx = if wants_capture {
+            let g = ctx.next_group;
+            ctx.next_group += 1;
+            Some(g)
+        } else {
+            None
+        };
+        let inner = expand_datadog_pattern(rule_body, ctx, stack, depth + 1)?;
+        stack.remove(&inv.name);
+        if let Some(g) = group_idx {
+            ctx.bindings.push(CaptureBinding {
+                group_idx: g,
+                dest: inv.dest.clone(),
+                kind: MatcherKind::Str,
+                filter: parsed_filter,
+            });
+            return Ok(format!("({inner})"));
+        }
+        return Ok(format!("(?:{inner})"));
+    }
+
+    // Built-in Datadog matcher.
+    let (inner_regex, kind) = build_datadog_builtin(inv, prev_raw, next_raw, ctx)?;
+    let wants_capture = inv.dest.is_some() || parsed_filter.is_some();
+    if wants_capture {
+        let g = ctx.next_group;
+        ctx.next_group += 1;
+        // Count any capturing groups introduced inside `inner_regex`? We rewrite user regexes
+        // so all internal groups are non-capturing `(?:...)` except zero-width guard groups.
+        let (rebuilt, _) = lower_inner_regex(&inner_regex, prev_raw, next_raw, ctx)?;
+        ctx.bindings.push(CaptureBinding {
+            group_idx: g,
+            dest: inv.dest.clone(),
+            kind,
+            filter: parsed_filter,
+        });
+        Ok(format!("({rebuilt})"))
+    } else {
+        let (rebuilt, _) = lower_inner_regex(&inner_regex, prev_raw, next_raw, ctx)?;
+        Ok(format!("(?:{rebuilt})"))
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_datadog_builtin(
+    inv: &MatcherInvocation,
+    prev_raw: Option<&str>,
+    _next_raw: Option<&str>,
+    ctx: &mut CompileCtx<'_>,
+) -> Result<(String, MatcherKind), GrokError> {
+    let preceded_by_greedy = prev_raw.is_some_and(|p| p.ends_with(".*") || p.ends_with(".+"));
+    match inv.name.as_str() {
+        "notSpace" => Ok((r"\S+".to_owned(), MatcherKind::Str)),
+        "notEmpty" => Ok((r".+".to_owned(), MatcherKind::Str)),
+        "space" => Ok((r"\s+".to_owned(), MatcherKind::Str)),
+        "singleQuotedString" => Ok((r"'(?:\\.|[^'\\])*'".to_owned(), MatcherKind::Str)),
+        "doubleQuotedString" => Ok((r#""(?:\\.|[^"\\])*""#.to_owned(), MatcherKind::Str)),
+        "quotedString" => Ok((
+            r#"(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"#.to_owned(),
+            MatcherKind::Str,
+        )),
+        "data" => Ok(("(?s:.*?)".to_owned(), MatcherKind::Str)),
+        "greedyData" => Ok(("(?s:.*)".to_owned(), MatcherKind::Str)),
+        "word" => Ok((r"\w+".to_owned(), MatcherKind::Str)),
+        "integer" => Ok((r"[+-]?\d+".to_owned(), MatcherKind::Integer)),
+        "integerStr" => Ok((r"[+-]?\d+".to_owned(), MatcherKind::Str)),
+        "integerExt" => Ok((
+            r"[+-]?(?:\d+(?:[eE][+-]?\d+)?|0[xX][0-9a-fA-F]+)".to_owned(),
+            MatcherKind::Integer,
+        )),
+        "number" => Ok((
+            r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?".to_owned(),
+            MatcherKind::Number,
+        )),
+        "numberStr" => Ok((
+            r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?".to_owned(),
+            MatcherKind::Str,
+        )),
+        "numberExt" => Ok((
+            r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?".to_owned(),
+            MatcherKind::Number,
+        )),
+        "ipv4" => {
+            let re = if preceded_by_greedy {
+                format!(r"(?-u:\b){IPV4_RE}")
+            } else {
+                IPV4_RE.to_owned()
+            };
+            Ok((re, MatcherKind::Str))
+        }
+        "ipv6" => Ok((IPV6_RE.to_owned(), MatcherKind::Str)),
+        "ip" => {
+            let re = if preceded_by_greedy {
+                format!(r"(?:(?-u:\b){IPV4_RE}|{IPV6_RE})")
+            } else {
+                format!("(?:{IPV4_RE}|{IPV6_RE})")
+            };
+            Ok((re, MatcherKind::Str))
+        }
+        "hostname" => Ok((HOSTNAME_RE.to_owned(), MatcherKind::Str)),
+        "ipOrHost" => Ok((
+            format!(r"(?:{IPV4_RE}|{IPV6_RE}|\[[^\]]+\]|{HOSTNAME_RE})"),
+            MatcherKind::Str,
+        )),
+        "port" => Ok((
+            r"(?:6553[0-5]|655[0-2]\d|65[0-4]\d{2}|6[0-4]\d{3}|[1-5]\d{4}|[1-9]\d{0,3}|0)"
+                .to_owned(),
+            MatcherKind::Str,
+        )),
+        "mac" => Ok((
+            r"(?:(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}|(?:[0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4})"
+                .to_owned(),
+            MatcherKind::Str,
+        )),
+        "uuid" => Ok((
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+                .to_owned(),
+            MatcherKind::Str,
+        )),
+        "time" => Ok((
+            r"[0-2]?\d:[0-5]\d:[0-5]\d(?:[.,]\d+)?".to_owned(),
+            MatcherKind::Str,
+        )),
+        "boolean" => {
+            if let Some(args) = &inv.args {
+                let parsed = parse_arg_strings(args, ctx.rule_name)?;
+                if parsed.len() == 2 {
+                    let t_re = format!("^(?:{})$", parsed[0]);
+                    let f_re = format!("^(?:{})$", parsed[1]);
+                    let true_pat = compile_meta_regex(ctx.rule_name, &t_re)?;
+                    let false_pat = compile_meta_regex(ctx.rule_name, &f_re)?;
+                    return Ok((
+                        format!("(?:{}|{})", parsed[0], parsed[1]),
+                        MatcherKind::Boolean {
+                            true_pat: Some(true_pat),
+                            false_pat: Some(false_pat),
+                        },
+                    ));
+                }
+            }
+            Ok((
+                "(?i-u:true|false)".to_owned(),
+                MatcherKind::Boolean {
+                    true_pat: None,
+                    false_pat: None,
+                },
+            ))
+        }
+        "regex" => {
+            let args = inv
+                .args
+                .as_deref()
+                .ok_or_else(|| GrokError::InvalidSyntax {
+                    rule: ctx.rule_name.to_owned(),
+                    message: "regex matcher requires a pattern argument".to_owned(),
+                })?;
+            let parsed = parse_arg_strings(args, ctx.rule_name)?;
+            let pat = parsed
+                .first()
+                .ok_or_else(|| GrokError::InvalidSyntax {
+                    rule: ctx.rule_name.to_owned(),
+                    message: "regex matcher requires a string argument".to_owned(),
+                })?
+                .clone();
+            collect_anchor_literals(&pat, &mut ctx.literals);
+            Ok((pat, MatcherKind::Str))
+        }
+        "date" => {
+            let args = inv
+                .args
+                .as_deref()
+                .ok_or_else(|| GrokError::InvalidSyntax {
+                    rule: ctx.rule_name.to_owned(),
+                    message: "date matcher requires a format argument".to_owned(),
+                })?;
+            let parsed = parse_arg_strings(args, ctx.rule_name)?;
+            let fmt_str = parsed.first().ok_or_else(|| GrokError::InvalidSyntax {
+                rule: ctx.rule_name.to_owned(),
+                message: "date matcher requires a format string".to_owned(),
+            })?;
+            let default_tz = parsed.get(1).map(String::as_str);
+            let date_fmt = DateFormat::compile(fmt_str, default_tz).map_err(|msg| {
+                GrokError::InvalidSyntax {
+                    rule: ctx.rule_name.to_owned(),
+                    message: format!("invalid date format '{fmt_str}': {msg}"),
+                }
+            })?;
+            let re = date_fmt.regex_pattern().to_owned();
+            Ok((re, MatcherKind::Date(date_fmt)))
+        }
+        other => Err(GrokError::UnknownMatcher {
+            rule: ctx.rule_name.to_owned(),
+            matcher: other.to_owned(),
+        }),
+    }
+}
+
+const IPV4_RE: &str = r"(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)";
+const IPV6_RE: &str = r"(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?::[0-9a-fA-F]{1,4}){1,6}|:(?::[0-9a-fA-F]{1,4}){1,7}|::(?:[fF]{4}:)?(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)|::)";
+const HOSTNAME_RE: &str =
+    r"[a-zA-Z0-9](?:[a-zA-Z0-9\-_]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9\-_]*[a-zA-Z0-9])?)*";
+
+// ============================================================================
+// Regex Normalization & Linear-Time Lowering
+// ============================================================================
+
+/// Lower a raw regex segment outside `%{...}`:
+/// - Converts user capturing groups `(...)` into non-capturing `(?:...)` so binding indices stay exact
+/// - Converts atomic groups `(?>...)` into `(?:...)`
+/// - Converts safe zero-width guards `(?!...)` into `()` capture + `ZeroWidthGuard`
+/// - Converts safe trailing/boundary positive lookaheads `(?=...)` when algebraically equivalent
+/// - Rejects backreferences `\1..9` and unsupported lookarounds with [`GrokError::UnsupportedConstruct`].
+fn lower_raw_regex(
+    raw: &str,
+    prev_raw: Option<&str>,
+    next_raw: Option<&str>,
+    ctx: &mut CompileCtx<'_>,
+) -> Result<String, GrokError> {
+    let (out, _) = lower_regex_impl(raw, prev_raw, next_raw, ctx, true)?;
+    Ok(out)
+}
+
+/// Lower regex inside a `%{regex("...")}` or built-in matcher.
+fn lower_inner_regex(
+    inner: &str,
+    prev_raw: Option<&str>,
+    next_raw: Option<&str>,
+    ctx: &mut CompileCtx<'_>,
+) -> Result<(String, bool), GrokError> {
+    lower_regex_impl(inner, prev_raw, next_raw, ctx, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn lower_regex_impl(
+    src: &str,
+    prev_raw: Option<&str>,
+    next_raw: Option<&str>,
+    ctx: &mut CompileCtx<'_>,
+    _is_outer: bool,
+) -> Result<(String, bool), GrokError> {
+    // Strip safe leading positive lookbehind `(?<=LIT)` when immediately preceded by `LIT`.
+    let mut work = src.to_owned();
+    if let Some(prev) = prev_raw
+        && work.starts_with("(?<=")
+        && let Some(close) = find_matching_paren(&work, 0)
+    {
+        let lb = &work[4..close];
+        if !lb.is_empty() && prev.ends_with(lb) {
+            work = work[close + 1..].to_owned();
+        }
+    }
+
+    // Rewrite safe trailing positive lookahead `.*(?=LIT)` / `(.+?)(?=LIT)` when `next_raw` starts
+    // with a matching literal prefix or regex equivalent.
+    work = lower_trailing_positive_lookahead(&work, next_raw);
+
+    let bytes = work.as_bytes();
+    let mut out = String::with_capacity(work.len() + 8);
+    let mut in_class = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_class {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let next = bytes[i + 1];
+                if next == b'u' && i + 5 < bytes.len() && is_hex4(&bytes[i + 2..i + 6]) {
+                    out.push_str("\\u{");
+                    out.push_str(&work[i + 2..i + 6]);
+                    out.push('}');
+                    i += 6;
+                    continue;
+                }
+                if next == b'p' && work[i..].starts_with("\\p{C}") {
+                    out.push_str("\\x00-\\x1f\\x7f");
+                    i += 5;
+                    continue;
+                }
+                if next == b'v' {
+                    out.push_str("\\x0b");
+                    i += 2;
+                    continue;
+                }
+                if next == b'0' {
+                    out.push_str("\\x00");
+                    i += 2;
+                    continue;
+                }
+                out.push('\\');
+                let ch = work[i + 1..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+                // In Java regex `[\w\s-_]` treats `-` after a shorthand class as literal `-`,
+                // whereas Rust regex-syntax rejects it as an invalid range boundary.
+                if matches!(ch, 'w' | 'W' | 'd' | 'D' | 's' | 'S')
+                    && bytes.get(i) == Some(&b'-')
+                    && bytes.get(i + 1) != Some(&b']')
+                {
+                    out.push_str("\\-");
+                    i += 1;
+                }
+                continue;
+            }
+            // Fix Java `[A-z]` range (contains `[\]^_\``) which regex-syntax accepts, or leave as-is.
+            if b == b']' {
+                in_class = false;
+            }
+            let ch = work[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next.is_ascii_digit() && next != b'0' {
+                return Err(GrokError::UnsupportedConstruct {
+                    rule: ctx.rule_name.to_owned(),
+                    construct: format!("backreference \\{}", next as char),
+                });
+            }
+            if next == b'p' && work[i..].starts_with("\\p{C}") {
+                out.push_str("[\\x00-\\x1f\\x7f]");
+                i += 5;
+                continue;
+            }
+            if next == b'0' {
+                out.push_str("\\x00");
+                i += 2;
+                continue;
+            }
+            if next == b'<' || next == b'>' {
+                // In Java/Datadog regex `\<` and `\>` are literal angle brackets, whereas
+                // Rust regex-syntax treats them as Unicode word boundaries.
+                out.push(next as char);
+                i += 2;
+                continue;
+            }
+            if next == b'b' {
+                out.push_str("(?-u:\\b)");
+                i += 2;
+                continue;
+            }
+            if next == b'B' {
+                out.push_str("(?-u:\\B)");
+                i += 2;
+                continue;
+            }
+            if next == b'Z' {
+                out.push_str("\\n?\\z");
+                i += 2;
+                continue;
+            }
+            if next == b'v' {
+                out.push_str("\\x0b");
+                i += 2;
+                continue;
+            }
+            if next == b'u' && i + 5 < bytes.len() && is_hex4(&bytes[i + 2..i + 6]) {
+                out.push_str("\\u{");
+                out.push_str(&work[i + 2..i + 6]);
+                out.push('}');
+                i += 6;
+                continue;
+            }
+            out.push('\\');
+            let ch = work[i + 1..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+
+        if b == b'[' {
+            in_class = true;
+            out.push('[');
+            i += 1;
+            // Handle leading `]` or `^]` inside character class.
+            if bytes.get(i) == Some(&b'^') {
+                out.push('^');
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b']') {
+                out.push(']');
+                i += 1;
+            }
+            continue;
+        }
+
+        if b == b'(' {
+            if work[i..].starts_with("(?>") {
+                // Atomic group -> non-capturing group (linear-time automata do not catastrophically backtrack).
+                out.push_str("(?:");
+                i += 3;
+                continue;
+            }
+            if work[i..].starts_with("(?=") {
+                let close =
+                    find_matching_paren(&work, i).ok_or_else(|| GrokError::InvalidSyntax {
+                        rule: ctx.rule_name.to_owned(),
+                        message: "unclosed positive lookahead '(?='".to_owned(),
+                    })?;
+                let inner_la = &work[i + 3..close];
+                // Evaluate as a linear-time zero-width guard!
+                let guard_re = lower_guard_regex(inner_la, ctx.rule_name)?;
+                let g = ctx.next_group;
+                ctx.next_group += 1;
+                ctx.guards.push(ZeroWidthGuard {
+                    group_idx: g,
+                    negate: false,
+                    regex: guard_re,
+                });
+                out.push_str("()");
+                i = close + 1;
+                continue;
+            }
+            if work[i..].starts_with("(?!") {
+                let close =
+                    find_matching_paren(&work, i).ok_or_else(|| GrokError::InvalidSyntax {
+                        rule: ctx.rule_name.to_owned(),
+                        message: "unclosed negative lookahead '(?!'".to_owned(),
+                    })?;
+                let inner_la = &work[i + 3..close];
+                // Check if immediately redundant (e.g. `(?!")` before `[^"]+`).
+                if inner_la == "\"" && work[close + 1..].starts_with("[^\"]") {
+                    i = close + 1;
+                    continue;
+                }
+                let guard_re = lower_guard_regex(inner_la, ctx.rule_name)?;
+                let g = ctx.next_group;
+                ctx.next_group += 1;
+                ctx.guards.push(ZeroWidthGuard {
+                    group_idx: g,
+                    negate: true,
+                    regex: guard_re,
+                });
+                out.push_str("()");
+                i = close + 1;
+                continue;
+            }
+            if work[i..].starts_with("(?<=") || work[i..].starts_with("(?<!") {
+                let kind = if work[i..].starts_with("(?<=") {
+                    "positive lookbehind (?<=...)"
+                } else {
+                    "negative lookbehind (?<!...)"
+                };
+                return Err(GrokError::UnsupportedConstruct {
+                    rule: ctx.rule_name.to_owned(),
+                    construct: kind.to_owned(),
+                });
+            }
+            if work[i..].starts_with("(?P<") || work[i..].starts_with("(?<") {
+                // Convert named inner capturing groups to non-capturing so capture indices match bindings.
+                if let Some(gt) = work[i..].find('>') {
+                    out.push_str("(?:");
+                    i += gt + 1;
+                    continue;
+                }
+            }
+            if bytes.get(i + 1) == Some(&b'?') {
+                // Flag group `(?i:...)` or inline flags `(?i)` / `(?s)` or `(?:...)`.
+                // Lower `(?i` to ASCII case-insensitivity `(?i-u` because Hallow's
+                // `regex-automata` build intentionally omits the `unicode-case` table.
+                if work[i..].starts_with("(?i:") {
+                    out.push_str("(?i-u:");
+                    i += 4;
+                    continue;
+                }
+                if work[i..].starts_with("(?i)") {
+                    out.push_str("(?i-u)");
+                    i += 4;
+                    continue;
+                }
+                out.push('(');
+                i += 1;
+                continue;
+            }
+            // Plain capturing group `(...)` -> convert to `(?:...)` so only explicit grok bindings capture.
+            out.push_str("(?:");
+            i += 1;
+            continue;
+        }
+
+        // Convert Java possessive quantifiers `{m,n}+` -> `{m,n}` (safe in linear-time regex-automata).
+        if b == b'}' && bytes.get(i + 1) == Some(&b'+') {
+            out.push('}');
+            i += 2;
+            continue;
+        }
+
+        let ch = work[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    Ok((out, false))
+}
+
+fn lower_trailing_positive_lookahead(work: &str, next_raw: Option<&str>) -> String {
+    // Match patterns like `.*(?= using )`, `(.+?)(?=\s*\:)`, `.*(?=. Current burst rate)`,
+    // `.*?(?= \(|$)`, `(.*)(?=,)`, etc.
+    let Some(pos) = work.rfind("(?=") else {
+        return work.to_owned();
+    };
+    let Some(close) = find_matching_paren(work, pos) else {
+        return work.to_owned();
+    };
+    if close + 1 != work.len() {
+        return work.to_owned();
+    }
+    let prefix = &work[..pos];
+    let la_body = &work[pos + 3..close];
+    let unescaped_la = unescape_simple_regex(la_body);
+
+    // Check if the immediately following raw text starts with the lookahead literal or matches it.
+    let matches_next = next_raw.is_some_and(|nxt| {
+        !la_body.is_empty()
+            && (nxt.starts_with(la_body)
+                || (!unescaped_la.is_empty() && nxt.starts_with(&unescaped_la))
+                || (la_body.contains('|')
+                    && la_body.split('|').any(|alt| {
+                        let a = alt.trim_matches(|c| c == '(' || c == ')');
+                        !a.is_empty()
+                            && (nxt.starts_with(a) || nxt.starts_with(&unescape_simple_regex(a)))
+                    })))
+    });
+
+    if matches_next || la_body == "," || la_body == "/" || la_body == "\"" {
+        // Make greedy `.*` / `(.*)` non-greedy `.*?` so it stops at the first occurrence of the lookahead!
+        if prefix == ".*" || prefix == "(.*)" {
+            return ".*?".to_owned();
+        }
+        if prefix.ends_with(".*") && !prefix.ends_with("\\.*") {
+            return format!("{prefix}?");
+        }
+        return prefix.to_owned();
+    }
+    work.to_owned()
+}
+
+fn unescape_simple_regex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(n) = chars.next() {
+                out.push(n);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn lower_guard_regex(inner: &str, rule_name: &str) -> Result<MetaRegex, GrokError> {
+    if inner.contains("(?=")
+        || inner.contains("(?!")
+        || inner.contains("(?<=")
+        || inner.contains("(?<!")
+    {
+        return Err(GrokError::UnsupportedConstruct {
+            rule: rule_name.to_owned(),
+            construct: format!("nested lookaround inside guard '{inner}'"),
+        });
+    }
+    let cleaned = inner.replace("(?>", "(?:").replace("\\Z", "\\n?\\z");
+    compile_meta_regex(rule_name, &cleaned)
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => in_class = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_hex4(bytes: &[u8]) -> bool {
+    bytes.len() == 4 && bytes.iter().all(u8::is_ascii_hexdigit)
+}
+
+fn collect_anchor_literals(raw: &str, out: &mut Vec<String>) {
+    // Extract unescaped constant literal runs outside character classes and quantifiers.
+    let bytes = raw.as_bytes();
+    let mut cur = String::new();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if !in_class
+                && matches!(
+                    next,
+                    b'[' | b']'
+                        | b'('
+                        | b')'
+                        | b'.'
+                        | b':'
+                        | b'/'
+                        | b'-'
+                        | b'"'
+                        | b'\''
+                        | b'<'
+                        | b'>'
+                        | b'='
+                        | b','
+                        | b'#'
+                        | b'%'
+                )
+            {
+                cur.push(next as char);
+            } else {
+                flush_literal(&mut cur, out);
+            }
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => {
+                flush_literal(&mut cur, out);
+                in_class = true;
+            }
+            b'(' => {
+                flush_literal(&mut cur, out);
+                // Skip lookarounds completely so negative/positive lookahead text is never
+                // harvested as a required positive literal.
+                if raw[i..].starts_with("(?!")
+                    || raw[i..].starts_with("(?=")
+                    || raw[i..].starts_with("(?<!")
+                    || raw[i..].starts_with("(?<=")
+                {
+                    if let Some(close) = find_matching_paren(raw, i) {
+                        i = close + 1;
+                        continue;
+                    }
+                    break;
+                }
+                // Skip group header like `(?:`, `(?>`, `(?i:`
+                if raw[i..].starts_with("(?:") || raw[i..].starts_with("(?>") {
+                    i += 3;
+                    continue;
+                }
+                if raw[i..].starts_with("(?") {
+                    if let Some(colon) = raw[i..].find(':') {
+                        i += colon + 1;
+                        continue;
+                    }
+                    if let Some(close) = raw[i..].find(')') {
+                        i += close + 1;
+                        continue;
+                    }
+                }
+            }
+            b')' | b'.' | b'*' | b'+' | b'?' | b'^' | b'$' | b'|' | b'{' | b'}' => {
+                // If `?` or `*` immediately follows a single char, drop that optional char from `cur`.
+                if matches!(b, b'?' | b'*') && !cur.is_empty() {
+                    cur.pop();
+                }
+                flush_literal(&mut cur, out);
+            }
+            _ => {
+                let ch = raw[i..].chars().next().unwrap_or(' ');
+                cur.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    flush_literal(&mut cur, out);
+}
+
+fn flush_literal(cur: &mut String, out: &mut Vec<String>) {
+    let trimmed = cur.trim();
+    let has_marker = trimmed
+        .bytes()
+        .any(|b| matches!(b, b'=' | b':' | b'/' | b'%' | b'[' | b'(' | b'#'));
+    let min_len = if has_marker { 4 } else { 5 };
+    if trimmed.len() >= min_len
+        && trimmed.chars().any(char::is_alphabetic)
+        && !is_generic_grok_literal(trimmed)
+        && !out.iter().any(|existing| existing == trimmed)
+    {
+        out.push(trimmed.to_owned());
+    }
+    cur.clear();
+}
+
+fn is_generic_grok_literal(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "info"
+            | "warn"
+            | "warning"
+            | "error"
+            | "debug"
+            | "trace"
+            | "fatal"
+            | "notice"
+            | "critical"
+            | "alert"
+            | "emerg"
+            | "emergency"
+            | "severe"
+            | "true"
+            | "false"
+            | "null"
+            | "none"
+            | "unknown"
+            | "default"
+            | "localhost"
+            | "mozilla"
+            | "timestamp"
+            | "message"
+            | "status"
+            | "level"
+            | "severity"
+    )
+}
+
+// ============================================================================
+// Filter Argument & Filter Parsing
+// ============================================================================
+
+#[allow(clippy::too_many_lines)]
+fn parse_datadog_filter(raw: &str, rule_name: &str) -> Result<GrokFilter, GrokError> {
+    let s = raw.trim();
+    let (fname, fargs) = if let Some(open) = s.find('(') {
+        let close = s.rfind(')').ok_or_else(|| GrokError::InvalidFilter {
+            rule: rule_name.to_owned(),
+            filter: s.to_owned(),
+            message: "unclosed '('".to_owned(),
+        })?;
+        (s[..open].trim(), Some(s[open + 1..close].trim()))
+    } else {
+        (s, None)
+    };
+
+    match fname {
+        "nullIf" => {
+            let args = parse_arg_strings(fargs.unwrap_or(""), rule_name)?;
+            let needle = args.first().cloned().unwrap_or_default();
+            Ok(GrokFilter::NullIf(needle))
+        }
+        "lowercase" => Ok(GrokFilter::Lowercase),
+        "uppercase" => Ok(GrokFilter::Uppercase),
+        "integer" => Ok(GrokFilter::Integer),
+        "number" => Ok(GrokFilter::Number),
+        "boolean" => Ok(GrokFilter::Boolean),
+        "json" => Ok(GrokFilter::Json),
+        "querystring" => Ok(GrokFilter::Querystring),
+        "xml" => Ok(GrokFilter::Xml),
+        "rubyhash" => Ok(GrokFilter::RubyHash),
+        "scale" => {
+            let arg = fargs
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            let factor = arg.parse::<f64>().map_err(|_| GrokError::InvalidFilter {
+                rule: rule_name.to_owned(),
+                filter: s.to_owned(),
+                message: format!("invalid numeric scale factor '{arg}'"),
+            })?;
+            Ok(GrokFilter::Scale(factor))
+        }
+        "keyvalue" => {
+            let args = match fargs {
+                Some(a) if !a.is_empty() => parse_arg_strings(a, rule_name)?,
+                _ => Vec::new(),
+            };
+            let delim = args
+                .first()
+                .filter(|x| !x.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "=".to_owned());
+            let value_chars = args.get(1).cloned().unwrap_or_default();
+            let quote_chars = args
+                .get(2)
+                .filter(|x| !x.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "\"\"''<>".to_owned());
+            let pair_delim = args
+                .get(3)
+                .filter(|x| !x.is_empty())
+                .cloned()
+                .unwrap_or_else(|| " ,;".to_owned());
+            Ok(GrokFilter::KeyValue {
+                delim,
+                value_chars,
+                quote_chars,
+                pair_delim,
+            })
+        }
+        "array" => {
+            let args = match fargs {
+                Some(a) if !a.is_empty() => parse_arg_strings(a, rule_name)?,
+                _ => Vec::new(),
+            };
+            let (open, close, sep) = match args.len() {
+                0 => (Some('['), Some(']'), ",".to_owned()),
+                1 => (None, None, args[0].clone()),
+                _ => {
+                    let mut chars = args[0].chars();
+                    let o = chars.next();
+                    let c = chars.next();
+                    (o, c, args[1].clone())
+                }
+            };
+            Ok(GrokFilter::Array { open, close, sep })
+        }
+        "csv" => {
+            let args = match fargs {
+                Some(a) if !a.is_empty() => parse_arg_strings(a, rule_name)?,
+                _ => Vec::new(),
+            };
+            let headers = args
+                .first()
+                .map(|h| {
+                    h.split(',')
+                        .map(|c| c.trim().to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let sep = args.get(1).and_then(|x| x.chars().next()).unwrap_or(',');
+            let quote = args.get(2).and_then(|x| x.chars().next()).unwrap_or('"');
+            Ok(GrokFilter::Csv {
+                headers,
+                sep,
+                quote,
+            })
+        }
+        other => Err(GrokError::InvalidFilter {
+            rule: rule_name.to_owned(),
+            filter: other.to_owned(),
+            message: "unsupported Datadog grok filter".to_owned(),
+        }),
+    }
+}
+
+fn parse_arg_strings(args: &str, rule_name: &str) -> Result<Vec<String>, GrokError> {
+    let mut out = Vec::new();
+    let bytes = args.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let mut val = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'\\' && i + 1 < bytes.len() {
+                    let next = bytes[i + 1];
+                    match next {
+                        b'"' => val.push('"'),
+                        b'\'' => val.push('\''),
+                        b'\\' => val.push('\\'),
+                        b'n' => val.push('\n'),
+                        b'r' => val.push('\r'),
+                        b't' => val.push('\t'),
+                        _ => {
+                            val.push('\\');
+                            let ch = args[i + 1..].chars().next().unwrap_or(' ');
+                            val.push(ch);
+                            i += 1 + ch.len_utf8();
+                            continue;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                if b == quote {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = args[i..].chars().next().unwrap_or(' ');
+                val.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(GrokError::InvalidSyntax {
+                    rule: rule_name.to_owned(),
+                    message: format!("unterminated string argument in '{args}'"),
+                });
+            }
+            out.push(val);
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            out.push(args[start..i].trim().to_owned());
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Filter Evaluators (keyvalue, csv, querystring, xml, rubyhash)
+// ============================================================================
+
+fn parse_keyvalue_map(
+    input: &str,
+    delim: &str,
+    value_chars: &str,
+    quote_chars: &str,
+    pair_delim: &str,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    let quote_pairs = parse_quote_pairs(quote_chars);
+    let mut rest = input;
+
+    while !rest.is_empty() {
+        // Skip leading pair delimiters / whitespace.
+        rest = trim_leading_pair_delims(rest, pair_delim);
+        if rest.is_empty() {
+            break;
+        }
+        let Some(d_pos) = rest.find(delim) else {
+            break;
+        };
+        let before_delim = rest[..d_pos].trim_end_matches([' ', '\t']);
+        let key = extract_kv_key(before_delim);
+        let after_delim = &rest[d_pos + delim.len()..];
+        let after_ws = after_delim.trim_start_matches(' ');
+
+        if key.is_empty() {
+            rest = after_delim;
+            continue;
+        }
+
+        // Check for quoted value (unless doubled quotes followed by content like `""val""` when `"` is in `value_chars`).
+        let is_doubled_quote_value = after_ws.starts_with("\"\"")
+            && value_chars.contains('"')
+            && after_ws
+                .as_bytes()
+                .get(2)
+                .is_some_and(|&b| !matches!(b, b',' | b' ' | b'\t' | b'\r' | b'\n'));
+        let (val_str, quoted, remaining) = if !is_doubled_quote_value
+            && let Some(first_ch) = after_ws.chars().next()
+            && let Some(close_ch) = quote_pairs
+                .iter()
+                .find(|&&(o, _)| o == first_ch)
+                .map(|&(_, c)| c)
+        {
+            let inner = &after_ws[first_ch.len_utf8()..];
+            let mut val = String::new();
+            let mut idx = 0;
+            let bytes = inner.as_bytes();
+            let mut found_close = false;
+            while idx < bytes.len() {
+                if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+                    let next_b = bytes[idx + 1];
+                    if next_b == b'\\' || next_b == close_ch as u8 {
+                        val.push(next_b as char);
+                        idx += 2;
+                        continue;
+                    }
+                }
+                let ch = inner[idx..].chars().next().unwrap_or(' ');
+                if ch == close_ch {
+                    idx += ch.len_utf8();
+                    found_close = true;
+                    break;
+                }
+                val.push(ch);
+                idx += ch.len_utf8();
+            }
+            if found_close {
+                (val, true, &inner[idx..])
+            } else {
+                (val, true, "")
+            }
+        } else if (after_delim.starts_with(pair_delim) && pair_delim != " ")
+            || (after_delim.starts_with(',') && pair_delim.contains(','))
+            || ((after_delim.starts_with(' ') || after_delim.starts_with('\t'))
+                && looks_like_next_kv_pair(after_ws, delim))
+        {
+            // Empty value like `usr.id=,` or `xff= referer=,`
+            (String::new(), false, after_ws)
+        } else {
+            // Unquoted value: scan until pair_delim (or next `key<delim>` when value_chars allows spaces).
+            let end = scan_unquoted_kv_value(after_ws, delim, value_chars, pair_delim);
+            let raw_val = after_ws[..end].trim();
+            (raw_val.to_owned(), false, &after_ws[end..])
+        };
+
+        rest = remaining;
+        let trimmed_val = val_str.trim();
+        let invalid_unquoted_delim =
+            (!quoted && delim == "=" && !value_chars.contains('=') && trimmed_val.contains('='))
+                || (!quoted && trimmed_val.starts_with('{') && !value_chars.contains('{'));
+        if !val_str.is_empty() && (quoted || !trimmed_val.is_empty()) && !invalid_unquoted_delim {
+            let typed = if quoted {
+                Value::String(trimmed_val.to_owned())
+            } else {
+                auto_type_kv_scalar(trimmed_val)
+            };
+            set_nested_value(&mut out, key, typed);
+        }
+    }
+    out
+}
+
+fn extract_kv_key(before_delim: &str) -> &str {
+    // Handle quoted key ending right before delimiter (e.g. `"my key"`).
+    if before_delim.ends_with('"')
+        && before_delim.len() >= 2
+        && let Some(start) = before_delim[..before_delim.len() - 1].rfind('"')
+    {
+        return &before_delim[start + 1..before_delim.len() - 1];
+    }
+    if before_delim.ends_with('\'')
+        && before_delim.len() >= 2
+        && let Some(start) = before_delim[..before_delim.len() - 1].rfind('\'')
+    {
+        return &before_delim[start + 1..before_delim.len() - 1];
+    }
+    // Scan backwards over valid unquoted key characters (`[A-Za-z0-9_.\-@/$]`).
+    let bytes = before_delim.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'@' | b'/' | b'$') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    &before_delim[start..]
+}
+
+fn parse_quote_pairs(spec: &str) -> Vec<(char, char)> {
+    let chars: Vec<char> = spec.chars().collect();
+    let mut pairs = Vec::new();
+    let mut i = 0;
+    while i + 1 < chars.len() {
+        pairs.push((chars[i], chars[i + 1]));
+        i += 2;
+    }
+    if pairs.is_empty() {
+        pairs.push(('"', '"'));
+        pairs.push(('\'', '\''));
+        pairs.push(('<', '>'));
+    }
+    pairs
+}
+
+fn trim_leading_pair_delims<'a>(mut s: &'a str, pair_delim: &str) -> &'a str {
+    loop {
+        let before = s;
+        s = s.trim_start_matches([' ', '\t', '\r', '\n']);
+        if !pair_delim.is_empty() {
+            for ch in pair_delim.chars() {
+                s = s.trim_start_matches(ch);
+            }
+        }
+        if s.len() == before.len() {
+            return s;
+        }
+    }
+}
+
+fn scan_unquoted_kv_value(s: &str, delim: &str, value_chars: &str, pair_delim: &str) -> usize {
+    let allow_comma = value_chars.contains(',');
+    let allow_space = value_chars.contains(' ');
+    let sep_has_comma = pair_delim.contains(',');
+    let sep_has_space = pair_delim.contains(' ');
+
+    // Find the end of the current unquoted value:
+    // - If pair_delim contains `,` (and `,` isn't explicitly allowed in values), stop at `,`.
+    // - Even when `,` is the primary delimiter, Datadog logs like PAN-OS occasionally omit a comma
+    //   between two `k=v k2=v2` pairs (e.g. `natsport=24855 natdport=443`); detect ` <ident>=`!
+    let mut i = 0;
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        if (ch as u32) < 0x20 && ch != '\t' {
+            return i;
+        }
+        if sep_has_comma && !allow_comma && ch == ',' {
+            return i;
+        }
+        if sep_has_comma && ch == ',' && i + 1 < bytes.len() {
+            let after_comma = s[i + 1..].trim_start_matches([' ', '\t']);
+            if looks_like_next_kv_pair(after_comma, delim) {
+                return i;
+            }
+        }
+        if !allow_space && sep_has_space && (ch == ' ' || ch == '\t') {
+            return i;
+        }
+        if pair_delim.len() == 1
+            && !matches!(pair_delim, " " | ",")
+            && s[i..].starts_with(pair_delim)
+        {
+            return i;
+        }
+        // Space followed by `<word><delim>` starts the next key-value pair even if `,` was expected.
+        if (ch == ' ' || ch == '\t') && looks_like_next_kv_pair(&s[i + 1..], delim) {
+            return i;
+        }
+        i += ch.len_utf8();
+    }
+    s.len()
+}
+
+fn looks_like_next_kv_pair(after_space: &str, delim: &str) -> bool {
+    let trimmed = after_space.trim_start_matches([' ', '\t']);
+    let mut len = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-') {
+            len += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    len > 0 && trimmed[len..].starts_with(delim)
+}
+
+fn auto_type_kv_scalar(s: &str) -> Value {
+    if s == "true" {
+        return Value::Bool(true);
+    }
+    if s == "false" {
+        return Value::Bool(false);
+    }
+    let digits = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('+'))
+        .unwrap_or(s);
+    // Match Datadog's Java `NumberUtils.isCreatable` behavior: leading-zero digit strings
+    // containing `8` or `9` (invalid octal, e.g. serial `0019206645`) stay strings, while
+    // valid octal-digit numbers (e.g. audit file mode `0100000`) parse as integers.
+    let invalid_leading_zero_int = digits.len() > 1
+        && digits.starts_with('0')
+        && digits.bytes().any(|b| b == b'8' || b == b'9');
+    if !invalid_leading_zero_int && let Ok(i) = s.parse::<i64>() {
+        return Value::Number(Number::from(i));
+    }
+    if s.contains('.')
+        && !s.ends_with('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'))
+        && let Ok(f) = s.parse::<f64>()
+        && let Some(n) = Number::from_f64(f)
+    {
+        return Value::Number(n);
+    }
+    Value::String(s.to_owned())
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn parse_querystring_map(raw: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    let trimmed = raw.strip_prefix('?').unwrap_or(raw);
+    for pair in trimmed.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if !k.is_empty() {
+            out.insert(k.to_owned(), Value::String(v.to_owned()));
+        }
+    }
+    out
+}
+
+fn parse_csv_map(raw: &str, headers: &[String], sep: char, quote: char) -> Map<String, Value> {
+    let mut out = Map::new();
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == quote {
+                if chars.peek() == Some(&quote) {
+                    let _ = chars.next();
+                    cur.push(quote);
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == quote && cur.is_empty() {
+            in_quotes = true;
+        } else if c == sep {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    fields.push(cur);
+
+    for (header, field) in headers.iter().zip(fields) {
+        let h = header.trim();
+        let f = field.trim();
+        if !h.is_empty() && !f.is_empty() {
+            set_nested_value(&mut out, h, auto_type_kv_scalar(f));
+        }
+    }
+    out
+}
+
+fn parse_simple_xml_map(raw: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    let mut rest = raw.trim();
+    while let Some(lt) = rest.find('<') {
+        let after_lt = &rest[lt + 1..];
+        let Some(gt) = after_lt.find('>') else {
+            break;
+        };
+        let tag_header = after_lt[..gt].trim();
+        rest = &after_lt[gt + 1..];
+        if tag_header.starts_with('/') || tag_header.starts_with('?') || tag_header.starts_with('!')
+        {
+            continue;
+        }
+        if tag_header.ends_with('/') {
+            continue;
+        }
+        let tag_name = tag_header.split_whitespace().next().unwrap_or("");
+        if tag_name.is_empty() {
+            continue;
+        }
+        let close_tag = format!("</{tag_name}>");
+        if let Some(end_pos) = rest.find(&close_tag) {
+            let inner = rest[..end_pos].trim();
+            if inner.contains('<') {
+                let child = parse_simple_xml_map(inner);
+                if !child.is_empty() {
+                    out.insert(tag_name.to_owned(), Value::Object(child));
+                }
+            } else if !inner.is_empty() {
+                out.insert(tag_name.to_owned(), Value::String(inner.to_owned()));
+            }
+            rest = &rest[end_pos + close_tag.len()..];
+        }
+    }
+    out
+}
+
+fn parse_ruby_hash_map(raw: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    let inner = raw
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim();
+    for pair in inner.split(',') {
+        if let Some((k, v)) = pair.split_once("=>") {
+            let key = strip_matching_quotes(k.trim().trim_start_matches(':'));
+            let val_s = v.trim();
+            if !key.is_empty() && val_s != "nil" {
+                let val = if (val_s.starts_with('"') && val_s.ends_with('"'))
+                    || (val_s.starts_with('\'') && val_s.ends_with('\''))
+                {
+                    Value::String(strip_matching_quotes(val_s).to_owned())
+                } else {
+                    auto_type_kv_scalar(val_s)
+                };
+                set_nested_value(&mut out, key, val);
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Java SimpleDateFormat Compiler & Parser (for Datadog `%{date("...")}`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum DateToken {
+    Literal(String),
+    Year4,
+    Year2,
+    MonthNum,
+    MonthShort,
+    MonthLong,
+    DayOfMonth { padded_space: bool },
+    DayOfWeek,
+    Hour24,
+    Hour12,
+    AmPm,
+    Minute,
+    Second,
+    Fraction { digits: usize },
+    TzOffset,     // Z / ZZ / X / XX / XXX (e.g. +0000, +00:00, Z)
+    TzName,       // z / zzz (e.g. UTC, GMT, EST, PDT)
+    EpochSeconds, // UNIX
+    EpochMillis,  // UNIX_MS
+}
+
+/// Compiled Java `SimpleDateFormat` date matcher & UTC epoch-millisecond parser.
+#[derive(Debug, Clone)]
+pub struct DateFormat {
+    tokens: Vec<DateToken>,
+    regex: String,
+    default_tz_offset_secs: i32,
+}
+
+impl DateFormat {
+    /// Compile a Datadog / Java `SimpleDateFormat` pattern string.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if the format contains an unknown directive.
+    #[allow(clippy::too_many_lines)]
+    pub fn compile(fmt: &str, default_tz: Option<&str>) -> Result<Self, String> {
+        let default_tz_offset_secs = default_tz.and_then(parse_tz_name_offset_secs).unwrap_or(0);
+        if fmt == "UNIX" {
+            return Ok(Self {
+                tokens: vec![DateToken::EpochSeconds],
+                regex: r"\d{9,11}".to_owned(),
+                default_tz_offset_secs,
+            });
+        }
+        if fmt == "UNIX_MS" {
+            return Ok(Self {
+                tokens: vec![DateToken::EpochMillis],
+                regex: r"\d{12,14}".to_owned(),
+                default_tz_offset_secs,
+            });
+        }
+
+        let mut tokens = Vec::new();
+        let mut regex = String::new();
+        let chars: Vec<char> = fmt.chars().collect();
+        let mut i = 0;
+
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\'' {
+                i += 1;
+                if i < chars.len() && chars[i] == '\'' {
+                    push_date_literal(&mut tokens, &mut regex, "'");
+                    i += 1;
+                    continue;
+                }
+                let mut lit = String::new();
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        if chars.get(i + 1) == Some(&'\'') {
+                            lit.push('\'');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    lit.push(chars[i]);
+                    i += 1;
+                }
+                push_date_literal(&mut tokens, &mut regex, &lit);
+                continue;
+            }
+            if c.is_ascii_alphabetic() {
+                let start = i;
+                while i < chars.len() && chars[i] == c {
+                    i += 1;
+                }
+                let count = i - start;
+                match c {
+                    'y' | 'Y' => {
+                        if count == 2 {
+                            tokens.push(DateToken::Year2);
+                            regex.push_str(r"\d{2}");
+                        } else {
+                            tokens.push(DateToken::Year4);
+                            regex.push_str(r"\d{4}");
+                        }
+                    }
+                    'M' => match count {
+                        1..=2 => {
+                            tokens.push(DateToken::MonthNum);
+                            regex.push_str(if count == 2 { r"\d{2}" } else { r"\d{1,2}" });
+                        }
+                        3 => {
+                            tokens.push(DateToken::MonthShort);
+                            regex
+                                .push_str("(?i-u:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)");
+                        }
+                        _ => {
+                            tokens.push(DateToken::MonthLong);
+                            regex.push_str("[A-Za-z]{3,9}");
+                        }
+                    },
+                    'd' | 'D' => {
+                        // Datadog formats often write `MMM  d` (two spaces before `d`) for space-padded day,
+                        // and some integrations write `MM-DD` / `MMDD` for day-of-month.
+                        let padded = matches!(tokens.last(), Some(DateToken::Literal(l)) if l.ends_with("  "));
+                        if padded && let Some(DateToken::Literal(l)) = tokens.last_mut() {
+                            l.pop();
+                            // Replace trailing two spaces in regex with single space + optional space.
+                            if regex.ends_with("  ") {
+                                regex.pop();
+                            }
+                            regex.push_str(r" ?\d{1,2}");
+                        } else {
+                            regex.push_str(if count == 2 { r"\d{2}" } else { r" ?\d{1,2}" });
+                        }
+                        tokens.push(DateToken::DayOfMonth {
+                            padded_space: padded,
+                        });
+                    }
+                    'E' => {
+                        tokens.push(DateToken::DayOfWeek);
+                        regex.push_str(if count <= 3 {
+                            "(?i-u:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
+                        } else {
+                            "[A-Za-z]{3,9}"
+                        });
+                    }
+                    'H' | 'k' => {
+                        tokens.push(DateToken::Hour24);
+                        regex.push_str(if count == 2 { r"\d{2}" } else { r"\d{1,2}" });
+                    }
+                    'h' | 'K' => {
+                        tokens.push(DateToken::Hour12);
+                        regex.push_str(if count == 2 { r"\d{2}" } else { r"\d{1,2}" });
+                    }
+                    'a' => {
+                        tokens.push(DateToken::AmPm);
+                        regex.push_str("(?i-u:AM|PM)");
+                    }
+                    'm' => {
+                        tokens.push(DateToken::Minute);
+                        regex.push_str(if count == 2 { r"\d{2}" } else { r"\d{1,2}" });
+                    }
+                    's' => {
+                        tokens.push(DateToken::Second);
+                        regex.push_str(if count == 2 { r"\d{2}" } else { r"\d{1,2}" });
+                    }
+                    'S' => {
+                        tokens.push(DateToken::Fraction { digits: count });
+                        let _ = write!(regex, r"\d{{1,{count}}}");
+                    }
+                    'Z' | 'X' => {
+                        tokens.push(DateToken::TzOffset);
+                        regex.push_str(r"(?:Z|[+-]\d{2}:?\d{2}|[+-]\d{2})");
+                    }
+                    'z' => {
+                        tokens.push(DateToken::TzName);
+                        regex.push_str(
+                            r"(?:[A-Z]{2,5}(?:[+-]\d{1,2}(?::?\d{2})?)?|[+-]\d{2}:?\d{2})",
+                        );
+                    }
+                    other => {
+                        return Err(format!("unsupported date directive '{other}'"));
+                    }
+                }
+            } else {
+                let mut lit = String::new();
+                while i < chars.len() && chars[i] != '\'' && !chars[i].is_ascii_alphabetic() {
+                    lit.push(chars[i]);
+                    i += 1;
+                }
+                push_date_literal(&mut tokens, &mut regex, &lit);
+            }
+        }
+
+        Ok(Self {
+            tokens,
+            regex,
+            default_tz_offset_secs,
+        })
+    }
+
+    /// Underlying regex fragment matching this date format.
+    #[must_use]
+    pub fn regex_pattern(&self) -> &str {
+        &self.regex
+    }
+
+    /// Parse a matched timestamp string into UTC epoch milliseconds, resolving yearless
+    /// or time-only formats to the nearest date around `received_ms` (UTC epoch ms).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn parse_epoch_ms(&self, input: &str, received_ms: i64) -> Option<i64> {
+        let mut s = input;
+        let mut year: i32 = 1970;
+        let mut explicit_year = false;
+        let mut explicit_month = false;
+        let mut explicit_day = false;
+        let mut month: u32 = 1;
+        let mut day: u32 = 1;
+        let mut hour: u32 = 0;
+        let mut is_pm: Option<bool> = None;
+        let mut minute: u32 = 0;
+        let mut second: u32 = 0;
+        let mut millis: i64 = 0;
+        let mut tz_offset_secs = self.default_tz_offset_secs;
+
+        for tok in &self.tokens {
+            match tok {
+                DateToken::EpochSeconds => {
+                    return s.trim().parse::<i64>().ok().map(|v| v * 1_000);
+                }
+                DateToken::EpochMillis => {
+                    return s.trim().parse::<i64>().ok();
+                }
+                DateToken::Literal(lit) => {
+                    if let Some(rest) = s.strip_prefix(lit.as_str()) {
+                        s = rest;
+                    } else if lit == " " && s.starts_with("  ") {
+                        s = &s[1..];
+                    } else {
+                        return None;
+                    }
+                }
+                DateToken::Year4 => {
+                    let (v, rest) = take_digits(s, 4, 4)?;
+                    year = i32::try_from(v).ok()?;
+                    explicit_year = true;
+                    s = rest;
+                }
+                DateToken::Year2 => {
+                    let (v, rest) = take_digits(s, 2, 2)?;
+                    let y2 = i32::try_from(v).ok()?;
+                    year = if y2 >= 70 { 1900 + y2 } else { 2000 + y2 };
+                    explicit_year = true;
+                    s = rest;
+                }
+                DateToken::MonthNum => {
+                    let (v, rest) = take_digits(s, 1, 2)?;
+                    month = u32::try_from(v).ok()?;
+                    explicit_month = true;
+                    s = rest;
+                }
+                DateToken::MonthShort => {
+                    if s.len() < 3 {
+                        return None;
+                    }
+                    month = parse_month_name(&s[..3])?;
+                    explicit_month = true;
+                    s = &s[3..];
+                }
+                DateToken::MonthLong => {
+                    let end = s
+                        .find(|c: char| !c.is_ascii_alphabetic())
+                        .unwrap_or(s.len());
+                    month = parse_month_name(&s[..end])?;
+                    explicit_month = true;
+                    s = &s[end..];
+                }
+                DateToken::DayOfMonth { padded_space } => {
+                    let trimmed = if *padded_space || s.starts_with(' ') {
+                        s.strip_prefix(' ').unwrap_or(s)
+                    } else {
+                        s
+                    };
+                    let (v, rest) = take_digits(trimmed, 1, 2)?;
+                    day = u32::try_from(v).ok()?;
+                    explicit_day = true;
+                    s = rest;
+                }
+                DateToken::DayOfWeek => {
+                    let end = s
+                        .find(|c: char| !c.is_ascii_alphabetic())
+                        .unwrap_or(s.len());
+                    if end < 3 {
+                        return None;
+                    }
+                    s = &s[end..];
+                }
+                DateToken::Hour24 => {
+                    let (v, rest) = take_digits(s, 1, 2)?;
+                    hour = u32::try_from(v).ok()?;
+                    if hour == 24 {
+                        hour = 0;
+                    }
+                    s = rest;
+                }
+                DateToken::Hour12 => {
+                    let (v, rest) = take_digits(s, 1, 2)?;
+                    hour = u32::try_from(v).ok()?;
+                    s = rest;
+                }
+                DateToken::AmPm => {
+                    if s.len() < 2 {
+                        return None;
+                    }
+                    if s[..2].eq_ignore_ascii_case("PM") {
+                        is_pm = Some(true);
+                    } else if s[..2].eq_ignore_ascii_case("AM") {
+                        is_pm = Some(false);
+                    } else {
+                        return None;
+                    }
+                    s = &s[2..];
+                }
+                DateToken::Minute => {
+                    let (v, rest) = take_digits(s, 1, 2)?;
+                    minute = u32::try_from(v).ok()?;
+                    s = rest;
+                }
+                DateToken::Second => {
+                    let (v, rest) = take_digits(s, 1, 2)?;
+                    second = u32::try_from(v).ok()?;
+                    s = rest;
+                }
+                DateToken::Fraction { digits } => {
+                    let end = s
+                        .bytes()
+                        .take(*digits)
+                        .take_while(u8::is_ascii_digit)
+                        .count();
+                    if end == 0 {
+                        return None;
+                    }
+                    let frac_str = &s[..end];
+                    let v = frac_str.parse::<u64>().ok()?;
+                    millis = match end {
+                        1 => (v * 100).cast_signed(),
+                        2 => (v * 10).cast_signed(),
+                        3 => v.cast_signed(),
+                        n => {
+                            let div = 10u64.pow(u32::try_from(n - 3).ok()?);
+                            (v / div).cast_signed()
+                        }
+                    };
+                    s = &s[end..];
+                }
+                DateToken::TzOffset => {
+                    let (off, rest) = parse_tz_offset_secs(s)?;
+                    tz_offset_secs = off;
+                    s = rest;
+                }
+                DateToken::TzName => {
+                    let end = s
+                        .find(|c: char| {
+                            !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | ':'))
+                        })
+                        .unwrap_or(s.len());
+                    let tz_str = &s[..end];
+                    if let Some(off) = parse_tz_name_offset_secs(tz_str) {
+                        tz_offset_secs = off;
+                    } else if let Some((off, "")) = parse_tz_offset_secs(tz_str) {
+                        tz_offset_secs = off;
+                    }
+                    s = &s[end..];
+                }
+            }
+        }
+
+        if let Some(pm) = is_pm {
+            if pm && hour < 12 {
+                hour += 12;
+            } else if !pm && hour == 12 {
+                hour = 0;
+            }
+        }
+
+        if hour > 23 || minute > 59 || second > 60 {
+            return None;
+        }
+        let time_secs = i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second)
+            - i64::from(tz_offset_secs);
+
+        if explicit_year {
+            if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+                return None;
+            }
+            let days = days_from_civil(year, month, day);
+            return Some((days * 86_400 + time_secs) * 1_000 + millis);
+        }
+
+        if explicit_month || explicit_day {
+            return resolve_yearless_date_ms(
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                millis,
+                tz_offset_secs,
+                received_ms,
+            );
+        }
+
+        // Time-only format (no year, month, or day): pick the nearest calendar day around receive time.
+        let recv_days = received_ms.div_euclid(86_400_000);
+        let mut best: Option<(i64, i64)> = None;
+        for cand_day in [recv_days - 1, recv_days, recv_days + 1] {
+            let cand_ms = (cand_day * 86_400 + time_secs) * 1_000 + millis;
+            let dist = (cand_ms - received_ms).abs();
+            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                best = Some((dist, cand_ms));
+            }
+        }
+        best.map(|(_, ms)| ms)
+    }
+}
+
+fn push_date_literal(tokens: &mut Vec<DateToken>, regex: &mut String, lit: &str) {
+    if lit.is_empty() {
+        return;
+    }
+    if let Some(DateToken::Literal(prev)) = tokens.last_mut() {
+        prev.push_str(lit);
+    } else {
+        tokens.push(DateToken::Literal(lit.to_owned()));
+    }
+    for ch in lit.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            regex.push('\\');
+        }
+        regex.push(ch);
+    }
+}
+
+fn take_digits(s: &str, min_len: usize, max_len: usize) -> Option<(u64, &str)> {
+    let count = s
+        .bytes()
+        .take(max_len)
+        .take_while(u8::is_ascii_digit)
+        .count();
+    if count < min_len {
+        return None;
+    }
+    let val = s[..count].parse::<u64>().ok()?;
+    Some((val, &s[count..]))
+}
+
+fn parse_month_name(s: &str) -> Option<u32> {
+    if s.len() < 3 {
+        return None;
+    }
+    match s[..3].to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_tz_offset_secs(s: &str) -> Option<(i32, &str)> {
+    if let Some(rest) = s.strip_prefix('Z').or_else(|| s.strip_prefix('z')) {
+        return Some((0, rest));
+    }
+    let sign = if s.starts_with('+') {
+        1
+    } else if s.starts_with('-') {
+        -1
+    } else {
+        return None;
+    };
+    let rest = &s[1..];
+    let (hh, rest) = take_digits(rest, 2, 2)?;
+    let rest = rest.strip_prefix(':').unwrap_or(rest);
+    let (mm, rest) = if rest.len() >= 2
+        && rest.as_bytes()[0].is_ascii_digit()
+        && rest.as_bytes()[1].is_ascii_digit()
+    {
+        take_digits(rest, 2, 2)?
+    } else {
+        (0, rest)
+    };
+    let offset = sign * (i32::try_from(hh).ok()? * 3_600 + i32::try_from(mm).ok()? * 60);
+    Some((offset, rest))
+}
+
+fn parse_tz_name_offset_secs(tz: &str) -> Option<i32> {
+    match tz.to_ascii_uppercase().as_str() {
+        "UTC" | "GMT" | "Z" | "WET" => Some(0),
+        "CET" | "BST" | "IST_IE" | "WEST" => Some(3_600),
+        "CEST" | "EET" | "CAT" | "SAST" => Some(7_200),
+        "EEST" | "MSK" | "EAT" => Some(10_800),
+        "IST" => Some(19_800),
+        "CST_CN" | "HKT" | "SGT" | "AWST" => Some(28_800),
+        "JST" | "KST" => Some(32_400),
+        "AEST" => Some(36_000),
+        "EDT" | "AST" => Some(-14_400),
+        "EST" | "CDT" => Some(-18_000),
+        "CST" | "MDT" => Some(-21_600),
+        "MST" | "PDT" => Some(-25_200),
+        "PST" | "AKDT" => Some(-28_800),
+        "AKST" => Some(-32_400),
+        "HST" => Some(-36_000),
+        other => {
+            if let Some(rest) = other
+                .strip_prefix("GMT")
+                .or_else(|| other.strip_prefix("UTC"))
+                && let Some((off, "")) = parse_tz_offset_secs(rest)
+            {
+                return Some(off);
+            }
+            None
+        }
+    }
+}
+
+/// Resolve a yearless `(month, day, time)` timestamp to the nearest calendar date around
+/// `received_ms` (UTC epoch ms), handling year rollovers in both directions (Dec 31 received on
+/// Jan 1 -> prior year; Jan 1 received on Dec 31 by a slightly fast clock -> next year).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_yearless_date_ms(
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    millis: i64,
+    tz_offset_secs: i32,
+    received_ms: i64,
+) -> Option<i64> {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let recv_days = received_ms.div_euclid(86_400_000);
+    let (recv_year, _, _) = civil_from_days(recv_days);
+    let time_secs = i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second)
+        - i64::from(tz_offset_secs);
+
+    let mut best: Option<((i64, i64), i64)> = None;
+    for y in [recv_year - 1, recv_year, recv_year + 1] {
+        if day > days_in_month(y, month) {
+            continue;
+        }
+        let cand_ms = (days_from_civil(y, month, day) * 86_400 + time_secs) * 1_000 + millis;
+        let cand_days = cand_ms.div_euclid(86_400_000);
+        let key = ((cand_days - recv_days).abs(), (cand_ms - received_ms).abs());
+        if best.is_none_or(|(best_key, _)| key < best_key) {
+            best = Some((key, cand_ms));
+        }
+    }
+    best.map(|(_, ms)| ms)
+}
+
+const fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+const fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+#[must_use]
+pub fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Howard Hinnant's civil-from-days algorithm (inverse of [`days_from_civil`]).
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year as i32, m as u32, d as u32)
+}
+
+// ============================================================================
+// Logstash Grok Compiler (`%{PATTERN}`, `%{PATTERN:field}`, `%{PATTERN:field:type}`)
+// ============================================================================
+
+fn compile_logstash_rule(
+    name: &str,
+    pattern: &str,
+    table: &HashMap<String, String>,
+) -> Result<CompiledGrokRule, GrokError> {
+    let mut ctx = CompileCtx {
+        rule_name: name,
+        table,
+        next_group: 1,
+        bindings: Vec::new(),
+        guards: Vec::new(),
+        literals: Vec::new(),
+    };
+    let mut stack = HashSet::new();
+    let expanded = expand_logstash_pattern(pattern, &mut ctx, &mut stack, 0)?;
+    let anchored = format!("^(?:{expanded})$");
+    let regex = compile_meta_regex(name, &anchored)?;
+    let is_catch_all = probe_is_catch_all(&regex, &ctx.guards);
+    Ok(CompiledGrokRule {
+        name: name.to_owned(),
+        regex,
+        bindings: ctx.bindings,
+        guards: ctx.guards,
+        literals: ctx.literals,
+        is_catch_all,
+    })
+}
+
+fn expand_logstash_pattern(
+    pattern: &str,
+    ctx: &mut CompileCtx<'_>,
+    stack: &mut HashSet<String>,
+    depth: usize,
+) -> Result<String, GrokError> {
+    if depth > MAX_EXPANSION_DEPTH {
+        return Err(GrokError::CyclicRule {
+            rule: ctx.rule_name.to_owned(),
+        });
+    }
+    let tokens = tokenize_grok_pattern(pattern, ctx.rule_name)?;
+    let mut out = String::with_capacity(pattern.len() * 2);
+
+    for tok in tokens {
+        match tok {
+            GrokToken::Raw(raw) => {
+                collect_anchor_literals(&raw, &mut ctx.literals);
+                let lowered = lower_raw_regex(&raw, None, None, ctx)?;
+                out.push_str(&lowered);
+            }
+            GrokToken::Matcher(inv) => {
+                let pat_body = ctx
+                    .table
+                    .get(&inv.name)
+                    .ok_or_else(|| GrokError::UnknownMatcher {
+                        rule: ctx.rule_name.to_owned(),
+                        matcher: inv.name.clone(),
+                    })?
+                    .clone();
+                if !stack.insert(inv.name.clone()) {
+                    return Err(GrokError::CyclicRule {
+                        rule: inv.name.clone(),
+                    });
+                }
+                let kind = match inv.filter.as_deref() {
+                    Some("int" | "integer") => MatcherKind::Integer,
+                    Some("float" | "number") => MatcherKind::Number,
+                    Some("boolean" | "bool") => MatcherKind::Boolean {
+                        true_pat: None,
+                        false_pat: None,
+                    },
+                    Some("string") | None => MatcherKind::Str,
+                    Some(other) => {
+                        return Err(GrokError::InvalidFilter {
+                            rule: ctx.rule_name.to_owned(),
+                            filter: other.to_owned(),
+                            message: "unsupported Logstash type coercion".to_owned(),
+                        });
+                    }
+                };
+                let wants_capture = inv.dest.as_deref().is_some_and(|d| !d.is_empty());
+                let group_idx = if wants_capture {
+                    let g = ctx.next_group;
+                    ctx.next_group += 1;
+                    Some(g)
+                } else {
+                    None
+                };
+                let inner = expand_logstash_pattern(&pat_body, ctx, stack, depth + 1)?;
+                stack.remove(&inv.name);
+                if let Some(g) = group_idx {
+                    ctx.bindings.push(CaptureBinding {
+                        group_idx: g,
+                        dest: inv.dest,
+                        kind,
+                        filter: None,
+                    });
+                    out.push('(');
+                    out.push_str(&inner);
+                    out.push(')');
+                } else {
+                    out.push_str("(?:");
+                    out.push_str(&inner);
+                    out.push(')');
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn logstash_builtin_patterns() -> HashMap<String, String> {
+    let entries: &[(&str, &str)] = &[
+        ("USERNAME", r"[a-zA-Z0-9._-]+"),
+        ("USER", "%{USERNAME}"),
+        ("EMAILLOCALPART", r"[a-zA-Z][a-zA-Z0-9_.+=\-:]+"),
+        ("EMAILADDRESS", r"%{EMAILLOCALPART}@%{HOSTNAME}"),
+        ("HTTPDUSER", r"%{EMAILADDRESS}|%{USER}"),
+        ("INT", r"(?:[+-]?(?:[0-9]+))"),
+        ("BASE10NUM", r"(?:[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))"),
+        ("NUMBER", "(?:%{BASE10NUM})"),
+        ("BASE16NUM", r"(?:0[xX])?[0-9a-fA-F]+"),
+        ("POSINT", r"\b(?:[1-9][0-9]*)\b"),
+        ("NONNEGINT", r"\b(?:[0-9]+)\b"),
+        ("WORD", r"\b\w+\b"),
+        ("NOTSPACE", r"\S+"),
+        ("SPACE", r"\s*"),
+        ("DATA", "(?s:.*?)"),
+        ("GREEDYDATA", "(?s:.*)"),
+        ("QUOTEDSTRING", r#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#),
+        ("QS", "%{QUOTEDSTRING}"),
+        (
+            "UUID",
+            r"[A-Fa-f0-9]{8}-(?:[A-Fa-f0-9]{4}-){3}[A-Fa-f0-9]{12}",
+        ),
+        ("CISCOMAC", r"(?:[A-Fa-f0-9]{4}\.){2}[A-Fa-f0-9]{4}"),
+        ("WINDOWSMAC", r"(?:[A-Fa-f0-9]{2}-){5}[A-Fa-f0-9]{2}"),
+        ("COMMONMAC", r"(?:[A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2}"),
+        ("MAC", "(?:%{CISCOMAC}|%{WINDOWSMAC}|%{COMMONMAC})"),
+        ("IPV4", IPV4_RE),
+        ("IPV6", IPV6_RE),
+        ("IP", "(?:%{IPV6}|%{IPV4})"),
+        ("HOSTNAME", HOSTNAME_RE),
+        ("IPORHOST", "(?:%{IP}|%{HOSTNAME})"),
+        ("HOSTPORT", "%{IPORHOST}:%{POSINT}"),
+        ("UNIXPATH", r"(?:/[\w_%!$@:.,+~-]+)+/?"),
+        ("PATH", "%{UNIXPATH}"),
+        ("URIPROTO", r"[A-Za-z][A-Za-z0-9+\-.]+"),
+        ("URIHOST", "%{IPORHOST}(?::%{POSINT:port})?"),
+        ("URIPATH", r"(?:/[A-Za-z0-9$.+!*'(){},~:;=@#%_\-]*)+"),
+        ("URIPARAM", r"\?[A-Za-z0-9$.+!*'|(){},~@#%&/=:;_?\-\[\]<>]*"),
+        ("URIPATHPARAM", "%{URIPATH}(?:%{URIPARAM})?"),
+        (
+            "URI",
+            "%{URIPROTO}://(?:%{USER}(?::[^@]*)?@)?(?:%{URIHOST})?(?:%{URIPATHPARAM})?",
+        ),
+        (
+            "MONTH",
+            r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b",
+        ),
+        ("MONTHNUM", r"(?:0?[1-9]|1[0-2])"),
+        ("MONTHNUM2", r"(?:0[1-9]|1[0-2])"),
+        ("MONTHDAY", r"(?:(?:0[1-9])|(?:[12][0-9])|(?:3[01])|[1-9])"),
+        (
+            "DAY",
+            r"(?:Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?)",
+        ),
+        ("YEAR", r"(?:\d\d){1,2}"),
+        ("HOUR", r"(?:2[0123]|[01]?[0-9])"),
+        ("MINUTE", r"(?:[0-5][0-9])"),
+        ("SECOND", r"(?:(?:[0-5]?[0-9]|60)(?:[:.,][0-9]+)?)"),
+        ("TIME", "%{HOUR}:%{MINUTE}:%{SECOND}"),
+        ("ISO8601_TIMEZONE", r"(?:Z|[+-]%{HOUR}(?::?%{MINUTE}))"),
+        ("ISO8601_SECOND", r"(?:%{SECOND}|60)"),
+        (
+            "TIMESTAMP_ISO8601",
+            "%{YEAR}-%{MONTHNUM}-%{MONTHDAY}[T ]%{HOUR}:?%{MINUTE}(?::?%{SECOND})?%{ISO8601_TIMEZONE}?",
+        ),
+        ("SYSLOGTIMESTAMP", "%{MONTH} +%{MONTHDAY} %{TIME}"),
+        ("HTTPDATE", "%{MONTHDAY}/%{MONTH}/%{YEAR}:%{TIME} %{INT}"),
+        ("PROG", r"[\x21-\x5a\x5c\x5e-\x7e]+"),
+        ("SYSLOGPROG", r"%{PROG:program}(?:\[%{POSINT:pid}\])?"),
+        ("SYSLOGHOST", "%{IPORHOST}"),
+        ("SYSLOGPRI", r"<%{NONNEGINT:syslog_pri}>"),
+        (
+            "SYSLOGBASE",
+            "%{SYSLOGTIMESTAMP:timestamp} (?:%{SYSLOGHOST:logsource} )?%{SYSLOGPROG}:",
+        ),
+        (
+            "LOGLEVEL",
+            r"(?i-u:ALERT|TRACE|DEBUG|NOTICE|INFO|WARN(?:ING)?|ERR(?:OR)?|CRIT(?:ICAL)?|FATAL|SEVERE|EMERG(?:ENCY)?)",
+        ),
+        (
+            "COMMONAPACHELOG",
+            r#"%{IPORHOST:clientip} %{HTTPDUSER:ident} %{USER:auth} \[%{HTTPDATE:timestamp}\] "(?:%{WORD:verb} %{NOTSPACE:request}(?: HTTP/%{NUMBER:httpversion})?|%{DATA:rawrequest})" %{NUMBER:response} (?:%{NUMBER:bytes}|-)"#,
+        ),
+        (
+            "COMBINEDAPACHELOG",
+            r"%{COMMONAPACHELOG} %{QS:referrer} %{QS:agent}",
+        ),
+    ];
+    entries
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datadog_nginx_access_and_error() {
+        let support = r#"
+_auth %{notSpace:http.auth:nullIf("-")}
+_bytes_written %{integer:network.bytes_written}
+_client_ip %{ipOrHost:network.client.ip}
+_version HTTP\/%{regex("\\d+\\.\\d+"):http.version}
+_url %{notSpace:http.url}
+_ident %{notSpace:http.ident:nullIf("-")}
+_user_agent %{regex("[^\\\"]*"):http.useragent}
+_referer %{notSpace:http.referer}
+_status_code %{integer:http.status_code}
+_method %{word:http.method}
+_date_access %{date("dd/MMM/yyyy:HH:mm:ss Z"):date_access}
+_x_forwarded_for %{regex("[^\\\"]*"):http._x_forwarded_for:nullIf("-")}
+"#;
+        let match_rules = r#"
+access.common %{_client_ip} %{_ident} %{_auth} \[%{_date_access}\] "(?>%{_method} |)%{_url}(?> %{_version}|)" %{_status_code} (?>%{_bytes_written}|-)
+access.combined %{access.common} (%{number:duration:scale(1000000000)} )?"%{_referer}" "%{_user_agent}"( "%{_x_forwarded_for}")?.*
+error.format %{date("yyyy/MM/dd HH:mm:ss"):date_access} \[%{word:level}\] %{data:error.message}(, %{data::keyvalue(": ",",")})?
+"#;
+        let parser = CompiledGrokParser::compile_datadog(support, match_rules).unwrap();
+
+        let (rule, map) = parser
+            .parse(r#"127.0.0.1 - frank [13/Jul/2016:10:55:36 +0000] "GET /apache_pb.gif HTTP/1.0" 200 2326"#)
+            .unwrap();
+        assert_eq!(rule, "access.common");
+        assert_eq!(map["date_access"], Value::from(1_468_407_336_000_i64));
+        assert_eq!(map["http"]["auth"], Value::from("frank"));
+        assert_eq!(map["http"]["method"], Value::from("GET"));
+        assert_eq!(map["http"]["status_code"], Value::from(200));
+        assert_eq!(map["http"]["version"], Value::from("1.0"));
+        assert_eq!(map["network"]["bytes_written"], Value::from(2326));
+        assert_eq!(map["network"]["client"]["ip"], Value::from("127.0.0.1"));
+        assert!(map["http"].get("ident").is_none());
+
+        let (rule2, map2) = parser
+            .parse(r#"2017/09/26 14:36:50 [error] 8409#8409: *317058 "/index.html" is not found, client: 217.92.148.44, server: localhost, request: "HEAD http://174.138.82.103:80/ HTTP/1.1", host: "174.138.82.103""#)
+            .unwrap();
+        assert_eq!(rule2, "error.format");
+        assert_eq!(map2["level"], Value::from("error"));
+        assert_eq!(map2["client"], Value::from("217.92.148.44"));
+        assert_eq!(map2["server"], Value::from("localhost"));
+        assert_eq!(map2["host"], Value::from("174.138.82.103"));
+    }
+
+    #[test]
+    fn logstash_combined_apache() {
+        let parser = CompiledGrokParser::compile_single_logstash("%{COMBINEDAPACHELOG}").unwrap();
+        let (_, map) = parser
+            .parse(r#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /apache_pb.gif HTTP/1.0" 200 2326 "http://www.example.com/start.html" "Mozilla/4.08""#)
+            .unwrap();
+        assert_eq!(map["clientip"], Value::from("127.0.0.1"));
+        assert_eq!(map["verb"], Value::from("GET"));
+        assert_eq!(map["request"], Value::from("/apache_pb.gif"));
+        assert_eq!(map["response"], Value::from("200"));
+        assert_eq!(map["bytes"], Value::from("2326"));
+    }
+
+    #[test]
+    fn rejects_unsupported_backreference_and_lookbehind() {
+        let err = CompiledGrokParser::compile_datadog("", r"r1 (foo)\1").unwrap_err();
+        assert!(matches!(err, GrokError::UnsupportedConstruct { .. }));
+
+        let err2 = CompiledGrokParser::compile_datadog("", r"r2 (?<!foo)bar").unwrap_err();
+        assert!(matches!(err2, GrokError::UnsupportedConstruct { .. }));
+    }
+
+    #[test]
+    fn supports_negative_lookahead_and_trailing_positive_lookahead() {
+        let pg = r#"
+_pg_body %{word:postgres.error_severity}:  (?:%{regex("(?!AUDIT: (?:SESSION|OBJECT),)[A-Z0-9]{5}"):postgres.state_code:nullIf("00000")}: )?%{data:postgres.message}
+"#;
+        let parser = CompiledGrokParser::compile_datadog(pg, "r %{_pg_body}").unwrap();
+        let (_, m1) = parser
+            .parse("LOG:  AUDIT: SESSION,1,1,READ,SELECT")
+            .unwrap();
+        assert!(m1["postgres"].get("state_code").is_none());
+        assert_eq!(
+            m1["postgres"]["message"],
+            Value::from("AUDIT: SESSION,1,1,READ,SELECT")
+        );
+
+        let (_, m2) = parser.parse("ERROR:  42P01: relation missing").unwrap();
+        assert_eq!(m2["postgres"]["state_code"], Value::from("42P01"));
+        assert_eq!(m2["postgres"]["message"], Value::from("relation missing"));
+    }
+
+    #[test]
+    fn yearless_dates_resolve_around_receive_time_both_ways() {
+        let fmt = DateFormat::compile("MMM dd HH:mm:ss", None).unwrap();
+        let recv_jan1_2027 = days_from_civil(2027, 1, 1) * 86_400_000 + 5_000;
+        let recv_dec31_2026 =
+            days_from_civil(2026, 12, 31) * 86_400_000 + (23 * 3600 + 59 * 60 + 50) * 1_000;
+        let recv_mid_2027 = days_from_civil(2027, 6, 15) * 86_400_000 + 12 * 3_600_000;
+
+        let dec31_2026 =
+            days_from_civil(2026, 12, 31) * 86_400_000 + (23 * 3600 + 59 * 60 + 50) * 1_000;
+        let jan01_2027 = days_from_civil(2027, 1, 1) * 86_400_000 + 5_000;
+        let mid_2027 = days_from_civil(2027, 6, 15) * 86_400_000 + 12 * 3_600_000;
+
+        // Dec 31 received on Jan 1 2027 belongs to 2026.
+        assert_eq!(
+            fmt.parse_epoch_ms("Dec 31 23:59:50", recv_jan1_2027),
+            Some(dec31_2026)
+        );
+        // Jan 1 received on Dec 31 2026 (fast clock) belongs to 2027.
+        assert_eq!(
+            fmt.parse_epoch_ms("Jan 01 00:00:05", recv_dec31_2026),
+            Some(jan01_2027)
+        );
+        // Normal date in 2027 gets year 2027 (never hardcoded 2026).
+        assert_eq!(
+            fmt.parse_epoch_ms("Jun 15 12:00:00", recv_mid_2027),
+            Some(mid_2027)
+        );
+
+        // Passing 1971-01-01T00:00:00Z as receive time resolves nearest dates around it
+        // with no special 1971 branch.
+        let recv_1971 = days_from_civil(1971, 1, 1) * 86_400_000;
+        let fmt_single_d = DateFormat::compile("MMM d HH:mm:ss", None).unwrap();
+        assert_eq!(
+            fmt_single_d.parse_epoch_ms("Jul  2 12:24:48", recv_1971),
+            Some(47_305_488_000)
+        );
+        assert_eq!(
+            fmt_single_d.parse_epoch_ms("Jul 12 12:24:48", recv_1971),
+            Some(16_633_488_000)
+        );
+
+        // Time-only format resolves to nearest day around receive time.
+        let time_fmt = DateFormat::compile("HH:mm:ss.SSS", None).unwrap();
+        assert_eq!(
+            time_fmt.parse_epoch_ms("13:42:21.560", recv_1971),
+            Some(31_498_941_560)
+        );
+        assert_eq!(
+            time_fmt.parse_epoch_ms("23:59:50.000", recv_jan1_2027),
+            Some(dec31_2026)
+        );
+        assert_eq!(
+            time_fmt.parse_epoch_ms("00:00:05.000", recv_dec31_2026),
+            Some(jan01_2027)
+        );
+    }
+
+    #[test]
+    fn keyvalue_preserves_leading_zeros_and_quoted_empty_strings() {
+        let p_kv =
+            CompiledGrokParser::compile_datadog("", r#"r %{greedyData::keyvalue("=")}"#).unwrap();
+        let (_, m) = p_kv
+            .parse(r#"sn=0019206645 mode=0100000 count=42 zero=0 empty="" ws=" ""#)
+            .unwrap();
+        assert_eq!(m["sn"], Value::from("0019206645"));
+        assert_eq!(m["mode"], Value::from(100_000));
+        assert_eq!(m["count"], Value::from(42));
+        assert_eq!(m["zero"], Value::from(0));
+        assert!(m.get("empty").is_none());
+        assert_eq!(m["ws"], Value::from(""));
+    }
+
+    #[test]
+    fn greedy_prefix_before_ip_preserves_full_ipv4() {
+        let p = CompiledGrokParser::compile_datadog(
+            "",
+            r"r ipsec: %{notSpace:op}: .*%{ip:client_ip} -> %{ip:dst_ip}",
+        )
+        .unwrap();
+        let (_, m) = p
+            .parse("ipsec: InitSALocal: 127.0.0.1 -> 127.0.0.2")
+            .unwrap();
+        assert_eq!(m["client_ip"], Value::from("127.0.0.1"));
+        assert_eq!(m["dst_ip"], Value::from("127.0.0.2"));
+    }
+}

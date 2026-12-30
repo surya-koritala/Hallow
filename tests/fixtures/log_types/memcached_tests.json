@@ -1,0 +1,117 @@
+{
+  "id": "memcached",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "mcache/assets/logs/memcached_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "<26 server listening (auto-negotiate)",
+      "expected_custom": {
+        "direction": "<",
+        "direction_category": "in",
+        "level": "info",
+        "socket_descriptor": 26.0
+      },
+      "expected_message": "<26 server listening (auto-negotiate)",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": ">26 server listening (auto-negotiate)",
+      "expected_custom": {
+        "direction": ">",
+        "direction_category": "out",
+        "level": "info",
+        "socket_descriptor": 26.0
+      },
+      "expected_message": ">26 server listening (auto-negotiate)",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "32: Client using the ascii protocol",
+      "expected_custom": {
+        "level": "info",
+        "socket_descriptor": 32.0
+      },
+      "expected_message": "32: Client using the ascii protocol",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Can't listen for events on fd %d",
+      "expected_custom": {
+        "error": {
+          "message": "Can't listen for events on fd %d"
+        },
+        "level": "warning"
+      },
+      "expected_message": "Can't listen for events on fd %d",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "slab class  39: chunk size 458992 perslab \t2",
+      "expected_custom": {
+        "level": "info",
+        "socket_descriptor": 39.0
+      },
+      "expected_message": "slab class  39: chunk size 458992 perslab \t2",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "slab class   2: chunk size\t320 perslab  3276",
+      "expected_custom": {
+        "level": "info",
+        "socket_descriptor": 2.0
+      },
+      "expected_message": "slab class   2: chunk size\t320 perslab  3276",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "> NOT FOUND my_key",
+      "expected_custom": {
+        "direction": ">",
+        "direction_category": "out",
+        "error": {
+          "message": "NOT FOUND my_key"
+        },
+        "level": "warning"
+      },
+      "expected_message": "> NOT FOUND my_key",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

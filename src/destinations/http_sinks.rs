@@ -9,27 +9,27 @@
 //! - **Grafana Loki** (`POST /loki/api/v1/push`)
 //! - **`ClickHouse`** (`POST /?query=INSERT+INTO+<table>+FORMAT+(JSONEachRow|RowBinary|ArrowStream)`)
 //! - **Prometheus Remote Write** (`POST /api/v1/write`, Snappy `prompb.WriteRequest`)
-//! - **AWS `CloudWatch` Logs** (`POST /`, `Logs_20140328.PutLogEvents`, native AWS `SigV4` `logs` signing)
+//! - **AWS `CloudWatch` Logs, Kinesis, Data Firehose and SQS** (`POST /` with AWS `SigV4` signing)
 //! - **GCP Cloud Logging** (`POST /v2/entries:write`, automatic cached Metadata Server Bearer auth)
 //! - **Azure Monitor Logs Ingestion** (`POST <dce>/dataCollectionRules/.../streams/...`, automatic IMDS Bearer auth)
 //! - **Snowflake / `BigQuery` / Microsoft Sentinel / `CrowdStrike` `LogScale` / Google `SecOps` /
 //!   Slack / `PagerDuty` / Generic Webhook / OTLP HTTP**.
 
 use crate::destinations::answers::{self, NotTaken};
-use crate::destinations::fields::{LogFields, RECORD_ATTRIBUTES};
+use crate::destinations::fields::RECORD_ATTRIBUTES;
+use crate::destinations::shape::{SPLUNK_SOURCE, SPLUNK_SOURCETYPE, Wanted, fill, logs_for};
 use crate::destinations::{
-    DestSignal, DestinationConfig, DestinationKind, ExtractedLog, ExtractedMetric, FieldsForm,
-    combine_otlp_items, compress_outbound, encode_extracted_metrics_otlp,
-    extract_otlp_log_attributes, extract_otlp_logs, extract_otlp_logs_with, extract_otlp_metrics,
-    find_otlp_log_event_id, push_json_str, severity_num_to_text, snappy_compress,
+    DestSignal, DestinationConfig, DestinationKind, ExtractedLog, ExtractedMetric,
+    combine_otlp_items, compress_outbound, encode_extracted_metrics_otlp, extract_messages,
+    extract_otlp_metrics, find_otlp_log_event_id, push_json_str, snappy_compress,
     split_repeated_proto_field_in_half, utf8_lossy,
 };
 use crate::direct_path::append_attribute;
 use crate::logs::{EmittedLog, LogBatchFramer};
 use crate::sources::collectors::encode_base64;
 use crate::sources::{mini_json, resolve_secret};
-use crate::tls::{HallowHttpClient, read_body};
-use crate::wire::{append_len_field, encode_varint, scan_export_logs_request};
+use crate::tls::{HallowHttpClient, RequestBody, full_error, read_body};
+use crate::wire::{LogRecordView, append_len_field, encode_varint, scan_export_logs_request};
 use arrow_array::builder::{MapBuilder, StringBuilder};
 use arrow_array::{Array as _, ArrayRef, RecordBatch, StringArray, UInt8Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
@@ -202,23 +202,7 @@ pub(crate) fn part_otlp_logs<const N: usize>(
         if let Some(batch_uid) = batch_uid
             && find_otlp_log_event_id(log.raw_log_record).is_none()
         {
-            let ts_ns = if log.time_unix_nano > 0 {
-                log.time_unix_nano
-            } else {
-                log.observed_time_unix_nano
-            };
-            let service = match log.service_name {
-                b"" => b"unknown",
-                name => name,
-            };
-            let id = stable_splunk_event_id(
-                batch_uid,
-                at,
-                ts_ns,
-                log.severity_number,
-                service,
-                log.body,
-            );
+            let id = made_event_id(batch_uid, at, &log);
             append_attribute(
                 RECORD_ATTRIBUTES,
                 b"hallow_event_id",
@@ -230,7 +214,7 @@ pub(crate) fn part_otlp_logs<const N: usize>(
             raw_resource: log.raw_resource,
             raw_scope: log.raw_scope,
             raw_log_record: &record,
-            folded_summary: None,
+            again: None,
         });
     });
     parts.map(|mut part| part.take_batch().map(|(logs, _)| logs))
@@ -239,11 +223,14 @@ pub(crate) fn part_otlp_logs<const N: usize>(
 /// The settings of `cfg` that can differ from log to log, although one request has only one of each.
 fn names_per_request(cfg: &DestinationConfig) -> Vec<&str> {
     let names = match cfg.kind {
-        DestinationKind::Kafka | DestinationKind::Nats | DestinationKind::Kinesis => {
-            vec![&cfg.topic]
-        }
+        DestinationKind::Kafka
+        | DestinationKind::Nats
+        | DestinationKind::Redis
+        | DestinationKind::Kinesis
+        | DestinationKind::Firehose => vec![&cfg.topic],
         DestinationKind::CloudwatchLogs => vec![&cfg.index, &cfg.topic],
-        DestinationKind::Clickhouse => vec![&cfg.table],
+        DestinationKind::Clickhouse | DestinationKind::Postgres => vec![&cfg.table],
+        DestinationKind::ObjectStorage => vec![&cfg.endpoint],
         _ => Vec::new(),
     };
     names
@@ -253,8 +240,8 @@ fn names_per_request(cfg: &DestinationConfig) -> Vec<&str> {
         .collect()
 }
 
-/// The logs of `payload` for each topic, stream, group or table they go to. `None` if all go to
-/// the same.
+/// The logs of `payload` for each topic, stream, group, table or folder they go to. `None` if all go
+/// to the same.
 pub(crate) fn logs_by_name(
     cfg: &DestinationConfig,
     payload: &Bytes,
@@ -264,7 +251,8 @@ pub(crate) fn logs_by_name(
         return None;
     }
     let mut names: Vec<String> = Vec::new();
-    let of_log: Vec<usize> = extract_otlp_logs(payload)
+    let of_log: Vec<usize> = Wanted::to_name(cfg)
+        .logs(payload)
         .iter()
         .map(|log| {
             let resolved = templates.iter().map(|t| resolve_log_template(t, log, ""));
@@ -351,8 +339,7 @@ pub fn encode_http_destination_batch_from_items(
         return None;
     }
     if cfg.kind == DestinationKind::SplunkHec {
-        let (raw, count) =
-            encode_splunk_hec_ndjson_from_items(items, &cfg.index, &FieldsForm::of(cfg));
+        let (raw, count) = encode_splunk_hec_ndjson_from_items(items, cfg);
         if count == 0 {
             return None;
         }
@@ -421,11 +408,11 @@ pub fn encode_http_destination_batch_from_items(
         }
         DestinationKind::SplunkHec => unreachable!("handled above"),
         DestinationKind::DatadogLogs => {
-            let logs = extract_otlp_logs(otlp_payload);
+            let logs = logs_for(cfg, otlp_payload);
             if logs.is_empty() {
                 return None;
             }
-            let raw = encode_datadog_logs_json(&logs);
+            let raw = encode_documents(&logs);
             let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
@@ -456,12 +443,12 @@ pub fn encode_http_destination_batch_from_items(
                 event_count: mets.len(),
             })
         }
-        DestinationKind::ElasticBulk => {
-            let logs = extract_otlp_logs(otlp_payload);
+        DestinationKind::ElasticBulk | DestinationKind::Opensearch => {
+            let logs = logs_for(cfg, otlp_payload);
             if logs.is_empty() {
                 return None;
             }
-            let raw = encode_elastic_bulk_ndjson(&logs, &cfg.index);
+            let raw = encode_bulk_ndjson(&logs, &cfg.index, cfg.is_data_stream.is_so());
             let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
@@ -474,29 +461,12 @@ pub fn encode_http_destination_batch_from_items(
                 event_count: logs.len(),
             })
         }
-        DestinationKind::Opensearch => {
-            let (raw, count) = encode_opensearch_bulk_ndjson(otlp_payload, &cfg.index);
-            if count == 0 {
-                return None;
-            }
-            let raw_encoded_bytes = raw.len();
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
-            Some(EncodedHttpBatch {
-                uri: append_path_if_missing(&cfg.endpoint, "/_bulk"),
-                content_type: "application/x-ndjson",
-                content_encoding: enc,
-                extra_header: None,
-                body,
-                raw_encoded_bytes,
-                event_count: count,
-            })
-        }
         DestinationKind::Loki => {
-            let logs = extract_otlp_logs(otlp_payload);
+            let logs = logs_for(cfg, otlp_payload);
             if logs.is_empty() {
                 return None;
             }
-            let raw = encode_loki_push_json(&logs);
+            let raw = encode_loki_push_json(&logs, &cfg.labels);
             let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
@@ -510,7 +480,7 @@ pub fn encode_http_destination_batch_from_items(
             })
         }
         DestinationKind::Clickhouse => {
-            let logs = extract_otlp_logs_with(otlp_payload, &FieldsForm::of(cfg));
+            let logs = logs_for(cfg, otlp_payload);
             if logs.is_empty() {
                 return None;
             }
@@ -526,11 +496,12 @@ pub fn encode_http_destination_batch_from_items(
                         "application/octet-stream",
                     )
                 } else {
-                    (
-                        encode_clickhouse_json_each_row(&logs).into_bytes(),
-                        "JSONEachRow",
-                        "application/x-ndjson",
-                    )
+                    let raw = if cfg.has_own_rows() {
+                        encode_document_lines(&logs)
+                    } else {
+                        encode_clickhouse_json_each_row(&logs)
+                    };
+                    (raw.into_bytes(), "JSONEachRow", "application/x-ndjson")
                 };
             let raw_encoded_bytes = raw_bytes.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw_bytes));
@@ -549,7 +520,13 @@ pub fn encode_http_destination_batch_from_items(
                     cfg.table.trim()
                 };
                 let tbl = resolve_log_template(raw_tbl, &logs[0], "hallow_logs");
-                clickhouse_insert_uri(base, db, &tbl, cfg.fields_name(), fmt_name)
+                if cfg.has_own_rows() {
+                    // (the rows name the columns, and the time is a text)
+                    let uri = clickhouse_insert_uri(base, db, &tbl, "", fmt_name);
+                    format!("{uri}&date_time_input_format=best_effort")
+                } else {
+                    clickhouse_insert_uri(base, db, &tbl, cfg.fields_name(), fmt_name)
+                }
             };
             Some(EncodedHttpBatch {
                 uri,
@@ -580,7 +557,7 @@ pub fn encode_http_destination_batch_from_items(
             })
         }
         DestinationKind::Kinesis => {
-            let logs = extract_otlp_logs(otlp_payload);
+            let logs = extract_messages(cfg, otlp_payload);
             if logs.is_empty() {
                 return None;
             }
@@ -594,7 +571,7 @@ pub fn encode_http_destination_batch_from_items(
                 crate::sources::cloud_streams::encode_kinesis_put_records_json(&stream, &logs);
             let raw_encoded_bytes = raw.len();
             Some(EncodedHttpBatch {
-                uri: cfg.endpoint.clone(),
+                uri: cfg.aws_endpoint("kinesis"),
                 content_type: "application/x-amz-json-1.1",
                 content_encoding: None,
                 extra_header: Some(("x-amz-target", "Kinesis_20131202.PutRecords")),
@@ -603,8 +580,40 @@ pub fn encode_http_destination_batch_from_items(
                 event_count: logs.len(),
             })
         }
+        DestinationKind::Firehose => {
+            let logs = extract_messages(cfg, otlp_payload);
+            let raw = encode_firehose_put_record_batch_json(&cfg.topic, &logs)?;
+            Some(EncodedHttpBatch {
+                uri: cfg.aws_endpoint("firehose"),
+                content_type: "application/x-amz-json-1.1",
+                content_encoding: None,
+                extra_header: Some(("x-amz-target", "Firehose_20150804.PutRecordBatch")),
+                raw_encoded_bytes: raw.len(),
+                body: Bytes::from(raw),
+                event_count: logs.len(),
+            })
+        }
+        DestinationKind::Sqs => {
+            let logs = extract_messages(cfg, otlp_payload);
+            if logs.is_empty() {
+                return None;
+            }
+            let queue = cfg.endpoint.trim();
+            let is_fifo = cfg.is_fifo_queue();
+            let ids = is_fifo.then(|| deduplication_ids(items));
+            let raw = encode_sqs_send_message_batch_json(queue, &logs, ids.as_deref());
+            Some(EncodedHttpBatch {
+                uri: root_of(queue),
+                content_type: "application/x-amz-json-1.0",
+                content_encoding: None,
+                extra_header: Some(("x-amz-target", "AmazonSQS.SendMessageBatch")),
+                raw_encoded_bytes: raw.len(),
+                body: Bytes::from(raw),
+                event_count: logs.len(),
+            })
+        }
         DestinationKind::Pubsub => {
-            let logs = extract_otlp_logs(otlp_payload);
+            let logs = extract_messages(cfg, otlp_payload);
             if logs.is_empty() {
                 return None;
             }
@@ -622,7 +631,7 @@ pub fn encode_http_destination_batch_from_items(
             })
         }
         DestinationKind::EventHubs => {
-            let logs = extract_otlp_logs(otlp_payload);
+            let logs = extract_messages(cfg, otlp_payload);
             if logs.is_empty() {
                 return None;
             }
@@ -640,7 +649,7 @@ pub fn encode_http_destination_batch_from_items(
             })
         }
         DestinationKind::CloudwatchLogs => {
-            let logs = extract_otlp_logs(otlp_payload);
+            let logs = logs_for(cfg, otlp_payload);
             if logs.is_empty() {
                 return None;
             }
@@ -659,7 +668,7 @@ pub fn encode_http_destination_batch_from_items(
             let raw = encode_cloudwatch_put_log_events_json(&group, &stream, &logs);
             let raw_encoded_bytes = raw.len();
             Some(EncodedHttpBatch {
-                uri: resolve_cloudwatch_logs_endpoint(cfg),
+                uri: cfg.aws_endpoint("logs"),
                 content_type: "application/x-amz-json-1.1",
                 content_encoding: None,
                 extra_header: Some(("x-amz-target", "Logs_20140328.PutLogEvents")),
@@ -669,7 +678,7 @@ pub fn encode_http_destination_batch_from_items(
             })
         }
         DestinationKind::GcpLogging => {
-            let logs = extract_otlp_logs(otlp_payload);
+            let logs = logs_for(cfg, otlp_payload);
             if logs.is_empty() {
                 return None;
             }
@@ -693,7 +702,7 @@ pub fn encode_http_destination_batch_from_items(
             })
         }
         DestinationKind::AzureMonitor => {
-            let (raw, count) = encode_azure_monitor_logs_json(otlp_payload);
+            let (raw, count) = encode_azure_monitor_logs_json(cfg, otlp_payload);
             if count == 0 {
                 return None;
             }
@@ -717,7 +726,7 @@ pub fn encode_http_destination_batch_from_items(
         | DestinationKind::Slack
         | DestinationKind::Pagerduty
         | DestinationKind::Webhook => {
-            let logs = extract_otlp_logs_with(otlp_payload, &FieldsForm::of(cfg));
+            let logs = logs_for(cfg, otlp_payload);
             if logs.is_empty() {
                 return None;
             }
@@ -737,7 +746,10 @@ pub fn encode_http_destination_batch_from_items(
         DestinationKind::Kafka
         | DestinationKind::Nats
         | DestinationKind::Syslog
-        | DestinationKind::SplunkS2s => None,
+        | DestinationKind::SplunkS2s
+        | DestinationKind::ObjectStorage
+        | DestinationKind::Postgres
+        | DestinationKind::Redis => None,
     }
 }
 
@@ -758,30 +770,36 @@ pub(crate) fn clickhouse_insert_uri(
     format!("{base}/?database={database}&query=INSERT+INTO+{table}{columns}+FORMAT+{format}")
 }
 
-fn resolve_log_template(tmpl: &str, log: &ExtractedLog, fallback: &str) -> String {
+pub(super) fn resolve_log_template(tmpl: &str, log: &ExtractedLog, fallback: &str) -> String {
     if !crate::expr::has_template_vars(tmpl) {
         return tmpl.to_owned();
     }
-    crate::expr::interpolate_template(
-        tmpl,
-        |k| match k {
-            "service" | "service.name" => Some(log.service_name.as_str()),
-            "severity" | "level" => Some(log.severity_text.as_str()),
-            _ => None,
-        },
-        fallback,
-    )
+    crate::expr::interpolate_template(tmpl, |name| log.value_of(name), fallback)
 }
 
+/// `endpoint` with `default_path`, unless it has a path of that kind already. What stands before one
+/// (as in `https://otlp.example.com/otlp`, or behind a proxy) stays.
 pub(crate) fn append_path_if_missing(endpoint: &str, default_path: &str) -> String {
-    let trimmed = endpoint.trim().trim_end_matches('/');
-    if trimmed.ends_with(default_path) {
-        return trimmed.to_owned();
+    const OTLP: [&str; 3] = ["/v1/logs", "/v1/metrics", "/v1/traces"];
+    let mut trimmed = endpoint.trim().trim_end_matches('/');
+    let is_otlp = OTLP.contains(&default_path);
+    if is_otlp && let Some(base) = OTLP.iter().find_map(|path| trimmed.strip_suffix(path)) {
+        trimmed = base;
     }
-    if let Ok(uri) = trimmed.parse::<http::Uri>()
-        && uri.path() != "/"
-        && !uri.path().is_empty()
-    {
+    let uri = trimmed.parse::<http::Uri>().ok();
+    let path = uri.as_ref().map_or("", http::Uri::path);
+    let has_query = uri.as_ref().is_some_and(|uri| uri.query().is_some());
+    let is_whole = match default_path {
+        "/_bulk" => path.contains("_bulk"),
+        "/loki/api/v1/push" => path.ends_with("/push"),
+        // (such as `/opentelemetry/api/v1/push`)
+        _ if is_otlp => {
+            let mut parts = path.rsplit('/');
+            parts.next().is_some_and(|last| last != "otlp") && parts.next() == Some("v1")
+        }
+        _ => !matches!(path, "" | "/"),
+    };
+    if trimmed.ends_with(default_path) || is_whole || has_query {
         return trimmed.to_owned();
     }
     format!("{trimmed}{default_path}")
@@ -812,85 +830,55 @@ pub fn encode_grpc_frame_with_compression(
     (Bytes::from(out), None)
 }
 
-/// Encode OTLP log wire bytes into `OpenSearch` `_bulk` NDJSON action + document pairs
-/// containing `@timestamp`, `service`, `severity`, `severity_number`, `trace_id`, `span_id`,
-/// `body`, and `attributes`, supporting dynamic `${service}` / `${severity}` index templates.
-pub fn encode_opensearch_bulk_ndjson(otlp_payload: &[u8], index: &str) -> (String, usize) {
-    let idx = if index.trim().is_empty() {
-        "hallow-logs"
+/// The documents of `logs` for `_bulk` of Elasticsearch and `OpenSearch`, each after the name of its
+/// index. A data stream only takes them with `create`, which old servers do not know without an id.
+pub fn encode_bulk_ndjson(logs: &[ExtractedLog], index: &str, is_data_stream: bool) -> String {
+    let action = if is_data_stream {
+        "{\"create\":{\"_index\":"
     } else {
-        index.trim()
+        "{\"index\":{\"_index\":"
     };
-    let dynamic_idx = crate::expr::has_template_vars(idx);
-    let mut out = String::with_capacity(otlp_payload.len().saturating_mul(2).max(256));
-    let mut count = 0usize;
-
-    let _ = scan_export_logs_request(otlp_payload, |rec| {
-        count += 1;
-        let ts_ns = if rec.time_unix_nano > 0 {
-            rec.time_unix_nano
+    let index = match index.trim() {
+        "" => "hallow-logs",
+        index => index,
+    };
+    let is_dynamic = crate::expr::has_template_vars(index);
+    let mut out = String::with_capacity(logs.iter().map(|log| log.document.len() + 64).sum());
+    for log in logs {
+        out.push_str(action);
+        if is_dynamic {
+            // (no index has a name with large letters)
+            let index = resolve_log_template(index, log, "hallow-logs").to_lowercase();
+            push_json_str(&mut out, &index);
         } else {
-            rec.observed_time_unix_nano
-        };
-        let svc = if rec.service_name.is_empty() {
-            "unknown".to_owned()
-        } else {
-            String::from_utf8_lossy(rec.service_name).into_owned()
-        };
-        let sev_text = if rec.severity_text.is_empty() {
-            severity_num_to_text(rec.severity_number).to_owned()
-        } else {
-            String::from_utf8_lossy(rec.severity_text).into_owned()
-        };
-        let body = String::from_utf8_lossy(rec.body);
-        let trace_id = hex_lower(rec.trace_id);
-        let span_id = hex_lower(rec.span_id);
-        let attrs = extract_otlp_log_attributes(rec.raw_log_record);
-
-        out.push_str("{\"index\":{\"_index\":");
-        if dynamic_idx {
-            let resolved = crate::expr::interpolate_template(
-                idx,
-                |k| match k {
-                    "service" | "service.name" => Some(svc.as_str()),
-                    "severity" | "level" => Some(sev_text.as_str()),
-                    _ => None,
-                },
-                "hallow-logs",
-            );
-            push_json_str(&mut out, &resolved);
-        } else {
-            push_json_str(&mut out, idx);
-        }
-        out.push_str("}}\n{\"@timestamp\":");
-        push_json_str(&mut out, &format_iso8601_utc_ms(ts_ns));
-        out.push_str(",\"service\":");
-        push_json_str(&mut out, &svc);
-        out.push_str(",\"severity\":");
-        push_json_str(&mut out, &sev_text);
-        let _ = write!(
-            out,
-            ",\"severity_number\":{},\"trace_id\":",
-            rec.severity_number
-        );
-        push_json_str(&mut out, &trace_id);
-        out.push_str(",\"span_id\":");
-        push_json_str(&mut out, &span_id);
-        out.push_str(",\"body\":");
-        push_json_str(&mut out, &body);
-        out.push_str(",\"attributes\":{");
-        for (i, (k, v)) in attrs.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            push_json_str(&mut out, k);
-            out.push(':');
-            push_json_str(&mut out, v);
+            push_json_str(&mut out, index);
         }
         out.push_str("}}\n");
-    });
+        out.push_str(&log.document);
+        out.push('\n');
+    }
+    out
+}
 
-    (out, count)
+/// The documents of `logs`, each on a line.
+fn encode_document_lines(logs: &[ExtractedLog]) -> String {
+    let mut out = String::with_capacity(logs.iter().map(|log| log.document.len() + 1).sum());
+    for log in logs {
+        out.push_str(&log.document);
+        out.push('\n');
+    }
+    out
+}
+
+/// The documents of `logs` as a JSON list.
+fn encode_documents(logs: &[ExtractedLog]) -> String {
+    let mut out = String::with_capacity(logs.iter().map(|log| log.document.len() + 1).sum());
+    for log in logs {
+        out.push(if out.is_empty() { '[' } else { ',' });
+        out.push_str(&log.document);
+    }
+    out.push(']');
+    out
 }
 
 /// Encode logs into an Apache Arrow IPC Stream (`ClickHouse` `FORMAT ArrowStream`) matching
@@ -1145,7 +1133,7 @@ fn format_amz_date_now() -> String {
     format!("{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z")
 }
 
-fn format_iso8601_utc_ms(ts_ns: u64) -> String {
+pub(crate) fn format_iso8601_utc_ms(ts_ns: u64) -> String {
     let secs = ts_ns / 1_000_000_000;
     let millis = (ts_ns % 1_000_000_000) / 1_000_000;
     let days = secs / 86_400;
@@ -1176,6 +1164,43 @@ pub fn stable_splunk_event_id(
         body,
     );
     id.iter().copied().map(char::from).collect()
+}
+
+/// The `hallow_event_id` of the log `at` this place of a batch, if it does not have one yet.
+fn made_event_id(batch_uid: u64, at: usize, log: &LogRecordView<'_>) -> String {
+    let ts_ns = match log.time_unix_nano {
+        0 => log.observed_time_unix_nano,
+        ns => ns,
+    };
+    let service = match log.service_name {
+        b"" => b"unknown",
+        name => name,
+    };
+    stable_splunk_event_id(batch_uid, at, ts_ns, log.severity_number, service, log.body)
+}
+
+/// What a FIFO queue tells each log of `items` apart by. It stays the same when a log is sent
+/// again, and two logs only share it if they have the same id (which a program may have set to the
+/// same text for all of its logs), time, service and text.
+fn deduplication_ids(items: &[(u64, Bytes)]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (batch_uid, payload) in items {
+        let mut at = 0;
+        let _ = scan_export_logs_request(payload, |log| {
+            let id = find_otlp_log_event_id(log.raw_log_record)
+                .unwrap_or_else(|| made_event_id(*batch_uid, at, &log));
+            at += 1;
+            let mut ctx = digest::Context::new(&digest::SHA256);
+            for part in [id.as_bytes(), log.service_name, log.body] {
+                ctx.update(&(part.len() as u64).to_le_bytes());
+                ctx.update(part);
+            }
+            ctx.update(&log.time_unix_nano.to_le_bytes());
+            ctx.update(&log.observed_time_unix_nano.to_le_bytes());
+            ids.push(hex_lower(ctx.finish().as_ref()));
+        });
+    }
+    ids
 }
 
 /// [`stable_splunk_event_id`] as ASCII text.
@@ -1378,9 +1403,10 @@ pub fn parse_splunk_ack_status(body: &[u8], ack_id: u64) -> Option<bool> {
 /// bit-for-bit identical `fields.hallow_event_id` values for every event.
 pub fn encode_splunk_hec_ndjson_from_items(
     items: &[(u64, Bytes)],
-    index: &str,
-    fields: &FieldsForm,
+    cfg: &DestinationConfig,
 ) -> (String, usize) {
+    let wanted = Wanted::of(cfg);
+    let index = cfg.index.trim();
     let dynamic_idx = crate::expr::has_template_vars(index);
     let total_in: usize = items.iter().map(|(_, p)| p.len()).sum();
     let mut out = String::with_capacity(total_in.saturating_mul(2).max(256));
@@ -1392,66 +1418,61 @@ pub fn encode_splunk_hec_ndjson_from_items(
             let idx = local_idx;
             local_idx += 1;
             total_count += 1;
-            let ts_ns = if rec.time_unix_nano > 0 {
-                rec.time_unix_nano
-            } else {
-                rec.observed_time_unix_nano
-            };
-            let svc = if rec.service_name.is_empty() {
-                Cow::Borrowed("unknown")
-            } else {
-                utf8_lossy(rec.service_name)
-            };
-            let sev_text = if rec.severity_text.is_empty() {
-                Cow::Borrowed(severity_num_to_text(rec.severity_number))
-            } else {
-                utf8_lossy(rec.severity_text)
-            };
-            let body = utf8_lossy(rec.body);
-            let event_id = find_otlp_log_event_id(rec.raw_log_record).unwrap_or_else(|| {
-                let service = match rec.service_name {
-                    b"" => b"unknown",
-                    name => name,
-                };
-                stable_splunk_event_id(
-                    *batch_uid,
-                    idx,
-                    ts_ns,
-                    rec.severity_number,
-                    service,
-                    rec.body,
-                )
-            });
+            let log = wanted.log(&rec);
+            let event_id = find_otlp_log_event_id(rec.raw_log_record)
+                .unwrap_or_else(|| made_event_id(*batch_uid, idx, &rec));
 
             #[allow(clippy::cast_precision_loss)]
-            let time_sec = (ts_ns as f64) / 1_000_000_000.0;
-            let _ = write!(out, "{{\"time\":{time_sec:.3},\"source\":");
-            push_json_str(&mut out, &svc);
-            out.push_str(",\"sourcetype\":\"hallow\",\"index\":");
-            if dynamic_idx {
-                let resolved = crate::expr::interpolate_template(
-                    index,
-                    |k| match k {
-                        "service" | "service.name" => Some(&*svc),
-                        "severity" | "level" => Some(&*sev_text),
-                        _ => None,
-                    },
-                    "hallow-logs",
-                );
-                push_json_str(&mut out, &resolved);
-            } else {
-                push_json_str(&mut out, index);
+            let time_sec = (log.timestamp_ns as f64) / 1_000_000_000.0;
+            let _ = write!(out, "{{\"time\":{time_sec:.3}");
+            let settings = [&cfg.source, &cfg.sourcetype].map(Option::as_deref);
+            for (name, value) in splunk_source(settings, |name| log.value_of(name)) {
+                let _ = write!(out, ",\"{name}\":");
+                push_json_str(&mut out, &value);
+            }
+            // (without one it is the index of the token)
+            let has_index = !index.is_empty()
+                && (!dynamic_idx || fill(index, |name| log.value_of(name)).is_some());
+            if has_index {
+                out.push_str(",\"index\":");
+                push_json_str(&mut out, &resolve_log_template(index, &log, "hallow-logs"));
             }
             out.push_str(",\"fields\":{\"hallow_event_id\":");
             push_json_str(&mut out, &event_id);
-            out.push_str(&utf8_lossy(&fields.encode(&LogFields::of(&rec))));
+            out.push_str(&utf8_lossy(&log.fields));
             out.push_str(",\"event\":");
-            push_json_str(&mut out, &body);
+            if log.document.is_empty() {
+                push_json_str(&mut out, &log.body);
+            } else {
+                out.push_str(&log.document);
+            }
             out.push_str("}\n");
         });
     }
 
     (out, total_count)
+}
+
+/// The `source` and the `sourcetype` of an event: as the settings say, as it came from Splunk, or
+/// the usual ones. One with an empty setting is up to the token.
+pub(crate) fn splunk_source<'v>(
+    settings: [Option<&str>; 2],
+    value_of: impl Fn(&str) -> Option<Cow<'v, str>>,
+) -> impl Iterator<Item = (&'static str, String)> {
+    let [source, sourcetype] = settings.map(|setting| setting.map(str::trim));
+    let one = |setting: Option<&str>, kept: &str, usual: &dyn Fn() -> Option<String>| {
+        let template = setting.filter(|text| !text.is_empty());
+        let kept = || value_of(kept).filter(|value| !value.is_empty());
+        let text = template.and_then(|template| fill(template, &value_of));
+        let text = text.or_else(|| kept().map(Cow::into_owned));
+        text.or_else(|| if setting == Some("") { None } else { usual() })
+    };
+    let service = || value_of("service").map(Cow::into_owned);
+    let source = one(source, SPLUNK_SOURCE, &service);
+    let sourcetype = one(sourcetype, SPLUNK_SOURCETYPE, &|| Some("hallow".to_owned()));
+    let both = [("source", source), ("sourcetype", sourcetype)];
+    both.into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
 }
 
 /// Encode OTLP log wire bytes as Splunk HEC NDJSON including a stable indexed
@@ -1461,68 +1482,12 @@ pub fn encode_splunk_hec_ndjson_from_otlp(
     index: &str,
     batch_uid: u64,
 ) -> (String, usize) {
-    encode_splunk_hec_ndjson_from_items(
-        &[(batch_uid, Bytes::copy_from_slice(otlp_payload))],
-        index,
-        &FieldsForm::Splunk { send: true },
-    )
-}
-
-/// Encode logs as Splunk HEC NDJSON (`{"time":...,"source":...,"sourcetype":...,"index":...,"fields":{"hallow_event_id":...},"event":...}`).
-pub fn encode_splunk_hec_ndjson(logs: &[ExtractedLog], index: &str) -> String {
-    let dynamic_idx = crate::expr::has_template_vars(index);
-    let mut out = String::with_capacity(logs.len() * 210);
-    for (idx, l) in logs.iter().enumerate() {
-        let event_id = stable_splunk_event_id(
-            0,
-            idx,
-            l.timestamp_ns,
-            l.severity_number,
-            l.service_name.as_bytes(),
-            l.body.as_bytes(),
-        );
-        #[allow(clippy::cast_precision_loss)]
-        let time_sec = (l.timestamp_ns as f64) / 1_000_000_000.0;
-        let _ = write!(out, "{{\"time\":{time_sec:.3},\"source\":");
-        push_json_str(&mut out, &l.service_name);
-        out.push_str(",\"sourcetype\":\"hallow\",\"index\":");
-        if dynamic_idx {
-            let resolved = resolve_log_template(index, l, "hallow-logs");
-            push_json_str(&mut out, &resolved);
-        } else {
-            push_json_str(&mut out, index);
-        }
-        out.push_str(",\"fields\":{\"hallow_event_id\":");
-        push_json_str(&mut out, &event_id);
-        out.push_str("},\"event\":");
-        push_json_str(&mut out, &l.body);
-        out.push_str("}\n");
-    }
-    out
-}
-
-/// Encode logs as Datadog Logs Intake v2 JSON array.
-pub fn encode_datadog_logs_json(logs: &[ExtractedLog]) -> String {
-    let mut out = String::with_capacity(logs.len() * 160 + 4);
-    out.push('[');
-    for (i, l) in logs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let ts_ms = l.timestamp_ns / 1_000_000;
-        let _ = write!(
-            out,
-            "{{\"ddsource\":\"hallow\",\"timestamp\":{ts_ms},\"service\":"
-        );
-        push_json_str(&mut out, &l.service_name);
-        out.push_str(",\"status\":");
-        push_json_str(&mut out, &l.severity_text);
-        out.push_str(",\"message\":");
-        push_json_str(&mut out, &l.body);
-        out.push('}');
-    }
-    out.push(']');
-    out
+    let cfg = DestinationConfig {
+        kind: DestinationKind::SplunkHec,
+        index: index.to_owned(),
+        ..DestinationConfig::default()
+    };
+    encode_splunk_hec_ndjson_from_items(&[(batch_uid, Bytes::copy_from_slice(otlp_payload))], &cfg)
 }
 
 /// Encode metrics as Datadog Series v2 JSON payload.
@@ -1554,75 +1519,60 @@ pub fn encode_datadog_series_json(mets: &[ExtractedMetric]) -> String {
     out
 }
 
-/// Encode logs as Elasticsearch / `OpenSearch` `_bulk` NDJSON action + document pairs.
-pub fn encode_elastic_bulk_ndjson(logs: &[ExtractedLog], index: &str) -> String {
-    let idx = if index.trim().is_empty() {
-        "hallow-logs"
-    } else {
-        index.trim()
+/// Encode logs for `/loki/api/v1/push` of Grafana Loki, those with the same `labels` in one stream.
+/// A label is left out where the log has no value for it.
+pub fn encode_loki_push_json(logs: &[ExtractedLog], labels: &BTreeMap<String, String>) -> String {
+    let usual = |log: &ExtractedLog| {
+        let text_or = |text: &str, other: &str| match text {
+            "" => other.to_owned(),
+            text => text.to_owned(),
+        };
+        vec![
+            ("service".to_owned(), text_or(&log.service_name, "hallow")),
+            ("level".to_owned(), text_or(&log.severity_text, "INFO")),
+        ]
     };
-    let dynamic_idx = crate::expr::has_template_vars(idx);
-    let mut out = String::with_capacity(logs.len() * 200);
-    for l in logs {
-        out.push_str("{\"index\":{\"_index\":");
-        if dynamic_idx {
-            let resolved = resolve_log_template(idx, l, "hallow-logs");
-            push_json_str(&mut out, &resolved);
-        } else {
-            push_json_str(&mut out, idx);
+    let mut streams: BTreeMap<Vec<(String, String)>, Vec<&ExtractedLog>> = BTreeMap::new();
+    for log in logs {
+        let named = labels.iter().filter_map(|(name, template)| {
+            Some((name.clone(), fill(template, |name| log.value_of(name))?))
+        });
+        let mut named: Vec<_> = named.collect();
+        // (Loki takes no stream without a label)
+        if named.is_empty() {
+            named = usual(log);
         }
-        out.push_str("}}\n{\"@timestamp\":");
-        let _ = write!(out, "{},\"service\":", l.timestamp_ns / 1_000_000);
-        push_json_str(&mut out, &l.service_name);
-        out.push_str(",\"log.level\":");
-        push_json_str(&mut out, &l.severity_text);
-        out.push_str(",\"message\":");
-        push_json_str(&mut out, &l.body);
-        out.push_str("}\n");
-    }
-    out
-}
-
-/// Encode logs as Grafana Loki `/loki/api/v1/push` JSON grouping lines by `(service, level)`.
-pub fn encode_loki_push_json(logs: &[ExtractedLog]) -> String {
-    let mut groups: BTreeMap<(&str, &str), Vec<&ExtractedLog>> = BTreeMap::new();
-    for l in logs {
-        let svc = if l.service_name.is_empty() {
-            "hallow"
-        } else {
-            l.service_name.as_str()
-        };
-        let lvl = if l.severity_text.is_empty() {
-            "INFO"
-        } else {
-            l.severity_text.as_str()
-        };
-        groups.entry((svc, lvl)).or_default().push(l);
+        streams.entry(named).or_default().push(log);
     }
     let mut out = String::with_capacity(logs.len() * 140 + 32);
-    out.push_str("{\"streams\":[");
     let now_ns = crate::sources::unix_now_ns();
-    for (gi, ((svc, lvl), mut items)) in groups.into_iter().enumerate() {
-        if gi > 0 {
-            out.push(',');
+    for (labels, mut logs) in streams {
+        out.push_str(if out.is_empty() {
+            "{\"streams\":["
+        } else {
+            ","
+        });
+        out.push_str("{\"stream\":");
+        for (i, (name, value)) in labels.iter().enumerate() {
+            out.push(if i == 0 { '{' } else { ',' });
+            push_json_str(&mut out, name);
+            out.push(':');
+            push_json_str(&mut out, value);
         }
-        items.sort_by_key(|it| it.timestamp_ns);
-        out.push_str("{\"stream\":{\"service\":");
-        push_json_str(&mut out, svc);
-        out.push_str(",\"level\":");
-        push_json_str(&mut out, lvl);
-        out.push_str("},\"values\":[");
-        for (vi, item) in items.iter().enumerate() {
-            if vi > 0 {
-                out.push(',');
-            }
-            let ts = if item.timestamp_ns > 0 {
-                item.timestamp_ns
-            } else {
-                now_ns
+        out.push_str("},\"values\":");
+        logs.sort_by_key(|log| log.timestamp_ns);
+        for (i, log) in logs.into_iter().enumerate() {
+            let time = match log.timestamp_ns {
+                0 => now_ns,
+                time => time,
             };
-            let _ = write!(out, "[\"{ts}\",");
-            push_json_str(&mut out, &item.body);
+            let _ = write!(out, "{}[\"{time}\",", if i == 0 { '[' } else { ',' });
+            if log.document.is_empty() {
+                push_json_str(&mut out, &log.body);
+            } else {
+                push_json_str(&mut out, &log.document);
+            }
+            out.push_str(&utf8_lossy(&log.fields));
             out.push(']');
         }
         out.push_str("]}");
@@ -1715,17 +1665,9 @@ pub fn encode_cloud_or_alert_json(
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(
-                    out,
-                    "{{\"json\":{{\"timestamp_ns\":{},\"service\":",
-                    l.timestamp_ns
-                );
-                push_json_str(&mut out, &l.service_name);
-                out.push_str(",\"severity\":");
-                push_json_str(&mut out, &l.severity_text);
-                out.push_str(",\"body\":");
-                push_json_str(&mut out, &l.body);
-                out.push_str("}}");
+                out.push_str("{\"json\":");
+                push_row(&mut out, l);
+                out.push('}');
             }
             out.push_str("]}");
         }
@@ -1745,6 +1687,7 @@ pub fn encode_cloud_or_alert_json(
                 push_json_str(&mut out, &l.service_name);
                 out.push_str(",\"severity\":");
                 push_json_str(&mut out, &l.severity_text);
+                out.push_str(&utf8_lossy(&l.fields));
                 out.push_str("}}");
             }
             out.push_str("]}]");
@@ -1804,14 +1747,7 @@ pub fn encode_cloud_or_alert_json(
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{{\"timestamp_ns\":{},\"service\":", l.timestamp_ns);
-                push_json_str(&mut out, &l.service_name);
-                out.push_str(",\"severity\":");
-                push_json_str(&mut out, &l.severity_text);
-                out.push_str(",\"body\":");
-                push_json_str(&mut out, &l.body);
-                out.push_str(&utf8_lossy(&l.fields));
-                out.push('}');
+                push_row(&mut out, l);
             }
             out.push(']');
         }
@@ -1819,18 +1755,79 @@ pub fn encode_cloud_or_alert_json(
     out
 }
 
-/// Resolve default or custom AWS `CloudWatch` Logs endpoint URL.
-fn resolve_cloudwatch_logs_endpoint(cfg: &DestinationConfig) -> String {
-    let trimmed = cfg.endpoint.trim();
-    if !trimmed.is_empty() {
-        return trimmed.to_owned();
+/// A log as a row of a table: what the settings make of it, or the usual columns.
+fn push_row(out: &mut String, log: &ExtractedLog) {
+    if !log.document.is_empty() {
+        return out.push_str(&log.document);
     }
-    let region = if cfg.region.trim().is_empty() {
-        "us-east-1"
-    } else {
-        cfg.region.trim()
-    };
-    format!("https://logs.{region}.amazonaws.com/")
+    let _ = write!(out, "{{\"timestamp_ns\":{},\"service\":", log.timestamp_ns);
+    push_json_str(out, &log.service_name);
+    out.push_str(",\"severity\":");
+    push_json_str(out, &log.severity_text);
+    out.push_str(",\"body\":");
+    push_json_str(out, &log.body);
+    out.push_str(&utf8_lossy(&log.fields));
+    out.push('}');
+}
+
+/// The scheme and the host of a URL, without its path.
+fn root_of(url: &str) -> String {
+    let host_at = url.find("://").map_or(0, |at| at + 3);
+    let host_len = url[host_at..].find(['/', '?']);
+    let end = host_len.map_or(url.len(), |len| host_at + len);
+    format!("{}/", &url[..end])
+}
+
+/// Logs for `PutRecordBatch` of Amazon Data Firehose. Each record ends with a new line, because
+/// Firehose writes them to a file one right after the other.
+fn encode_firehose_put_record_batch_json(stream: &str, logs: &[ExtractedLog]) -> Option<String> {
+    let stream = resolve_log_template(stream.trim(), logs.first()?, "hallow-events");
+    let mut out = String::with_capacity(logs.len() * 256 + 64);
+    out.push_str("{\"DeliveryStreamName\":");
+    push_json_str(&mut out, &stream);
+    out.push_str(",\"Records\":[");
+    let mut line = Vec::new();
+    for (i, log) in logs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        line.clear();
+        line.extend_from_slice(log.body.as_bytes());
+        line.push(b'\n');
+        let _ = write!(out, "{{\"Data\":\"{}\"}}", encode_base64(&line));
+    }
+    out.push_str("]}");
+    Some(out)
+}
+
+/// Logs for `SendMessageBatch` of Amazon SQS. `ids` is there for a FIFO queue, which keeps the logs
+/// of a service in their order.
+fn encode_sqs_send_message_batch_json(
+    queue: &str,
+    logs: &[ExtractedLog],
+    ids: Option<&[String]>,
+) -> String {
+    let mut out = String::with_capacity(logs.len() * 256 + 64);
+    out.push_str("{\"QueueUrl\":");
+    push_json_str(&mut out, queue);
+    out.push_str(",\"Entries\":[");
+    for (i, log) in logs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"Id\":\"{i}\",\"MessageBody\":");
+        push_json_str(&mut out, &log.body);
+        if let Some(id) = ids.and_then(|ids| ids.get(i)) {
+            let service = log.service_name.chars().take(128);
+            let group = service.map(|c| if c.is_ascii_graphic() { c } else { '_' });
+            out.push_str(",\"MessageGroupId\":");
+            push_json_str(&mut out, &group.collect::<String>());
+            let _ = write!(out, ",\"MessageDeduplicationId\":\"{id}\"");
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
 }
 
 /// Resolve GCP Cloud Logging `logName` (`projects/{project}/logs/{log}` or verbatim `projects/...`).
@@ -1868,70 +1865,54 @@ pub fn encode_cloudwatch_put_log_events_json(
             out.push(',');
         }
         let _ = write!(out, "{{\"timestamp\":{ts_ms},\"message\":");
-        push_json_str(&mut out, &logs[at].body);
+        let log = &logs[at];
+        let is_text = log.document.is_empty();
+        push_json_str(&mut out, if is_text { &log.body } else { &log.document });
         out.push('}');
     }
     out.push_str("]}");
     out
 }
 
-/// Compute pure-Rust AWS `SigV4` signed headers (`host`, `x-amz-date`, optional
-/// `x-amz-security-token`, `authorization`) for `CloudWatch` Logs `Logs_20140328.PutLogEvents`.
-pub fn sign_cloudwatch_put_headers(
-    endpoint_uri: &str,
-    region: &str,
-    payload: &[u8],
-    access_key: &str,
-    secret_key: &str,
-    session_token: Option<&str>,
-) -> Vec<(String, String)> {
-    let amz_date = format_amz_date_now();
-    sign_cloudwatch_put_headers_at(
-        endpoint_uri,
-        region,
-        payload,
-        access_key,
-        secret_key,
-        session_token,
-        &amz_date,
-    )
+/// The name of the AWS service that takes the requests of `kind`, if it has a JSON API.
+pub(super) const fn aws_json_service(kind: DestinationKind) -> Option<&'static str> {
+    match kind {
+        DestinationKind::Kinesis => Some("kinesis"),
+        DestinationKind::CloudwatchLogs => Some("logs"),
+        DestinationKind::Firehose => Some("firehose"),
+        DestinationKind::Sqs => Some("sqs"),
+        _ => None,
+    }
 }
 
-/// Deterministic variant of [`sign_cloudwatch_put_headers`] accepting an explicit UTC
-/// `amz_date` (`YYYYMMDDTHHMMSSZ`).
-#[allow(clippy::too_many_arguments)]
-pub fn sign_cloudwatch_put_headers_at(
-    endpoint_uri: &str,
+/// The headers that sign a request to an AWS service with a JSON API.
+fn sign_aws_json_headers(
+    service: &str,
     region: &str,
-    payload: &[u8],
-    access_key: &str,
-    secret_key: &str,
-    session_token: Option<&str>,
+    batch: &EncodedHttpBatch,
+    (access_key, secret_key, session_token): (&str, &str, Option<&str>),
     amz_date: &str,
-) -> Vec<(String, String)> {
-    let (host, canonical_uri, _) = parse_sigv4_uri(endpoint_uri);
-    let tok = session_token.map(str::trim).filter(|t| !t.is_empty());
-    let auth = crate::sources::cloud_streams::sign_aws_json_rpc(
+) -> Vec<(&'static str, String)> {
+    let (host, path, _) = parse_sigv4_uri(&batch.uri);
+    let session_token = session_token.map(str::trim).filter(|t| !t.is_empty());
+    let authorization = crate::sources::cloud_streams::sign_aws_json_rpc(
         &host,
-        &canonical_uri,
+        &path,
         region.trim(),
-        "logs",
-        amz_date.trim(),
-        "Logs_20140328.PutLogEvents",
-        "application/x-amz-json-1.1",
-        payload,
+        service,
+        amz_date,
+        batch.extra_header.map_or("", |(_, target)| target),
+        batch.content_type,
+        &batch.body,
         access_key.trim(),
         secret_key.trim(),
-        tok,
+        session_token,
     );
-    let mut out = vec![
-        ("host".to_owned(), host),
-        ("x-amz-date".to_owned(), amz_date.trim().to_owned()),
-    ];
-    if let Some(st) = tok {
-        out.push(("x-amz-security-token".to_owned(), st.to_owned()));
+    let mut out = vec![("host", host), ("x-amz-date", amz_date.to_owned())];
+    if let Some(token) = session_token {
+        out.push(("x-amz-security-token", token.to_owned()));
     }
-    out.push(("authorization".to_owned(), auth));
+    out.push(("authorization", authorization));
     out
 }
 
@@ -1992,8 +1973,13 @@ pub fn encode_gcp_logging_entries_json(log_name: &str, logs: &[ExtractedLog]) ->
         push_json_str(&mut out, sev);
         out.push_str(",\"timestamp\":");
         push_json_str(&mut out, &format_iso8601_utc_ms(ts_ns));
-        out.push_str(",\"textPayload\":");
-        push_json_str(&mut out, &l.body);
+        if l.document.is_empty() {
+            out.push_str(",\"textPayload\":");
+            push_json_str(&mut out, &l.body);
+        } else {
+            out.push_str(",\"jsonPayload\":");
+            out.push_str(&l.document);
+        }
         out.push_str(",\"labels\":{\"service\":");
         push_json_str(&mut out, svc);
         out.push_str("}}");
@@ -2004,50 +1990,40 @@ pub fn encode_gcp_logging_entries_json(log_name: &str, logs: &[ExtractedLog]) ->
 
 /// Encode OTLP log wire bytes into an Azure Monitor Logs Ingestion DCE JSON array
 /// (`[{"TimeGenerated","Service","Severity","SeverityNumber","Message","TraceId"}]`).
-pub fn encode_azure_monitor_logs_json(otlp_payload: &[u8]) -> (String, usize) {
+pub fn encode_azure_monitor_logs_json(
+    cfg: &DestinationConfig,
+    otlp_payload: &[u8],
+) -> (String, usize) {
     let now_ns = crate::sources::unix_now_ns();
+    let wanted = Wanted::of(cfg);
     let mut out = String::with_capacity(otlp_payload.len().saturating_mul(2).max(128));
-    out.push('[');
     let mut count = 0usize;
     let _ = scan_export_logs_request(otlp_payload, |rec| {
-        if count > 0 {
-            out.push(',');
-        }
+        let log = wanted.log(&rec);
+        out.push(if count == 0 { '[' } else { ',' });
         count += 1;
-        let ts_ns = if rec.time_unix_nano > 0 {
-            rec.time_unix_nano
-        } else if rec.observed_time_unix_nano > 0 {
-            rec.observed_time_unix_nano
-        } else {
-            now_ns
+        if !log.document.is_empty() {
+            return out.push_str(&log.document);
+        }
+        let ts_ns = match log.timestamp_ns {
+            0 => now_ns,
+            time => time,
         };
-        let svc = if rec.service_name.is_empty() {
-            "unknown".to_owned()
-        } else {
-            String::from_utf8_lossy(rec.service_name).into_owned()
-        };
-        let sev_text = if rec.severity_text.is_empty() {
-            severity_num_to_text(rec.severity_number).to_owned()
-        } else {
-            String::from_utf8_lossy(rec.severity_text).into_owned()
-        };
-        let body = String::from_utf8_lossy(rec.body);
-        let trace_id = hex_lower(rec.trace_id);
-
         out.push_str("{\"TimeGenerated\":");
         push_json_str(&mut out, &format_iso8601_utc_ms(ts_ns));
         out.push_str(",\"Service\":");
-        push_json_str(&mut out, &svc);
+        push_json_str(&mut out, &log.service_name);
         out.push_str(",\"Severity\":");
-        push_json_str(&mut out, &sev_text);
+        push_json_str(&mut out, &log.severity_text);
         let _ = write!(
             out,
             ",\"SeverityNumber\":{},\"Message\":",
-            rec.severity_number
+            log.severity_number
         );
-        push_json_str(&mut out, &body);
+        push_json_str(&mut out, &log.body);
         out.push_str(",\"TraceId\":");
-        push_json_str(&mut out, &trace_id);
+        push_json_str(&mut out, &hex_lower(rec.trace_id));
+        out.push_str(&utf8_lossy(&log.fields));
         out.push('}');
     });
     out.push(']');
@@ -2260,6 +2236,18 @@ pub async fn send_http_destination_batch(
     cfg: &DestinationConfig,
     batch: &EncodedHttpBatch,
 ) -> HttpDeliverOutcome {
+    send_http_destination_parts(client, cfg, batch, std::slice::from_ref(&batch.body), None).await
+}
+
+/// The same with a body in several parts, which are sent one after the other. The body of `batch`
+/// is only used for signatures, which no kind has that sends parts.
+pub(super) async fn send_http_destination_parts(
+    client: &HallowHttpClient,
+    cfg: &DestinationConfig,
+    batch: &EncodedHttpBatch,
+    parts: &[Bytes],
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> HttpDeliverOutcome {
     let mut aws_env = AwsEnvCreds::from_env();
     let mode_trim = cfg.auth_mode.trim();
     let is_auto_or_sigv4 = mode_trim.is_empty()
@@ -2268,12 +2256,8 @@ pub async fn send_http_destination_batch(
     let needs_aws_chain = (aws_env.access_key.is_none() || aws_env.secret_key.is_none())
         && (mode_trim.eq_ignore_ascii_case("aws_sigv4")
             || (is_auto_or_sigv4
-                && matches!(
-                    cfg.kind,
-                    DestinationKind::Kinesis
-                        | DestinationKind::Opensearch
-                        | DestinationKind::CloudwatchLogs
-                )))
+                && (cfg.kind == DestinationKind::Opensearch
+                    || aws_json_service(cfg.kind).is_some())))
         && cfg.username.trim().is_empty();
     if needs_aws_chain
         && let Some(resolved) = crate::cloud_auth::global_aws_provider()
@@ -2290,7 +2274,8 @@ pub async fn send_http_destination_batch(
     let explicit_token = resolve_secret(&cfg.token_env, &cfg.token);
     let cloud_bearer =
         resolve_cloud_bearer_token(client, cfg, explicit_token.as_deref(), None, None).await;
-    send_http_destination_batch_with_auth(client, cfg, batch, &aws_env, cloud_bearer.as_deref())
+    let bearer = cloud_bearer.as_deref();
+    send_http_destination_batch_with_auth(client, cfg, batch, parts, &aws_env, bearer, shutdown)
         .await
 }
 
@@ -2301,7 +2286,48 @@ async fn send_http_destination_batch_with_env(
     batch: &EncodedHttpBatch,
     aws_env: &AwsEnvCreds,
 ) -> HttpDeliverOutcome {
-    send_http_destination_batch_with_auth(client, cfg, batch, aws_env, None).await
+    let parts = std::slice::from_ref(&batch.body);
+    send_http_destination_batch_with_auth(client, cfg, batch, parts, aws_env, None, None).await
+}
+
+fn retry_after_delay(status: StatusCode, headers: &http::HeaderMap) -> Option<Duration> {
+    if !matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        return None;
+    }
+    let raw = headers
+        .get(http::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() || !raw.as_bytes().iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(Duration::from_secs(raw.parse().unwrap_or(u64::MAX)).min(Duration::from_secs(30)))
+}
+async fn sleep_retry(
+    backoff: Duration,
+    retry_after: Option<Duration>,
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+) {
+    let mut wait = retry_after.unwrap_or(backoff).max(backoff);
+    if let Some(mut rx) = shutdown.filter(|_| wait > backoff).cloned() {
+        if *rx.borrow_and_update() {
+            wait = backoff;
+        } else {
+            let sleep = tokio::time::sleep(wait);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    () = &mut sleep => return,
+                    r = rx.changed() => { if r.is_err() || *rx.borrow_and_update() { return; } }
+                }
+            }
+        }
+    }
+    tokio::time::sleep(wait).await;
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2309,9 +2335,12 @@ async fn send_http_destination_batch_with_auth(
     client: &HallowHttpClient,
     cfg: &DestinationConfig,
     batch: &EncodedHttpBatch,
+    parts: &[Bytes],
     aws_env: &AwsEnvCreds,
     cloud_bearer: Option<&str>,
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> HttpDeliverOutcome {
+    let bytes_sent = parts.iter().map(Bytes::len).sum();
     let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 120_000));
     let max_retries = cfg.max_retries.min(10);
     let token =
@@ -2371,7 +2400,7 @@ async fn send_http_destination_batch_with_auth(
             aws_env,
         );
 
-        let Ok(req) = rb.body(Full::new(batch.body.clone())) else {
+        let Ok(req) = rb.body(RequestBody::from(parts)) else {
             return HttpDeliverOutcome::Failed {
                 reason: "invalid HTTP request".to_owned(),
                 retries: attempt,
@@ -2381,6 +2410,7 @@ async fn send_http_destination_batch_with_auth(
             };
         };
 
+        let mut retry_after = None;
         let res = tokio::time::timeout(timeout, client.request(req)).await;
         match res {
             Ok(Ok(resp)) if is_grpc && resp.status() == StatusCode::OK => {
@@ -2417,7 +2447,7 @@ async fn send_http_destination_batch_with_auth(
                                 };
                                 return HttpDeliverOutcome::Delivered {
                                     events: batch.event_count,
-                                    bytes: batch.body.len(),
+                                    bytes: bytes_sent,
                                     retries: attempt,
                                     ack_timeouts,
                                     ack_config_error: false,
@@ -2553,7 +2583,7 @@ async fn send_http_destination_batch_with_auth(
                             // surface a clear config error metric and log instead.
                             return HttpDeliverOutcome::Delivered {
                                 events: batch.event_count,
-                                bytes: batch.body.len(),
+                                bytes: bytes_sent,
                                 retries: attempt,
                                 ack_timeouts,
                                 ack_config_error: true,
@@ -2585,7 +2615,7 @@ async fn send_http_destination_batch_with_auth(
                         SplunkAckPollResult::Acked => {
                             return HttpDeliverOutcome::Delivered {
                                 events: batch.event_count,
-                                bytes: batch.body.len(),
+                                bytes: bytes_sent,
                                 retries: attempt,
                                 ack_timeouts,
                                 ack_config_error: false,
@@ -2623,9 +2653,12 @@ async fn send_http_destination_batch_with_auth(
                         }
                         None => NotTaken::default(),
                     };
+                    if not_taken.is_data_stream {
+                        cfg.is_data_stream.learn();
+                    }
                     return HttpDeliverOutcome::Delivered {
                         events: rows,
-                        bytes: batch.body.len(),
+                        bytes: bytes_sent,
                         retries: attempt,
                         ack_timeouts,
                         ack_config_error: false,
@@ -2635,8 +2668,9 @@ async fn send_http_destination_batch_with_auth(
             }
             Ok(Ok(resp)) => {
                 let status = resp.status();
+                retry_after = retry_after_delay(status, resp.headers());
                 let answer = read_body(resp, MAX_ANSWER_BYTES, timeout).await;
-                let class = classify_http_failure_status(status);
+                let class = answers::class_of(cfg.kind, status, answer.as_deref());
                 if class != HttpFailureClass::Retryable || attempt >= max_retries {
                     return HttpDeliverOutcome::Failed {
                         reason: answers::refusal(status, answer.as_deref().unwrap_or_default()),
@@ -2650,7 +2684,7 @@ async fn send_http_destination_batch_with_auth(
             Ok(Err(e)) => {
                 if attempt >= max_retries {
                     return HttpDeliverOutcome::Failed {
-                        reason: format!("transport error: {e}"),
+                        reason: format!("transport error: {}", full_error(&e)),
                         retries: attempt,
                         class: HttpFailureClass::Retryable,
                         ack_timeouts,
@@ -2672,8 +2706,16 @@ async fn send_http_destination_batch_with_auth(
         }
         attempt += 1;
         let backoff_ms = 25u64.saturating_mul(1u64 << attempt.min(5)).min(1_000);
-        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        sleep_retry(Duration::from_millis(backoff_ms), retry_after, shutdown).await;
     }
+}
+
+/// `eu-west-1` of `https://sqs.eu-west-1.amazonaws.com/…`
+fn region_in_url(url: &str) -> Option<&str> {
+    let host = url.trim().split("://").nth(1)?.split(['/', ':']).next()?;
+    let (service_and_region, _) = host.split_once(".amazonaws.com")?;
+    let (_, region) = service_and_region.split_once('.')?;
+    (region.contains('-') && !region.contains('.')).then_some(region)
 }
 
 fn resolve_aws_region(cfg: &DestinationConfig, aws_env: &AwsEnvCreds) -> String {
@@ -2681,6 +2723,8 @@ fn resolve_aws_region(cfg: &DestinationConfig, aws_env: &AwsEnvCreds) -> String 
         cfg.region.trim().to_owned()
     } else if !cfg.dlq_region.trim().is_empty() {
         cfg.dlq_region.trim().to_owned()
+    } else if let Some(region) = region_in_url(&cfg.endpoint) {
+        region.to_owned()
     } else {
         aws_env
             .region
@@ -2742,10 +2786,8 @@ fn apply_dest_auth_or_sigv4(
         }
     }
 
-    if matches!(
-        cfg.kind,
-        DestinationKind::Kinesis | DestinationKind::CloudwatchLogs
-    ) && (is_auto || is_explicit_sigv4)
+    if let Some(service) = aws_json_service(cfg.kind)
+        && (is_auto || is_explicit_sigv4)
     {
         let access_key = if cfg.username.trim().is_empty() {
             aws_env.access_key.clone()
@@ -2758,34 +2800,11 @@ fn apply_dest_auth_or_sigv4(
             .or_else(|| aws_env.secret_key.clone());
         if let (Some(ak), Some(sk)) = (access_key, secret_key) {
             let region = resolve_aws_region(cfg, aws_env);
-            let signed = if cfg.kind == DestinationKind::CloudwatchLogs {
-                sign_cloudwatch_put_headers(
-                    &batch.uri,
-                    &region,
-                    &batch.body,
-                    &ak,
-                    &sk,
-                    aws_env.session_token.as_deref(),
-                )
-            } else {
-                crate::sources::cloud_streams::sign_kinesis_put_headers(
-                    &batch.uri,
-                    &region,
-                    &batch.body,
-                    &ak,
-                    &sk,
-                    aws_env.session_token.as_deref(),
-                )
-            };
-            for (hk, hv) in signed {
-                if hk == "host" {
-                    rb = rb.header(HOST, hv);
-                } else if hk != "content-type"
-                    && hk != "x-amz-target"
-                    && let Ok(name) = HeaderName::from_bytes(hk.as_bytes())
-                {
-                    rb = rb.header(name, hv);
-                }
+            let keys = (&*ak, &*sk, aws_env.session_token.as_deref());
+            let signed =
+                sign_aws_json_headers(service, &region, batch, keys, &format_amz_date_now());
+            for (name, value) in signed {
+                rb = rb.header(name, value);
             }
             return rb;
         }
@@ -2898,6 +2917,7 @@ fn apply_dest_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::destinations::extract_otlp_logs;
     use crate::sources::{
         HttpIntakeConfig, OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink,
         spawn_http_intake_source,
@@ -2925,6 +2945,130 @@ mod tests {
         );
         // What versions up to 0.27 made of a batch without an id.
         assert_eq!(id(0), "1842c76a-7343-e70c-c3a3-866f3954298d");
+    }
+
+    fn three_logs() -> Bytes {
+        let mut enc = OtlpLogBatchEncoder::new("queues");
+        for (body, id) in [("one", "same"), ("two \"2\"", "same"), ("three", "")] {
+            let fields = [(&b"event.id"[..], id.as_bytes())];
+            let fields = if id.is_empty() { &[][..] } else { &fields[..] };
+            enc.push_record(
+                b"shop 1",
+                1_798_520_400_000_000_000,
+                9,
+                b"INFO",
+                body.as_bytes(),
+                fields,
+            );
+        }
+        enc.finish().unwrap().0
+    }
+
+    fn json_of(batch: &EncodedHttpBatch) -> serde_json::Value {
+        serde_json::from_slice(&batch.body).unwrap()
+    }
+
+    #[test]
+    fn firehose_gets_a_line_for_each_log() {
+        let cfg = DestinationConfig {
+            kind: DestinationKind::Firehose,
+            topic: "to-s3".to_owned(),
+            region: "eu-west-1".to_owned(),
+            ..DestinationConfig::default()
+        };
+        let batch = encode_http_destination_batch(&cfg, DestSignal::Logs, &three_logs()).unwrap();
+        assert_eq!(batch.uri, "https://firehose.eu-west-1.amazonaws.com/");
+        assert_eq!(batch.event_count, 3);
+        let sent = json_of(&batch);
+        assert_eq!(sent["DeliveryStreamName"], "to-s3");
+        let lines: Vec<String> = sent["Records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| {
+                let data = record["Data"].as_str().unwrap();
+                String::from_utf8(crate::sources::cloud_streams::decode_base64(data).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        assert!(lines.iter().all(|line| line.ends_with("}\n")), "{lines:?}");
+        let second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(
+            second,
+            serde_json::json!({
+                "timestamp": "2026-12-29T05:00:00.000Z",
+                "timestamp_ns": 1_798_520_400_000_000_000_u64,
+                "service": "shop 1", "severity": "INFO", "severity_number": 9,
+                "body": "two \"2\"", "attributes": { "event.id": "same" }
+            })
+        );
+        assert_eq!(encode_firehose_put_record_batch_json("s", &[]), None);
+    }
+
+    #[test]
+    fn sqs_gets_messages_and_a_fifo_queue_can_tell_them_apart() {
+        let mut cfg = DestinationConfig {
+            kind: DestinationKind::Sqs,
+            endpoint: "https://sqs.eu-west-1.amazonaws.com/123/logs".to_owned(),
+            format: "text".to_owned(),
+            ..DestinationConfig::default()
+        };
+        let encode = |cfg: &DestinationConfig, uid, logs: &Bytes| {
+            encode_http_destination_batch_with_uid(cfg, DestSignal::Logs, logs, uid).unwrap()
+        };
+        let batch = encode(&cfg, 5, &three_logs());
+        assert_eq!(batch.uri, "https://sqs.eu-west-1.amazonaws.com/");
+        let sent = json_of(&batch);
+        assert_eq!(sent["QueueUrl"], cfg.endpoint);
+        assert_eq!(
+            sent["Entries"][1],
+            serde_json::json!({ "Id": "1", "MessageBody": "two \"2\"" })
+        );
+        assert_eq!(
+            resolve_aws_region(&cfg, &AwsEnvCreds::default()),
+            "eu-west-1"
+        );
+
+        cfg.endpoint += ".fifo";
+        let ids = |uid, logs: &Bytes| -> Vec<String> {
+            let sent = json_of(&encode(&cfg, uid, logs));
+            let entries = sent["Entries"].as_array().unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .all(|entry| entry["MessageGroupId"] == "shop_1")
+            );
+            let id = |entry: &serde_json::Value| {
+                entry["MessageDeduplicationId"].as_str().unwrap().to_owned()
+            };
+            entries.iter().map(id).collect()
+        };
+        let first = ids(5, &three_logs());
+        let different: std::collections::HashSet<_> = first.iter().collect();
+        assert_eq!(different.len(), 3);
+        // sent again, also in two parts, they are the same messages
+        let (left, right) = split_otlp_payload_in_half(DestSignal::Logs, &three_logs(), 5).unwrap();
+        assert_eq!([ids(5, &left), ids(5, &right)].concat(), first);
+        // (the last one has no id of its own, so it is another message in another batch)
+        assert_ne!(ids(6, &three_logs())[2], first[2]);
+    }
+
+    #[test]
+    fn the_region_of_an_aws_address_is_found() {
+        for (url, region) in [
+            ("https://sqs.us-west-2.amazonaws.com/1/q", Some("us-west-2")),
+            (
+                "https://sqs.cn-north-1.amazonaws.com.cn/1/q",
+                Some("cn-north-1"),
+            ),
+            ("https://queue.amazonaws.com/1/q", None),
+            ("http://localhost:4566/1/q", None),
+            ("", None),
+        ] {
+            assert_eq!(region_in_url(url), region, "{url}");
+        }
+        assert_eq!(root_of("http://localhost:4566"), "http://localhost:4566/");
+        assert_eq!(root_of("http://localhost:4566?x"), "http://localhost:4566/");
     }
 
     #[test]
@@ -3416,7 +3560,7 @@ mod tests {
             ..Default::default()
         };
         let es = encode_http_destination_batch(&es_cfg, DestSignal::Logs, &log_wire).unwrap();
-        assert!(String::from_utf8_lossy(&es.body).contains("\"_index\":\"logs-ERROR\""));
+        assert!(String::from_utf8_lossy(&es.body).contains("\"_index\":\"logs-error\""));
 
         let kin_cfg = DestinationConfig {
             kind: DestinationKind::Kinesis,
@@ -3976,6 +4120,50 @@ mod tests {
         body: Bytes,
     }
 
+    #[test]
+    fn an_address_can_have_a_path_before_the_usual_one() {
+        for (endpoint, usual, whole) in [
+            ("http://h", "/v1/logs", "http://h/v1/logs"),
+            ("http://h/v1/logs", "/v1/logs", "http://h/v1/logs"),
+            ("http://h/v1/logs/", "/v1/metrics", "http://h/v1/metrics"),
+            ("https://h/otlp", "/v1/logs", "https://h/otlp/v1/logs"),
+            (
+                "https://h/api/v1/otlp",
+                "/v1/metrics",
+                "https://h/api/v1/otlp/v1/metrics",
+            ),
+            (
+                "http://h/api/v1/push",
+                "/v1/metrics",
+                "http://h/api/v1/push",
+            ),
+            ("https://h/in?key=a", "/v1/logs", "https://h/in?key=a"),
+            ("https://h/es/", "/_bulk", "https://h/es/_bulk"),
+            (
+                "https://h/_bulk?pipeline=a",
+                "/_bulk",
+                "https://h/_bulk?pipeline=a",
+            ),
+            (
+                "https://h/team",
+                "/loki/api/v1/push",
+                "https://h/team/loki/api/v1/push",
+            ),
+            (
+                "https://h/api/push",
+                "/loki/api/v1/push",
+                "https://h/api/push",
+            ),
+            (
+                "https://h/hec",
+                "/services/collector/event",
+                "https://h/hec",
+            ),
+        ] {
+            assert_eq!(append_path_if_missing(endpoint, usual), whole);
+        }
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn live_opensearch_bulk_ndjson_auth_modes_and_aws_sigv4_es_and_aoss() {
@@ -4243,7 +4431,7 @@ mod tests {
             assert_eq!(lines.len(), 4);
             assert_eq!(
                 lines[0],
-                r#"{"index":{"_index":"otel-checkout_api-ERROR"}}"#
+                r#"{"index":{"_index":"otel-checkout_api-error"}}"#
             );
             assert!(lines[1].contains(r#""@timestamp":"2023-11-14T22:13:20.123Z""#));
             assert!(lines[1].contains(r#""service":"checkout/api""#));
@@ -4253,9 +4441,9 @@ mod tests {
             assert!(lines[1].contains(r#""span_id":"cdcdcdcdcdcdcdcd""#));
             assert!(lines[1].contains(r#""body":"payment failed""#));
             assert!(lines[1].contains(r#""attributes":{"http.method":"POST","env":"prod"}"#));
-            assert_eq!(lines[2], r#"{"index":{"_index":"otel-unknown-INFO"}}"#);
+            assert_eq!(lines[2], r#"{"index":{"_index":"otel-unknown-info"}}"#);
             assert!(lines[3].contains(r#""@timestamp":"2023-11-14T22:13:21.500Z""#));
-            assert!(lines[3].contains(r#""attributes":{}"#));
+            assert!(!lines[3].contains("attributes"));
 
             // Request 1: Basic Auth + gzip
             assert_eq!(reqs[1].headers["content-encoding"], "gzip");
@@ -4643,18 +4831,20 @@ mod tests {
 
         // 1. AWS CloudWatch Logs: default endpoint URLs + ascending timestamp sort + ${service} + SigV4 (logs + STS)
         assert_eq!(
-            resolve_cloudwatch_logs_endpoint(&DestinationConfig {
+            DestinationConfig {
                 kind: DestinationKind::CloudwatchLogs,
                 ..Default::default()
-            }),
+            }
+            .aws_endpoint("logs"),
             "https://logs.us-east-1.amazonaws.com/"
         );
         assert_eq!(
-            resolve_cloudwatch_logs_endpoint(&DestinationConfig {
+            DestinationConfig {
                 kind: DestinationKind::CloudwatchLogs,
                 region: "eu-central-1".to_owned(),
                 ..Default::default()
-            }),
+            }
+            .aws_endpoint("logs"),
             "https://logs.eu-central-1.amazonaws.com/"
         );
         // Zero-timestamp fallback check
@@ -4829,8 +5019,10 @@ mod tests {
                 &client,
                 &gcp_auto_cfg,
                 &gcp_batch,
+                std::slice::from_ref(&gcp_batch.body),
                 &AwsEnvCreds::default(),
                 gcp_tok.as_deref(),
+                None,
             )
             .await,
             HttpDeliverOutcome::Delivered { events: 3, .. }
@@ -4877,8 +5069,10 @@ mod tests {
                 &client,
                 &az_auto_cfg,
                 &az_plain_batch,
+                std::slice::from_ref(&az_plain_batch.body),
                 &AwsEnvCreds::default(),
                 az_tok.as_deref(),
+                None,
             )
             .await,
             HttpDeliverOutcome::Delivered { events: 2, .. }
@@ -4900,13 +5094,20 @@ mod tests {
             );
             assert_eq!(reqs[0].headers["x-amz-security-token"], "STS-CW-SINK-TOK");
             let amz_date = reqs[0].headers["x-amz-date"].as_str();
-            let expected_cw: BTreeMap<String, String> = sign_cloudwatch_put_headers_at(
-                &format!("http://{addr}/"),
+            let sent = EncodedHttpBatch {
+                uri: format!("http://{addr}/"),
+                content_type: "application/x-amz-json-1.1",
+                content_encoding: None,
+                extra_header: Some(("x-amz-target", "Logs_20140328.PutLogEvents")),
+                body: reqs[0].body.clone(),
+                raw_encoded_bytes: 0,
+                event_count: 0,
+            };
+            let expected_cw: BTreeMap<_, _> = sign_aws_json_headers(
+                "logs",
                 "us-west-2",
-                &reqs[0].body,
-                "AKIACWSINK",
-                "SECRETCWSINK",
-                Some("STS-CW-SINK-TOK"),
+                &sent,
+                ("AKIACWSINK", "SECRETCWSINK", Some("STS-CW-SINK-TOK")),
                 amz_date,
             )
             .into_iter()
@@ -5489,8 +5690,143 @@ mod tests {
             }
         }
         assert_eq!(
-            tested_capped, 23,
-            "expected all 23 capped DestinationKind variants to be tested"
+            tested_capped, 25,
+            "expected all 25 capped DestinationKind variants to be tested"
         );
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_honored_and_bounded_on_shutdown() {
+        let hdr = |v: &[u8]| {
+            let mut m = http::HeaderMap::new();
+            m.insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from_bytes(v).unwrap(),
+            );
+            m
+        };
+        for (st, val, want) in [
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                &b"2"[..],
+                Some(Duration::from_secs(2)),
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                b" 10 ",
+                Some(Duration::from_secs(10)),
+            ),
+            (StatusCode::TOO_MANY_REQUESTS, b"0", Some(Duration::ZERO)),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                b"120",
+                Some(Duration::from_secs(30)),
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                b"999999999999999999999999",
+                Some(Duration::from_secs(30)),
+            ),
+            (StatusCode::INTERNAL_SERVER_ERROR, b"5", None),
+        ] {
+            assert_eq!(retry_after_delay(st, &hdr(val)), want);
+        }
+        assert_eq!(
+            retry_after_delay(StatusCode::TOO_MANY_REQUESTS, &http::HeaderMap::new()),
+            None
+        );
+        for bad in [
+            &b""[..],
+            b"   ",
+            b"-1",
+            b"+2",
+            b"1.5",
+            b"Wed, 21 Oct 2015 07:28:00 GMT",
+            b"\xff",
+        ] {
+            assert_eq!(
+                retry_after_delay(StatusCode::TOO_MANY_REQUESTS, &hdr(bad)),
+                None
+            );
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let h = Arc::clone(&hits);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let h = Arc::clone(&h);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let _ = req.into_body().collect().await;
+                            let resp = if path == "/ra1" && h.fetch_add(1, Ordering::Relaxed) == 0 {
+                                Response::builder()
+                                    .status(StatusCode::TOO_MANY_REQUESTS)
+                                    .header("retry-after", "1")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap()
+                            } else if path == "/ra30" {
+                                Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .header("retry-after", "30")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap()
+                            } else {
+                                Response::new(Full::new(Bytes::new()))
+                            };
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        let client =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+                .unwrap();
+        let mk = |p: &str| EncodedHttpBatch {
+            uri: format!("http://{addr}{p}"),
+            content_type: "application/json",
+            content_encoding: None,
+            extra_header: None,
+            body: Bytes::from_static(b"{}"),
+            raw_encoded_bytes: 2,
+            event_count: 1,
+        };
+        let cfg = DestinationConfig {
+            kind: DestinationKind::Webhook,
+            max_retries: 1,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        assert!(matches!(
+            send_http_destination_batch(&client, &cfg, &mk("/ra1")).await,
+            HttpDeliverOutcome::Delivered { retries: 1, .. }
+        ));
+        assert!(t0.elapsed() >= Duration::from_millis(900));
+        let (tx, rx) = watch::channel(false);
+        let b30 = mk("/ra30");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = tx.send(true);
+        });
+        let t1 = Instant::now();
+        assert!(matches!(
+            send_http_destination_parts(
+                &client,
+                &cfg,
+                &b30,
+                std::slice::from_ref(&b30.body),
+                Some(&rx)
+            )
+            .await,
+            HttpDeliverOutcome::Failed { retries: 1, .. }
+        ));
+        assert!(t1.elapsed() < Duration::from_secs(2));
+        srv.abort();
     }
 }

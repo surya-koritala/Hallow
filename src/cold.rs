@@ -7,9 +7,14 @@
 //! When `on_backpressure = "block"` (default), ingress pushes back on senders rather than silently
 //! dropping cold archive batches.
 
+mod arrived;
+mod journal;
+
+use self::journal::{Journal, KeptIn, Synced};
 use crate::config::{ColdTapConfig, LogLevel};
 use crate::destinations::fields::next_field;
 use crate::destinations::push_json_str;
+use crate::exporter::ExportKind;
 use crate::obslog::RateLimitedLog;
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::search_index::{BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, TrigramSet};
@@ -21,15 +26,16 @@ use crate::wire::{
 use crate::word_index::{
     CHUNK_ROWS, WORD_INDEX_META_KEY, WordIndexBuilder, service_key, trace_id_key,
 };
-use arrow_array::RecordBatch;
 use arrow_array::builder::{
     BinaryBuilder, BinaryDictionaryBuilder, FixedSizeBinaryBuilder, Float64Builder, Int8Builder,
     Int64Builder, StringBuilder, StringDictionaryBuilder, TimestampNanosecondBuilder, UInt8Builder,
     UInt16Builder,
 };
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int32Type;
+use arrow_array::types::{Int32Type, TimestampNanosecondType};
+use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_select::filter::filter_record_batch;
 use bytes::Bytes;
 use object_store::aws::AmazonS3Builder;
 use object_store::azure::MicrosoftAzureBuilder;
@@ -42,15 +48,19 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::hash::{BuildHasher as _, RandomState};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+
+pub(crate) use self::arrived::Arrived;
+pub use self::journal::ArchiveProof;
 
 static COLD_FLUSH_FAIL_LOG: RateLimitedLog = RateLimitedLog::new();
 static COLD_DROP_LOG: RateLimitedLog = RateLimitedLog::new();
@@ -130,6 +140,16 @@ pub fn log_arrow_schema() -> SchemaRef {
         Field::new("span_id", DataType::Binary, true),
         Field::new("body", DataType::Utf8, false),
         Field::new("raw_otlp_log", DataType::Binary, false),
+        Field::new(
+            "raw_resource",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary)),
+            true,
+        ),
+        Field::new(
+            "raw_scope",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary)),
+            true,
+        ),
     ]))
 }
 
@@ -152,6 +172,8 @@ pub struct LogArrowBatcher {
     span_id: BinaryBuilder,
     body: StringBuilder,
     raw_otlp_log: BinaryBuilder,
+    raw_resource: BinaryDictionaryBuilder<Int32Type>,
+    raw_scope: BinaryDictionaryBuilder<Int32Type>,
 }
 
 impl fmt::Debug for LogArrowBatcher {
@@ -190,6 +212,8 @@ impl LogArrowBatcher {
             span_id: BinaryBuilder::with_capacity(cap, cap * 2),
             body: StringBuilder::with_capacity(cap, data_cap),
             raw_otlp_log: BinaryBuilder::with_capacity(cap, data_cap),
+            raw_resource: BinaryDictionaryBuilder::with_capacity(cap, 64, 4096),
+            raw_scope: BinaryDictionaryBuilder::with_capacity(cap, 16, 256),
         }
     }
 
@@ -208,6 +232,8 @@ impl LogArrowBatcher {
         self.span_id = BinaryBuilder::with_capacity(cap, cap * 2);
         self.body = StringBuilder::with_capacity(cap, data_cap);
         self.raw_otlp_log = BinaryBuilder::with_capacity(cap, data_cap);
+        self.raw_resource = BinaryDictionaryBuilder::with_capacity(cap, 64, 4096);
+        self.raw_scope = BinaryDictionaryBuilder::with_capacity(cap, 16, 256);
     }
 
     /// Number of logs currently accumulated in this batch.
@@ -255,6 +281,10 @@ impl LogArrowBatcher {
         let body_lossy = String::from_utf8_lossy(log.body);
         self.body.append_value(body_lossy.as_ref());
         self.raw_otlp_log.append_value(log.raw_log_record);
+        self.raw_resource
+            .append_option(Some(log.raw_resource).filter(|bytes| !bytes.is_empty()));
+        self.raw_scope
+            .append_option(Some(log.raw_scope).filter(|bytes| !bytes.is_empty()));
 
         self.row_count += 1;
         self.approx_bytes += 48 + log.body.len() + log.raw_log_record.len();
@@ -302,6 +332,8 @@ impl LogArrowBatcher {
             Arc::new(self.span_id.finish()),
             Arc::new(self.body.finish()),
             Arc::new(self.raw_otlp_log.finish()),
+            Arc::new(self.raw_resource.finish()),
+            Arc::new(self.raw_scope.finish()),
         ];
 
         self.row_count = 0;
@@ -995,6 +1027,53 @@ pub struct FlushedSpanBatch {
     pub partition_unix_ns: u64,
 }
 
+const HOUR_NS: i64 = 3_600_000_000_000;
+/// Events with times that are all over the place do not become more files than this.
+const MAX_HOURS: usize = 24;
+
+impl FlushedSpanBatch {
+    /// Cut it by the hour of the events. The folder of a file says which hour is in it, so readers do
+    /// not find events of another one there. The first of the columns `times` that has one counts.
+    fn by_hour(self, times: &[&str], now_ns: u64) -> Result<Vec<Self>, ColdTapError> {
+        let columns = times.iter().filter_map(|name| {
+            let column = self.batch.column_by_name(name)?;
+            column.as_primitive_opt::<TimestampNanosecondType>()
+        });
+        let columns: Vec<_> = columns.collect();
+        let now_ns = i64::try_from(now_ns).unwrap_or(i64::MAX);
+        let hour_of = |row: usize| {
+            let time = columns.iter().map(|column| column.value(row));
+            time.into_iter().find(|ns| *ns > 0).unwrap_or(now_ns) / HOUR_NS
+        };
+        let hours: Vec<i64> = (0..self.batch.num_rows()).map(hour_of).collect();
+        let mut counts = BTreeMap::new();
+        for hour in &hours {
+            *counts.entry(*hour).or_insert(0_usize) += 1;
+        }
+        if counts.len() < 2 {
+            return Ok(vec![self]);
+        }
+        let mut largest: Vec<(i64, usize)> = counts.into_iter().collect();
+        largest.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let others: BTreeSet<i64> = largest.iter().skip(MAX_HOURS).map(|of| of.0).collect();
+        let parts = largest.iter().take(MAX_HOURS).enumerate();
+        let parts = parts.map(|(at, (hour, _))| {
+            let is_in = |of: &i64| of == hour || (at == 0 && others.contains(of));
+            let rows: BooleanArray = hours.iter().map(|of| Some(is_in(of))).collect();
+            let batch = filter_record_batch(&self.batch, &rows)
+                .map_err(|e| ColdTapError::Arrow(e.to_string()))?;
+            let row_count = batch.num_rows();
+            Ok(Self {
+                raw_wire_bytes: self.raw_wire_bytes * row_count as u64 / hours.len() as u64,
+                partition_unix_ns: u64::try_from(hour * HOUR_NS).unwrap_or(0),
+                batch,
+                row_count,
+            })
+        });
+        parts.collect()
+    }
+}
+
 /// Streaming, bounded-memory Arrow `RecordBatch` builder for archived OTLP spans.
 pub struct SpanArrowBatcher {
     schema: SchemaRef,
@@ -1241,7 +1320,7 @@ impl SpanArrowBatcher {
 /// Returns [`ColdTapError::Parquet`] if the Zstd level is invalid or Parquet serialization fails.
 pub fn encode_parquet_zstd(batch: &RecordBatch, zstd_level: i32) -> Result<Bytes, ColdTapError> {
     let mut out = Vec::with_capacity((batch.get_array_memory_size() / 4).max(4096));
-    encode_parquet_zstd_into(batch, zstd_level, &mut out)?;
+    encode_parquet_zstd_into(batch, zstd_level, None, &mut out)?;
     Ok(Bytes::from(out))
 }
 
@@ -1311,6 +1390,7 @@ fn build_search_index(batch: &RecordBatch) -> (WordIndexBuilder, Option<BodyToke
 fn encode_parquet_zstd_into(
     batch: &RecordBatch,
     zstd_level: i32,
+    meta: Option<KeyValue>,
     out: &mut Vec<u8>,
 ) -> Result<(), ColdTapError> {
     let level = ZstdLevel::try_new(zstd_level).map_err(|e| ColdTapError::Parquet(e.to_string()))?;
@@ -1348,6 +1428,9 @@ fn encode_parquet_zstd_into(
     writer
         .write(batch)
         .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+    if let Some(meta) = meta {
+        writer.append_key_value_metadata(meta);
+    }
     if let Some(filter) = filter {
         writer.append_key_value_metadata(KeyValue::new(
             BODY_TOKEN_FILTER_META_KEY.to_owned(),
@@ -1395,6 +1478,7 @@ pub fn format_partition_key(
 /// Format Hive/Athena UTC time-partitioned Parquet object key for any signal directory
 /// (`traces` | `logs` | `metrics`):
 /// `[<prefix>/]<signal_dir>/year=YYYY/month=MM/day=DD/hour=HH/<node_id>-<unix_ms>-<seq:06>.parquet`.
+/// A run of Hallow adds a part of its own to its `node_id`.
 pub fn format_signal_partition_key(
     prefix: &str,
     signal_dir: &str,
@@ -1403,18 +1487,18 @@ pub fn format_signal_partition_key(
     write_unix_ms: u64,
     seq: u64,
 ) -> String {
-    let unix_secs = partition_unix_ns / 1_000_000_000;
-    let (year, month, day, hour) = unix_secs_to_utc_ymdh(unix_secs);
-    let clean_prefix = prefix.trim_matches('/');
-    if clean_prefix.is_empty() {
-        format!(
-            "{signal_dir}/year={year:04}/month={month:02}/day={day:02}/hour={hour:02}/{node_id}-{write_unix_ms}-{seq:06}.parquet"
-        )
-    } else {
-        format!(
-            "{clean_prefix}/{signal_dir}/year={year:04}/month={month:02}/day={day:02}/hour={hour:02}/{node_id}-{write_unix_ms}-{seq:06}.parquet"
-        )
+    let folder = hour_folder(partition_unix_ns);
+    let file = format!("{signal_dir}/{folder}/{node_id}-{write_unix_ms}-{seq:06}.parquet");
+    match prefix.trim_matches('/') {
+        "" => file,
+        prefix => format!("{prefix}/{file}"),
     }
+}
+
+/// `year=2026/month=12/day=29/hour=05`, which query tools read as columns.
+pub(crate) fn hour_folder(unix_ns: u64) -> String {
+    let (year, month, day, hour) = unix_secs_to_utc_ymdh(unix_ns / 1_000_000_000);
+    format!("year={year:04}/month={month:02}/day={day:02}/hour={hour:02}")
 }
 
 /// Howard Hinnant's exact civil-from-days algorithm converting Unix seconds to UTC `(Y, M, D, H)`.
@@ -1450,6 +1534,15 @@ fn unix_secs_to_utc_ymdh(unix_secs: u64) -> (i64, u32, u32, u32) {
 pub fn build_object_store(
     cfg: &ColdTapConfig,
 ) -> Result<(Arc<dyn ObjectStore>, String), ColdTapError> {
+    open_object_store(cfg, None)
+}
+
+/// [`build_object_store`] with the access key and secret of S3, or the name and key of an Azure
+/// account. Without them, the ones of this machine count.
+pub(crate) fn open_object_store(
+    cfg: &ColdTapConfig,
+    account: Option<(&str, &str)>,
+) -> Result<(Arc<dyn ObjectStore>, String), ColdTapError> {
     let dest = cfg.destination.trim();
     if let Some(raw_path) = dest.strip_prefix("file://") {
         let dir = PathBuf::from(raw_path);
@@ -1479,6 +1572,11 @@ pub fn build_object_store(
         }
         if cfg.allow_http {
             builder = builder.with_allow_http(true);
+        }
+        if let Some((key, secret)) = account {
+            builder = builder
+                .with_access_key_id(key)
+                .with_secret_access_key(secret);
         }
         let s3 = builder
             .build()
@@ -1520,6 +1618,9 @@ pub fn build_object_store(
         }
         if cfg.allow_http {
             builder = builder.with_allow_http(true);
+        }
+        if let Some((name, key)) = account {
+            builder = builder.with_account(name).with_access_key(key);
         }
         let az = builder
             .build()
@@ -1711,6 +1812,10 @@ struct ColdBatchJob {
     /// How many events it has, if that is known already.
     count: Option<usize>,
     is_masked: bool,
+    /// Where it is on disk until it is stored.
+    kept: Option<KeptIn>,
+    /// The last run left it behind.
+    is_left: bool,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -1730,6 +1835,41 @@ impl From<Bytes> for ColdWire {
     }
 }
 
+/// Writes batches down before they wait for the archive.
+#[derive(Debug)]
+struct Intake {
+    journal: Journal,
+    /// What is on disk is masked, unless the archive is not either.
+    pii: Mutex<ColdPiiState>,
+}
+
+impl Intake {
+    /// Returns the batch as it is on disk, and where. It is not there if that did not work.
+    fn keep(
+        &self,
+        kind: ColdSignalKind,
+        mut wire: ColdWire,
+        count: usize,
+    ) -> (ColdWire, Option<(KeptIn, Option<Synced>)>) {
+        if !wire.is_masked
+            && let Ok(mut pii) = self.pii.lock()
+            && !pii.archive_raw
+        {
+            if let std::borrow::Cow::Owned(masked) = pii.mask_wire(kind, &wire.bytes) {
+                wire.bytes = masked.into();
+            }
+            wire.is_masked = true;
+        }
+        let kind = match kind {
+            ColdSignalKind::Traces => ExportKind::Traces,
+            ColdSignalKind::Logs => ExportKind::Logs,
+            ColdSignalKind::Metrics => ExportKind::Metrics,
+        };
+        let kept = self.journal.keep(kind, &wire.bytes, count, wire.is_masked);
+        (wire, kept)
+    }
+}
+
 /// Cancel-safe two-phase reservation for atomic hot+cold admission.
 ///
 /// Dropping a reservation without calling [`Self::commit`] releases both queue slot and byte
@@ -1738,6 +1878,7 @@ pub struct ColdTapReservation {
     kind: ColdSignalKind,
     slot: mpsc::OwnedPermit<ColdBatchJob>,
     byte_permit: OwnedSemaphorePermit,
+    intake: Option<Arc<Intake>>,
 }
 
 impl fmt::Debug for ColdTapReservation {
@@ -1755,12 +1896,25 @@ impl ColdTapReservation {
     }
 
     /// [`Self::commit`] for a message that may be masked already.
-    pub(crate) fn commit_wire(self, wire: ColdWire) {
+    pub(crate) fn commit_wire(self, mut wire: ColdWire) {
+        let mut kept = None;
+        if let Some(intake) = &self.intake {
+            let (masked, place) = intake.keep(self.kind, wire, 1);
+            wire = masked;
+            kept = place.map(|(place, synced)| {
+                if let Some(synced) = synced {
+                    synced.wait_here();
+                }
+                place
+            });
+        }
         self.slot.send(ColdBatchJob {
             kind: self.kind,
             wire_bytes: wire.bytes,
             count: None,
             is_masked: wire.is_masked,
+            kept,
+            is_left: false,
             _permit: Some(self.byte_permit),
         });
     }
@@ -1776,6 +1930,9 @@ pub struct ColdTapHandle {
     spool_full: Arc<AtomicBool>,
     archive_raw: bool,
     metrics: Arc<ColdTapMetrics>,
+    intake: Option<Arc<Intake>>,
+    proof: ArchiveProof,
+    store_now: mpsc::Sender<oneshot::Sender<()>>,
 }
 
 /// Where the direct path hands over logs for the archive. It does not keep the archive open.
@@ -1788,9 +1945,28 @@ pub struct LogArchive {
     spool_full: Arc<AtomicBool>,
     archive_raw: bool,
     metrics: Arc<ColdTapMetrics>,
+    intake: Option<Arc<Intake>>,
+    store_now: mpsc::Sender<oneshot::Sender<()>>,
+    proof: ArchiveProof,
 }
 
 impl LogArchive {
+    /// Whether the archive works, now and later.
+    pub(crate) const fn proof(&self) -> &ArchiveProof {
+        &self.proof
+    }
+
+    /// Store everything that came until now, without waiting until there is enough for a file.
+    /// Returns whether that worked within `limit`.
+    pub(crate) async fn store_now(&self, limit: Duration) -> bool {
+        let (done, is_done) = oneshot::channel();
+        let stored = async {
+            self.store_now.send(done).await.ok()?;
+            is_done.await.ok()
+        };
+        matches!(tokio::time::timeout(limit, stored).await, Ok(Some(())))
+    }
+
     /// How often something that waits for room looks whether the archive has stopped.
     const LOOK: Duration = Duration::from_millis(20);
 
@@ -1838,7 +2014,11 @@ impl LogArchive {
         if permit.is_none() {
             return self.drop_logs(count, "queue_saturated");
         }
-        let mut job = self.job(batch, count, permit);
+        let (mut job, synced) = self.job(batch, count, permit);
+        if let Some(synced) = synced {
+            synced.wait().await;
+        }
+        let is_kept = job.kept.is_some();
         while let Some(tx) = self.tx.upgrade() {
             match tx.try_send(job) {
                 Ok(()) => return,
@@ -1848,14 +2028,18 @@ impl LogArchive {
             drop(tx);
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        self.drop_logs(count, "queue_saturated");
+        // (what is on disk is stored after the next start)
+        if !is_kept {
+            self.drop_logs(count, "queue_saturated");
+        }
     }
 
     /// Hand over a batch that cannot wait any longer, or count its logs as dropped.
     pub(crate) fn send_now(&self, batch: Bytes, count: usize) {
-        let job = self.job(batch, count, None);
+        let (job, _) = self.job(batch, count, None);
+        let is_kept = job.kept.is_some();
         let sent = self.tx.upgrade().is_some_and(|tx| tx.try_send(job).is_ok());
-        if !sent {
+        if !sent && !is_kept {
             self.drop_logs(count, "shutdown");
         }
     }
@@ -1865,14 +2049,26 @@ impl LogArchive {
         batch: Bytes,
         count: usize,
         permit: Option<OwnedSemaphorePermit>,
-    ) -> ColdBatchJob {
-        ColdBatchJob {
-            kind: ColdSignalKind::Logs,
-            wire_bytes: batch,
-            count: Some(count),
+    ) -> (ColdBatchJob, Option<Synced>) {
+        let mut wire = ColdWire {
+            bytes: batch,
             is_masked: !self.archive_raw,
-            _permit: permit,
+        };
+        let mut kept = None;
+        if let Some(intake) = &self.intake {
+            (wire, kept) = intake.keep(ColdSignalKind::Logs, wire, count);
         }
+        let (kept, synced) = kept.map_or((None, None), |(place, synced)| (Some(place), synced));
+        let job = ColdBatchJob {
+            kind: ColdSignalKind::Logs,
+            wire_bytes: wire.bytes,
+            count: Some(count),
+            is_masked: wire.is_masked,
+            kept,
+            is_left: false,
+            _permit: permit,
+        };
+        (job, synced)
     }
 
     fn drop_logs(&self, count: usize, reason: &str) {
@@ -1939,6 +2135,7 @@ impl ColdTapHandle {
             kind,
             slot,
             byte_permit,
+            intake: self.intake.clone(),
         })
     }
 
@@ -1996,7 +2193,15 @@ impl ColdTapHandle {
             spool_full: Arc::clone(&self.spool_full),
             archive_raw: self.archive_raw,
             metrics: Arc::clone(&self.metrics),
+            intake: self.intake.clone(),
+            store_now: self.store_now.clone(),
+            proof: self.proof.clone(),
         }
+    }
+
+    /// Whether the archive works, now and later.
+    pub const fn proof(&self) -> &ArchiveProof {
+        &self.proof
     }
 }
 
@@ -2022,6 +2227,7 @@ pub fn spawn_cold_tap_with_pii(
     spawn_cold_tap_with_store_and_pii(cfg, store, prefix, pii_rx)
 }
 
+#[derive(Debug)]
 struct ColdPiiState {
     archive_raw: bool,
     rx: Option<watch::Receiver<Arc<PiiFirewall>>>,
@@ -2097,6 +2303,12 @@ struct Encoder {
 struct Collected {
     /// OTLP messages, and whether they are masked already.
     parts: Vec<(Bytes, bool)>,
+    /// Where they are on disk.
+    kept: Vec<KeptIn>,
+    /// Some are from the last run.
+    has_left: bool,
+    /// Where the logs went, if that is known.
+    arrived: Option<Arrived>,
     rows: usize,
     /// About how large they are in memory as columns.
     bytes: usize,
@@ -2111,24 +2323,36 @@ struct EncodedFile {
 }
 
 impl Encoder {
-    /// Make a file of the `collected` events, or nothing if there are none that can be read.
+    /// Make a file of the `collected` events for each hour. Those that cannot be read are in none.
     fn encode(
         &mut self,
         kind: ColdSignalKind,
-        collected: Collected,
-    ) -> Result<Option<EncodedFile>, ColdTapError> {
+        mut collected: Collected,
+    ) -> Result<Vec<EncodedFile>, ColdTapError> {
+        let arrived = collected.arrived.take();
+        let meta = arrived.and_then(|arrived| arrived.to_meta());
         let Some(flushed) = self.build(kind, collected)? else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        encode_parquet_zstd_into(&flushed.batch, self.zstd_level, &mut self.scratch)?;
-        let parquet = Bytes::copy_from_slice(&self.scratch);
+        let times: &[&str] = match kind {
+            ColdSignalKind::Traces => &["start_time_unix_nano"],
+            ColdSignalKind::Logs => &["time_unix_nano", "observed_time_unix_nano"],
+            ColdSignalKind::Metrics => &["time_unix_nano"],
+        };
+        let hours = flushed.by_hour(times, unix_now_ns())?.into_iter();
+        let files = hours.map(|hour| {
+            let (level, meta) = (self.zstd_level, meta.clone());
+            encode_parquet_zstd_into(&hour.batch, level, meta, &mut self.scratch)?;
+            Ok(EncodedFile {
+                parquet: Bytes::copy_from_slice(&self.scratch),
+                rows: hour.row_count,
+                raw_bytes: hour.raw_wire_bytes,
+                partition_unix_ns: hour.partition_unix_ns,
+            })
+        });
+        let files = files.collect();
         self.scratch.shrink_to(16 * 1024 * 1024);
-        Ok(Some(EncodedFile {
-            parquet,
-            rows: flushed.row_count,
-            raw_bytes: flushed.raw_wire_bytes,
-            partition_unix_ns: flushed.partition_unix_ns,
-        }))
+        files
     }
 
     fn build(
@@ -2219,6 +2443,8 @@ impl ColdBatchers {
         collected.bytes += row * rows + copies * job.wire_bytes.len();
         collected.first_at.get_or_insert_with(Instant::now);
         collected.parts.push((job.wire_bytes, job.is_masked));
+        collected.kept.extend(job.kept);
+        collected.has_left |= job.is_left;
         let is_full = collected.rows >= self.max_rows || collected.bytes >= self.max_bytes;
         is_full.then(|| (job.kind, std::mem::take(collected)))
     }
@@ -2416,6 +2642,7 @@ async fn drain_spool_once(
     store: &Arc<dyn ObjectStore>,
     metrics: &Arc<ColdTapMetrics>,
     spool_full: &Arc<AtomicBool>,
+    proof: &ArchiveProof,
 ) {
     for _ in 0..8 {
         let next = {
@@ -2470,6 +2697,7 @@ async fn drain_spool_once(
                 meta.raw_wire_bytes,
                 meta.parquet_bytes,
             );
+            proof.renew();
             metrics.spool_replayed_files.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut sp) = spool_mu.lock() {
                 let bytes = sp.remove(meta.id);
@@ -2477,7 +2705,44 @@ async fn drain_spool_once(
                 spool_full.store(sp.is_full(), Ordering::Release);
             }
         } else {
+            proof.end();
             break;
+        }
+    }
+}
+
+/// Hand over what the last run left on disk, a little at a time.
+async fn take_up(
+    left: Vec<KeptIn>,
+    intake: Arc<Intake>,
+    tx: mpsc::WeakSender<ColdBatchJob>,
+    byte_budget: Arc<Semaphore>,
+    max_queue_bytes: usize,
+) {
+    for file in left {
+        let reader = Arc::clone(&intake);
+        let batches = tokio::task::spawn_blocking(move || reader.journal.read(file));
+        for (batch, is_masked) in batches.await.unwrap_or_default() {
+            let cost = batch.payload.len().clamp(1, max_queue_bytes);
+            let cost = u32::try_from(cost).unwrap_or(u32::MAX);
+            let room = Arc::clone(&byte_budget).acquire_many_owned(cost).await;
+            let Some(tx) = tx.upgrade() else {
+                return;
+            };
+            let job = ColdBatchJob {
+                kind: match batch.kind {
+                    ExportKind::Traces => ColdSignalKind::Traces,
+                    ExportKind::Metrics => ColdSignalKind::Metrics,
+                    ExportKind::Logs | ExportKind::EncodedLogs => ColdSignalKind::Logs,
+                },
+                wire_bytes: batch.payload,
+                count: None,
+                is_masked,
+                kept: Some(file),
+                is_left: true,
+                _permit: room.ok(),
+            };
+            let _ = tx.send(job).await;
         }
     }
 }
@@ -2508,6 +2773,7 @@ pub fn spawn_cold_tap_with_store_and_pii(
     let full_policy = ColdFullPolicy::from_str(&cfg.on_backpressure);
     let archive_raw = cfg.archive_raw;
     let (tx, mut rx) = mpsc::channel::<ColdBatchJob>(cfg.queue_capacity.max(1));
+    let (store_now_tx, mut store_now_rx) = mpsc::channel::<oneshot::Sender<()>>(4);
     let max_queue_bytes = usize::try_from(cfg.max_queue_bytes.as_u64())
         .unwrap_or(32 * 1024 * 1024)
         .max(1);
@@ -2532,6 +2798,30 @@ pub fn spawn_cold_tap_with_store_and_pii(
         }
         Some(Arc::new(Mutex::new(sp)))
     };
+    let proof = ArchiveProof::new(cfg.flush_interval.as_duration());
+    let mut intake = None;
+    if spool.is_some() {
+        let dir = PathBuf::from(cfg.spool_dir.trim()).join("waiting");
+        let sync = cfg.spool_sync_mode.trim().eq_ignore_ascii_case("fsync");
+        let max_bytes = cfg.spool_max_bytes.as_u64();
+        let (journal, left) = Journal::open(dir, max_bytes, sync, proof.clone()).map_err(|e| {
+            ColdTapError::Store(format!(
+                "failed to open cold_tap.spool_dir '{}': {e}",
+                cfg.spool_dir.trim()
+            ))
+        })?;
+        let taken = Arc::new(Intake {
+            journal,
+            pii: Mutex::new(ColdPiiState::new(archive_raw, pii_rx.clone())),
+        });
+        if !left.is_empty() {
+            let (intake, tx) = (Arc::clone(&taken), tx.downgrade());
+            let budget = Arc::clone(&byte_budget);
+            tokio::spawn(take_up(left, intake, tx, budget, max_queue_bytes));
+        }
+        intake = Some(taken);
+    }
+    let (task_intake, task_proof) = (intake.clone(), proof.clone());
 
     let handle = tokio::spawn(async move {
         let mut batchers = ColdBatchers::new(&cfg);
@@ -2553,7 +2843,12 @@ pub fn spawn_cold_tap_with_store_and_pii(
 
         let mut ctx = ColdFlushCtx {
             store: Arc::clone(&store),
-            node_id: cfg.node_id,
+            // (machines with the same name do not write over each other's files)
+            node_id: format!(
+                "{}.{:06x}",
+                cfg.node_id.trim(),
+                RandomState::new().hash_one(0) >> 40
+            ),
             prefix,
             max_retries: cfg.max_retries,
             full_policy,
@@ -2567,10 +2862,12 @@ pub fn spawn_cold_tap_with_store_and_pii(
             shutdown_tx,
             shutdown_rx,
             metrics: task_metrics,
+            intake: task_intake,
+            proof: task_proof,
         };
 
         if let Some(ref sp) = spool {
-            drain_spool_once(sp, &store, &ctx.metrics, &task_spool_full).await;
+            drain_spool_once(sp, &store, &ctx.metrics, &task_spool_full, &ctx.proof).await;
         }
 
         loop {
@@ -2581,12 +2878,30 @@ pub fn spawn_cold_tap_with_store_and_pii(
                         ctx.spawn_flush(kind, collected, &rx).await;
                     }
                 }
+                Some(done) = store_now_rx.recv() => {
+                    for _ in 0..rx.len() {
+                        let Ok(job) = rx.try_recv() else { break };
+                        if let Some((kind, collected)) = batchers.collect(job) {
+                            ctx.spawn_flush(kind, collected, &rx).await;
+                        }
+                    }
+                    for (kind, collected) in batchers.take_due(true) {
+                        ctx.spawn_flush(kind, collected, &rx).await;
+                    }
+                    let running = std::mem::take(&mut ctx.in_flight_tasks);
+                    ctx.in_flight_tasks.push(tokio::spawn(async move {
+                        for task in running {
+                            let _ = task.await;
+                        }
+                        let _ = done.send(());
+                    }));
+                }
                 _ = tick.tick() => {
                     for (kind, collected) in batchers.take_due(false) {
                         ctx.spawn_flush(kind, collected, &rx).await;
                     }
                     if let Some(ref sp) = spool {
-                        drain_spool_once(sp, &store, &ctx.metrics, &task_spool_full).await;
+                        drain_spool_once(sp, &store, &ctx.metrics, &task_spool_full, &ctx.proof).await;
                     }
                 }
             }
@@ -2602,7 +2917,7 @@ pub fn spawn_cold_tap_with_store_and_pii(
             let _ = t.await;
         }
         if let Some(ref sp) = spool {
-            drain_spool_once(sp, &store, &ctx.metrics, &task_spool_full).await;
+            drain_spool_once(sp, &store, &ctx.metrics, &task_spool_full, &ctx.proof).await;
         }
     });
 
@@ -2615,6 +2930,9 @@ pub fn spawn_cold_tap_with_store_and_pii(
             spool_full,
             archive_raw,
             metrics,
+            intake,
+            proof,
+            store_now: store_now_tx,
         },
         handle,
     ))
@@ -2641,6 +2959,8 @@ struct ColdFlushCtx {
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     metrics: Arc<ColdTapMetrics>,
+    intake: Option<Arc<Intake>>,
+    proof: ArchiveProof,
 }
 
 impl ColdFlushCtx {
@@ -2662,12 +2982,11 @@ impl ColdFlushCtx {
         }
     }
 
-    /// Make a file of the `collected` events and store it, in a task of its own.
-    #[allow(clippy::too_many_lines)]
+    /// Make files of the `collected` events and store them, in a task of its own.
     async fn spawn_flush(
         &mut self,
         kind: ColdSignalKind,
-        collected: Collected,
+        mut collected: Collected,
         jobs: &mpsc::Receiver<ColdBatchJob>,
     ) {
         self.in_flight_tasks.retain(|h| !h.is_finished());
@@ -2677,16 +2996,26 @@ impl ColdFlushCtx {
 
         self.seq = self.seq.saturating_add(1);
         let my_seq = self.seq;
-        let signal_dir = kind.as_str();
+        let mut storing = Storing {
+            kind,
+            seed: 0x9E37_79B9_7F4A_7C15 ^ my_seq.wrapping_mul(0x517C_C1B7_2722_0A95),
+            store: Arc::clone(&self.store),
+            metrics: Arc::clone(&self.metrics),
+            max_retries: self.max_retries,
+            full_policy: self.full_policy,
+            spool: self.spool.clone(),
+            spool_full: Arc::clone(&self.spool_full),
+            shutdown_rx: self.shutdown_rx.clone(),
+            proof: self.proof.clone(),
+        };
         let (prefix, node_id) = (self.prefix.clone(), self.node_id.clone());
-        let store = Arc::clone(&self.store);
-        let metrics = Arc::clone(&self.metrics);
-        let max_retries = self.max_retries;
-        let full_policy = self.full_policy;
         let (encoders, uploads) = (Arc::clone(&self.encoders), Arc::clone(&self.uploads));
-        let spool = self.spool.clone();
-        let spool_full = Arc::clone(&self.spool_full);
-        let mut shutdown_rx = self.shutdown_rx.clone();
+        let intake = self.intake.clone();
+        let kept = std::mem::take(&mut collected.kept);
+        if kind == ColdSignalKind::Logs {
+            let arrived = self.proof.next_file();
+            collected.arrived = arrived.filter(|_| !collected.has_left);
+        }
 
         self.in_flight_tasks.push(tokio::spawn(async move {
             let rows = collected.rows;
@@ -2696,156 +3025,169 @@ impl ColdFlushCtx {
                 encoders.lock().ok()?.push(encoder);
                 Some(made)
             });
-            let file = match encoded.await {
-                Ok(Some(Ok(Some(file)))) => file,
-                Ok(Some(Ok(None))) => return,
-                _ => {
-                    metrics.failed_flushes.fetch_add(1, Ordering::Relaxed);
-                    record_cold_drop(&metrics, kind, rows as u64, false, "parquet_encode");
-                    return;
-                }
+            let Ok(Some(Ok(files))) = encoded.await else {
+                let metrics = &storing.metrics;
+                metrics.failed_flushes.fetch_add(1, Ordering::Relaxed);
+                record_cold_drop(metrics, kind, rows as u64, false, "parquet_encode");
+                return;
             };
             let _upload = uploads.acquire_owned().await;
             drop(permit);
-            let (parquet_bytes, row_count, raw_wire_bytes) =
-                (file.parquet, file.rows, file.raw_bytes);
-            let key = format_signal_partition_key(
-                &prefix,
-                signal_dir,
-                &node_id,
-                file.partition_unix_ns,
-                unix_now_ns() / 1_000_000,
-                my_seq,
-            );
-
-            let obj_path = ObjPath::from(key.clone());
-            let pq_len = parquet_bytes.len() as u64;
-            let mut rng_state =
-                0x9E37_79B9_7F4A_7C15u64 ^ my_seq.wrapping_mul(0x517C_C1B7_2722_0A95);
-
-            // First try bounded retries against object storage.
-            if put_with_retries(
-                &store,
-                &obj_path,
-                parquet_bytes.clone(),
-                max_retries,
-                &mut rng_state,
-                &metrics,
-            )
-            .await
-            {
-                record_flush_success(&metrics, kind, row_count, raw_wire_bytes, pq_len);
-                return;
+            let mut all_safe = true;
+            for file in files {
+                let key = format_signal_partition_key(
+                    &prefix,
+                    kind.as_str(),
+                    &node_id,
+                    file.partition_unix_ns,
+                    unix_now_ns() / 1_000_000,
+                    my_seq,
+                );
+                all_safe &= storing.store(&key, file).await;
             }
-
-            // Upload failed after max_retries:
-            // 1) If local spool_dir is configured, persist the Parquet file to disk for automatic
-            //    replay on recovery or restart (allowing slight overflow on shutdown in block mode).
-            if let Some(ref sp_mu) = spool {
-                let allow_overflow = full_policy == ColdFullPolicy::Block && *shutdown_rx.borrow();
-                let spooled_res = sp_mu.lock().ok().and_then(|mut sp| {
-                    sp.save(
-                        &key,
-                        kind,
-                        row_count,
-                        raw_wire_bytes,
-                        &parquet_bytes,
-                        allow_overflow,
-                    )
-                    .ok()
-                    .map(|bytes| (bytes, sp.is_full()))
-                });
-                if let Some((bytes, is_full)) = spooled_res {
-                    metrics.spooled_files.fetch_add(1, Ordering::Relaxed);
-                    metrics.spooled_bytes.store(bytes, Ordering::Relaxed);
-                    if full_policy == ColdFullPolicy::Block && is_full {
-                        spool_full.store(true, Ordering::Release);
-                    }
-                    COLD_FLUSH_FAIL_LOG.emit(
-                        LogLevel::Warn,
-                        "cold_flush_spooled",
-                        &[
-                            ("signal", signal_dir),
-                            ("key", obj_path.as_ref()),
-                            ("reason", "object_store_put_spooled_to_disk"),
-                        ],
-                    );
-                    return;
-                }
+            if all_safe && let Some(intake) = &intake {
+                intake.journal.stored(&kept);
             }
+        }));
+    }
+}
 
-            // 2) In on_backpressure="block" mode without available disk spool, hold this in-flight upload
-            //    permit and keep retrying with capped backoff while live so ingress pushes back
-            //    (429/503/TCP) instead of silently dropping Parquet files.
-            if full_policy == ColdFullPolicy::Block {
-                let mut attempt = max_retries;
-                while !*shutdown_rx.borrow() {
-                    let delay = backoff_delay(attempt, &mut rng_state);
-                    attempt = attempt.saturating_add(1);
-                    tokio::select! {
-                        () = tokio::time::sleep(delay) => {}
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                break;
-                            }
-                        }
-                    }
-                    metrics.retries.fetch_add(1, Ordering::Relaxed);
-                    if store
-                        .put(&obj_path, PutPayload::from_bytes(parquet_bytes.clone()))
-                        .await
-                        .is_ok()
-                    {
-                        record_flush_success(&metrics, kind, row_count, raw_wire_bytes, pq_len);
-                        return;
-                    }
-                    // If a spool_dir exists and drained while we waited, try saving there too.
-                    if let Some(ref sp_mu) = spool
-                        && let Some((bytes, is_full)) = sp_mu.lock().ok().and_then(|mut sp| {
-                            sp.save(&key, kind, row_count, raw_wire_bytes, &parquet_bytes, false)
-                                .ok()
-                                .map(|b| (b, sp.is_full()))
-                        })
-                    {
-                        metrics.spooled_files.fetch_add(1, Ordering::Relaxed);
-                        metrics.spooled_bytes.store(bytes, Ordering::Relaxed);
-                        spool_full.store(is_full, Ordering::Release);
-                        return;
-                    }
-                }
-                // On shutdown with spool_dir, make one final overflow write so data survives restart.
-                if let Some(ref sp_mu) = spool
-                    && let Some(bytes) = sp_mu.lock().ok().and_then(|mut sp| {
-                        sp.save(&key, kind, row_count, raw_wire_bytes, &parquet_bytes, true)
-                            .ok()
-                    })
-                {
-                    metrics.spooled_files.fetch_add(1, Ordering::Relaxed);
-                    metrics.spooled_bytes.store(bytes, Ordering::Relaxed);
-                    return;
-                }
+/// Stores the files of one signal.
+struct Storing {
+    kind: ColdSignalKind,
+    /// For the time between two tries.
+    seed: u64,
+    store: Arc<dyn ObjectStore>,
+    metrics: Arc<ColdTapMetrics>,
+    max_retries: u32,
+    full_policy: ColdFullPolicy,
+    spool: Option<Arc<Mutex<ColdUploadSpool>>>,
+    spool_full: Arc<AtomicBool>,
+    shutdown_rx: watch::Receiver<bool>,
+    proof: ArchiveProof,
+}
+
+impl Storing {
+    /// Store a file. Returns whether it is stored now, or in the spool.
+    async fn store(&mut self, key: &str, file: EncodedFile) -> bool {
+        let path = ObjPath::from(key);
+        // First try bounded retries against object storage.
+        if put_with_retries(
+            &self.store,
+            &path,
+            file.parquet.clone(),
+            self.max_retries,
+            &mut self.seed,
+            &self.metrics,
+            &self.proof,
+        )
+        .await
+        {
+            self.count(&file);
+            return true;
+        }
+
+        // Upload failed after max_retries:
+        // 1) If local spool_dir is configured, persist the Parquet file to disk for automatic
+        //    replay on recovery or restart (allowing slight overflow on shutdown in block mode).
+        let blocks = self.full_policy == ColdFullPolicy::Block;
+        let allow_overflow = blocks && *self.shutdown_rx.borrow();
+        if let Some(is_full) = self.spool(key, &file, allow_overflow) {
+            if blocks && is_full {
+                self.spool_full.store(true, Ordering::Release);
             }
-
-            // 3) Unrecoverable upload failure (drop mode, or shutdown while remote store is still down):
-            //    NEVER fail silently — count both failed_flushes and exact dropped_events + log error.
-            metrics.failed_flushes.fetch_add(1, Ordering::Relaxed);
-            record_cold_drop(
-                &metrics,
-                kind,
-                row_count as u64,
-                false,
-                "object_store_put_failed",
-            );
             COLD_FLUSH_FAIL_LOG.emit(
-                LogLevel::Error,
-                "cold_flush_failed",
+                LogLevel::Warn,
+                "cold_flush_spooled",
                 &[
-                    ("signal", signal_dir),
-                    ("key", obj_path.as_ref()),
-                    ("reason", "object_store_put"),
+                    ("signal", self.kind.as_str()),
+                    ("key", path.as_ref()),
+                    ("reason", "object_store_put_spooled_to_disk"),
                 ],
             );
-        }));
+            return true;
+        }
+
+        // 2) In on_backpressure="block" mode without available disk spool, hold this in-flight upload
+        //    permit and keep retrying with capped backoff while live so ingress pushes back
+        //    (429/503/TCP) instead of silently dropping Parquet files.
+        if blocks && self.wait_for_room(key, &path, &file).await {
+            return true;
+        }
+
+        // 3) Unrecoverable upload failure (drop mode, or shutdown while remote store is still down):
+        //    NEVER fail silently — count both failed_flushes and exact dropped_events + log error.
+        self.metrics.failed_flushes.fetch_add(1, Ordering::Relaxed);
+        record_cold_drop(
+            &self.metrics,
+            self.kind,
+            file.rows as u64,
+            false,
+            "object_store_put_failed",
+        );
+        COLD_FLUSH_FAIL_LOG.emit(
+            LogLevel::Error,
+            "cold_flush_failed",
+            &[
+                ("signal", self.kind.as_str()),
+                ("key", path.as_ref()),
+                ("reason", "object_store_put"),
+            ],
+        );
+        false
+    }
+
+    /// Try to store a file until that works or Hallow stops.
+    async fn wait_for_room(&mut self, key: &str, path: &ObjPath, file: &EncodedFile) -> bool {
+        let mut attempt = self.max_retries;
+        while !*self.shutdown_rx.borrow() {
+            let delay = backoff_delay(attempt, &mut self.seed);
+            attempt = attempt.saturating_add(1);
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                _ = self.shutdown_rx.changed() => {
+                    if *self.shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+            self.metrics.retries.fetch_add(1, Ordering::Relaxed);
+            let payload = PutPayload::from_bytes(file.parquet.clone());
+            if self.store.put(path, payload).await.is_ok() {
+                self.proof.renew();
+                self.count(file);
+                return true;
+            }
+            // If a spool_dir exists and drained while we waited, try saving there too.
+            if let Some(is_full) = self.spool(key, file, false) {
+                self.spool_full.store(is_full, Ordering::Release);
+                return true;
+            }
+        }
+        // On shutdown with spool_dir, make one final overflow write so data survives restart.
+        self.spool(key, file, true).is_some()
+    }
+
+    /// Write a file to the spool, if there is one with room. Returns whether it is full then.
+    fn spool(&self, key: &str, file: &EncodedFile, allow_overflow: bool) -> Option<bool> {
+        let mut spool = self.spool.as_ref()?.lock().ok()?;
+        let saved = spool.save(
+            key,
+            self.kind,
+            file.rows,
+            file.raw_bytes,
+            &file.parquet,
+            allow_overflow,
+        );
+        let bytes = saved.ok()?;
+        self.metrics.spooled_files.fetch_add(1, Ordering::Relaxed);
+        self.metrics.spooled_bytes.store(bytes, Ordering::Relaxed);
+        Some(spool.is_full())
+    }
+
+    fn count(&self, file: &EncodedFile) {
+        let bytes = file.parquet.len() as u64;
+        record_flush_success(&self.metrics, self.kind, file.rows, file.raw_bytes, bytes);
     }
 }
 
@@ -2891,6 +3233,7 @@ async fn put_with_retries(
     max_retries: u32,
     rng_state: &mut u64,
     metrics: &ColdTapMetrics,
+    proof: &ArchiveProof,
 ) -> bool {
     for attempt in 0..=max_retries {
         if store
@@ -2898,8 +3241,10 @@ async fn put_with_retries(
             .await
             .is_ok()
         {
+            proof.renew();
             return true;
         }
+        proof.end();
         if attempt == max_retries {
             return false;
         }
@@ -3023,6 +3368,48 @@ mod tests {
             ),
             "lake/prod/traces/year=2024/month=02/day=29/hour=23/hallow-a-9999-000042.parquet"
         );
+    }
+
+    #[test]
+    fn a_file_has_the_events_of_one_hour() {
+        const HOUR: u64 = HOUR_NS.unsigned_abs();
+        let now_ns = 100 * HOUR + 5;
+        // The time of each log and when it was seen, and the hours with how many are in them.
+        let cut = |times: &[(u64, u64)]| {
+            let mut columns = LogArrowBatcher::new(100, 1024 * 1024, Duration::ZERO);
+            for &(time_unix_nano, observed_time_unix_nano) in times {
+                let log = LogRecordView {
+                    time_unix_nano,
+                    observed_time_unix_nano,
+                    ..LogRecordView::default()
+                };
+                columns.push_log(&log, Instant::now());
+            }
+            let all = columns.finish_batch(now_ns).unwrap().unwrap();
+            let parts = all.by_hour(&["time_unix_nano", "observed_time_unix_nano"], now_ns);
+            let parts = parts.unwrap().into_iter();
+            parts
+                .map(|part| {
+                    assert_eq!(part.batch.num_rows(), part.row_count);
+                    (part.partition_unix_ns / HOUR, part.row_count)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cut(&[(7 * HOUR, 0), (8 * HOUR - 1, 9 * HOUR)]), [(7, 2)]);
+        let mixed = [
+            (8 * HOUR - 1, 0),
+            (8 * HOUR, 0),
+            (0, 8 * HOUR + 7),
+            (0, 0),
+            (0, 8 * HOUR),
+            (3, 0),
+            (4, 0),
+        ];
+        assert_eq!(cut(&mixed), [(8, 3), (0, 2), (7, 1), (100, 1)]);
+        // Times that are all over the place do not make a file each.
+        let many: Vec<_> = (0..90).map(|hour| (hour * HOUR + 1, 0)).collect();
+        let parts = cut(&many);
+        assert_eq!((parts.len(), parts[0]), (MAX_HOURS, (0, 90 - 23)));
     }
 
     #[test]
@@ -3724,11 +4111,11 @@ mod tests {
         );
         assert!(files.iter().any(|p| {
             p.to_string_lossy()
-                .contains("metrics/year=2025/month=01/day=15/hour=10/metrics-node-")
+                .contains("metrics/year=2025/month=01/day=15/hour=10/metrics-node.")
         }));
         assert!(files.iter().any(|p| {
             p.to_string_lossy()
-                .contains("metrics/year=2025/month=01/day=16/hour=14/metrics-node-")
+                .contains("metrics/year=2025/month=01/day=16/hour=14/metrics-node.")
         }));
 
         let mut total_rows = 0usize;

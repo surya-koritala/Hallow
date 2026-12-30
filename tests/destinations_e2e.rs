@@ -102,7 +102,6 @@ async fn live_server_fanout_pii_redaction_outage_dlq_and_cold_replay() {
     cfg.ingress.engine_shards = 1;
     cfg.ingress.admin_auth_token = "e2e-admin-secret".to_owned();
     cfg.hot_export.enabled = false;
-    cfg.logs.enabled = false;
     cfg.pii.enabled = true;
     cfg.cold_tap.enabled = true;
     cfg.cold_tap.destination = format!("file://{}", lake_dir.display());
@@ -154,6 +153,7 @@ async fn live_server_fanout_pii_redaction_outage_dlq_and_cold_replay() {
             ],
             pool_mode: "fanout".to_owned(),
             final_route: true,
+            ..Default::default()
         }],
     };
     cfg.validate().unwrap();

@@ -1,0 +1,56 @@
+{
+  "id": "fluxcd",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "fluxcd/assets/logs/fluxcd_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"msg\" : \"HelmChart/monitoring/monitoring-loki-stack with SourceRef 'HelmRepository/monitoring/grafana-charts' is in-sync\",\n  \"controller\" : \"helmrelease\",\n  \"level\" : \"info\",\n  \"namespace\" : \"monitoring\",\n  \"name\" : \"loki-stack\",\n  \"controllerGroup\" : \"helm.toolkit.fluxcd.io\",\n  \"reconcileID\" : \"3a8d111e-0116-4057-ad1c-45e8f4ccd424\",\n  \"HelmRelease\" : {\n    \"name\" : \"loki-stack\",\n    \"namespace\" : \"monitoring\"\n  },\n  \"controllerKind\" : \"HelmRelease\",\n  \"ts\" : \"2024-01-17T11:08:37.330Z\"\n}",
+      "expected_custom": {
+        "HelmRelease": {
+          "name": "loki-stack",
+          "namespace": "monitoring"
+        },
+        "controller": "helmrelease",
+        "controllerGroup": "helm.toolkit.fluxcd.io",
+        "controllerKind": "HelmRelease",
+        "level": "info",
+        "name": "loki-stack",
+        "namespace": "monitoring",
+        "reconcileID": "3a8d111e-0116-4057-ad1c-45e8f4ccd424",
+        "ts": "2024-01-17T11:08:37.330Z"
+      },
+      "expected_message": "HelmChart/monitoring/monitoring-loki-stack with SourceRef 'HelmRepository/monitoring/grafana-charts' is in-sync",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1705489717330,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"discarding event, no alerts found for the involved object\",\n  \"level\" : \"info\",\n  \"logger\" : \"event-server\",\n  \"eventInvolvedObject\" : {\n    \"uid\" : \"fc757cd8-d17e-4b1f-a883-3f54e484f80b\",\n    \"apiVersion\" : \"kustomize.toolkit.fluxcd.io/v1\",\n    \"kind\" : \"Kustomization\",\n    \"resourceVersion\" : \"1153667\",\n    \"namespace\" : \"flux-system\",\n    \"name\" : \"flux-system\"\n  },\n  \"ts\" : \"2024-01-17T10:56:32.536Z\"\n}",
+      "expected_custom": {
+        "eventInvolvedObject": {
+          "apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+          "kind": "Kustomization",
+          "name": "flux-system",
+          "namespace": "flux-system",
+          "resourceVersion": "1153667",
+          "uid": "fc757cd8-d17e-4b1f-a883-3f54e484f80b"
+        },
+        "level": "info",
+        "logger": "event-server",
+        "ts": "2024-01-17T10:56:32.536Z"
+      },
+      "expected_message": "discarding event, no alerts found for the involved object",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1705488992536,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

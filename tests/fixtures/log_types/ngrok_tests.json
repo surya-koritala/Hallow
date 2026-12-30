@@ -1,0 +1,56 @@
+{
+  "id": "ngrok",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "ngrok/assets/logs/ngrok_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"account_id\" : \"ac_2OtNvAlhso10Gx6s7eupzX3F98q\",\n  \"event_id\" : \"ev_25X3yFS6TDkig1KDJWIc4nnJO0c\",\n  \"event_type\" : \"http_request_complete.v0\",\n  \"event_timestamp\" : \"2022-02-23T23:44:16Z\",\n  \"object\" : {\n    \"conn\" : {\n      \"server_name\" : \"ngrok-docs-example.ngrok.io\",\n      \"client_ip\" : \"2601:0:8200:9e:4cd7:0:c97f:7823\",\n      \"server_port\" : \"443\"\n    },\n    \"http\" : {\n      \"request\" : {\n        \"method\" : \"GET\",\n        \"version\" : \"HTTP/2.0\",\n        \"url\" : {\n          \"path\" : \"/docs/events\"\n        }\n      },\n      \"response\" : {\n        \"first_byte_ts\" : \"2022-02-23T23:44:16.732791273Z\",\n        \"status_code\" : 200,\n        \"last_byte_ts\" : \"2022-02-23T23:44:16.737257209Z\",\n        \"body_length\" : 13079\n      }\n    }\n  }\n}",
+      "expected_custom": {
+        "account_id": "ac_2OtNvAlhso10Gx6s7eupzX3F98q",
+        "event_id": "ev_25X3yFS6TDkig1KDJWIc4nnJO0c",
+        "event_timestamp": "2022-02-23T23:44:16Z",
+        "evt": {
+          "name": "http_request_complete.v0"
+        },
+        "http": {
+          "method": "GET",
+          "status_code": 200,
+          "url_details": {
+            "path": "/docs/events"
+          },
+          "version": "HTTP/2.0"
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "2601:0:8200:9e:4cd7:0:c97f:7823"
+          },
+          "destination": {
+            "port": "443"
+          }
+        },
+        "object": {
+          "conn": {
+            "server_name": "ngrok-docs-example.ngrok.io"
+          },
+          "http": {
+            "response": {
+              "body_length": 13079,
+              "first_byte_ts": "2022-02-23T23:44:16.732791273Z",
+              "last_byte_ts": "2022-02-23T23:44:16.737257209Z"
+            }
+          }
+        }
+      },
+      "expected_message": "{\n  \"account_id\" : \"ac_2OtNvAlhso10Gx6s7eupzX3F98q\",\n  \"event_id\" : \"ev_25X3yFS6TDkig1KDJWIc4nnJO0c\",\n  \"event_type\" : \"http_request_complete.v0\",\n  \"event_timestamp\" : \"2022-02-23T23:44:16Z\",\n  \"object\" : {\n    \"conn\" : {\n      \"server_name\" : \"ngrok-docs-example.ngrok.io\",\n      \"client_ip\" : \"2601:0:8200:9e:4cd7:0:c97f:7823\",\n      \"server_port\" : \"443\"\n    },\n    \"http\" : {\n      \"request\" : {\n        \"method\" : \"GET\",\n        \"version\" : \"HTTP/2.0\",\n        \"url\" : {\n          \"path\" : \"/docs/events\"\n        }\n      },\n      \"response\" : {\n        \"first_byte_ts\" : \"2022-02-23T23:44:16.732791273Z\",\n        \"status_code\" : 200,\n        \"last_byte_ts\" : \"2022-02-23T23:44:16.737257209Z\",\n        \"body_length\" : 13079\n      }\n    }\n  }\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1645659856000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

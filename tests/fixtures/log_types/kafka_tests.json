@@ -1,0 +1,80 @@
+{
+  "id": "kafka",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "kafka/assets/logs/kafka_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2000-09-07 14:07:41,508 [main] INFO  MyApp - Entering application.",
+      "expected_custom": {
+        "logger": {
+          "name": "MyApp",
+          "thread_name": "main"
+        },
+        "status": "INFO",
+        "timestamp": 968335661508
+      },
+      "expected_message": "Entering application.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 968335661508,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "54 [main] INFO MyApp.foo.bar - Entering application.",
+      "expected_custom": {
+        "duration": 54,
+        "logger": {
+          "name": "MyApp.foo.bar",
+          "thread_name": "main"
+        },
+        "status": "INFO"
+      },
+      "expected_message": "Entering application.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2000-09-07 14:07:44 INFO org.foo.bar:32 - Entering application.",
+      "expected_custom": {
+        "line": 32,
+        "logger": {
+          "name": "org.foo.bar"
+        },
+        "status": "INFO",
+        "timestamp": 968335664000
+      },
+      "expected_message": "Entering application.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 968335664000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2020-03-12 16:23:32,543] INFO [ProducerStateManager partition=my_partition] Writing producer snapshot at offset 172041391 (kafka.log.ProducerStateManager)",
+      "expected_custom": {
+        "logger": {
+          "name": "kafka.log.ProducerStateManager"
+        },
+        "status": "INFO",
+        "timestamp": 1584030212543
+      },
+      "expected_message": "[ProducerStateManager partition=my_partition] Writing producer snapshot at offset 172041391",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1584030212543,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

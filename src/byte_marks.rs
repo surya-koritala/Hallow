@@ -102,7 +102,8 @@ pub(crate) const NEWLINE: usize = 0;
 pub(crate) const SEPARATOR: usize = 1;
 /// Bytes that cannot be copied into a JSON string as they are, and bytes that are not ASCII.
 pub(crate) const SPECIAL: usize = 2;
-pub(crate) const AT_SIGN: usize = 3;
+/// Bytes that can mark an e-mail address (`@` or `%` for `%40`).
+pub(crate) const EMAIL_MARK: usize = 3;
 
 /// One bit per byte for 64 bytes of text, for each kind of mark.
 type Block = [u64; 4];
@@ -132,6 +133,14 @@ impl ByteMarks {
         }
     }
 
+    /// Drop backing memory if a huge body grew it past 512 KiB.
+    pub(crate) fn shrink_if_large(&mut self) {
+        self.covered = 0;
+        if self.blocks.capacity() > 16_384 {
+            self.blocks = Vec::new();
+        }
+    }
+
     #[inline(never)]
     fn mark(&mut self, data: &[u8], end: usize) {
         self.covered = self.covered / 64 * 64;
@@ -143,25 +152,42 @@ impl ByteMarks {
             self.blocks.resize(last + 1, [0; 4]);
         }
         mark_blocks(whole, &mut self.blocks[first..last]);
-        let mut text = [b'a'; 64];
-        text[..rest.len()].copy_from_slice(rest);
-        self.blocks[last] = mark_block(&text);
+        if rest.is_empty() {
+            self.blocks[last] = [0; 4];
+        } else {
+            let mut text = [b'a'; 64];
+            text[..rest.len()].copy_from_slice(rest);
+            self.blocks[last] = mark_block(&text);
+        }
         self.covered = end;
+    }
+
+    /// Position of the first `KIND` mark in `data[from..]`, marking as much as that takes.
+    #[inline]
+    pub(crate) fn next_covering<const KIND: usize>(
+        &mut self,
+        data: &[u8],
+        mut from: usize,
+    ) -> Option<usize> {
+        loop {
+            if let Some(hit) = self.next::<KIND>(from, self.covered) {
+                return Some(hit);
+            }
+            if self.covered >= data.len() {
+                return None;
+            }
+            from = from.max(self.covered);
+            if from >= data.len() {
+                return None;
+            }
+            self.mark(data, from + 1);
+        }
     }
 
     /// Position of the first line end in `data[from..]`, marking as much as that takes.
     #[inline]
-    pub(crate) fn next_line_end(&mut self, data: &[u8], mut from: usize) -> Option<usize> {
-        loop {
-            if let Some(hit) = self.next::<NEWLINE>(from, self.covered) {
-                return Some(hit);
-            }
-            if self.covered == data.len() {
-                return None;
-            }
-            from = from.max(self.covered);
-            self.mark(data, from + 1);
-        }
+    pub(crate) fn next_line_end(&mut self, data: &[u8], from: usize) -> Option<usize> {
+        self.next_covering::<NEWLINE>(data, from)
     }
 
     /// The `KIND` marks of the 64 bytes that start at `from`, as far as they are known.
@@ -176,20 +202,141 @@ impl ByteMarks {
     /// Position of the first `KIND` mark in `from..end`.
     #[inline]
     pub(crate) fn next<const KIND: usize>(&self, from: usize, end: usize) -> Option<usize> {
-        let mut at = from / 64;
-        let mut bits = self.blocks.get(at)?[KIND] & (u64::MAX << (from % 64));
-        loop {
+        if from >= end {
+            return None;
+        }
+        let first = from / 64;
+        let last = ((end - 1) / 64 + 1).min(self.blocks.len());
+        let (head, tail) = self.blocks.get(first..last)?.split_first()?;
+        let bits = head[KIND] & (u64::MAX << (from % 64));
+        if bits != 0 {
+            let hit = first * 64 + bits.trailing_zeros() as usize;
+            return (hit < end).then_some(hit);
+        }
+        for (i, block) in tail.iter().enumerate() {
+            let bits = block[KIND];
             if bits != 0 {
-                let hit = at * 64 + bits.trailing_zeros() as usize;
+                let hit = (first + 1 + i) * 64 + bits.trailing_zeros() as usize;
                 return (hit < end).then_some(hit);
             }
-            at += 1;
-            if at * 64 >= end {
-                return None;
-            }
-            bits = self.blocks.get(at)?[KIND];
+        }
+        None
+    }
+
+    /// Whether `from..end` has any `KIND` mark.
+    #[inline]
+    pub(crate) fn any<const KIND: usize>(&self, from: usize, end: usize) -> bool {
+        if from >= end {
+            return false;
+        }
+        let first = from / 64;
+        let last = (end - 1) / 64;
+        let Some(blocks) = self.blocks.get(first..=last) else {
+            return true;
+        };
+        let head_mask = u64::MAX << (from % 64);
+        let tail_mask = u64::MAX >> (0usize.wrapping_sub(end) & 63);
+        let Some((head, rest)) = blocks.split_first() else {
+            return false;
+        };
+        let Some((tail, middle)) = rest.split_last() else {
+            return (head[KIND] & head_mask & tail_mask) != 0;
+        };
+        let mut bits = (head[KIND] & head_mask) | (tail[KIND] & tail_mask);
+        for block in middle {
+            bits |= block[KIND];
+        }
+        bits != 0
+    }
+
+    /// Whether `from..end` has any `A` mark and whether it has any `B` mark.
+    #[inline]
+    pub(crate) fn any_two<const A: usize, const B: usize>(
+        &self,
+        from: usize,
+        end: usize,
+    ) -> (bool, bool) {
+        if from >= end {
+            return (false, false);
+        }
+        let first = from / 64;
+        let last = (end - 1) / 64;
+        let Some(blocks) = self.blocks.get(first..=last) else {
+            return (true, true);
+        };
+        let head_mask = u64::MAX << (from % 64);
+        let tail_mask = u64::MAX >> (0usize.wrapping_sub(end) & 63);
+        let Some((head, rest)) = blocks.split_first() else {
+            return (false, false);
+        };
+        let Some((tail, middle)) = rest.split_last() else {
+            let mask = head_mask & tail_mask;
+            return ((head[A] & mask) != 0, (head[B] & mask) != 0);
+        };
+        let mut a = (head[A] & head_mask) | (tail[A] & tail_mask);
+        let mut b = (head[B] & head_mask) | (tail[B] & tail_mask);
+        for block in middle {
+            a |= block[A];
+            b |= block[B];
+        }
+        (a != 0, b != 0)
+    }
+}
+
+/// Copy bytes from `src` to `dst` while they are plain JSON ASCII (not `< 0x20`, `>= 0x80`, `"`,
+/// `\`, or, when `email` is true, `@` or `%`). Bytes in `dst` past the returned count may be
+/// overwritten.
+#[inline]
+pub(crate) fn copy_plain_json(src: &[u8], dst: &mut [u8], email: bool) -> usize {
+    let n = src.len().min(dst.len());
+    let (src_in, dst_out) = (&src[..n], &mut dst[..n]);
+    let mut done = 0usize;
+    if n >= 64 {
+        let ((sc, _), (dc, _)) = (src_in.as_chunks::<64>(), dst_out.as_chunks_mut::<64>());
+        #[cfg(target_arch = "x86_64")]
+        if let Some(simd) = pulp::x86::V4::try_new() {
+            done = simd.vectorize(wide_x86::CopyPlain512(simd, sc, dc, email));
+        } else {
+            done = copy_plain_wide(sc, dc, email);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            done = copy_plain_wide(sc, dc, email);
+        }
+        if done < sc.len() * 64 {
+            return done;
         }
     }
+    for (&b, out) in src_in[done..].iter().zip(&mut dst_out[done..]) {
+        if b < 0x20
+            || !b.is_ascii()
+            || matches!(b, b'"' | b'\\')
+            || (email && matches!(b, b'@' | b'%'))
+        {
+            break;
+        }
+        *out = b;
+        done += 1;
+    }
+    done
+}
+
+#[inline]
+fn copy_plain_wide(src: &[[u8; 64]], dst: &mut [[u8; 64]], email: bool) -> usize {
+    for (i, (s, d)) in src.iter().zip(dst.iter_mut()).enumerate() {
+        let text = u8x64::from(*s);
+        let is = |b: u8| text.simd_eq(u8x64::splat(b));
+        let mut special = text | text.simd_lt(u8x64::splat(0x20)) | is(b'"') | is(b'\\');
+        if email {
+            special |= is(b'@') | is(b'%');
+        }
+        *d = *s;
+        let stop = special.to_bitmask();
+        if stop != 0 {
+            return i * 64 + stop.trailing_zeros() as usize;
+        }
+    }
+    src.len() * 64
 }
 
 /// Mark whole blocks with the widest instructions this processor has.
@@ -336,9 +483,17 @@ mod wide_x86 {
         #[inline(always)]
         fn call(self) {
             let (all, bytes) = (self.simd.avx512f, self.simd.avx512bw);
-            let [newline, space, tab, quote, backslash, at_sign, first_plain] =
-                [b'\n', b' ', b'\t', b'"', b'\\', b'@', 0x20]
-                    .map(|b: u8| all._mm512_set1_epi8(b.cast_signed()));
+            let [
+                newline,
+                space,
+                tab,
+                quote,
+                backslash,
+                at_sign,
+                percent,
+                first_plain,
+            ] = [b'\n', b' ', b'\t', b'"', b'\\', b'@', b'%', 0x20]
+                .map(|b: u8| all._mm512_set1_epi8(b.cast_signed()));
             for (block, marks) in self.text.iter().zip(self.marks) {
                 let text: __m512i = pulp::cast(*block);
                 let newlines = bytes._mm512_cmpeq_epi8_mask(text, newline);
@@ -351,7 +506,8 @@ mod wide_x86 {
                     bytes._mm512_cmplt_epi8_mask(text, first_plain)
                         | bytes._mm512_cmpeq_epi8_mask(text, quote)
                         | bytes._mm512_cmpeq_epi8_mask(text, backslash),
-                    bytes._mm512_cmpeq_epi8_mask(text, at_sign),
+                    bytes._mm512_cmpeq_epi8_mask(text, at_sign)
+                        | bytes._mm512_cmpeq_epi8_mask(text, percent),
                 ];
             }
         }
@@ -369,9 +525,17 @@ mod wide_x86 {
         #[inline(always)]
         fn call(self) {
             let (avx, avx2) = (self.simd.avx, self.simd.avx2);
-            let [newline, space, tab, quote, backslash, at_sign, first_plain] =
-                [b'\n', b' ', b'\t', b'"', b'\\', b'@', 0x20]
-                    .map(|b: u8| avx._mm256_set1_epi8(b.cast_signed()));
+            let [
+                newline,
+                space,
+                tab,
+                quote,
+                backslash,
+                at_sign,
+                percent,
+                first_plain,
+            ] = [b'\n', b' ', b'\t', b'"', b'\\', b'@', b'%', 0x20]
+                .map(|b: u8| avx._mm256_set1_epi8(b.cast_signed()));
             for (block, marks) in self.text.iter().zip(self.marks) {
                 let halves: [__m256i; 2] = pulp::cast(*block);
                 let mut found = [[0u32; 4]; 2];
@@ -391,12 +555,15 @@ mod wide_x86 {
                             avx2._mm256_cmpeq_epi8(text, backslash),
                         ),
                     );
+                    let email = avx2._mm256_or_si256(
+                        avx2._mm256_cmpeq_epi8(text, at_sign),
+                        avx2._mm256_cmpeq_epi8(text, percent),
+                    );
                     *found = [
                         avx2._mm256_movemask_epi8(newlines).cast_unsigned(),
                         avx2._mm256_movemask_epi8(separators).cast_unsigned(),
                         avx2._mm256_movemask_epi8(special).cast_unsigned(),
-                        avx2._mm256_movemask_epi8(avx2._mm256_cmpeq_epi8(text, at_sign))
-                            .cast_unsigned(),
+                        avx2._mm256_movemask_epi8(email).cast_unsigned(),
                     ];
                 }
                 let [low, high] = found;
@@ -404,6 +571,40 @@ mod wide_x86 {
                     *marks = u64::from(low) | (u64::from(high) << 32);
                 }
             }
+        }
+    }
+
+    /// Low-nibble LUT matching `"`, `\` (and `@`, `%` when email scanning is on) in ASCII.
+    const LUT_EM: [u8; 16] = [b'@', 0, b'"', 0, 0, b'%', 0, 0, 0, 0, 0, 0, b'\\', 0, 0, 0];
+    const LUT_NO: [u8; 16] = [0, 0, b'"', 0, 0, 0, 0, 0, 0, 0, 0, 0, b'\\', 0, 0, 0];
+
+    pub(super) struct CopyPlain512<'a>(
+        pub(super) V4,
+        pub(super) &'a [[u8; 64]],
+        pub(super) &'a mut [[u8; 64]],
+        pub(super) bool,
+    );
+    impl pulp::NullaryFnOnce for CopyPlain512<'_> {
+        type Output = usize;
+        #[inline(always)]
+        fn call(self) -> usize {
+            let (all, bytes) = (self.0.avx512f, self.0.avx512bw);
+            let plain = all._mm512_set1_epi8(0x20);
+            let lut = all._mm512_broadcast_i32x4(pulp::cast::<[u8; 16], __m128i>(if self.3 {
+                LUT_EM
+            } else {
+                LUT_NO
+            }));
+            for (i, (s, d)) in self.1.iter().zip(self.2.iter_mut()).enumerate() {
+                let text: __m512i = pulp::cast(*s);
+                *d = *s;
+                let stop = bytes._mm512_cmplt_epi8_mask(text, plain)
+                    | bytes._mm512_cmpeq_epi8_mask(text, bytes._mm512_shuffle_epi8(lut, text));
+                if stop != 0 {
+                    return i * 64 + stop.trailing_zeros() as usize;
+                }
+            }
+            self.1.len() * 64
         }
     }
 }
@@ -416,7 +617,8 @@ fn mark_block(block: &[u8; 64]) -> Block {
     let separator = newline | is(b' ') | is(b'\t');
     // The mask is made of the top bits, and `text` itself has them set where it is not ASCII.
     let special = text | text.simd_lt(u8x64::splat(0x20)) | is(b'"') | is(b'\\');
-    [newline, separator, special, is(b'@')].map(u8x64::to_bitmask)
+    let email = is(b'@') | is(b'%');
+    [newline, separator, special, email].map(u8x64::to_bitmask)
 }
 
 #[cfg(test)]
@@ -430,7 +632,7 @@ mod tests {
                 b == b'\n',
                 matches!(b, b' ' | b'\t' | b'\n'),
                 b < 0x20 || !b.is_ascii() || b == b'"' || b == b'\\',
-                b == b'@',
+                b == b'@' || b == b'%',
             ];
             for (mark, hit) in marks.iter_mut().zip(hits) {
                 *mark |= u64::from(hit) << i;
@@ -562,6 +764,111 @@ mod tests {
                     simple.map(|p| from + p),
                     "{from}..{end}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn any_and_any_two_match_plain_scan_across_block_edges() {
+        let mut text = vec![b'a'; 300];
+        text[0] = b'"';
+        text[63] = b'@';
+        text[64] = b'\\';
+        text[127] = b'%';
+        text[128] = 0x80;
+        text[255] = b'\x01';
+        text[256] = b'@';
+        text[299] = b'%';
+
+        let mut marks = ByteMarks::default();
+        marks.cover(&text, text.len());
+
+        let is_special = |b: u8| b < 0x20 || !b.is_ascii() || b == b'"' || b == b'\\';
+        let is_email = |b: u8| b == b'@' || b == b'%';
+
+        for from in 0..=text.len() {
+            for end in from..=text.len() {
+                let want_special = text[from..end].iter().any(|&b| is_special(b));
+                let want_email = text[from..end].iter().any(|&b| is_email(b));
+                assert_eq!(
+                    marks.any::<SPECIAL>(from, end),
+                    want_special,
+                    "any SPECIAL {from}..{end}"
+                );
+                assert_eq!(
+                    marks.any::<EMAIL_MARK>(from, end),
+                    want_email,
+                    "any EMAIL_MARK {from}..{end}"
+                );
+                assert_eq!(
+                    marks.any_two::<SPECIAL, EMAIL_MARK>(from, end),
+                    (want_special, want_email),
+                    "any_two {from}..{end}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn next_covering_spans_multiple_steps() {
+        let mut text = vec![b'x'; STEP * 2 + 137];
+        let positions = [0, 63, 64, STEP - 1, STEP, STEP + 1, text.len() - 1];
+        for &at in &positions {
+            text[at] = b'"';
+        }
+        let mut marks = ByteMarks::default();
+        let mut found = Vec::new();
+        let mut at = 0;
+        while let Some(hit) = marks.next_covering::<SPECIAL>(&text, at) {
+            found.push(hit);
+            at = hit + 1;
+        }
+        assert_eq!(found, positions);
+        assert_eq!(marks.next_covering::<SPECIAL>(&text, text.len()), None);
+        assert_eq!(ByteMarks::default().next_covering::<SPECIAL>(&[], 0), None);
+    }
+
+    #[test]
+    fn copy_plain_json_matches_scalar_for_every_byte_and_block_edge() {
+        let is_stop = |b: u8, email: bool| {
+            b < 0x20
+                || !b.is_ascii()
+                || b == b'"'
+                || b == b'\\'
+                || (email && (b == b'@' || b == b'%'))
+        };
+        for email in [false, true] {
+            for b in 0..=255u8 {
+                for at in [0usize, 1, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 191] {
+                    let len = (at + 17).max(192);
+                    let mut src = vec![b'a'; len];
+                    src[at] = b;
+                    let want = src.iter().position(|&c| is_stop(c, email)).unwrap_or(len);
+
+                    let mut dst = vec![0xEE; len];
+                    let got = copy_plain_json(&src, &mut dst, email);
+                    assert_eq!(got, want, "email={email} byte={b:#x} at={at}");
+                    assert_eq!(&dst[..got], &src[..got]);
+
+                    let (s_chunks, _) = src.as_chunks::<64>();
+                    let mut wdst = vec![[0xEE; 64]; s_chunks.len()];
+                    let copied = copy_plain_wide(s_chunks, &mut wdst, email);
+                    let expected = want.min(s_chunks.len() * 64);
+                    assert_eq!(copied, expected, "wide email={email} byte={b:#x} at={at}");
+                    let wbytes: &[u8] = wdst.as_flattened();
+                    assert_eq!(&wbytes[..copied], &src[..copied]);
+                }
+            }
+            // Empty, short, exact block sizes, and shorter destination buffer.
+            for len in [0usize, 1, 31, 32, 33, 63, 64, 65, 128, 300] {
+                let src = vec![b'z'; len];
+                let mut dst = vec![0u8; len];
+                assert_eq!(copy_plain_json(&src, &mut dst, email), len);
+                assert_eq!(dst, src);
+                let short = len / 2;
+                let mut small = vec![0u8; short];
+                assert_eq!(copy_plain_json(&src, &mut small, email), short);
+                assert_eq!(small, src[..short]);
             }
         }
     }

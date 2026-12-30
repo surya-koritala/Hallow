@@ -16,6 +16,8 @@ const FLAG_SLOW_TAIL: u16 = 1 << 2;
 const FLAG_PROBABILISTIC_KEEP: u16 = 1 << 3;
 const FLAG_IN_PRIORITY_SLAB: u16 = 1 << 4;
 const FLAG_TRUNCATED: u16 = 1 << 5;
+/// The trace is kept, and counted, for a span of an agent.
+const FLAG_AGENT: u16 = 1 << 6;
 
 const NULL_POS: u64 = 0;
 const RECORD_HEADER_LEN: usize = 24;
@@ -99,6 +101,7 @@ pub struct ArenaStats {
     pub traces_started: u64,
     pub traces_kept_error: u64,
     pub traces_kept_slow: u64,
+    pub traces_kept_agent: u64,
     pub traces_kept_probabilistic: u64,
     pub traces_dropped_healthy: u64,
     pub traces_early_evicted_healthy: u64,
@@ -838,6 +841,8 @@ pub struct TraceArena {
     max_spans_per_trace: u32,
     keep_errors: bool,
     keep_http_5xx: bool,
+    /// Every trace with a span of an agent is kept.
+    keep_agents: bool,
     latency_threshold_ns: u64,
     probabilistic_cutoff: u64,
     stats: ArenaStats,
@@ -881,6 +886,7 @@ impl TraceArena {
             max_spans_per_trace: arena_cfg.max_spans_per_trace,
             keep_errors: sampling_cfg.keep_errors,
             keep_http_5xx: sampling_cfg.keep_http_5xx,
+            keep_agents: false,
             latency_threshold_ns,
             probabilistic_cutoff: rate_to_cutoff(sampling_cfg.probabilistic_rate),
             stats: ArenaStats::default(),
@@ -901,6 +907,11 @@ impl TraceArena {
         self.probabilistic_cutoff = rate_to_cutoff(sampling_cfg.probabilistic_rate);
         self.adaptive_routes
             .update_target(sampling_cfg.target_traces_per_sec);
+    }
+
+    /// Whether to keep every trace with a span of an agent or a model.
+    pub const fn keep_agents(&mut self, keep: bool) {
+        self.keep_agents = keep;
     }
 
     /// Return the fixed startup memory partition layout.
@@ -955,6 +966,11 @@ impl TraceArena {
             .end_time_unix_nano
             .saturating_sub(span.start_time_unix_nano);
         let span_is_slow = span_duration_ns >= self.latency_threshold_ns;
+
+        if self.keep_agents && crate::agents::is_agent_span(span.raw_span) {
+            self.emit_agent_span(span, span_is_error, span_is_slow, now_ns, on_emit);
+            return;
+        }
 
         // Guard against single giant spans thrashing circular slabs.
         if span.raw_span.len() > self.max_single_span_bytes {
@@ -1456,7 +1472,9 @@ impl TraceArena {
         if early_priority_flush {
             self.stats.traces_early_flushed_priority += 1;
         }
-        if is_error {
+        if (slot.flags & FLAG_AGENT) != 0 {
+            // (counted already)
+        } else if is_error {
             self.stats.traces_kept_error += 1;
         } else if is_slow {
             self.stats.traces_kept_slow += 1;
@@ -1537,6 +1555,34 @@ impl TraceArena {
         }
         self.priority_slab
             .advance_tail_to(self.priority_slab.write_cursor);
+    }
+
+    /// Send a span of an agent now, with what there is of its trace, and keep the rest of the trace.
+    /// Other spans have notes that point to it, so it cannot wait where it could be dropped.
+    fn emit_agent_span<F>(
+        &mut self,
+        span: &SpanView<'_>,
+        is_error: bool,
+        is_slow: bool,
+        now_ns: u64,
+        on_emit: &mut F,
+    ) where
+        F: FnMut(KeptSpan<'_>),
+    {
+        let trace_hash = hash_trace_id(span.trace_id);
+        let decision = (self.decision_cache).get_hashed(span.trace_id, trace_hash, now_ns);
+        if decision == DECISION_KEEP {
+            self.stats.late_spans_kept += 1;
+        } else {
+            self.stats.traces_kept_agent += 1;
+            if let Some(slot_idx) = self.find_slot_hashed(span.trace_id, trace_hash) {
+                self.slots[slot_idx].flags |= FLAG_AGENT;
+                self.emit_and_remove_slot(slot_idx, now_ns, false, on_emit);
+            }
+            self.decision_cache
+                .put(span.trace_id, now_ns, DECISION_KEEP);
+        }
+        self.emit_direct_span(span, is_error, is_slow, on_emit);
     }
 
     #[inline]

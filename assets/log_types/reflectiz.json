@@ -1,0 +1,1 @@
+{"id":"reflectiz","name":"reflectiz","upstream_repo":"DataDog/integrations-extras","upstream_commit":"567afe854d24e7e1b79396ea1e57af3170fa5645","upstream_path":"reflectiz/assets/logs/reflectiz.yaml","license":"BSD-3-Clause","sources":["reflectiz"],"detect_literals":[],"json_hint":true,"processors":[]}

@@ -1,0 +1,83 @@
+{
+  "id": "yarn",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "yarn/assets/logs/yarn_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2020-07-14 16:43:55,414 INFO org.apache.hadoop.metrics2.impl.MetricsSystemImpl: NodeManager metrics system started",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "name": "org.apache.hadoop.metrics2.impl.MetricsSystemImpl"
+        },
+        "timestamp": 1594745035414
+      },
+      "expected_message": "NodeManager metrics system started",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1594745035414,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-07-14 16:43:55,460 WARN org.apache.hadoop.yarn.server.nodemanager.DirectoryCollection: Directory /tmp/hadoop-root/nm-local-dir error, used space above threshold of 90.0%, removing from list of valid directories",
+      "expected_custom": {
+        "level": "WARN",
+        "logger": {
+          "name": "org.apache.hadoop.yarn.server.nodemanager.DirectoryCollection"
+        },
+        "timestamp": 1594745035460
+      },
+      "expected_message": "Directory /tmp/hadoop-root/nm-local-dir error, used space above threshold of 90.0%, removing from list of valid directories",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1594745035460,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-07-14 16:46:22,349 INFO org.apache.hadoop.yarn.server.resourcemanager.rmnode.RMNodeImpl: yarn-container:40113 Node Transitioned from NEW to RUNNING",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "name": "org.apache.hadoop.yarn.server.resourcemanager.rmnode.RMNodeImpl"
+        },
+        "timestamp": 1594745182349
+      },
+      "expected_message": "yarn-container:40113 Node Transitioned from NEW to RUNNING",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1594745182349,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-07-14 16:46:22,349 INFO org.apache.hadoop.yarn.server.resourcemanager.rmapp.attempt.RMAppAttemptImpl: appattempt_1595271076848_0001_000001 State change from SCHEDULED to FINAL_SAVING",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "name": "org.apache.hadoop.yarn.server.resourcemanager.rmapp.attempt.RMAppAttemptImpl"
+        },
+        "mapreduce": {
+          "attempt": {
+            "attempt_id": "appattempt_1595271076848_0001_000001",
+            "state": "FINAL_SAVING"
+          }
+        },
+        "timestamp": 1594745182349
+      },
+      "expected_message": "appattempt_1595271076848_0001_000001 State change from SCHEDULED to FINAL_SAVING",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1594745182349,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

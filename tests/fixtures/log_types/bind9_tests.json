@@ -1,0 +1,236 @@
+{
+  "id": "bind9",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "bind9/assets/logs/bind9_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "<158>Sep 20 15:50:26 bindserver named[1630972]: 2024-09-20T10:20:26.751Z queries: info: client @0x7f264c465b08 10.10.10.10#56256 (google.com): query: google.com IN A + (10.10.10.10)",
+      "input_service": "queries",
+      "expected_custom": {
+        "dns": {
+          "question": {
+            "class": "IN",
+            "name": "google.com",
+            "type": "A"
+          }
+        },
+        "event_type": "queries",
+        "flag": "+",
+        "network": {
+          "client": {
+            "ip": "10.10.10.10",
+            "port": "56256"
+          },
+          "destination": {
+            "ip": "10.10.10.10"
+          }
+        },
+        "severity": "info",
+        "status": "informational",
+        "timestamp": 1726827626751
+      },
+      "expected_message": "client @0x7f264c465b08 10.10.10.10#56256 (google.com): query: google.com IN A + (10.10.10.10)",
+      "expected_status": "info",
+      "expected_service": "queries",
+      "expected_timestamp": 1726827626751,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "09-Sep-2024 18:18:23.841 network: info: no longer listening on 10.10.10.10#50",
+      "input_service": "network",
+      "expected_custom": {
+        "action": "not-listening",
+        "event_type": "network",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "50"
+          }
+        },
+        "severity": "info",
+        "status": "informational",
+        "timestamp": 1725905903841,
+        "vendor_action": "no longer listening"
+      },
+      "expected_message": "no longer listening on 10.10.10.10#50",
+      "expected_status": "info",
+      "expected_service": "network",
+      "expected_timestamp": 1725905903841,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "10-Sep-2024 19:18:23.841 lame-servers: info: timed out resolving 'example.com/DS/IN': 8.8.8.8#53",
+      "input_service": "lame-servers",
+      "expected_custom": {
+        "dns": {
+          "question": {
+            "class": "DS",
+            "name": "example.com",
+            "type": "IN"
+          }
+        },
+        "error_type": "timed out",
+        "event_type": "lame-servers",
+        "network": {
+          "destination": {
+            "ip": "8.8.8.8",
+            "port": "53"
+          }
+        },
+        "severity": "info",
+        "status": "informational",
+        "timestamp": 1725995903841
+      },
+      "expected_message": "timed out resolving 'example.com/DS/IN': 8.8.8.8#53",
+      "expected_status": "info",
+      "expected_service": "lame-servers",
+      "expected_timestamp": 1725995903841,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "10-Sep-2024 20:18:23.841 notify: info: zone example.com/IN: sending notify to 20.20.20.20#60",
+      "input_service": "notify",
+      "expected_custom": {
+        "action": "send-notify",
+        "dns": {
+          "question": {
+            "class": "IN",
+            "name": "example.com"
+          }
+        },
+        "event_type": "notify",
+        "network": {
+          "destination": {
+            "ip": "20.20.20.20",
+            "port": "60"
+          }
+        },
+        "severity": "info",
+        "status": "informational",
+        "timestamp": 1725999503841,
+        "vendor_action": "sending notify"
+      },
+      "expected_message": "zone example.com/IN: sending notify to 20.20.20.20#60",
+      "expected_status": "info",
+      "expected_service": "notify",
+      "expected_timestamp": 1725999503841,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "10-Sep-2024 21:18:23.841 queries: info: client @0x7f0c38008a28 10.10.10.10#50 (example.com): query: example.com IN PTR +E(0)K (20.20.20.20)",
+      "input_service": "queries",
+      "expected_custom": {
+        "dns": {
+          "question": {
+            "class": "IN",
+            "name": "example.com",
+            "type": "PTR"
+          }
+        },
+        "event_type": "queries",
+        "flag": "+E(0)K",
+        "network": {
+          "client": {
+            "ip": "10.10.10.10",
+            "port": "50"
+          },
+          "destination": {
+            "ip": "20.20.20.20"
+          }
+        },
+        "severity": "info",
+        "status": "informational",
+        "timestamp": 1726003103841
+      },
+      "expected_message": "client @0x7f0c38008a28 10.10.10.10#50 (example.com): query: example.com IN PTR +E(0)K (20.20.20.20)",
+      "expected_status": "info",
+      "expected_service": "queries",
+      "expected_timestamp": 1726003103841,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "10-Sep-2024 21:18:23.841 query-errors: info: client @0x7f0c38008a28 10.10.10.10#50 (example.com): query failed (REFUSED) for example.com/IN/A at query.c:5671",
+      "input_service": "query-errors",
+      "expected_custom": {
+        "dns": {
+          "flags": {
+            "rcode": "REFUSED"
+          },
+          "question": {
+            "class": "IN",
+            "name": "example.com",
+            "type": "A"
+          }
+        },
+        "event_type": "query-errors",
+        "file_name": "query.c",
+        "line_number": "5671",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "50"
+          }
+        },
+        "reply_code": "Refused",
+        "severity": "info",
+        "status": "informational",
+        "timestamp": 1726003103841
+      },
+      "expected_message": "client @0x7f0c38008a28 10.10.10.10#50 (example.com): query failed (REFUSED) for example.com/IN/A at query.c:5671",
+      "expected_status": "info",
+      "expected_service": "query-errors",
+      "expected_timestamp": 1726003103841,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "10-Sep-2024 21:18:23.841 security: info: client @0x7f0c38008a28 10.10.10.10#50 (example.com): query (cache) 'example.com/A/IN' denied (allow-query-cache did not match)",
+      "input_service": "security",
+      "expected_custom": {
+        "dns": {
+          "question": {
+            "class": "A",
+            "name": "example.com",
+            "type": "IN"
+          }
+        },
+        "event_type": "security",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "50"
+          }
+        },
+        "operation_type": "query (cache)",
+        "reason": "allow-query-cache did not match",
+        "request_type": "denied",
+        "severity": "info",
+        "status": "informational",
+        "timestamp": 1726003103841
+      },
+      "expected_message": "client @0x7f0c38008a28 10.10.10.10#50 (example.com): query (cache) 'example.com/A/IN' denied (allow-query-cache did not match)",
+      "expected_status": "info",
+      "expected_service": "security",
+      "expected_timestamp": 1726003103841,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -319,6 +319,13 @@ impl CompiledExpr {
         self.root.for_each_field(f);
     }
 
+    /// Whether it says yes or no about a log, and is not just a value.
+    pub(crate) fn is_condition(&self) -> bool {
+        let mut reads_field = false;
+        self.root.for_each_field(&mut |_| reads_field = true);
+        reads_field && self.root.is_condition()
+    }
+
     /// Evaluates this compiled expression and coerces the result to a boolean.
     pub fn eval_bool(&self, tape: &EventTape, event_idx: usize) -> bool {
         self.eval(tape, event_idx).is_truthy()
@@ -529,6 +536,38 @@ enum Ast {
 }
 
 impl Ast {
+    fn is_condition(&self) -> bool {
+        use BuiltinFn::{Json, Logic, Math, Net, String};
+        match self {
+            Self::Unary { op, expr } => *op == UnaryOp::Not && expr.is_condition(),
+            Self::Binary { op, lhs, rhs } => match op {
+                BinOp::And | BinOp::Or => lhs.is_condition() && rhs.is_condition(),
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => false,
+                _ => true,
+            },
+            Self::In { .. } | Self::RegexMatch { .. } | Self::Literal(ExprValue::Bool(_)) => true,
+            Self::Call { func, .. } => matches!(
+                func,
+                String(
+                    StringFn::Contains
+                        | StringFn::StartsWith
+                        | StringFn::EndsWith
+                        | StringFn::IsEmpty
+                        | StringFn::IsAscii
+                ) | Json(JsonFn::JsonHas)
+                    | Net(NetFn::IsPrivateIp
+                        | NetFn::IsLoopbackIp
+                        | NetFn::IsIpv4
+                        | NetFn::IsIpv6
+                        | NetFn::CidrMatch
+                        | NetFn::UaIsBot)
+                    | Math(MathFn::ToBool | MathFn::IsNumber)
+                    | Logic(LogicFn::Exists | LogicFn::IsNull)
+            ),
+            _ => false,
+        }
+    }
+
     fn for_each_field(&self, f: &mut impl FnMut(&str)) {
         match self {
             Self::Literal(_) => {}
@@ -537,7 +576,10 @@ impl Ast {
                 for (prefix, _) in candidate_prefixes(path) {
                     f(prefix);
                 }
-                if !matches!(path.as_str(), "service" | "severity" | "timestamp_ns") {
+                if !matches!(
+                    path.as_str(),
+                    "service" | "severity" | "timestamp_ns" | "hallow.source"
+                ) {
                     f("body");
                 }
             }
@@ -2184,7 +2226,7 @@ fn redact_digits_str(s: &str) -> String {
         .collect()
 }
 
-fn percent_encode(input: &str) -> String {
+pub(crate) fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -2986,7 +3028,9 @@ fn date_trunc_ms(unit: &str, ms: i64) -> Option<i64> {
 
 fn field_value_to_expr(tape: &EventTape, fv: FieldValue) -> ExprValue {
     match fv {
-        FieldValue::Str(r) => ExprValue::Str(String::from_utf8_lossy(tape.slice(r)).into_owned()),
+        FieldValue::Str(r) | FieldValue::Json(r) => {
+            ExprValue::Str(String::from_utf8_lossy(tape.slice(r)).into_owned())
+        }
         FieldValue::Int(n) => ExprValue::Int(n),
         FieldValue::Float(f) => ExprValue::Float(f),
         FieldValue::Bool(b) => ExprValue::Bool(b),
@@ -2995,12 +3039,15 @@ fn field_value_to_expr(tape: &EventTape, fv: FieldValue) -> ExprValue {
 }
 
 fn resolve_field_path(tape: &EventTape, event_idx: usize, path: &str) -> ExprValue {
-    if let Some(fv) = tape.get_field(event_idx, path.as_bytes()) {
-        return field_value_to_expr(tape, fv);
-    }
     let Some(ev) = tape.event(event_idx) else {
         return ExprValue::Null;
     };
+    if path == "hallow.source" && !ev.source.is_empty() {
+        return ExprValue::Str(String::from_utf8_lossy(tape.slice(ev.source)).into_owned());
+    }
+    if let Some(fv) = tape.get_field(event_idx, path.as_bytes()) {
+        return field_value_to_expr(tape, fv);
+    }
     match path {
         "service" => {
             return ExprValue::Str(String::from_utf8_lossy(tape.slice(ev.service)).into_owned());
@@ -3016,7 +3063,9 @@ fn resolve_field_path(tape: &EventTape, event_idx: usize, path: &str) -> ExprVal
     }
 
     for (prefix, remainder) in candidate_prefixes(path) {
-        if let Some(FieldValue::Str(r)) = tape.get_field(event_idx, prefix.as_bytes()) {
+        if let Some(FieldValue::Str(r) | FieldValue::Json(r)) =
+            tape.get_field(event_idx, prefix.as_bytes())
+        {
             let trimmed = trim_ascii_bytes(tape.slice(r));
             if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
                 return resolve_json_path(trimmed, remainder);
@@ -3098,7 +3147,7 @@ fn parse_json_path(path: &str) -> Option<Vec<PathSeg<'_>>> {
     if segs.is_empty() { None } else { Some(segs) }
 }
 
-fn resolve_json_raw<'a>(json: &'a [u8], path: &str) -> Option<&'a [u8]> {
+pub(crate) fn resolve_json_raw<'a>(json: &'a [u8], path: &str) -> Option<&'a [u8]> {
     let segs = parse_json_path(path)?;
     let mut current = trim_ascii_bytes(json);
 
@@ -3231,35 +3280,50 @@ pub fn has_template_vars(tmpl: &str) -> bool {
 /// Unsafe bytes are mapped to `_`, leading/trailing dots are stripped, segments
 /// containing `..` are rejected, lengths are capped at 128 bytes, and empty or
 /// rejected values fall back to `fallback`.
-pub fn interpolate_template<'a, F>(tmpl: &str, lookup: F, fallback: &str) -> String
-where
-    F: Fn(&str) -> Option<&'a str>,
-{
-    let bytes = tmpl.as_bytes();
+pub fn interpolate_template<T: AsRef<str>>(
+    tmpl: &str,
+    lookup: impl Fn(&str) -> Option<T>,
+    fallback: &str,
+) -> String {
     let mut out = String::with_capacity(tmpl.len());
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let placeholder = tmpl[i..]
-            .strip_prefix("${")
-            .and_then(|rest| rest.find('}').map(|end| (&rest[..end], end)));
-        if let Some((key, rel_end)) = placeholder {
-            if key.is_empty() {
-                out.push_str("${}");
-            } else {
-                let raw = lookup(key).unwrap_or("");
+    for part in template_parts(tmpl) {
+        match part {
+            TemplatePart::Text(text) => out.push_str(text),
+            TemplatePart::Name(name) => {
+                let value = lookup(name);
+                let raw = value.as_ref().map_or("", AsRef::as_ref);
                 out.push_str(&sanitize_template_segment(raw, fallback));
             }
-            i += 3 + rel_end;
-            continue;
         }
-        let Some(c) = tmpl[i..].chars().next() else {
-            break;
-        };
-        out.push(c);
-        i += c.len_utf8();
     }
     out
+}
+
+/// A piece of a text with `${name}` in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TemplatePart<'t> {
+    Text(&'t str),
+    Name(&'t str),
+}
+
+/// The pieces of `rest`, in their order.
+pub(crate) fn template_parts(mut rest: &str) -> impl Iterator<Item = TemplatePart<'_>> {
+    std::iter::from_fn(move || {
+        if let Some((name, after)) = rest.strip_prefix("${").and_then(|it| it.split_once('}')) {
+            let whole = &rest[..rest.len() - after.len()];
+            rest = after;
+            return Some(match name {
+                "" => TemplatePart::Text(whole),
+                name => TemplatePart::Name(name),
+            });
+        }
+        // (a `${` without its end is text)
+        let first = rest.chars().next()?.len_utf8();
+        let end = rest[first..].find("${").map_or(rest.len(), |at| first + at);
+        let (text, after) = rest.split_at(end);
+        rest = after;
+        Some(TemplatePart::Text(text))
+    })
 }
 
 fn sanitize_template_segment(raw: &str, fallback: &str) -> String {
@@ -3890,6 +3954,19 @@ mod tests {
             ")".repeat(MAX_EXPR_DEPTH + 2)
         );
         assert!(CompiledExpr::compile(&deep).is_err());
+    }
+
+    #[test]
+    fn a_template_has_texts_and_names() {
+        use TemplatePart::{Name, Text};
+        let parts = |template| template_parts(template).collect::<Vec<_>>();
+        assert_eq!(parts(""), []);
+        assert_eq!(
+            parts("é-${service}${time:%H}/x"),
+            [Text("é-"), Name("service"), Name("time:%H"), Text("/x")]
+        );
+        assert_eq!(parts("${}a${b"), [Text("${}"), Text("a"), Text("${b")]);
+        assert_eq!(parts("$a$${b}"), [Text("$a$"), Name("b")]);
     }
 
     #[test]

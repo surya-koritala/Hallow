@@ -1,0 +1,119 @@
+[sources.app]
+type = "file"
+include = ["/var/log/app/*.log"]
+[sources.pods]
+type = "kubernetes_logs"
+[sources.sys]
+type = "syslog"
+address = "0.0.0.0:5514"
+mode = "udp"
+[sources.dd]
+type = "datadog_agent"
+address = "0.0.0.0:8282"
+[transforms.parse]
+type = "remap"
+inputs = ["app"]
+source = '''
+structured, err = parse_json(.message)
+if err == null {
+  . = merge(., structured)
+}
+.env = "prod"
+.service = "shop"
+del(.host)
+'''
+[transforms.only]
+type = "remap"
+inputs = ["pods"]
+source = '''
+. = parse_json!(.message)
+'''
+[transforms.nested]
+type = "remap"
+inputs = ["pods"]
+source = '''
+.app = parse_json(.message) ?? {}
+if .app.level == "error" { .important = true }
+del(.kubernetes)
+'''
+[transforms.picks]
+type = "remap"
+inputs = ["app"]
+source = '''
+p = parse_regex!(.message, r'^(?P<level>\w+) (?P<message>.*)$')
+.level = p.level
+.text = p.message
+'''
+[transforms.access]
+type = "remap"
+inputs = ["app"]
+source = '''
+. |= parse_regex!(.message, r'^(?P<level>\w+) (?P<message>.*)$')
+'''
+[transforms.auth]
+type = "filter"
+inputs = ["sys"]
+condition = '.facility == "auth" && .severity == "err" && .appname != "cron"'
+[sinks.es]
+type = "elasticsearch"
+inputs = ["parse", "only", "nested"]
+endpoints = ["http://es:9200"]
+mode = "bulk"
+bulk.index = "app-{{ env }}-%Y.%m.%d"
+encoding.except_fields = ["file", "kubernetes"]
+[sinks.stream]
+type = "elasticsearch"
+inputs = ["pods"]
+endpoints = ["http://es:9200"]
+mode = "data_stream"
+data_stream.dataset = "kube"
+[sinks.loki]
+type = "loki"
+inputs = ["pods", "access"]
+endpoint = "http://loki:3100"
+encoding.codec = "json"
+labels.app = "{{ kubernetes.pod_name }}"
+labels.source = "vector"
+labels."pod_*" = "{{ kubernetes.pod_labels }}"
+[sinks.splunk]
+type = "splunk_hec_logs"
+inputs = ["auth", "picks"]
+endpoint = "https://splunk:8088"
+default_token = "${SPLUNK}"
+encoding.codec = "json"
+sourcetype = "{{ appname }}"
+[sinks.splunk_text]
+type = "splunk_hec_logs"
+inputs = ["sys"]
+endpoint = "https://splunk:8088"
+default_token = "${SPLUNK}"
+encoding.codec = "text"
+index = "net"
+[sinks.dd]
+type = "datadog_logs"
+inputs = ["dd", "app"]
+default_api_key = "${DD}"
+[sinks.lake]
+type = "aws_s3"
+inputs = ["dd", "sys"]
+bucket = "lake"
+region = "us-east-1"
+key_prefix = "logs/{{ service }}/%Y/%m/%d/"
+encoding.codec = "json"
+[sinks.ch]
+type = "clickhouse"
+inputs = ["app"]
+endpoint = "http://ch:8123"
+table = "app_logs"
+[sinks.cw]
+type = "aws_cloudwatch_logs"
+inputs = ["app"]
+group_name = "app"
+stream_name = "{{ host }}"
+region = "us-east-1"
+encoding.codec = "json"
+[sinks.hook]
+type = "http"
+inputs = ["dd"]
+uri = "https://x.example.com/in"
+encoding.codec = "json"

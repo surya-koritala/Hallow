@@ -1,0 +1,39 @@
+{
+  "id": "etcd",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "etcd/assets/logs/etcd_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2020-08-20 18:19:25.769683 I | embed: ready to serve client requests",
+      "expected_custom": {
+        "date": 1597947565769,
+        "level": "I",
+        "package": "embed"
+      },
+      "expected_message": "ready to serve client requests",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1597947565769,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-08-20 18:23:44.714594 W | rafthttp: lost the TCP streaming connection with peer d282ac2ce600c1ce (stream Message reader)",
+      "expected_custom": {
+        "date": 1597947824714,
+        "level": "W",
+        "package": "rafthttp"
+      },
+      "expected_message": "lost the TCP streaming connection with peer d282ac2ce600c1ce (stream Message reader)",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1597947824714,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

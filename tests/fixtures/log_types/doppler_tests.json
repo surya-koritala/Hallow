@@ -1,0 +1,143 @@
+{
+  "id": "doppler",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "doppler/assets/logs/doppler_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"ddsource\": \"doppler\",\n  \"createdAt\": \"2024-07-02T14:24:51.920Z\",\n  \"link\": \"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/logs?id=wpmULcSfO9sNxKdVUeaO0HK2\",\n  \"type\": \"services.datadog.connect\",\n  \"title\": \"Activity Log: wpmULcSfO9sNxKdVUeaO0HK2\",\n  \"text\" : \"Connected Datadog service\",\n  \"user\": {\n    \"name\": \"Nic Manoogian\",\n    \"profile_image_url\": \"https://www.gravatar.com/avatar/7f447a6cfe4f594f91c149b9c9ca872d?s=500&d=retro\",\n    \"email\": \"nic.manoogian@doppler.com\",\n    \"username\": \"nic\"\n  },\n  \"workplace\": {\n    \"name\": \"Rocketship Co\",\n    \"id\": \"30bd9e7d881446ce1bf8\"\n  },\n  \"slug\": \"wpmULcSfO9sNxKdVUeaO0HK2\"\n}",
+      "expected_custom": {
+        "createdAt": "2024-07-02T14:24:51.920Z",
+        "ddsource": "doppler",
+        "link": "https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/logs?id=wpmULcSfO9sNxKdVUeaO0HK2",
+        "slug": "wpmULcSfO9sNxKdVUeaO0HK2",
+        "title": "Activity Log: wpmULcSfO9sNxKdVUeaO0HK2",
+        "type": "services.datadog.connect",
+        "usr": {
+          "email": "nic.manoogian@doppler.com",
+          "name": "Nic Manoogian",
+          "profileImageUrl": "https://www.gravatar.com/avatar/7f447a6cfe4f594f91c149b9c9ca872d?s=500&d=retro",
+          "username": "nic"
+        },
+        "workplace": {
+          "id": "30bd9e7d881446ce1bf8",
+          "name": "Rocketship Co"
+        }
+      },
+      "expected_message": "Connected Datadog service",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1719930291920,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"ddsource\": \"doppler\",\n  \"createdAt\": \"2024-07-02T14:25:02.812Z\",\n  \"metadata\": {\n    \"projectUrl\": \"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments\",\n    \"projectName\": \"payments\",\n    \"projectId\": \"payments\"\n  },\n  \"link\": \"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/logs?id=fOypzrlnQ6H3OMLq6RV12ZMO\",\n  \"type\": \"enclave.project.create\",\n  \"title\": \"Activity Log: fOypzrlnQ6H3OMLq6RV12ZMO\",\n  \"text\": \"Created <a href=\\\"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments\\\" rel=\\\"noopener\\\" class=\\\"text-purple-500 hover:underline\\\">payments</a> project\",\n  \"user\": {\n    \"name\": \"Nic Manoogian\",\n    \"profile_image_url\": \"https://www.gravatar.com/avatar/7f447a6cfe4f594f91c149b9c9ca872d?s=500&d=retro\",\n    \"email\": \"nic.manoogian@doppler.com\",\n    \"username\": \"nic\"\n  },\n  \"workplace\": {\n    \"name\": \"Rocketship Co\",\n    \"id\": \"30bd9e7d881446ce1bf8\"\n  },\n  \"slug\": \"fOypzrlnQ6H3OMLq6RV12ZMO\"\n}",
+      "expected_custom": {
+        "createdAt": "2024-07-02T14:25:02.812Z",
+        "ddsource": "doppler",
+        "link": "https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/logs?id=fOypzrlnQ6H3OMLq6RV12ZMO",
+        "metadata": {
+          "projectId": "payments",
+          "projectName": "payments",
+          "projectUrl": "https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments"
+        },
+        "slug": "fOypzrlnQ6H3OMLq6RV12ZMO",
+        "title": "Activity Log: fOypzrlnQ6H3OMLq6RV12ZMO",
+        "type": "enclave.project.create",
+        "usr": {
+          "email": "nic.manoogian@doppler.com",
+          "name": "Nic Manoogian",
+          "profileImageUrl": "https://www.gravatar.com/avatar/7f447a6cfe4f594f91c149b9c9ca872d?s=500&d=retro",
+          "username": "nic"
+        },
+        "workplace": {
+          "id": "30bd9e7d881446ce1bf8",
+          "name": "Rocketship Co"
+        }
+      },
+      "expected_message": "Created <a href=\"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments\" rel=\"noopener\" class=\"text-purple-500 hover:underline\">payments</a> project",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1719930302812,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"ddsource\": \"doppler\",\n  \"createdAt\": \"2024-07-02T14:25:14.172Z\",\n  \"metadata\": {\n    \"configName\": \"dev\",\n    \"configUrl\": \"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments/configs/dev\",\n    \"projectUrl\": \"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments\",\n    \"diffUrl\": \"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments/configs/dev/logs?id=H0wdEmtL0hJtzpPjoL7d6GXx\",\n    \"diff\": {\n      \"added\": [\n        \"STRIPE_API_KEY\"\n      ]\n    },\n    \"projectName\": \"payments\",\n    \"projectId\": \"payments\"\n  },\n  \"link\": \"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/logs?id=Z3XK3tynBCd3u7bzBKJS6ntN\",\n  \"type\": \"enclave.project.config.secrets.update\",\n  \"title\": \"Activity Log: Z3XK3tynBCd3u7bzBKJS6ntN\",\n  \"text\" : \"Modified secrets in <a href=\\\"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments/configs/dev\\\" rel=\\\"noopener\\\" class=\\\"text-purple-500 hover:underline\\\">dev</a> of <a href=\\\"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments\\\" rel=\\\"noopener\\\" class=\\\"text-purple-500 hover:underline\\\">payments</a> project with <a href=\\\"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments/configs/dev/logs?id=H0wdEmtL0hJtzpPjoL7d6GXx\\\" rel=\\\"noopener\\\" class=\\\"text-purple-500 hover:underline\\\">1 added</a>:<br>• STRIPE_API_KEY\",\n  \"user\": {\n    \"name\": \"Nic Manoogian\",\n    \"profile_image_url\": \"https://www.gravatar.com/avatar/7f447a6cfe4f594f91c149b9c9ca872d?s=500&d=retro\",\n    \"email\": \"nic.manoogian@doppler.com\",\n    \"username\": \"nic\"\n  },\n  \"workplace\": {\n    \"name\": \"Rocketship Co\",\n    \"id\": \"30bd9e7d881446ce1bf8\"\n  },\n  \"slug\": \"Z3XK3tynBCd3u7bzBKJS6ntN\"\n}",
+      "expected_custom": {
+        "createdAt": "2024-07-02T14:25:14.172Z",
+        "ddsource": "doppler",
+        "link": "https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/logs?id=Z3XK3tynBCd3u7bzBKJS6ntN",
+        "metadata": {
+          "configName": "dev",
+          "configUrl": "https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments/configs/dev",
+          "diff": {
+            "added": [
+              "STRIPE_API_KEY"
+            ]
+          },
+          "diffUrl": "https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments/configs/dev/logs?id=H0wdEmtL0hJtzpPjoL7d6GXx",
+          "projectId": "payments",
+          "projectName": "payments",
+          "projectUrl": "https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments"
+        },
+        "slug": "Z3XK3tynBCd3u7bzBKJS6ntN",
+        "title": "Activity Log: Z3XK3tynBCd3u7bzBKJS6ntN",
+        "type": "enclave.project.config.secrets.update",
+        "usr": {
+          "email": "nic.manoogian@doppler.com",
+          "name": "Nic Manoogian",
+          "profileImageUrl": "https://www.gravatar.com/avatar/7f447a6cfe4f594f91c149b9c9ca872d?s=500&d=retro",
+          "username": "nic"
+        },
+        "workplace": {
+          "id": "30bd9e7d881446ce1bf8",
+          "name": "Rocketship Co"
+        }
+      },
+      "expected_message": "Modified secrets in <a href=\"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments/configs/dev\" rel=\"noopener\" class=\"text-purple-500 hover:underline\">dev</a> of <a href=\"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments\" rel=\"noopener\" class=\"text-purple-500 hover:underline\">payments</a> project with <a href=\"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/projects/payments/configs/dev/logs?id=H0wdEmtL0hJtzpPjoL7d6GXx\" rel=\"noopener\" class=\"text-purple-500 hover:underline\">1 added</a>:<br>• STRIPE_API_KEY",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1719930314172,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"ddsource\": \"doppler\",\n  \"createdAt\": \"2024-07-02T14:25:51.870Z\",\n  \"metadata\": {\n    \"oldWorkplaceRole\": \"collaborator\",\n    \"newWorkplaceRole\": \"admin\"\n  },\n  \"link\": \"https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/logs?id=fcClWl8kGawkw9I7fm4MlCYs\",\n  \"type\": \"team.seat.update\",\n  \"title\": \"Activity Log: fcClWl8kGawkw9I7fm4MlCYs\",\n  \"text\" : \"Changed <a href=\\\"mailto:nic.manoogian+test1@dev.doppler.com\\\" rel=\\\"noopener\\\" data-side=\\\"bottom\\\" title=\\\"nic.manoogian+test1@dev.doppler.com\\\" class=\\\"text-purple-500 hover:underline\\\">Nic Manoogian 1</a> access from <strong>collaborator</strong> to <strong>admin</strong>\",\n  \"user\": {\n    \"name\": \"Nic Manoogian\",\n    \"profile_image_url\": \"https://www.gravatar.com/avatar/7f447a6cfe4f594f91c149b9c9ca872d?s=500&d=retro\",\n    \"email\": \"nic.manoogian@doppler.com\",\n    \"username\": \"nic\"\n  },\n  \"workplace\": {\n    \"name\": \"Rocketship Co\",\n    \"id\": \"30bd9e7d881446ce1bf8\"\n  },\n  \"slug\": \"fcClWl8kGawkw9I7fm4MlCYs\"\n}",
+      "expected_custom": {
+        "createdAt": "2024-07-02T14:25:51.870Z",
+        "ddsource": "doppler",
+        "link": "https://dashboard.doppler.com/workplace/30bd9e7d881446ce1bf8/logs?id=fcClWl8kGawkw9I7fm4MlCYs",
+        "metadata": {
+          "newWorkplaceRole": "admin",
+          "oldWorkplaceRole": "collaborator"
+        },
+        "slug": "fcClWl8kGawkw9I7fm4MlCYs",
+        "title": "Activity Log: fcClWl8kGawkw9I7fm4MlCYs",
+        "type": "team.seat.update",
+        "usr": {
+          "email": "nic.manoogian@doppler.com",
+          "name": "Nic Manoogian",
+          "profileImageUrl": "https://www.gravatar.com/avatar/7f447a6cfe4f594f91c149b9c9ca872d?s=500&d=retro",
+          "username": "nic"
+        },
+        "workplace": {
+          "id": "30bd9e7d881446ce1bf8",
+          "name": "Rocketship Co"
+        }
+      },
+      "expected_message": "Changed <a href=\"mailto:nic.manoogian+test1@dev.doppler.com\" rel=\"noopener\" data-side=\"bottom\" title=\"nic.manoogian+test1@dev.doppler.com\" class=\"text-purple-500 hover:underline\">Nic Manoogian 1</a> access from <strong>collaborator</strong> to <strong>admin</strong>",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1719930351870,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

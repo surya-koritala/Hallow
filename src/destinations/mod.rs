@@ -8,23 +8,31 @@
 //! `Kafka/Redpanda`, `Syslog`, `Snowflake/BigQuery/Sentinel/LogScale/SecOps/Slack/PagerDuty`).
 
 pub mod answers;
+mod buffer;
 pub(crate) mod fields;
 pub mod http_sinks;
+mod requests;
 pub mod router;
+pub(crate) mod shape;
+mod stores;
+pub(crate) mod tryout;
 pub mod wire_sinks;
 
 pub use fields::FieldsForm;
 pub use router::{DestinationRouter, DlqReplaySummary};
 
+use crate::cold::Arrived;
 use crate::config::{ByteSize, ClientTlsConfig};
-use crate::wire::{append_len_field, encode_varint, scan_export_logs_request};
+use crate::pipeline::PipelinesConfig;
+use crate::wire::{append_len_field, encode_varint};
 use bytes::{Bytes, BytesMut};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Top-level `[destinations]` configuration block.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -33,6 +41,28 @@ pub struct DestinationsConfig {
     pub enabled: bool,
     pub destinations: Vec<DestinationConfig>,
     pub routes: Vec<DestinationRouteConfig>,
+}
+
+impl DestinationsConfig {
+    /// The folder of the disk buffer of `dest`. Destinations with the same `wal_dir` each get a
+    /// folder in it, or they would send the logs of the others.
+    pub(crate) fn buffer_dir(&self, dest: &DestinationConfig) -> std::path::PathBuf {
+        let dir = dest.wal_dir.trim();
+        if dir.is_empty() {
+            let own = crate::config::state_dir().join("buffer");
+            return buffer::folder_of(&own, &dest.name);
+        }
+        let dir = std::path::Path::new(dir);
+        let mut others = self.destinations.iter().filter(|other| {
+            let same = std::path::Path::new(other.wal_dir.trim()) == dir;
+            same && other.enabled && other.keeps_on_disk() && other.name != dest.name
+        });
+        if others.next().is_some() {
+            buffer::folder_of(dir, &dest.name)
+        } else {
+            dir.to_owned()
+        }
+    }
 }
 
 /// Supported enterprise destination connector kinds.
@@ -69,6 +99,16 @@ pub enum DestinationKind {
     Slack,
     Pagerduty,
     Webhook,
+    /// Files in S3, Google Cloud Storage, Azure Blob Storage or a folder.
+    #[serde(alias = "s3")]
+    ObjectStorage,
+    #[serde(alias = "postgresql")]
+    Postgres,
+    #[serde(alias = "valkey")]
+    Redis,
+    /// Amazon Data Firehose.
+    Firehose,
+    Sqs,
 }
 
 /// Resolved per-destination batching limits (`max_rows`, `max_bytes`, `max_wait_ms`).
@@ -125,6 +165,11 @@ impl DestinationKind {
             Self::Slack,
             Self::Pagerduty,
             Self::Webhook,
+            Self::ObjectStorage,
+            Self::Postgres,
+            Self::Redis,
+            Self::Firehose,
+            Self::Sqs,
         ]
     }
 
@@ -134,7 +179,6 @@ impl DestinationKind {
     /// (`otlp_http`, `clickhouse`, `syslog`, `splunk_s2s`, `webhook`).
     pub const fn vendor_payload_cap(self) -> Option<VendorPayloadCap> {
         const KIB: usize = 1024;
-        const MIB: usize = 1024 * 1024;
         const fn plain(bytes: usize, max_records: Option<usize>) -> VendorPayloadCap {
             VendorPayloadCap {
                 max_uncompressed_bytes: bytes,
@@ -174,6 +218,10 @@ impl DestinationKind {
             }
             // AWS Kinesis PutRecords: 5 MiB and 500 records per call.
             Self::Kinesis => Some(plain(5 * MIB, Some(500))),
+            // Amazon Data Firehose PutRecordBatch: 4 MiB and 500 records per call.
+            Self::Firehose => Some(plain(4 * MIB, Some(500))),
+            // Amazon SQS SendMessageBatch: 10 messages, and 256 KiB unless the queue allows more.
+            Self::Sqs => Some(plain(256 * KIB, Some(10))),
             // AWS CloudWatch PutLogEvents: 1 MiB and 10,000 events per call.
             Self::CloudwatchLogs => Some(plain(MIB, Some(10_000))),
             // GCP Pub/Sub publish: 10 MiB and 1,000 messages per request.
@@ -186,9 +234,14 @@ impl DestinationKind {
             Self::Slack => Some(plain(256 * KIB, Some(100))),
             // PagerDuty Events API v2: 512 KiB / 100 alerts summarized.
             Self::Pagerduty => Some(plain(512 * KIB, Some(100))),
-            Self::OtlpHttp | Self::Clickhouse | Self::Syslog | Self::SplunkS2s | Self::Webhook => {
-                None
-            }
+            Self::OtlpHttp
+            | Self::Clickhouse
+            | Self::Syslog
+            | Self::SplunkS2s
+            | Self::Webhook
+            | Self::ObjectStorage
+            | Self::Postgres
+            | Self::Redis => None,
         }
     }
     /// Stable lowercase identifier used in Prometheus labels and logs.
@@ -222,7 +275,52 @@ impl DestinationKind {
             Self::Slack => "slack",
             Self::Pagerduty => "pagerduty",
             Self::Webhook => "webhook",
+            Self::ObjectStorage => "object_storage",
+            Self::Postgres => "postgres",
+            Self::Redis => "redis",
+            Self::Firehose => "firehose",
+            Self::Sqs => "sqs",
         }
+    }
+
+    /// Whether it is reached in another way than with HTTP requests.
+    pub(crate) const fn is_wire(self) -> bool {
+        matches!(
+            self,
+            Self::Kafka
+                | Self::Nats
+                | Self::Syslog
+                | Self::SplunkS2s
+                | Self::ObjectStorage
+                | Self::Postgres
+                | Self::Redis
+        )
+    }
+
+    /// Whether it gets one message for each log, which can be only the text or all of the log.
+    const fn takes_messages(self) -> bool {
+        matches!(
+            self,
+            Self::Kafka
+                | Self::Nats
+                | Self::ObjectStorage
+                | Self::Redis
+                | Self::Firehose
+                | Self::Sqs
+        )
+    }
+
+    /// Whether `format` says if it gets the text or all of a log.
+    const fn has_format(self) -> bool {
+        self.takes_messages() || matches!(self, Self::SplunkHec | Self::Loki | Self::CloudwatchLogs)
+    }
+
+    /// Whether its address is known without an `endpoint`.
+    pub(crate) const fn has_default_endpoint(self) -> bool {
+        matches!(
+            self,
+            Self::CloudwatchLogs | Self::GcpLogging | Self::Firehose | Self::Kinesis
+        )
     }
 
     /// Returns `true` when this connector handles OTLP metrics batches by default.
@@ -265,7 +363,7 @@ impl DestinationKind {
                 max_wait_ms: 500,
             },
             // Grafana Loki (4 MiB distributor cap) & Prometheus Remote Write (500-2,000 samples).
-            Self::Loki | Self::PromRemoteWrite => BatchLimits {
+            Self::Loki | Self::PromRemoteWrite | Self::Postgres | Self::Redis => BatchLimits {
                 max_rows: 2_000,
                 max_bytes: 2 * 1024 * 1024,
                 max_wait_ms: 500,
@@ -285,6 +383,24 @@ impl DestinationKind {
                 max_rows: 500,
                 max_bytes: 4 * 1024 * 1024,
                 max_wait_ms: 500,
+            },
+            // PutRecordBatch takes 4 MiB, and base64 adds a third.
+            Self::Firehose => BatchLimits {
+                max_rows: 500,
+                max_bytes: 2 * 1024 * 1024,
+                max_wait_ms: 500,
+            },
+            // (eight full requests)
+            Self::Sqs => BatchLimits {
+                max_rows: 80,
+                max_bytes: 256 * 1024,
+                max_wait_ms: 500,
+            },
+            // Few large files are cheaper to store and faster to read than many small ones.
+            Self::ObjectStorage => BatchLimits {
+                max_rows: 100_000,
+                max_bytes: 16 * 1024 * 1024,
+                max_wait_ms: 10_000,
             },
             // GCP Pub/Sub publish (1,000 msgs / 10 MiB) & Cloud Logging entries:write (10 MiB).
             Self::Pubsub | Self::GcpLogging => BatchLimits {
@@ -316,15 +432,22 @@ impl DestinationKind {
                 max_bytes: 512 * 1024,
                 max_wait_ms: 200,
             },
-            // Alert webhooks (Slack 256 KiB cap, PagerDuty 512 KiB cap, generic Webhook).
+            // Alerts (Slack takes 256 KiB, PagerDuty 512 KiB).
             Self::Slack => BatchLimits {
                 max_rows: 100,
                 max_bytes: 192 * 1024,
                 max_wait_ms: 250,
             },
-            Self::Pagerduty | Self::Webhook => BatchLimits {
+            Self::Pagerduty => BatchLimits {
                 max_rows: 100,
                 max_bytes: 256 * 1024,
+                max_wait_ms: 250,
+            },
+            // nginx takes 1 MiB if nobody says otherwise. A smaller limit shows as a 413, and then
+            // the batch is split.
+            Self::Webhook => BatchLimits {
+                max_rows: 5_000,
+                max_bytes: 1_000_000,
                 max_wait_ms: 250,
             },
         }
@@ -349,6 +472,29 @@ impl DestSignal {
         }
     }
 }
+
+/// Something that all copies of the settings of a destination learn together. It is not a setting.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct Learned(Arc<AtomicBool>);
+
+impl Learned {
+    pub(crate) fn is_so(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn learn(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl PartialEq for Learned {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Learned {}
 
 /// Declarative per-destination configuration under `[[destinations.destinations]]`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -391,20 +537,49 @@ pub struct DestinationConfig {
     /// Outbound HTTP/Kafka compression: `none`, `gzip`, `zstd`, or `snappy` (`PromRW`).
     pub compression: String,
     /// Optional wire payload format override (e.g. `"row_binary"`, `"arrow_stream"`, or `"json_each_row"` for `ClickHouse`).
+    /// What `kafka`, `nats`, `redis`, `sqs`, `firehose` and `object_storage` get of each log:
+    /// `"json"` for all of it, `"text"` for its text. `kafka` and `nats` get the text when not set.
+    /// `splunk_hec`, `loki` and `cloudwatch_logs` get the text too, or with `"json"` all of the log.
     pub format: String,
-    /// Where the other fields of a log go (host, file, pod, `hallow.dedup.count`, trace, ...): the
-    /// name of a JSON member for `webhook` (`attributes` when not set), or of a
-    /// `Map(String, String)` column for `clickhouse` (not sent when not set, because the table must
-    /// have it). `splunk_hec` puts them in `fields` and `host`. Empty turns them off.
+    /// Where the other fields of a log go (host, file, pod, trace, ...): the name of an object
+    /// (`attributes` when not set), `"."` to have them next to the text, or empty to leave them
+    /// out. `clickhouse`, `bigquery`, `snowflake`, `azure_monitor` and `sentinel` need a column for
+    /// them, so they get them only when this is set. `splunk_hec` puts them in `fields` and `host`,
+    /// and `loki` takes `"structured_metadata"`.
     pub attributes_field: Option<String>,
+    /// The name of a second object, for the fields that say where a log is from: its service,
+    /// machine, container, pod, and what else the `Resource` of `OpenTelemetry` has. With the others when
+    /// not set. For destinations that get JSON.
+    pub resource_field: String,
+    /// Other names for `time`, `service`, `severity`, `text` and for fields of a log. An empty name
+    /// leaves it out.
+    pub names: BTreeMap<String, String>,
+    /// How `time` is written where logs are JSON: `"iso"` (default), or a number, `"seconds"` or
+    /// `"milliseconds"` since 1970.
+    pub time_format: String,
+    /// The labels of the streams in `loki`, such as `app = "${k8s.app}"`. `service` and `level`
+    /// when not set.
+    pub labels: BTreeMap<String, String>,
+    /// The `source` and the `sourcetype` in `splunk_hec`: the service and `hallow` when not set. An
+    /// empty text leaves it to the token.
+    pub source: Option<String>,
+    pub sourcetype: Option<String>,
+    /// Learned while sending: the index is a data stream, which only takes new documents.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub is_data_stream: Learned,
     /// Target index (`Splunk` / `Elasticsearch`) or routing key (`PagerDuty`).
     pub index: String,
     /// Target SQL table (`ClickHouse` / `Snowflake` / `BigQuery`).
     pub table: String,
     /// Target database (`ClickHouse` / `Snowflake`).
     pub database: String,
-    /// Target Kafka topic.
+    /// Target Kafka topic, NATS subject, Kinesis or Firehose stream, or Redis key.
     pub topic: String,
+    /// What the key of a `redis` is: `"list"` (default), `"channel"` or `"stream"`.
+    pub redis_type: String,
+    /// Address of a storage that speaks S3, like `MinIO` or R2, for `object_storage`.
+    pub storage_endpoint: String,
     /// Optional Kafka bootstrap broker list (`["host:9092"]`).
     pub brokers: Vec<String>,
     /// Syslog transport (`"tcp"` or `"udp"`) and RFC 6587 octet-counting flag.
@@ -412,7 +587,10 @@ pub struct DestinationConfig {
     pub syslog_octet_counting: bool,
     /// Bounded queue capacity & byte cap isolating this destination from slow siblings.
     pub queue_capacity: usize,
+    /// `0` picks it from the memory of the machine, see [`Self::queue_byte_cap`].
     pub max_queue_bytes: usize,
+    /// How Linux spaces out what is sent, see [`crate::tls::DEFAULT_TCP_CONGESTION`].
+    pub tcp_congestion: String,
     /// Per-destination combined batch row limit (`0` uses the vendor-safe default for `kind`;
     /// set `1` to disable post-routing combining and flush every incoming batch immediately).
     pub batch_max_rows: usize,
@@ -429,6 +607,8 @@ pub struct DestinationConfig {
     /// `"drop"` (non-blocking; evicts oldest WAL segment and counts exact events in
     /// `hallow_dest_dropped_events_total`).
     pub on_backpressure: String,
+    /// How many requests go out at a time. `0` starts with 8 and allows up to 512 while the
+    /// destination answers slowly and keeps up, see [`Self::sent_byte_cap`]. `1` keeps the order.
     pub concurrency: usize,
     pub max_retries: u32,
     pub timeout_ms: u64,
@@ -442,7 +622,7 @@ pub struct DestinationConfig {
     pub dlq_region: String,
     pub dlq_endpoint: String,
     /// Optional bounded on-disk quarantine folder for permanent `400`/`413`/`422` rejections
-    /// when `dlq_uri` is not configured. Defaults to `<wal_dir>/quarantine` when `wal_dir` is set.
+    /// when `dlq_uri` is not configured. Defaults to `quarantine` in the folder of the disk buffer.
     pub quarantine_dir: String,
     /// Maximum disk budget for the local quarantine folder (clamped `64 KiB ..= 16 GiB`, default `64 MiB`).
     pub quarantine_max_bytes: ByteSize,
@@ -450,11 +630,13 @@ pub struct DestinationConfig {
     ///
     /// **Default durability behavior:** With the default `wal_mode = "off"`, batches wait in memory
     /// while a destination is down, up to `max_queue_bytes`. Then senders are slowed down until it
-    /// is back. A crash or restart loses what waits. Configure `wal_mode = "on_backpressure"` (with
-    /// `wal_dir`) to keep it on disk. With `on_backpressure = "drop"` and no `dlq_uri` or
+    /// is back. A crash or restart loses what waits. With `wal_mode = "on_backpressure"` they go to
+    /// the disk, and senders are not slowed down until it is full. With `"always"` every batch is
+    /// on the disk before it is sent. With `on_backpressure = "drop"` and no `dlq_uri` or
     /// `failover_to`, a batch that exhausts `max_retries` is dropped (counted in
     /// `hallow_dest_dropped_events_total` and logged via a rate-limited error).
     pub wal_mode: String,
+    /// Empty for a folder of its own in `/var/lib/hallow/buffer`.
     pub wal_dir: String,
     /// Maximum persistent disk buffer size for this destination (clamped `64 KiB ..= 64 GiB`).
     pub wal_max_bytes: ByteSize,
@@ -513,20 +695,30 @@ impl Default for DestinationConfig {
             compression: "none".to_owned(),
             format: String::new(),
             attributes_field: None,
+            resource_field: String::new(),
+            names: BTreeMap::new(),
+            time_format: String::new(),
+            labels: BTreeMap::new(),
+            source: None,
+            sourcetype: None,
+            is_data_stream: Learned::default(),
             index: "hallow-logs".to_owned(),
             table: "hallow_logs".to_owned(),
             database: "default".to_owned(),
             topic: "hallow-events".to_owned(),
+            redis_type: String::new(),
+            storage_endpoint: String::new(),
             brokers: Vec::new(),
             syslog_protocol: "tcp".to_owned(),
             syslog_octet_counting: false,
             queue_capacity: 1024,
-            max_queue_bytes: 32 * 1024 * 1024,
+            max_queue_bytes: 0,
+            tcp_congestion: crate::tls::DEFAULT_TCP_CONGESTION.to_owned(),
             batch_max_rows: 0,
             batch_max_bytes: 0,
             batch_max_wait_ms: 0,
             on_backpressure: "block".to_owned(),
-            concurrency: 8,
+            concurrency: 0,
             max_retries: 3,
             timeout_ms: 5_000,
             weight: 1,
@@ -555,38 +747,117 @@ impl Default for DestinationConfig {
     }
 }
 
+const MIB: usize = 1024 * 1024;
+
+/// The bytes of memory that Hallow may use, or 0 if that is not known.
+fn usable_memory() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let memory = crate::doctor::usable_memory_bytes().unwrap_or(0);
+        usize::try_from(memory).unwrap_or(usize::MAX)
+    })
+}
+
 impl DestinationConfig {
+    /// The most bytes that may wait for this destination: what is set, or 1/64 of the memory that
+    /// Hallow may use, from 32 MiB to 128 MiB. A fast network needs the larger queue to stay busy
+    /// while a lost packet is sent again.
+    pub fn queue_byte_cap(&self) -> usize {
+        if self.max_queue_bytes == 0 {
+            return (usable_memory() / 64).clamp(32 * MIB, 128 * MIB);
+        }
+        self.max_queue_bytes.clamp(64 * 1024, 512 * MIB)
+    }
+
+    /// The most bytes that may be on their way to this destination while it answers slowly: what
+    /// is set, or its part of 1/8 of the memory, up to 512 MiB.
+    pub(crate) fn sent_byte_cap(&self, destinations: usize) -> usize {
+        if self.max_queue_bytes > 0 {
+            return self.queue_byte_cap();
+        }
+        (usable_memory() / 8 / destinations.max(1)).min(512 * MIB)
+    }
+
+    /// The most bytes of logs that this destination keeps in memory.
+    pub(crate) fn most_bytes(&self, destinations: usize) -> usize {
+        if self.max_queue_bytes > 0 {
+            return self.queue_byte_cap();
+        }
+        self.queue_byte_cap() + self.sent_byte_cap(destinations)
+    }
+
+    /// What is wrong with `tcp_congestion`, if anything.
+    pub(crate) fn check_tcp_congestion(&self) -> Result<(), String> {
+        let name = self.tcp_congestion.as_bytes();
+        let plain = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_';
+        if (1..16).contains(&name.len()) && name.iter().all(plain) {
+            return Ok(());
+        }
+        Err(format!(
+            "destination '{}' has tcp_congestion '{}', which must be auto, system or the name of an algorithm like bbr",
+            self.name, self.tcp_congestion
+        ))
+    }
+
     /// The name under which the other fields of a log are sent, or nothing when they are not.
     pub(crate) fn fields_name(&self) -> &str {
         match (&self.attributes_field, self.kind) {
             (Some(name), _) => name.trim(),
-            (None, DestinationKind::Webhook | DestinationKind::SplunkHec) => "attributes",
+            (None, DestinationKind::DatadogLogs | DestinationKind::GcpLogging) => {
+                shape::NEXT_TO_TEXT
+            }
+            (None, kind) if self.sends_json() && !kind.takes_messages() => shape::NEXT_TO_TEXT,
+            (None, _) if self.sends_json() => "attributes",
+            (
+                None,
+                DestinationKind::Webhook
+                | DestinationKind::SplunkHec
+                | DestinationKind::ElasticBulk
+                | DestinationKind::Opensearch
+                | DestinationKind::Logscale
+                | DestinationKind::Postgres,
+            ) => "attributes",
             _ => "",
         }
     }
 
-    /// What is wrong with `attributes_field`, if anything.
-    pub(crate) fn check_attributes_field(&self) -> Result<(), String> {
-        let name = self.fields_name();
-        let known = matches!(
-            self.kind,
-            DestinationKind::Webhook | DestinationKind::SplunkHec | DestinationKind::Clickhouse
-        );
-        if !name.is_empty() && !known {
-            return Err(format!(
-                "destination '{}' has attributes_field, which only webhook, splunk_hec and clickhouse take",
-                self.name
-            ));
-        }
-        // (it is part of a SQL statement in a URL)
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-        if self.kind == DestinationKind::Clickhouse && !name.bytes().all(plain) {
-            return Err(format!(
-                "clickhouse destination '{}' has attributes_field '{name}', which may only have letters, digits and _",
-                self.name
-            ));
-        }
-        Ok(())
+    /// Whether each message, event or line is all of a log as JSON, and not only its text.
+    pub(crate) fn sends_json(&self) -> bool {
+        let is_usual = self.kind.takes_messages()
+            && !matches!(self.kind, DestinationKind::Kafka | DestinationKind::Nats);
+        self.kind.has_format()
+            && match self.format.trim() {
+                "" => is_usual,
+                format => format.eq_ignore_ascii_case("json"),
+            }
+    }
+
+    /// What is wrong with the settings that only stores and queues have, if anything.
+    fn check_store(&self) -> Result<(), String> {
+        let endpoint = self.endpoint.trim();
+        let starts = |with: &[&str]| with.iter().any(|with| endpoint.starts_with(with));
+        let format = self.format.trim().to_ascii_lowercase();
+        let wrong = match self.kind {
+            kind if kind.has_format() && !matches!(&*format, "" | "json" | "text") => {
+                "has a format that is not json or text"
+            }
+            DestinationKind::ObjectStorage if !starts(&["s3://", "gs://", "az://", "file://"]) => {
+                "needs an endpoint like s3://bucket/folder, gs://…, az://… or file://…"
+            }
+            DestinationKind::Postgres if !starts(&["postgres://", "postgresql://"]) => {
+                "needs an endpoint like postgres://user@host:5432/database"
+            }
+            DestinationKind::Sqs if !starts(&["https://", "http://"]) => {
+                "needs the URL of the queue as endpoint"
+            }
+            DestinationKind::Redis
+                if !matches!(self.redis_type.trim(), "" | "list" | "channel" | "stream") =>
+            {
+                "has a redis_type that is not list, channel or stream"
+            }
+            _ => return Ok(()),
+        };
+        Err(format!("destination '{}' {wrong}", self.name.trim()))
     }
 
     /// Resolve effective per-destination batch limits, filling any `0` field from
@@ -595,7 +866,7 @@ impl DestinationConfig {
     /// one, and would only be sent when its time is over.
     pub fn effective_batch_limits(&self) -> BatchLimits {
         let defaults = self.kind.default_batch_limits();
-        let queue_cap = self.max_queue_bytes.clamp(64 * 1024, 512 * 1024 * 1024);
+        let queue_cap = self.queue_byte_cap();
         let max_rows = if self.batch_max_rows == 0 {
             defaults.max_rows
         } else {
@@ -619,6 +890,12 @@ impl DestinationConfig {
         }
     }
 
+    /// Whether batches that wait may go to the disk.
+    pub fn keeps_on_disk(&self) -> bool {
+        let mode = self.wal_mode.trim();
+        !mode.is_empty() && !mode.eq_ignore_ascii_case("off")
+    }
+
     /// Validate this destination's declarative configuration (`auth_mode`, `ClickHouse` `format`,
     /// WAL & backpressure settings, and endpoint presence).
     ///
@@ -632,11 +909,10 @@ impl DestinationConfig {
         if name.is_empty() {
             return Err("enabled destinations entry requires non-empty name".to_owned());
         }
-        let has_default_endpoint = matches!(
-            self.kind,
-            DestinationKind::CloudwatchLogs | DestinationKind::GcpLogging
-        );
-        if self.endpoint.trim().is_empty() && self.brokers.is_empty() && !has_default_endpoint {
+        if self.endpoint.trim().is_empty()
+            && self.brokers.is_empty()
+            && !self.kind.has_default_endpoint()
+        {
             return Err(format!(
                 "destination '{name}' requires non-empty endpoint or brokers"
             ));
@@ -688,7 +964,9 @@ impl DestinationConfig {
                 self.format
             ));
         }
-        self.check_attributes_field()?;
+        self.check_store()?;
+        self.check_shape()?;
+        self.check_tcp_congestion()?;
         if self
             .splunk_hec_channel
             .trim()
@@ -801,20 +1079,32 @@ impl DestinationConfig {
             .any(|s| s.eq_ignore_ascii_case(target) || s == "*")
     }
 
+    /// Whether this is an SQS queue that keeps the order of its messages.
+    pub(crate) fn is_fifo_queue(&self) -> bool {
+        self.kind == DestinationKind::Sqs && self.endpoint.trim().rsplit('.').next() == Some("fifo")
+    }
+
+    /// The `endpoint`, or the one of this AWS service in the `region`.
+    pub(crate) fn aws_endpoint(&self, service: &str) -> String {
+        let region = match self.region.trim() {
+            "" => "us-east-1",
+            region => region,
+        };
+        match self.endpoint.trim() {
+            "" => format!("https://{service}.{region}.amazonaws.com/"),
+            endpoint => endpoint.to_owned(),
+        }
+    }
+
     /// Safe non-secret connection metadata surfaced in the Control Plane UI.
     pub fn public_meta(&self) -> DestinationMeta {
         let endpoint = if !self.brokers.is_empty() {
             self.brokers.join(",")
         } else if self.endpoint.trim().is_empty() {
             match self.kind {
-                DestinationKind::CloudwatchLogs => {
-                    let region = if self.region.trim().is_empty() {
-                        "us-east-1"
-                    } else {
-                        self.region.trim()
-                    };
-                    format!("https://logs.{region}.amazonaws.com/")
-                }
+                DestinationKind::CloudwatchLogs => self.aws_endpoint("logs"),
+                DestinationKind::Firehose => self.aws_endpoint("firehose"),
+                DestinationKind::Kinesis => self.aws_endpoint("kinesis"),
                 DestinationKind::GcpLogging => {
                     "https://logging.googleapis.com/v2/entries:write".to_owned()
                 }
@@ -827,8 +1117,10 @@ impl DestinationConfig {
             DestinationKind::Clickhouse | DestinationKind::Snowflake => {
                 format!("{}.{}", self.database, self.table)
             }
-            DestinationKind::Bigquery => self.table.clone(),
-            DestinationKind::Kafka
+            DestinationKind::Bigquery | DestinationKind::Postgres => self.table.clone(),
+            DestinationKind::Redis
+            | DestinationKind::Firehose
+            | DestinationKind::Kafka
             | DestinationKind::Nats
             | DestinationKind::Kinesis
             | DestinationKind::Pubsub
@@ -870,14 +1162,25 @@ pub struct DestinationRouteConfig {
     pub name: String,
     /// Optional signal filter (`"logs"`, `"metrics"`, `"traces"`, or `""` for all).
     pub match_signal: String,
-    /// Optional `service.name` exact or prefix (`"pay*"`) match. Empty matches all services.
+    /// Optional `service.name` match, with `*` for any text (`"pay*"`). Empty matches all services.
     pub match_service: String,
+    /// Only logs that a rule sends to this `output` (of `[[pipelines.routes]]`), with `*` for any
+    /// text. A log that several rules took counts for the output of each. Empty matches all, also
+    /// logs that no rule took.
+    pub match_output: String,
     /// Ordered list of named destinations.
     pub targets: Vec<String>,
     /// Dispatch mode: `"fanout"` (send to all), `"weighted"` (weighted round-robin), or `"failover"`.
     pub pool_mode: String,
+    /// Send only logs that are new: the first of a pattern, the 10th, the 100th and so on, and all
+    /// warnings and errors. The archive (`[cold_tap]`) gets every log. See `[logs]`.
+    pub only_new: bool,
     /// Stop evaluating later routes when matched.
     pub final_route: bool,
+    /// From this machine's own file, next to the routes of a leader. A final route only ends the
+    /// list it is in.
+    #[serde(skip)]
+    pub own: bool,
 }
 
 impl Default for DestinationRouteConfig {
@@ -886,11 +1189,215 @@ impl Default for DestinationRouteConfig {
             name: String::new(),
             match_signal: String::new(),
             match_service: String::new(),
+            match_output: String::new(),
             targets: Vec::new(),
             pool_mode: "fanout".to_owned(),
+            only_new: false,
             final_route: false,
+            own: false,
         }
     }
+}
+
+impl DestinationsConfig {
+    /// Does a route take only the logs that a rule sends to some `output`?
+    pub fn asks_for_outputs(&self) -> bool {
+        self.enabled && self.asked_outputs().next().is_some()
+    }
+
+    /// The `match_output` of the routes that do not take all.
+    pub(crate) fn asked_outputs(&self) -> impl Iterator<Item = &str> {
+        let outputs = self.routes.iter().map(|r| r.match_output.trim());
+        outputs.filter(|of| !takes_all(of))
+    }
+
+    /// The routes that send only new logs.
+    fn routes_only_new(&self) -> impl Iterator<Item = &DestinationRouteConfig> {
+        let is_for_logs = |signal: &str| {
+            let signal = signal.trim();
+            takes_all(signal) || signal.eq_ignore_ascii_case("logs")
+        };
+        let routes = self.routes.iter().filter(|_| self.enabled);
+        routes.filter(move |r| r.only_new && is_for_logs(&r.match_signal))
+    }
+
+    /// Does a route send only new logs?
+    pub fn sends_only_new(&self) -> bool {
+        self.routes_only_new().next().is_some()
+    }
+
+    /// Where logs go with these settings.
+    pub(crate) fn log_arrivals(&self) -> Arrived {
+        let to = self.destinations.iter().filter(|d| {
+            let is_on = self.enabled && d.enabled;
+            is_on && d.accepts_signal(DestSignal::Logs)
+        });
+        let only_new = self.routes_only_new().flat_map(|r| &r.targets);
+        Arrived {
+            to: to.map(|d| d.name.trim().to_owned()).collect(),
+            only_new: only_new.map(|name| name.trim().to_owned()).collect(),
+        }
+    }
+
+    /// What gets no logs with these settings, in sentences.
+    pub fn left_out(&self, pipelines: &PipelinesConfig) -> Vec<String> {
+        if !self.enabled || self.routes.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let is_target = |name: &str| {
+            let mut targets = self.routes.iter().flat_map(|r| &r.targets);
+            targets.any(|target| target.trim() == name.trim())
+        };
+        for d in self.destinations.iter().filter(|d| d.enabled) {
+            if !is_target(&d.name) {
+                out.push(format!(
+                    "Nothing is sent to {}, because no route in [[destinations.routes]] leads there.",
+                    d.name
+                ));
+            }
+        }
+        let is_output = |wanted: &str| {
+            let mut rules = pipelines.routes.iter();
+            pipelines.enabled && rules.any(|rule| name_matches(wanted, rule.output.trim()))
+        };
+        for route in &self.routes {
+            if !takes_all(&route.match_output) && !is_output(route.match_output.trim()) {
+                out.push(format!(
+                    "No rule has the output \"{}\", so its logs for {} never come.",
+                    route.match_output,
+                    route.targets.join(", ")
+                ));
+            }
+        }
+        out
+    }
+
+    /// Can there be logs that no route takes to a destination?
+    pub fn leaves_logs_out(&self) -> bool {
+        let is_on = |name: &String| {
+            let mut all = self.destinations.iter();
+            all.any(|d| d.enabled && d.name.trim() == name.trim())
+        };
+        self.enabled
+            && !self.routes.is_empty()
+            && !self.routes.iter().any(|r| {
+                matches!(r.match_signal.trim(), "" | "*" | "logs")
+                    && takes_all(&r.match_service)
+                    && takes_all(&r.match_output)
+                    && r.targets.iter().any(is_on)
+            })
+    }
+
+    /// Keep the destinations and routes of `own` next to these. Where both have a destination, the
+    /// one here counts. Each list still sends what it sent on its own.
+    pub fn keep_next_to(&mut self, own: Self) {
+        for d in &mut self.destinations {
+            d.enabled &= self.enabled;
+        }
+        let ours = names(&self.destinations);
+        let mut theirs = own.destinations;
+        theirs.retain(|d| self.destinations.iter().all(|o| o.name != d.name));
+        for d in &mut theirs {
+            d.enabled &= own.enabled;
+        }
+        // The routes here decide for the destinations that they name.
+        let mut routes = own.routes;
+        for route in &mut routes {
+            let named = |target: &String| self.routes.iter().any(|r| r.targets.contains(target));
+            route.targets.retain(|target| !named(target));
+        }
+
+        // Without routes everything goes everywhere, which has to be said next to a list of routes.
+        let (some, others) = (!self.routes.is_empty(), !routes.is_empty());
+        let to_all = |targets| DestinationRouteConfig {
+            targets,
+            ..Default::default()
+        };
+        if some && !others {
+            routes.push(to_all(names(&theirs)));
+        } else if others && !some {
+            self.routes.push(to_all(ours));
+        }
+        self.routes.extend(routes.into_iter().map(|mut route| {
+            route.own = true;
+            route
+        }));
+        self.enabled |= own.enabled && theirs.iter().any(|d| d.enabled);
+        self.destinations.extend(theirs);
+    }
+}
+
+/// List the destinations that are switched off, as `{"group":…,"name":…,"kind":…,"endpoint":…}`.
+pub(crate) fn push_stopped(out: &mut String, group: &str, list: &[DestinationConfig]) {
+    for d in list.iter().filter(|d| !d.enabled && !d.name.is_empty()) {
+        if !out.ends_with('[') {
+            out.push(',');
+        }
+        let fields = [
+            ("{\"group\":", group),
+            (",\"name\":", d.name.as_str()),
+            (",\"kind\":", d.kind.as_str()),
+            (",\"endpoint\":", d.endpoint.as_str()),
+        ];
+        for (key, value) in fields {
+            out.push_str(key);
+            push_json_str(out, value);
+        }
+        out.push('}');
+    }
+}
+
+/// The output of logs that are like others before them. No rule can have an output with this name.
+pub(crate) const REPEATS: &str = "\0repeats";
+
+/// Does a route with this `match_service` or `match_output` take everything?
+pub(crate) fn takes_all(pattern: &str) -> bool {
+    matches!(pattern.trim(), "" | "*")
+}
+
+/// Does `name` fit the `match_service` or `match_output` of a route? A `*` is any text.
+pub fn name_matches(pattern: &str, name: &str) -> bool {
+    if takes_all(pattern) {
+        return true;
+    }
+    let Some((start, rest)) = pattern.split_once('*') else {
+        return pattern == name;
+    };
+    let Some(mut left) = name.strip_prefix(start) else {
+        return false;
+    };
+    let mut parts = rest.split('*').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return left.ends_with(part);
+        }
+        let Some(at) = left.find(part) else {
+            return false;
+        };
+        left = &left[at + part.len()..];
+    }
+    true
+}
+
+/// Which routes count for a batch: in each of the two lists, those up to a final one that matches.
+#[derive(Debug, Default)]
+pub(crate) struct RouteLists {
+    ended: [bool; 2],
+}
+
+impl RouteLists {
+    #[inline]
+    pub(crate) fn takes(&mut self, own: bool, matches: bool, last: bool) -> bool {
+        let ended = &mut self.ended[usize::from(own)];
+        let takes = matches && !*ended;
+        *ended |= takes && last;
+        takes
+    }
+}
+
+fn names(list: &[DestinationConfig]) -> Vec<String> {
+    list.iter().map(|d| d.name.clone()).collect()
 }
 
 /// Lock-free Prometheus telemetry counters for a single named destination.
@@ -908,12 +1415,16 @@ pub struct SingleDestMetrics {
     /// Individual telemetry events permanently dropped (after retry exhaustion with no WAL/DLQ
     /// fallback, on DLQ write failure, or on non-blocking queue overflow).
     pub dropped_events: AtomicU64,
+    /// Logs that were not sent, because they are like others before them (`only_new`).
+    pub held_back_events: AtomicU64,
     pub disk_buffer_bytes: AtomicU64,
     pub disk_buffer_spilled: AtomicU64,
     pub disk_buffer_replayed: AtomicU64,
     /// Number of oldest WAL segments evicted when `on_backpressure = "drop"` exceeds `wal_max_bytes`.
     pub wal_evicted_segments: AtomicU64,
     pub circuit_open: AtomicU64,
+    /// How many requests may go out at a time now.
+    pub requests_at_once: AtomicU64,
     /// Permanent client rejections (e.g. HTTP 400/413/422) routed straight to DLQ or bounded
     /// quarantine without blocking the WAL.
     pub permanent_errors: AtomicU64,
@@ -936,6 +1447,68 @@ pub struct SingleDestMetrics {
     pub quarantine_evicted: AtomicU64,
     /// Current bytes held in an open per-destination batch (counted against `max_queue_bytes`).
     pub open_batch_bytes: AtomicU64,
+    /// Logs and spans that the destination refused for good, wherever they went then.
+    pub refused_events: AtomicU64,
+    /// Since when nothing gets through, in ms since 1970. `0` while it works.
+    failing_since_ms: AtomicU64,
+    /// What went wrong last.
+    last_problem: std::sync::Mutex<String>,
+}
+
+/// The most bytes of an error message to keep.
+const MAX_PROBLEM_BYTES: usize = 400;
+
+impl SingleDestMetrics {
+    /// A delivery that will be tried again.
+    pub(crate) fn note_failure(&self, reason: &str) {
+        let now = crate::sources::unix_now_ns() / 1_000_000;
+        let _ =
+            self.failing_since_ms
+                .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+        self.note_refusal(reason);
+    }
+
+    /// The destination answers, and does not want this.
+    pub(crate) fn note_refusal(&self, reason: &str) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        self.note_problem(reason);
+    }
+
+    pub(crate) fn note_problem(&self, reason: &str) {
+        if let Ok(mut last) = self.last_problem.lock() {
+            last.clear();
+            last.push_str(&reason[..reason.floor_char_boundary(MAX_PROBLEM_BYTES)]);
+        }
+    }
+
+    pub(crate) fn note_requests(&self, at_once: usize) {
+        let at_once = u64::try_from(at_once).unwrap_or(u64::MAX);
+        self.requests_at_once.store(at_once, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_success(&self) {
+        if self.failing_since_ms.load(Ordering::Relaxed) != 0 {
+            self.failing_since_ms.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// How long nothing has got through, in ms. `0` while it works.
+    pub fn failing_ms(&self) -> u64 {
+        match self.failing_since_ms.load(Ordering::Relaxed) {
+            0 => 0,
+            since => (crate::sources::unix_now_ns() / 1_000_000)
+                .saturating_sub(since)
+                .max(1),
+        }
+    }
+
+    /// What went wrong last, or nothing.
+    pub fn last_problem(&self) -> String {
+        self.last_problem
+            .lock()
+            .map(|last| last.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// Non-secret connection metadata exposed in `/api/v1/destinations`.
@@ -956,6 +1529,17 @@ pub struct DestinationsMetrics {
 }
 
 impl DestinationsMetrics {
+    /// The counters of a destination.
+    pub(crate) fn of(
+        &self,
+        name: &str,
+        kind: DestinationKind,
+    ) -> Option<std::sync::Arc<SingleDestMetrics>> {
+        let mut all = self.per_dest.iter();
+        let (_, _, metrics) = all.find(|(n, k, _)| n == name && *k == kind)?;
+        Some(std::sync::Arc::clone(metrics))
+    }
+
     /// Return non-secret connection metadata for destination slot `idx`.
     pub fn meta_for(&self, idx: usize) -> DestinationMeta {
         self.per_dest_meta.get(idx).cloned().unwrap_or_default()
@@ -969,7 +1553,7 @@ impl DestinationsMetrics {
 }
 
 fn render_single_dest_prometheus(out: &mut String, name: &str, k: &str, m: &SingleDestMetrics) {
-    let counters: [(&str, &AtomicU64); 24] = [
+    let counters: [(&str, &AtomicU64); 27] = [
         ("hallow_dest_events_sent_total", &m.events_sent),
         ("hallow_dest_batches_sent_total", &m.batches_sent),
         ("hallow_dest_bytes_sent_total", &m.bytes_sent),
@@ -982,6 +1566,8 @@ fn render_single_dest_prometheus(out: &mut String, name: &str, k: &str, m: &Sing
             &m.backpressure_drops,
         ),
         ("hallow_dest_dropped_events_total", &m.dropped_events),
+        ("hallow_dest_held_back_events_total", &m.held_back_events),
+        ("hallow_dest_refused_events_total", &m.refused_events),
         ("hallow_dest_disk_buffer_bytes", &m.disk_buffer_bytes),
         (
             "hallow_dest_disk_buffer_spilled_total",
@@ -996,6 +1582,7 @@ fn render_single_dest_prometheus(out: &mut String, name: &str, k: &str, m: &Sing
             &m.wal_evicted_segments,
         ),
         ("hallow_dest_circuit_open", &m.circuit_open),
+        ("hallow_dest_requests_at_once", &m.requests_at_once),
         ("hallow_dest_permanent_errors_total", &m.permanent_errors),
         ("hallow_dest_auth_errors_total", &m.auth_errors),
         ("hallow_dest_not_found_errors_total", &m.not_found_errors),
@@ -1038,42 +1625,54 @@ pub struct ExtractedLog {
     pub body: String,
     /// The other fields, encoded for the destination ([`FieldsForm`]).
     pub fields: Vec<u8>,
+    /// All of the log as a JSON object, if the destination wants it with names of its own.
+    pub document: String,
+    /// The fields that `${…}` in the settings of the destination names.
+    pub named: Vec<(String, String)>,
+}
+
+impl ExtractedLog {
+    /// All of the log as a JSON object.
+    fn to_json(&self) -> String {
+        let mut out = String::with_capacity(self.body.len() + self.fields.len() + 160);
+        let _ = write!(
+            out,
+            "{{\"timestamp\":\"{}\",\"timestamp_ns\":{},\"service\":",
+            http_sinks::format_iso8601_utc_ms(self.timestamp_ns),
+            self.timestamp_ns
+        );
+        push_json_str(&mut out, &self.service_name);
+        out.push_str(",\"severity\":");
+        push_json_str(&mut out, &self.severity_text);
+        let _ = write!(
+            out,
+            ",\"severity_number\":{},\"body\":",
+            self.severity_number
+        );
+        push_json_str(&mut out, &self.body);
+        out.push_str(&utf8_lossy(&self.fields));
+        out.push('}');
+        out
+    }
+}
+
+/// The logs of a batch, with what `cfg` wants of each in `body`: the text, or all of it as JSON.
+pub(crate) fn extract_messages(cfg: &DestinationConfig, otlp_wire: &[u8]) -> Vec<ExtractedLog> {
+    let mut logs = shape::logs_for(cfg, otlp_wire);
+    if cfg.sends_json() || cfg.kind == DestinationKind::Postgres {
+        for log in &mut logs {
+            log.body = match std::mem::take(&mut log.document) {
+                text if text.is_empty() => log.to_json(),
+                document => document,
+            };
+        }
+    }
+    logs
 }
 
 /// Extract all log records from an OTLP `ExportLogsServiceRequest` wire batch cleanly.
 pub fn extract_otlp_logs(otlp_wire: &[u8]) -> Vec<ExtractedLog> {
-    extract_otlp_logs_with(otlp_wire, &FieldsForm::None)
-}
-
-/// [`extract_otlp_logs`] with the other fields of each log in this `form`.
-pub fn extract_otlp_logs_with(otlp_wire: &[u8], form: &FieldsForm) -> Vec<ExtractedLog> {
-    let mut out = Vec::new();
-    let _ = scan_export_logs_request(otlp_wire, |rec| {
-        let ts = if rec.time_unix_nano > 0 {
-            rec.time_unix_nano
-        } else {
-            rec.observed_time_unix_nano
-        };
-        let sev_text = if rec.severity_text.is_empty() {
-            severity_num_to_text(rec.severity_number).to_owned()
-        } else {
-            utf8_lossy(rec.severity_text).into_owned()
-        };
-        let svc = if rec.service_name.is_empty() {
-            "unknown".to_owned()
-        } else {
-            utf8_lossy(rec.service_name).into_owned()
-        };
-        out.push(ExtractedLog {
-            timestamp_ns: ts,
-            severity_number: rec.severity_number,
-            severity_text: sev_text,
-            service_name: svc,
-            body: utf8_lossy(rec.body).into_owned(),
-            fields: form.encode(&fields::LogFields::of(&rec)),
-        });
-    });
-    out
+    shape::Wanted::text_only().logs(otlp_wire)
 }
 
 /// Same result as `String::from_utf8_lossy`, but validates already-clean text (nearly every log)
@@ -1452,6 +2051,7 @@ pub fn encode_extracted_metrics_otlp(mets: &[ExtractedMetric]) -> Bytes {
 }
 
 /// Extract `LogRecord.attributes` (protobuf field 6) as `(key, string_value)` pairs.
+#[cfg(test)]
 pub(crate) fn extract_otlp_log_attributes(raw_log_record: &[u8]) -> Vec<(String, String)> {
     parse_otlp_kv_list(raw_log_record, 6)
 }
@@ -1657,9 +2257,10 @@ pub const fn severity_num_to_text(sev: u8) -> &'static str {
         21..=24 => "FATAL",
         17..=20 => "ERROR",
         13..=16 => "WARN",
-        9..=12 => "INFO",
         5..=8 => "DEBUG",
-        _ => "TRACE",
+        1..=4 => "TRACE",
+        // (or nobody said)
+        _ => "INFO",
     }
 }
 
@@ -1825,10 +2426,202 @@ impl Compressors {
     }
 }
 
+/// Settings of a leader next to a machine's own, with what logs of `payments` and of `web` go to.
+#[cfg(test)]
+pub(crate) fn next_to_each_other() -> Vec<(DestinationsConfig, [&'static [&'static str]; 2])> {
+    fn list(names: &[&str], routes: &[(&str, &str)]) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("enabled = true\n");
+        for name in names {
+            let _ = write!(
+                out,
+                "[[destinations]]\nname = \"{name}\"\nkind = \"webhook\"\n\
+                 endpoint = \"http://127.0.0.1:9/{name}\"\n"
+            );
+        }
+        for (service, target) in routes {
+            let _ = write!(
+                out,
+                "[[routes]]\nname = \"{target} {service}\"\nmatch_service = \"{service}\"\n\
+                 targets = [\"{target}\"]\nfinal_route = true\n"
+            );
+        }
+        out
+    }
+    let own = list(&["splunk", "lake"], &[("pay*", "splunk"), ("*", "lake")]);
+    let plain = list(&["splunk"], &[]);
+    let one = list(&["central"], &[]);
+    let two = list(&["central", "audit"], &[("pay*", "audit")]);
+    let takes = list(&["splunk"], &[("web", "splunk")]);
+    let stops = format!("{one}[[destinations]]\nname = \"splunk\"\nenabled = false\n");
+    let off = one.replacen("true", "false", 1);
+    let both = |leader: &str, own: &str, expected: [&'static [&'static str]; 2]| {
+        let mut all: DestinationsConfig = toml::from_str(leader).unwrap();
+        all.keep_next_to(toml::from_str(own).unwrap());
+        (all, expected)
+    };
+    vec![
+        both(
+            &one,
+            &plain,
+            [&["central", "splunk"], &["central", "splunk"]],
+        ),
+        both(&one, &own, [&["central", "splunk"], &["central", "lake"]]),
+        both(&two, &plain, [&["audit", "splunk"], &["splunk"]]),
+        both(&two, &own, [&["audit", "splunk"], &["lake"]]),
+        both(&takes, &own, [&[], &["lake", "splunk"]]),
+        both(&stops, &own, [&["central"], &["central", "lake"]]),
+        both(&off, &own, [&["splunk"], &["lake"]]),
+        both(&off, &one, [&[], &[]]),
+    ]
+}
+
+/// Text that still takes `bytes` bytes when it is compressed.
+#[cfg(test)]
+pub(crate) fn noise(seed: usize, bytes: usize) -> String {
+    let symbols = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_";
+    let mut state = seed as u64;
+    let next = |_| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        char::from(symbols[(state >> 58) as usize])
+    };
+    (0..bytes * 4 / 3).map(next).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sources::{OtlpLogBatchEncoder, OtlpMetricBatchEncoder};
+    use crate::wire::scan_export_logs_request;
+
+    #[test]
+    fn settings_of_stores_and_queues_are_checked() {
+        let of = |settings: &str| -> Result<(), String> {
+            let cfg = toml::from_str::<DestinationConfig>(&format!("name = \"d\"\n{settings}"));
+            cfg.map_err(|e| e.to_string())?.validate()
+        };
+        for good in [
+            "kind = \"s3\"\nendpoint = \"s3://bucket/logs/${service}\"",
+            "kind = \"object_storage\"\nendpoint = \"file:///var/log/out\"\nformat = \"text\"",
+            "kind = \"postgresql\"\nendpoint = \"postgres://h/db\"\nattributes_field = \"attributes\"",
+            "kind = \"valkey\"\nendpoint = \"redis://h\"\nredis_type = \"stream\"",
+            "kind = \"sqs\"\nendpoint = \"https://sqs.us-east-1.amazonaws.com/1/q\"",
+            "kind = \"firehose\"\ntopic = \"s\"\nattributes_field = \"fields\"",
+            "kind = \"kafka\"\nendpoint = \"h:9092\"\nformat = \"json\"\nattributes_field = \"f\"",
+            "kind = \"kinesis\"\nendpoint = \"https://k\"\nattributes_field = \"f\"",
+        ] {
+            assert_eq!(of(good), Ok(()), "{good}");
+        }
+        for (wrong, why) in [
+            (
+                "kind = \"s3\"\nendpoint = \"https://bucket\"",
+                "s3://bucket/folder",
+            ),
+            (
+                "kind = \"s3\"\nendpoint = \"s3://b\"\nformat = \"csv\"",
+                "not json or text",
+            ),
+            ("kind = \"postgres\"\nendpoint = \"h:5432\"", "postgres://"),
+            (
+                "kind = \"postgres\"\nendpoint = \"postgres://h\"\nattributes_field = \"x\"",
+                "does not take",
+            ),
+            (
+                "kind = \"redis\"\nendpoint = \"h\"\nredis_type = \"set\"",
+                "redis_type",
+            ),
+            (
+                "kind = \"sqs\"\nendpoint = \"my-queue\"",
+                "URL of the queue",
+            ),
+            (
+                "kind = \"kafka\"\nendpoint = \"h:9092\"\nattributes_field = \"f\"",
+                "without format",
+            ),
+            (
+                "kind = \"loki\"\nendpoint = \"http://h\"\nattributes_field = \"f\"",
+                "loki does not take",
+            ),
+        ] {
+            let error = of(wrong).unwrap_err();
+            assert!(error.contains(why), "{wrong}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_message_is_the_text_or_all_of_a_log() {
+        let mut enc = OtlpLogBatchEncoder::new("t");
+        enc.push_record(
+            b"shop",
+            1_798_520_400_123_000_000,
+            17,
+            b"ERROR",
+            b"a \"b\"",
+            &[(b"user", b"x")],
+        );
+        let wire = enc.finish().unwrap().0;
+        let body = |kind, format: &str| {
+            let cfg = DestinationConfig {
+                kind,
+                format: format.to_owned(),
+                ..Default::default()
+            };
+            extract_messages(&cfg, &wire).remove(0).body
+        };
+        let json = concat!(
+            r#"{"timestamp":"2026-12-29T05:00:00.123Z","timestamp_ns":1798520400123000000,"#,
+            r#""service":"shop","severity":"ERROR","severity_number":17,"body":"a \"b\"","#,
+            r#""attributes":{"user":"x"}}"#
+        );
+        for kind in [DestinationKind::Kafka, DestinationKind::Nats] {
+            assert_eq!(body(kind, ""), "a \"b\"");
+            assert_eq!(body(kind, "json"), json);
+        }
+        for kind in [
+            DestinationKind::Redis,
+            DestinationKind::Sqs,
+            DestinationKind::ObjectStorage,
+        ] {
+            assert_eq!(body(kind, ""), json);
+            assert_eq!(body(kind, "Text"), "a \"b\"");
+        }
+        assert_eq!(body(DestinationKind::Postgres, "RowBinary"), json);
+        assert_eq!(body(DestinationKind::Webhook, "json"), "a \"b\"");
+    }
+
+    #[test]
+    fn what_gets_no_logs_is_named() {
+        let pipelines = toml::from_str(
+            "enabled = true\n[[routes]]\nname = \"bad\"\npipeline = \"p\"\noutput = \"errors\"\n",
+        )
+        .unwrap();
+        let left_out = |routes: &str| {
+            let mut cfg: DestinationsConfig = toml::from_str(routes).unwrap();
+            cfg.enabled = true;
+            for name in ["splunk", "lake"] {
+                cfg.destinations.push(DestinationConfig {
+                    name: name.to_owned(),
+                    ..Default::default()
+                });
+            }
+            cfg.left_out(&pipelines)
+        };
+        assert_eq!(left_out(""), [""; 0]);
+        let errors = "[[routes]]\nmatch_output = \"err*\"\ntargets = [\"splunk\"]\n";
+        let all = "[[routes]]\ntargets = [\"lake\"]\n";
+        assert_eq!(left_out(&format!("{errors}{all}")), [""; 0]);
+        assert_eq!(
+            left_out(errors),
+            ["Nothing is sent to lake, because no route in [[destinations.routes]] leads there."]
+        );
+        let typo = errors.replace("err*", "eror");
+        assert_eq!(
+            left_out(&format!("{typo}{all}")),
+            ["No rule has the output \"eror\", so its logs for splunk never come."]
+        );
+    }
 
     /// The original one-character-at-a-time escaper, kept as the reference for bulk copying.
     fn push_json_str_reference(out: &mut String, s: &str) {
@@ -2423,6 +3216,7 @@ circuit_breaker_cooldown_ms = 2500
         assert_eq!(severity_num_to_text(9), "INFO");
         assert_eq!(severity_num_to_text(5), "DEBUG");
         assert_eq!(severity_num_to_text(1), "TRACE");
+        assert_eq!(severity_num_to_text(0), "INFO");
 
         // AnyValue bool/int/double & skip_proto wire types
         assert_eq!(parse_any_value_str(&[2 << 3, 1]), "true");
@@ -2560,5 +3354,36 @@ circuit_breaker_cooldown_ms = 2500
                 max_wait_ms: 150,
             }
         );
+    }
+
+    #[test]
+    fn queue_cap_follows_memory_unless_it_is_set() {
+        let mib = 1024 * 1024;
+        let auto = DestinationConfig::default().queue_byte_cap();
+        assert!((32 * mib..=128 * mib).contains(&auto), "{auto}");
+        let set = |max_queue_bytes| DestinationConfig {
+            max_queue_bytes,
+            ..DestinationConfig::default()
+        };
+        assert_eq!(set(1).queue_byte_cap(), 64 * 1024);
+        assert_eq!(set(48 * mib).queue_byte_cap(), 48 * mib);
+        assert_eq!(set(4096 * mib).queue_byte_cap(), 512 * mib);
+    }
+
+    #[test]
+    fn tcp_congestion_takes_names_only() {
+        let check = |name: &str| {
+            let cfg = DestinationConfig {
+                tcp_congestion: name.to_owned(),
+                ..DestinationConfig::default()
+            };
+            cfg.check_tcp_congestion()
+        };
+        for good in ["auto", "system", "bbr", "cubic", "dctcp_2"] {
+            assert_eq!(check(good), Ok(()));
+        }
+        for bad in ["", "BBR", "bbr;", "a_name_that_is_too_long"] {
+            assert!(check(bad).unwrap_err().contains("tcp_congestion"), "{bad}");
+        }
     }
 }

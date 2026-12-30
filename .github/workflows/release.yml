@@ -340,6 +340,7 @@ jobs:
           done
           test "${SIGNED}" -gt 0
       - name: Attest SLSA Build Provenance for release archives and OS packages
+        id: provenance
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
@@ -348,6 +349,8 @@ jobs:
             dist/hallow_*.deb
             dist/hallow-*.rpm
             dist/hallow-*.tgz
+      - name: Add the signature that machines check before an upgrade
+        run: cp "${{ steps.provenance.outputs.bundle-path }}" dist/hallow-provenance.sigstore.json
       - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true

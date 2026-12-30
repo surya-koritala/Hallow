@@ -1,0 +1,164 @@
+{
+  "id": "nagios",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "nagios/assets/logs/nagios_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "[1606472574] wproc: Registry request: name=Core Worker 39;pid=39",
+      "expected_custom": {
+        "name": "Core Worker 39",
+        "pid": 39,
+        "timestamp": 1606472574000.0,
+        "type": "wproc: Registry request"
+      },
+      "expected_message": "[1606472574] wproc: Registry request: name=Core Worker 39;pid=39",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1606472574000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[1297826474] Auto-save of retention data completed successfully.",
+      "expected_custom": {
+        "timestamp": 1297826474000.0
+      },
+      "expected_message": "Auto-save of retention data completed successfully.",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1297826474000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[1606472947] SERVICE NOTIFICATION: nagiosadmin;localhost;Root Partition;CRITICAL;notify-service-by-email;DISK CRITICAL - free space: / 2023 MB (3.56% inode=68%):",
+      "expected_custom": {
+        "level": "CRITICAL",
+        "notification": "notify-service-by-email",
+        "syslog": {
+          "appname": "Root Partition",
+          "hostname": "localhost"
+        },
+        "timestamp": 1606472947000.0,
+        "type": "SERVICE NOTIFICATION",
+        "usr": {
+          "name": "nagiosadmin"
+        }
+      },
+      "expected_message": "DISK CRITICAL - free space: / 2023 MB (3.56% inode=68%):",
+      "expected_status": "critical",
+      "expected_service": null,
+      "expected_timestamp": 1606472947000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[1606472584] SERVICE ALERT: localhost;HTTP;WARNING;HARD;4;HTTP WARNING: HTTP/1.1 401 Unauthorized - 695 bytes in 0.001 second response time",
+      "expected_custom": {
+        "attempt": 4.0,
+        "level": "WARNING",
+        "state": "HARD",
+        "syslog": {
+          "appname": "HTTP",
+          "hostname": "localhost"
+        },
+        "timestamp": 1606472584000.0,
+        "type": "SERVICE ALERT"
+      },
+      "expected_message": "HTTP WARNING: HTTP/1.1 401 Unauthorized - 695 bytes in 0.001 second response time",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1606472584000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[1606474830] SERVICE ALERT: localhost;Root Partition;CRITICAL;SOFT;2;DISK CRITICAL - free space: / 2020 MB (3.56% inode=68%):",
+      "expected_custom": {
+        "attempt": 2.0,
+        "level": "CRITICAL",
+        "state": "SOFT",
+        "syslog": {
+          "appname": "Root Partition",
+          "hostname": "localhost"
+        },
+        "timestamp": 1606474830000.0,
+        "type": "SERVICE ALERT"
+      },
+      "expected_message": "DISK CRITICAL - free space: / 2020 MB (3.56% inode=68%):",
+      "expected_status": "critical",
+      "expected_service": null,
+      "expected_timestamp": 1606474830000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[1606810725] HOST ALERT: localhost;UP;SOFT;1;PING OK - Packet loss = 0%, RTA = 0.06 ms",
+      "expected_custom": {
+        "attempt": 1.0,
+        "level": "UP",
+        "state": "SOFT",
+        "syslog": {
+          "hostname": "localhost"
+        },
+        "timestamp": 1606810725000.0,
+        "type": "HOST ALERT"
+      },
+      "expected_message": "PING OK - Packet loss = 0%, RTA = 0.06 ms",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1606810725000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[1297814400] CURRENT SERVICE STATE: ip-10-204-66-129;Disk Space;OK;HARD;1;DISK OK",
+      "expected_custom": {
+        "attempt": 1.0,
+        "level": "OK",
+        "state": "HARD",
+        "syslog": {
+          "appname": "Disk Space",
+          "hostname": "ip-10-204-66-129"
+        },
+        "timestamp": 1297814400000.0,
+        "type": "CURRENT SERVICE STATE"
+      },
+      "expected_message": "DISK OK",
+      "expected_status": "ok",
+      "expected_service": null,
+      "expected_timestamp": 1297814400000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[1297814400] CURRENT HOST STATE: domU-12-31-39-02-ED-B2;UP;HARD;1;PING OK - Packet loss = 0%, RTA = 1.68 ms",
+      "expected_custom": {
+        "attempt": 1.0,
+        "level": "UP",
+        "state": "HARD",
+        "syslog": {
+          "hostname": "domU-12-31-39-02-ED-B2"
+        },
+        "timestamp": 1297814400000.0,
+        "type": "CURRENT HOST STATE"
+      },
+      "expected_message": "PING OK - Packet loss = 0%, RTA = 1.68 ms",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1297814400000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}
