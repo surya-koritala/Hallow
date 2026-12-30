@@ -101,7 +101,7 @@ jobs:
       - name: Validate Grafana overview dashboard JSON
         run: python3 -m json.tool deploy/grafana/hallow-overview-dashboard.json >/dev/null
       - name: Verify crates.io package dry-run
-        run: cargo package --locked --allow-dirty --no-verify
+        run: cargo package --workspace --locked --allow-dirty --no-verify
       - name: Validate nfpm YAML, Homebrew formula, and systemd unit
         run: |
           ruby -ryaml -e 'YAML.safe_load(File.read("deploy/nfpm.yaml"))'
@@ -154,6 +154,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
       - name: Build and differentially test --features io-uring on Linux
         run: cargo test --lib --features io-uring io_uring_transport
+
+  network-layer-check:
+    name: Own Network Layer (Experiment)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy
+      - name: Lint and test the network layer and Hallow with it
+        run: |
+          cargo clippy -p hallow-net --all-targets -- -D warnings
+          cargo test -p hallow-net
+          cargo clippy --lib --bins --features own-net -- -D warnings
+          cargo test --lib --features own-net
 
   fips-check:
     name: Optional FIPS 140-3 Crypto Profile

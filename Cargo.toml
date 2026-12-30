@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/hnet"]
+exclude = ["fuzz", "examples"]
+
 [package]
 name = "hallow"
 version = "0.28.4"
@@ -19,8 +23,11 @@ enterprise = ["dep:argon2", "dep:openidconnect", "dep:redb", "dep:samael"]
 hw-accel = ["dep:mimalloc"]
 fips = ["rustls/fips", "tokio-rustls/fips", "hyper-rustls/fips"]
 io-uring = ["dep:tokio-uring"]
+# Our own TCP straight from the network card instead of the one of Linux (crates/hnet).
+own-net = ["dep:hnet"]
 
 [dependencies]
+hnet = { package = "hallow-net", version = "0.1.0", path = "crates/hnet", optional = true }
 ahash = { version = "0.8", default-features = false }
 aes = "0.9"
 aho-corasick = "1"

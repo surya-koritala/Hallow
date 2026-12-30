@@ -33,6 +33,8 @@ pub mod metric_transforms;
 pub mod migrate;
 pub mod obslog;
 pub mod otlp_json;
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+mod own_net;
 mod patterns;
 pub mod pii;
 pub mod pipeline;

@@ -1145,6 +1145,29 @@ impl DirectLogState {
         }
     }
 
+    /// Send `batch` at once if its destination allows it, see
+    /// [`DestinationRouter::send_at_once`].
+    #[cfg(all(feature = "own-net", target_os = "linux"))]
+    pub(crate) fn send_at_once(
+        &self,
+        batch: ReadyDirectBatch,
+    ) -> Result<impl Future<Output = ()> + Send + 'static, Box<ReadyDirectBatch>> {
+        if self.exporter_for(&batch).is_some() || self.archive_for(&batch).is_some() {
+            return Err(Box::new(batch));
+        }
+        let (dest_idx, batch_uid) = (batch.dest_idx, batch.batch_uid);
+        let sent = self
+            .destinations
+            .send_at_once(dest_idx, batch.batch, batch_uid);
+        sent.map_err(|batch| {
+            Box::new(ReadyDirectBatch {
+                dest_idx,
+                batch: *batch,
+                batch_uid,
+            })
+        })
+    }
+
     /// Hand `batch` to its destination as soon as that has room.
     pub(crate) async fn deliver(&self, batch: ReadyDirectBatch) {
         let count = batch.batch.event_count;

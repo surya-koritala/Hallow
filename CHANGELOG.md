@@ -3,6 +3,10 @@
 All notable changes to **Hallow** are documented in this file.
 
 ## [Unreleased]
+### Added (Own Network Layer, an Experiment)
+- **TCP straight from the network card (`crates/hnet`, `--features own-net`, `HALLOW_NET`):** Hallow can read syslog and send HTTP without the network code of Linux. On two cores and a 50 Gbps card of AWS it delivered 16.0 million logs of 160 bytes per second, and 9.5 million with the network code of Linux. At 1 KB it was 4.6 and 3.1 million. No log was lost.
+- **Off by default, and not in the downloads.** [`benchmarks/network-layer`](benchmarks/network-layer) has the scripts, all results and the limits.
+
 ### Added (Sign-In for the Leader)
 > **Action required if you run a leader:** It now asks people to sign in. The first start makes the account `admin` and prints its password (or takes it from `HALLOW_ADMIN_PASSWORD`). Machines that already report to a leader without a token keep working, and the console asks you to give them keys. Tokens in `[[auth.tokens]]` work as before. `--no-sign-in` brings back the old behavior for tests on one computer.
 

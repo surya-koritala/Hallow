@@ -86,6 +86,8 @@ Hallow `v0.28.4`, December 2026. Logs are counted where they arrive, and each nu
 
 At 1 KB and 3 KB Fluent Bit did not deliver every message at full speed, so it has no number there. The script and all settings are in [`benchmarks/syslog-race`](benchmarks/syslog-race).
 
+**Coming next: our own network layer.** Hallow can take packets straight from the network card, without the network code of Linux. Over a 50 Gbps network it delivered **16.0 million** logs of 160 bytes per second on two cores, and Vector delivered 1.04 million. It is an experiment, off by default, and you build it yourself: [`benchmarks/network-layer`](benchmarks/network-layer).
+
 **Crash test** (`v0.28.0`) with the disk queue always on: the process was killed three times, and all 2,405,600 confirmed logs arrived.
 
 These numbers use the direct path, which is on by default. Steps that have to remember earlier logs take the normal path, which is slower: 693,000 logs per second at 160 bytes with `v0.28.0`. The [benchmarks page](https://hallow.to/benchmarks/) shows both, along with a case where Vector is faster. Scripts are in [`benchmarks/aws`](benchmarks/aws), and reports for older versions in [`benchmarks/results`](benchmarks/results).

@@ -1203,8 +1203,34 @@ impl DestRuntime {
     }
 }
 
+/// Requests that go out at once although all places are taken, see [`DestinationRouter::send_at_once`].
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+const MOST_WITHOUT_PLACE: usize = 48;
+
+/// Counts up as long as it is there.
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+struct CountedUp(Arc<AtomicUsize>);
+
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+impl CountedUp {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(count))
+    }
+}
+
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+impl Drop for CountedUp {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 struct DestWorkerHandle {
+    /// Requests that went out without the queue and have no answer yet.
+    #[cfg(all(feature = "own-net", target_os = "linux"))]
+    at_once: Arc<AtomicUsize>,
     rt: DestRuntime,
     tx: mpsc::Sender<DestJob>,
     byte_budget: Arc<Semaphore>,
@@ -1728,6 +1754,8 @@ impl DestinationRouter {
             };
             rt.note_disk_bytes();
             workers.push(DestWorkerHandle {
+                #[cfg(all(feature = "own-net", target_os = "linux"))]
+                at_once: Arc::default(),
                 byte_budget: Arc::clone(&rt.requests.bytes),
                 encoded_slots: Arc::clone(&rt.requests.slots),
                 rt,
@@ -2337,6 +2365,62 @@ impl DestinationRouter {
             return false;
         };
         w.try_enqueue_payload(DestSignal::Logs, BatchPayload::PreEncoded(batch), batch_uid)
+    }
+
+    /// Send an encoded batch at once, without the queue, if nothing waits there and nothing is wrong.
+    /// The caller polls the future to its end: what fails goes to the queue, which tries again.
+    /// Gives the batch back if it has to go through the queue.
+    #[cfg(all(feature = "own-net", target_os = "linux"))]
+    pub(crate) fn send_at_once(
+        &self,
+        idx: usize,
+        batch: EncodedHttpBatch,
+        batch_uid: u64,
+    ) -> Result<impl Future<Output = ()> + Send + 'static, Box<EncodedHttpBatch>> {
+        let Some(handle) = self.workers.get(idx) else {
+            return Err(Box::new(batch));
+        };
+        let rt = &handle.rt;
+        let is_quiet = rt.cfg.concurrency != 1
+            && rt.cfg.on_backpressure.eq_ignore_ascii_case("block")
+            && !rt.cfg.wal_mode.trim().eq_ignore_ascii_case("always")
+            && rt.circuit_breaker.is_closed()
+            && !rt.is_behind()
+            && !rt.wal_has_waiting()
+            && !is_shutdown(&handle.shutdown_rx)
+            && batch
+                .uri
+                .parse()
+                .is_ok_and(|uri| crate::own_net::takes(&uri).is_some());
+        let payload = BatchPayload::PreEncoded(batch.clone());
+        if !is_quiet || payload.waits_for_more(rt.cfg.kind) {
+            return Err(Box::new(batch));
+        }
+        // (without a place it counts as waiting, so that a slow destination gets more requests)
+        let place = Arc::clone(&rt.requests.places).try_acquire_owned().ok();
+        if place.is_none() && handle.at_once.load(Ordering::Relaxed) >= MOST_WITHOUT_PLACE {
+            return Err(Box::new(batch));
+        }
+        let bytes = Arc::clone(&handle.byte_budget).try_acquire_many_owned(handle.cost(&payload));
+        let Ok(permit) = bytes else {
+            return Err(Box::new(batch));
+        };
+        let handle = handle.clone();
+        Ok(async move {
+            let signal = DestSignal::Logs;
+            let _place = place;
+            let _counted = CountedUp::new(&handle.at_once);
+            let job = DestJob::single(signal, payload, batch_uid, permit);
+            let (sent, result) = deliver_batch_items(&handle.rt, signal, &job.items).await;
+            sent.settle(&handle.rt, signal, &handle.dlq_seq).await;
+            if result.is_ok() {
+                handle.rt.circuit_breaker.record_success(&handle.rt.metrics);
+            } else if let Err(mpsc::error::SendError(job)) = handle.tx.send(job).await {
+                for item in &job.items {
+                    handle.persist(signal, &item.payload, item.batch_uid).await;
+                }
+            }
+        })
     }
 
     /// Backpressure-aware async enqueue of a finished, pre-encoded HTTP log batch to

@@ -95,7 +95,7 @@ pub(crate) fn without_secrets(url: &str) -> String {
 
 /// The body of `resp`, unless it is larger than `max` or takes longer than `wait`.
 pub(crate) async fn read_body(
-    resp: Response<Incoming>,
+    resp: Response<impl Body<Data = Bytes, Error = hyper::Error>>,
     max: usize,
     wait: Duration,
 ) -> Option<Bytes> {
@@ -639,6 +639,44 @@ impl Body for RequestBody {
     }
 }
 
+/// The body of an answer: from the network of Linux, or from our own layer.
+#[derive(Debug)]
+pub enum AnswerBody {
+    Linux(Incoming),
+    Own(Full<Bytes>),
+}
+
+impl Body for AnswerBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        match self.get_mut() {
+            Self::Linux(body) => Pin::new(body).poll_frame(cx),
+            Self::Own(body) => Pin::new(body)
+                .poll_frame(cx)
+                .map_err(|never| match never {}),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Linux(body) => body.is_end_stream(),
+            Self::Own(body) => body.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Linux(body) => body.size_hint(),
+            Self::Own(body) => body.size_hint(),
+        }
+    }
+}
+
 const MAX_H2_CLIENTS: usize = 16;
 const STREAMS_PER_H2_CLIENT: usize = 8;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -898,6 +936,26 @@ impl HallowHttpClient {
                 Some(endpoint) => Box::pin(send_via_proxy(&pool, &endpoint, req)).await,
             }
         }
+    }
+
+    /// Send logs: over our own network layer if it is on and can reach the address, or as
+    /// [`Self::request`] does it.
+    ///
+    /// # Errors
+    /// As [`Self::request`].
+    pub async fn send_logs(
+        &self,
+        req: Request<RequestBody>,
+    ) -> Result<Response<AnswerBody>, HttpClientError> {
+        #[cfg(all(feature = "own-net", target_os = "linux"))]
+        if self.pool.primary.is_some()
+            && let Some(to) = crate::own_net::takes(req.uri())
+            && self.proxy_config.resolve_for_uri(req.uri()).is_none()
+        {
+            let answer = crate::own_net::send(to, req).await?;
+            return Ok(answer.map(AnswerBody::Own));
+        }
+        Ok(self.request(req).await?.map(AnswerBody::Linux))
     }
 
     /// Issue an HTTP/HTTPS `GET` request to `uri`.

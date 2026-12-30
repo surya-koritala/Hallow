@@ -1457,6 +1457,7 @@ dependencies = [
  "futures-util",
  "gethostname",
  "glob",
+ "hallow-net",
  "http",
  "http-body-util",
  "hyper",
@@ -1501,6 +1502,14 @@ dependencies = [
  "wide",
  "yaml-rust2",
  "zstd",
+]
+
+[[package]]
+name = "hallow-net"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "libc",
 ]
 
 [[package]]

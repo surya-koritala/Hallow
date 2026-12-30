@@ -1,0 +1,14 @@
+[package]
+name = "hallow-net"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "TCP for Hallow straight from the network card (AF_XDP), without the network code of Linux"
+repository = "https://github.com/surya-koritala/Hallow"
+
+[lib]
+name = "hnet"
+
+[dependencies]
+bytes = "1"
+libc = "0.2"

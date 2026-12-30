@@ -2411,7 +2411,7 @@ async fn send_http_destination_batch_with_auth(
         };
 
         let mut retry_after = None;
-        let res = tokio::time::timeout(timeout, client.request(req)).await;
+        let res = tokio::time::timeout(timeout, client.send_logs(req)).await;
         match res {
             Ok(Ok(resp)) if is_grpc && resp.status() == StatusCode::OK => {
                 let hdr_status = resp
@@ -5696,6 +5696,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn retry_after_is_honored_and_bounded_on_shutdown() {
         let hdr = |v: &[u8]| {
             let mut m = http::HeaderMap::new();
