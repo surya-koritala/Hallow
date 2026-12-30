@@ -9,7 +9,7 @@
 //! `Kafka/Redpanda`, `Syslog`, `Webhook`, etc.).
 
 use crate::arena::KeptSpan;
-use crate::cold::build_object_store;
+use crate::cold::{LOG_BODY_ELIDED_META_KEY, build_object_store, restore_log_body};
 use crate::config::ColdTapConfig;
 use crate::destinations::tryout::send_once;
 use crate::destinations::wire_sinks::Wires;
@@ -703,7 +703,7 @@ fn dict_bytes_at<'a>(batch: &'a RecordBatch, col_name: &str, row: usize) -> &'a 
     b""
 }
 
-#[allow(clippy::cast_sign_loss)]
+#[allow(clippy::cast_sign_loss, clippy::too_many_lines)]
 fn extract_parquet_log_batches(
     raw: Bytes,
     filter: &CompiledFilter,
@@ -714,6 +714,14 @@ fn extract_parquet_log_batches(
         report.failures += 1;
         return Vec::new();
     };
+    let body_elided = builder
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .is_some_and(|kvs| {
+            kvs.iter()
+                .any(|kv| kv.key == LOG_BODY_ELIDED_META_KEY && kv.value.as_deref() == Some("1"))
+        });
     let Ok(reader) = builder.with_batch_size(4096).build() else {
         report.failures += 1;
         return Vec::new();
@@ -721,6 +729,7 @@ fn extract_parquet_log_batches(
 
     let mut out = Vec::new();
     let mut packer = LogBatchFramer::new(batch_size);
+    let mut restored_buf = Vec::new();
 
     for batch_res in reader {
         let Ok(batch) = batch_res else {
@@ -782,6 +791,11 @@ fn extract_parquet_log_batches(
                 continue;
             }
             report.rows_matched += 1;
+            let raw_log_record = if body_elided {
+                restore_log_body(raw_col.value(row), body.as_bytes(), &mut restored_buf)
+            } else {
+                raw_col.value(row)
+            };
             let of_service;
             packer.push(&EmittedLog {
                 raw_resource: match dict_bytes_at(&batch, "raw_resource", row) {
@@ -792,7 +806,7 @@ fn extract_parquet_log_batches(
                     resource => resource,
                 },
                 raw_scope: dict_bytes_at(&batch, "raw_scope", row),
-                raw_log_record: raw_col.value(row),
+                raw_log_record,
                 again: None,
             });
             if packer.should_flush()
@@ -1298,6 +1312,123 @@ mod tests {
             found.push((log.service_name.to_vec(), log.body.to_vec()));
         });
         assert_eq!(found, [(b"shop".to_vec(), b"hi".to_vec())]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn old_unelided_and_new_elided_parquet_files_replay_identical_bytes() {
+        let filter = CompiledFilter::from_req(&ReplayRequest::default()).unwrap();
+        let resource = resource_of("firewall");
+        let mut lr_valid = vec![(1u8 << 3) | 1];
+        lr_valid.extend_from_slice(&1_736_935_200_000_000_000u64.to_le_bytes());
+        let mut any_valid = Vec::new();
+        append_len_field(
+            1,
+            "allow src=10.0.0.1 caf\u{00e9}".as_bytes(),
+            &mut any_valid,
+        );
+        append_len_field(5, &any_valid, &mut lr_valid);
+
+        let mut lr_odd = vec![(1u8 << 3) | 1];
+        lr_odd.extend_from_slice(&1_736_935_200_000_000_001u64.to_le_bytes());
+        let mut any_odd = Vec::new();
+        append_len_field(1, b"odd \xff\xfe bytes", &mut any_odd);
+        append_len_field(5, &any_odd, &mut lr_odd);
+
+        let mut framer = LogBatchFramer::new(10);
+        framer.push(&EmittedLog {
+            raw_resource: &resource,
+            raw_scope: b"\x0a\x02fw",
+            raw_log_record: &lr_valid,
+            again: None,
+        });
+        framer.push(&EmittedLog {
+            raw_resource: &resource,
+            raw_scope: b"\x0a\x02fw",
+            raw_log_record: &lr_odd,
+            again: None,
+        });
+        let (expected_wire, _) = framer.take_batch().unwrap();
+
+        // 1. New format (body elided in raw_otlp_log + LOG_BODY_ELIDED_META_KEY = "1").
+        let mut batcher = LogArrowBatcher::new(10, 4096, Duration::ZERO);
+        let _ =
+            scan_export_logs_request(&expected_wire, |log| batcher.push_log(&log, Instant::now()));
+        let new_batch = batcher.finish_batch(1).unwrap().unwrap().batch;
+        let new_pq = encode_parquet_zstd(&new_batch, 1).unwrap();
+        let mut new_rep = ReplayReport::default();
+        let new_out = extract_parquet_log_batches(new_pq, &filter, 10, &mut new_rep);
+        assert_eq!((new_out.len(), new_rep.failures), (1, 0));
+        assert_eq!(new_out[0].0, expected_wire);
+
+        // 2. Old format (full raw_otlp_log, no LOG_BODY_ELIDED_META_KEY metadata).
+        let schema = crate::cold::log_arrow_schema();
+        let mut ts =
+            arrow_array::builder::TimestampNanosecondBuilder::with_capacity(2).with_timezone("UTC");
+        let mut obs =
+            arrow_array::builder::TimestampNanosecondBuilder::with_capacity(2).with_timezone("UTC");
+        let mut sev = arrow_array::builder::UInt8Builder::with_capacity(2);
+        let mut sev_t =
+            arrow_array::builder::StringDictionaryBuilder::<Int32Type>::with_capacity(2, 2, 16);
+        let mut svc =
+            arrow_array::builder::StringDictionaryBuilder::<Int32Type>::with_capacity(2, 2, 16);
+        let mut tid = arrow_array::builder::BinaryBuilder::with_capacity(2, 0);
+        let mut sid = arrow_array::builder::BinaryBuilder::with_capacity(2, 0);
+        let mut body = arrow_array::builder::StringBuilder::with_capacity(2, 64);
+        let mut raw_col = arrow_array::builder::BinaryBuilder::with_capacity(2, 128);
+        let mut res_col =
+            arrow_array::builder::BinaryDictionaryBuilder::<Int32Type>::with_capacity(2, 2, 64);
+        let mut scp_col =
+            arrow_array::builder::BinaryDictionaryBuilder::<Int32Type>::with_capacity(2, 2, 16);
+        for (t, b, r) in [
+            (
+                1_736_935_200_000_000_000i64,
+                "allow src=10.0.0.1 caf\u{00e9}",
+                lr_valid.as_slice(),
+            ),
+            (
+                1_736_935_200_000_000_001i64,
+                "odd \u{FFFD}\u{FFFD} bytes",
+                lr_odd.as_slice(),
+            ),
+        ] {
+            ts.append_value(t);
+            obs.append_value(0);
+            sev.append_value(0);
+            sev_t.append_value("");
+            svc.append_value("firewall");
+            tid.append_null();
+            sid.append_null();
+            body.append_value(b);
+            raw_col.append_value(r);
+            res_col.append_value(&resource);
+            scp_col.append_value(b"\x0a\x02fw");
+        }
+        let old_batch = RecordBatch::try_new(
+            std::sync::Arc::clone(&schema),
+            vec![
+                std::sync::Arc::new(ts.finish()),
+                std::sync::Arc::new(obs.finish()),
+                std::sync::Arc::new(sev.finish()),
+                std::sync::Arc::new(sev_t.finish()),
+                std::sync::Arc::new(svc.finish()),
+                std::sync::Arc::new(tid.finish()),
+                std::sync::Arc::new(sid.finish()),
+                std::sync::Arc::new(body.finish()),
+                std::sync::Arc::new(raw_col.finish()),
+                std::sync::Arc::new(res_col.finish()),
+                std::sync::Arc::new(scp_col.finish()),
+            ],
+        )
+        .unwrap();
+        let mut old_buf = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(&mut old_buf, schema, None).unwrap();
+        writer.write(&old_batch).unwrap();
+        writer.close().unwrap();
+        let mut old_rep = ReplayReport::default();
+        let old_out = extract_parquet_log_batches(Bytes::from(old_buf), &filter, 10, &mut old_rep);
+        assert_eq!((old_out.len(), old_rep.failures), (1, 0));
+        assert_eq!(old_out[0].0, expected_wire);
     }
 
     #[test]

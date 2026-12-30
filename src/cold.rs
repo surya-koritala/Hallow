@@ -18,22 +18,23 @@ use crate::exporter::ExportKind;
 use crate::obslog::RateLimitedLog;
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::search_index::{BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, TrigramSet};
+use crate::sources::severity_named;
 use crate::wire::{
-    LogRecordView, SpanView, append_len_field, extract_resource_service_name, read_fixed64,
-    read_len_delimited, read_tag, read_varint, scan_export_logs_request, scan_export_trace_request,
-    skip_field,
+    LogRecordView, MAX_WIRE_DEPTH, SpanView, WireError, append_len_field, encode_varint,
+    extract_resource_service_name, read_fixed64, read_len_delimited, read_tag, read_varint,
+    scan_export_logs_request, scan_export_trace_request, skip_field,
 };
-use crate::word_index::{
-    CHUNK_ROWS, WORD_INDEX_META_KEY, WordIndexBuilder, service_key, trace_id_key,
-};
+use crate::word_index::{CHUNK_ROWS, WordIndexBuilder, service_key, trace_id_key};
 use arrow_array::builder::{
     BinaryBuilder, BinaryDictionaryBuilder, FixedSizeBinaryBuilder, Float64Builder, Int8Builder,
-    Int64Builder, StringBuilder, StringDictionaryBuilder, TimestampNanosecondBuilder, UInt8Builder,
-    UInt16Builder,
+    Int32Builder, Int64Builder, StringBuilder, StringDictionaryBuilder, TimestampNanosecondBuilder,
+    UInt8Builder, UInt16Builder,
 };
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, TimestampNanosecondType};
-use arrow_array::{BooleanArray, RecordBatch};
+use arrow_array::{
+    Array, BinaryArray, BooleanArray, DictionaryArray, Int32Array, RecordBatch, StringArray,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow_select::filter::filter_record_batch;
 use bytes::Bytes;
@@ -44,11 +45,11 @@ use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::ArrowWriter;
-use parquet::basic::{Compression, ZstdLevel};
+use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::hash::{BuildHasher as _, RandomState};
@@ -68,6 +69,406 @@ static COLD_DROP_LOG: RateLimitedLog = RateLimitedLog::new();
 const WIRE_VARINT: u8 = 0;
 const WIRE_I64: u8 = 1;
 const WIRE_LEN: u8 = 2;
+
+/// Parquet key/value metadata flag indicating that canonical UTF-8 `string_value` log bodies
+/// (field 5) were replaced in `raw_otlp_log` with an empty `AnyValue` marker (`0x2a 0x00`) and
+/// must be restored from the `body` column on replay.
+pub const LOG_BODY_ELIDED_META_KEY: &str = "hallow.raw_log_body_elided.v1";
+
+/// Valid empty protobuf `AnyValue` for `LogRecord.body` (field 5, length 0).
+const ELIDED_BODY_FIELD: [u8; 2] = [0x2a, 0x00];
+
+#[inline]
+const fn varint_len(mut v: usize) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+fn extract_any_value_string(buf: &[u8], depth: usize) -> Result<(Option<&[u8]>, bool), WireError> {
+    if depth >= MAX_WIRE_DEPTH {
+        return Err(WireError::MaxDepthExceeded);
+    }
+    let mut out = None;
+    let mut fields = 0usize;
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let (fnum, wt) = read_tag(buf, &mut pos)?;
+        fields += 1;
+        if fnum == 1 && wt == WIRE_LEN {
+            out = Some(read_len_delimited(buf, &mut pos)?);
+        } else {
+            skip_field(buf, &mut pos, wt)?;
+        }
+    }
+    let canonical =
+        fields == 1 && out.is_some_and(|s| buf.len() == 1 + varint_len(s.len()) + s.len());
+    Ok((out, canonical))
+}
+
+/// Locate a single canonical non-empty `string_value` body field (field 5) in `raw` so it can be
+/// replaced in place with [`ELIDED_BODY_FIELD`] and reconstructed bit-for-bit on replay.
+fn elide_log_body_range(raw: &[u8], body: &[u8]) -> Option<(usize, usize)> {
+    if body.is_empty() || raw.len() < 4 {
+        return None;
+    }
+    let expected_any_len = 1 + varint_len(body.len()) + body.len();
+    let expected_field_len = 1 + varint_len(expected_any_len) + expected_any_len;
+    let mut found: Option<(usize, usize)> = None;
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let start = pos;
+        let (fnum, wt) = read_tag(raw, &mut pos).ok()?;
+        if fnum == 5 {
+            if wt != WIRE_LEN || found.is_some() {
+                return None;
+            }
+            let any_bytes = read_len_delimited(raw, &mut pos).ok()?;
+            if pos - start != expected_field_len || any_bytes.len() != expected_any_len {
+                return None;
+            }
+            let (extracted, canonical) = extract_any_value_string(any_bytes, 1).ok()?;
+            if !canonical || extracted != Some(body) {
+                return None;
+            }
+            found = Some((start, pos));
+        } else {
+            skip_field(raw, &mut pos, wt).ok()?;
+        }
+    }
+    found
+}
+
+/// Restore an elided `string_value` body into `raw` in place of its `[0x2a, 0x00]` marker.
+/// Returns `raw` untouched if `body` is empty or `raw` does not contain a single empty field 5.
+pub(crate) fn restore_log_body<'a>(
+    raw: &'a [u8],
+    body: &[u8],
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    if body.is_empty() || raw.len() < ELIDED_BODY_FIELD.len() {
+        return raw;
+    }
+    let mut marker: Option<std::ops::Range<usize>> = None;
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let start = pos;
+        let Ok((fnum, wt)) = read_tag(raw, &mut pos) else {
+            return raw;
+        };
+        if fnum == 5 {
+            if wt != WIRE_LEN || marker.is_some() {
+                return raw;
+            }
+            let Ok(any_bytes) = read_len_delimited(raw, &mut pos) else {
+                return raw;
+            };
+            if !any_bytes.is_empty() || pos - start != ELIDED_BODY_FIELD.len() {
+                return raw;
+            }
+            marker = Some(start..pos);
+        } else if skip_field(raw, &mut pos, wt).is_err() {
+            return raw;
+        }
+    }
+    let Some(range) = marker else {
+        return raw;
+    };
+    let any_len = 1 + varint_len(body.len()) + body.len();
+    let field_len = 1 + varint_len(any_len) + any_len;
+    scratch.clear();
+    scratch.reserve(raw.len() - range.len() + field_len);
+    scratch.extend_from_slice(&raw[..range.start]);
+    scratch.push(0x2a);
+    encode_varint(any_len as u64, scratch);
+    scratch.push(0x0a);
+    encode_varint(body.len() as u64, scratch);
+    scratch.extend_from_slice(body);
+    scratch.extend_from_slice(&raw[range.end..]);
+    scratch.as_slice()
+}
+
+/// Non-null `Dictionary<Int32, Utf8>` builder with last-value caching and bulk key runs.
+struct FastStringDictBuilder {
+    keys: Vec<i32>,
+    values: StringBuilder,
+    map: HashMap<Box<str>, i32>,
+    last_key: Option<i32>,
+    last_value: String,
+}
+
+impl FastStringDictBuilder {
+    fn with_capacity(key_cap: usize, dict_items: usize, dict_bytes: usize) -> Self {
+        Self {
+            keys: Vec::with_capacity(key_cap),
+            values: StringBuilder::with_capacity(dict_items, dict_bytes),
+            map: HashMap::with_capacity(dict_items),
+            last_key: None,
+            last_value: String::new(),
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, value: &str) -> i32 {
+        if let Some(key) = self.last_key
+            && self.last_value == value
+        {
+            return key;
+        }
+        let key = if let Some(&key) = self.map.get(value) {
+            key
+        } else {
+            let next = i32::try_from(self.map.len()).unwrap_or(i32::MAX);
+            self.values.append_value(value);
+            self.map.insert(Box::<str>::from(value), next);
+            next
+        };
+        self.last_value.clear();
+        self.last_value.push_str(value);
+        self.last_key = Some(key);
+        key
+    }
+
+    #[inline]
+    fn append_value(&mut self, value: &str) {
+        let key = self.intern(value);
+        self.keys.push(key);
+    }
+
+    #[inline]
+    fn append_key_n(&mut self, key: i32, count: usize) {
+        self.keys.resize(self.keys.len() + count, key);
+    }
+
+    fn finish(&mut self) -> Result<DictionaryArray<Int32Type>, ColdTapError> {
+        let keys = Int32Array::from(std::mem::take(&mut self.keys));
+        let values = Arc::new(self.values.finish());
+        self.map.clear();
+        self.last_key = None;
+        self.last_value.clear();
+        DictionaryArray::<Int32Type>::try_new(keys, values)
+            .map_err(|e| ColdTapError::Arrow(e.to_string()))
+    }
+}
+
+/// Nullable `Dictionary<Int32, Binary>` builder with all-null and all-non-null fast paths.
+struct FastBinaryDictBuilder {
+    all_null_len: usize,
+    keys: Vec<i32>,
+    nullable: Option<Int32Builder>,
+    values: BinaryBuilder,
+    map: HashMap<Box<[u8]>, i32>,
+    last_key: Option<i32>,
+    last_value: Vec<u8>,
+}
+
+impl FastBinaryDictBuilder {
+    fn with_capacity(dict_items: usize, dict_bytes: usize) -> Self {
+        Self {
+            all_null_len: 0,
+            keys: Vec::new(),
+            nullable: None,
+            values: BinaryBuilder::with_capacity(dict_items, dict_bytes),
+            map: HashMap::with_capacity(dict_items),
+            last_key: None,
+            last_value: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn intern_option(&mut self, value: Option<&[u8]>) -> Option<i32> {
+        let bytes = value.filter(|b| !b.is_empty())?;
+        if let Some(key) = self.last_key
+            && self.last_value.as_slice() == bytes
+        {
+            return Some(key);
+        }
+        let key = if let Some(&key) = self.map.get(bytes) {
+            key
+        } else {
+            let next = i32::try_from(self.map.len()).unwrap_or(i32::MAX);
+            self.values.append_value(bytes);
+            self.map.insert(Box::<[u8]>::from(bytes), next);
+            next
+        };
+        self.last_value.clear();
+        self.last_value.extend_from_slice(bytes);
+        self.last_key = Some(key);
+        Some(key)
+    }
+
+    #[inline]
+    fn append_option(&mut self, value: Option<&[u8]>) {
+        let key = self.intern_option(value);
+        self.append_key_option_n(key, 1);
+    }
+
+    fn spill_to_nullable(&mut self, extra: usize) -> &mut Int32Builder {
+        self.nullable.get_or_insert_with(|| {
+            let mut b = Int32Builder::with_capacity(self.all_null_len + self.keys.len() + extra);
+            for _ in 0..self.all_null_len {
+                b.append_null();
+            }
+            self.all_null_len = 0;
+            for &k in &self.keys {
+                b.append_value(k);
+            }
+            self.keys.clear();
+            b
+        })
+    }
+
+    #[inline]
+    fn append_key_option_n(&mut self, key: Option<i32>, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if let Some(b) = &mut self.nullable {
+            match key {
+                Some(k) => {
+                    for _ in 0..count {
+                        b.append_value(k);
+                    }
+                }
+                None => {
+                    for _ in 0..count {
+                        b.append_null();
+                    }
+                }
+            }
+            return;
+        }
+        match key {
+            Some(k) if self.all_null_len == 0 => {
+                self.keys.resize(self.keys.len() + count, k);
+            }
+            None if self.keys.is_empty() => {
+                self.all_null_len += count;
+            }
+            Some(k) => {
+                let b = self.spill_to_nullable(count);
+                for _ in 0..count {
+                    b.append_value(k);
+                }
+            }
+            None => {
+                let b = self.spill_to_nullable(count);
+                for _ in 0..count {
+                    b.append_null();
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<DictionaryArray<Int32Type>, ColdTapError> {
+        let keys = if let Some(mut b) = self.nullable.take() {
+            b.finish()
+        } else if self.all_null_len > 0 {
+            let mut b = Int32Builder::with_capacity(self.all_null_len);
+            for _ in 0..self.all_null_len {
+                b.append_null();
+            }
+            self.all_null_len = 0;
+            b.finish()
+        } else {
+            Int32Array::from(std::mem::take(&mut self.keys))
+        };
+        let values = Arc::new(self.values.finish());
+        self.map.clear();
+        self.last_key = None;
+        self.last_value.clear();
+        DictionaryArray::<Int32Type>::try_new(keys, values)
+            .map_err(|e| ColdTapError::Arrow(e.to_string()))
+    }
+}
+
+/// Nullable `Binary` builder that avoids allocating data buffers when all rows are null.
+struct LazyBinaryBuilder {
+    null_prefix: usize,
+    inner: Option<BinaryBuilder>,
+    row_cap: usize,
+    data_cap: usize,
+}
+
+impl LazyBinaryBuilder {
+    const fn with_capacity(row_cap: usize, data_cap: usize) -> Self {
+        Self {
+            null_prefix: 0,
+            inner: None,
+            row_cap,
+            data_cap,
+        }
+    }
+
+    #[inline]
+    fn append_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            if let Some(b) = &mut self.inner {
+                b.append_null();
+            } else {
+                self.null_prefix += 1;
+            }
+            return;
+        }
+        let b = self.inner.get_or_insert_with(|| {
+            let mut b =
+                BinaryBuilder::with_capacity(self.row_cap.max(self.null_prefix + 1), self.data_cap);
+            for _ in 0..self.null_prefix {
+                b.append_null();
+            }
+            self.null_prefix = 0;
+            b
+        });
+        b.append_value(bytes);
+    }
+
+    fn finish(&mut self) -> BinaryArray {
+        if let Some(mut b) = self.inner.take() {
+            b.finish()
+        } else {
+            let mut b = BinaryBuilder::with_capacity(self.null_prefix, 0);
+            for _ in 0..self.null_prefix {
+                b.append_null();
+            }
+            self.null_prefix = 0;
+            b.finish()
+        }
+    }
+}
+
+/// Validate the entire accumulated body byte buffer as UTF-8 in one pass. If any row holds invalid
+/// UTF-8, lossily convert only those rows and restore their exact original bytes into
+/// `raw_otlp_log` so replay remains lossless.
+fn finish_body_and_raw(
+    raw_body: &BinaryArray,
+    raw_otlp: BinaryArray,
+) -> (StringArray, BinaryArray) {
+    let (offsets, values, nulls) = raw_body.clone().into_parts();
+    if let Ok(utf8) = StringArray::try_new(offsets, values, nulls) {
+        return (utf8, raw_otlp);
+    }
+    let rows = raw_body.len();
+    let mut body_out = StringBuilder::with_capacity(rows, raw_body.value_data().len());
+    let mut raw_out = BinaryBuilder::with_capacity(rows, raw_otlp.value_data().len());
+    let mut scratch = Vec::new();
+    for r in 0..rows {
+        let b = raw_body.value(r);
+        let raw = raw_otlp.value(r);
+        if let Ok(s) = std::str::from_utf8(b) {
+            body_out.append_value(s);
+            raw_out.append_value(raw);
+        } else {
+            let lossy = String::from_utf8_lossy(b);
+            body_out.append_value(lossy.as_ref());
+            let restored = restore_log_body(raw, b, &mut scratch);
+            raw_out.append_value(restored);
+        }
+    }
+    (body_out.finish(), raw_out.finish())
+}
 
 /// Errors returned when building Arrow batches, encoding Parquet, or initializing/writing cold storage.
 #[derive(Debug)]
@@ -166,14 +567,15 @@ pub struct LogArrowBatcher {
     time_unix_nano: TimestampNanosecondBuilder,
     observed_time_unix_nano: TimestampNanosecondBuilder,
     severity_number: UInt8Builder,
-    severity_text: StringDictionaryBuilder<Int32Type>,
-    service_name: StringDictionaryBuilder<Int32Type>,
-    trace_id: BinaryBuilder,
-    span_id: BinaryBuilder,
-    body: StringBuilder,
+    severity_text: FastStringDictBuilder,
+    service_name: FastStringDictBuilder,
+    trace_id: LazyBinaryBuilder,
+    span_id: LazyBinaryBuilder,
+    body: BinaryBuilder,
     raw_otlp_log: BinaryBuilder,
-    raw_resource: BinaryDictionaryBuilder<Int32Type>,
-    raw_scope: BinaryDictionaryBuilder<Int32Type>,
+    raw_resource: FastBinaryDictBuilder,
+    raw_scope: FastBinaryDictBuilder,
+    raw_scratch: Vec<u8>,
 }
 
 impl fmt::Debug for LogArrowBatcher {
@@ -192,7 +594,8 @@ impl LogArrowBatcher {
         let max_rows = max_rows.max(1);
         let max_bytes = max_bytes.max(1024);
         let cap = max_rows.clamp(1, 32_768);
-        let data_cap = (max_bytes / 2).clamp(4096, 16 * 1024 * 1024);
+        let body_cap = (max_bytes / 2).clamp(4096, 16 * 1024 * 1024);
+        let raw_cap = (max_bytes / 4).clamp(4096, 8 * 1024 * 1024);
         Self {
             schema: log_arrow_schema(),
             max_rows,
@@ -206,14 +609,15 @@ impl LogArrowBatcher {
             observed_time_unix_nano: TimestampNanosecondBuilder::with_capacity(cap)
                 .with_timezone("UTC"),
             severity_number: UInt8Builder::with_capacity(cap),
-            severity_text: StringDictionaryBuilder::with_capacity(cap, 32, 256),
-            service_name: StringDictionaryBuilder::with_capacity(cap, 64, 1024),
-            trace_id: BinaryBuilder::with_capacity(cap, cap * 4),
-            span_id: BinaryBuilder::with_capacity(cap, cap * 2),
-            body: StringBuilder::with_capacity(cap, data_cap),
-            raw_otlp_log: BinaryBuilder::with_capacity(cap, data_cap),
-            raw_resource: BinaryDictionaryBuilder::with_capacity(cap, 64, 4096),
-            raw_scope: BinaryDictionaryBuilder::with_capacity(cap, 16, 256),
+            severity_text: FastStringDictBuilder::with_capacity(cap, 32, 256),
+            service_name: FastStringDictBuilder::with_capacity(cap, 64, 1024),
+            trace_id: LazyBinaryBuilder::with_capacity(cap, cap * 4),
+            span_id: LazyBinaryBuilder::with_capacity(cap, cap * 2),
+            body: BinaryBuilder::with_capacity(cap, body_cap),
+            raw_otlp_log: BinaryBuilder::with_capacity(cap, raw_cap),
+            raw_resource: FastBinaryDictBuilder::with_capacity(64, 4096),
+            raw_scope: FastBinaryDictBuilder::with_capacity(16, 256),
+            raw_scratch: Vec::new(),
         }
     }
 
@@ -221,19 +625,22 @@ impl LogArrowBatcher {
     /// power-of-2 reallocation staircases (`128K -> 256K -> ... -> 16M`) that fragment allocators.
     fn reset_builders(&mut self) {
         let cap = self.max_rows.clamp(1, 32_768);
-        let data_cap = (self.max_bytes / 2).clamp(4096, 16 * 1024 * 1024);
+        let body_cap = (self.max_bytes / 2).clamp(4096, 16 * 1024 * 1024);
+        let raw_cap = (self.max_bytes / 4).clamp(4096, 8 * 1024 * 1024);
         self.time_unix_nano = TimestampNanosecondBuilder::with_capacity(cap).with_timezone("UTC");
         self.observed_time_unix_nano =
             TimestampNanosecondBuilder::with_capacity(cap).with_timezone("UTC");
         self.severity_number = UInt8Builder::with_capacity(cap);
-        self.severity_text = StringDictionaryBuilder::with_capacity(cap, 32, 256);
-        self.service_name = StringDictionaryBuilder::with_capacity(cap, 64, 1024);
-        self.trace_id = BinaryBuilder::with_capacity(cap, cap * 4);
-        self.span_id = BinaryBuilder::with_capacity(cap, cap * 2);
-        self.body = StringBuilder::with_capacity(cap, data_cap);
-        self.raw_otlp_log = BinaryBuilder::with_capacity(cap, data_cap);
-        self.raw_resource = BinaryDictionaryBuilder::with_capacity(cap, 64, 4096);
-        self.raw_scope = BinaryDictionaryBuilder::with_capacity(cap, 16, 256);
+        self.severity_text = FastStringDictBuilder::with_capacity(cap, 32, 256);
+        self.service_name = FastStringDictBuilder::with_capacity(cap, 64, 1024);
+        self.trace_id = LazyBinaryBuilder::with_capacity(cap, cap * 4);
+        self.span_id = LazyBinaryBuilder::with_capacity(cap, cap * 2);
+        self.body = BinaryBuilder::with_capacity(cap, body_cap);
+        self.raw_otlp_log = BinaryBuilder::with_capacity(cap, raw_cap);
+        self.raw_resource = FastBinaryDictBuilder::with_capacity(64, 4096);
+        self.raw_scope = FastBinaryDictBuilder::with_capacity(16, 256);
+        self.raw_scratch.clear();
+        self.raw_scratch.shrink_to(4096);
     }
 
     /// Number of logs currently accumulated in this batch.
@@ -242,12 +649,32 @@ impl LogArrowBatcher {
         self.row_count
     }
 
-    /// Append one scanned OTLP `LogRecordView` into the columnar Arrow builders.
-    pub fn push_log(&mut self, log: &LogRecordView<'_>, now: Instant) {
-        let ts = if log.time_unix_nano > 0 {
-            log.time_unix_nano
+    #[inline]
+    fn append_raw_log_elided(&mut self, raw: &[u8], elide_range: Option<(usize, usize)>) {
+        if let Some((start, end)) = elide_range {
+            self.raw_scratch.clear();
+            self.raw_scratch
+                .reserve(raw.len() - (end - start) + ELIDED_BODY_FIELD.len());
+            self.raw_scratch.extend_from_slice(&raw[..start]);
+            self.raw_scratch.extend_from_slice(&ELIDED_BODY_FIELD);
+            self.raw_scratch.extend_from_slice(&raw[end..]);
+            self.raw_otlp_log.append_value(&self.raw_scratch);
         } else {
-            log.observed_time_unix_nano
+            self.raw_otlp_log.append_value(raw);
+        }
+    }
+
+    #[inline]
+    fn record_log_timing(
+        &mut self,
+        time_unix_nano: u64,
+        observed_time_unix_nano: u64,
+        now: Instant,
+    ) {
+        let ts = if time_unix_nano > 0 {
+            time_unix_nano
+        } else {
+            observed_time_unix_nano
         };
         if self.first_log_at.is_none() {
             self.first_log_at = Some(now);
@@ -255,6 +682,11 @@ impl LogArrowBatcher {
         } else if ts > 0 && (self.min_ts_unix_ns == 0 || ts < self.min_ts_unix_ns) {
             self.min_ts_unix_ns = ts;
         }
+    }
+
+    /// Append one scanned OTLP `LogRecordView` into the columnar Arrow builders.
+    pub fn push_log(&mut self, log: &LogRecordView<'_>, now: Instant) {
+        self.record_log_timing(log.time_unix_nano, log.observed_time_unix_nano, now);
 
         let ts_i64 = i64::try_from(log.time_unix_nano).unwrap_or(i64::MAX);
         let obs_i64 = i64::try_from(log.observed_time_unix_nano).unwrap_or(i64::MAX);
@@ -268,19 +700,11 @@ impl LogArrowBatcher {
             .filter(|s| !s.is_empty())
             .unwrap_or("unknown");
         self.service_name.append_value(svc);
-        if log.trace_id.is_empty() {
-            self.trace_id.append_null();
-        } else {
-            self.trace_id.append_value(log.trace_id);
-        }
-        if log.span_id.is_empty() {
-            self.span_id.append_null();
-        } else {
-            self.span_id.append_value(log.span_id);
-        }
-        let body_lossy = String::from_utf8_lossy(log.body);
-        self.body.append_value(body_lossy.as_ref());
-        self.raw_otlp_log.append_value(log.raw_log_record);
+        self.trace_id.append_bytes(log.trace_id);
+        self.span_id.append_bytes(log.span_id);
+        self.body.append_value(log.body);
+        let elide = elide_log_body_range(log.raw_log_record, log.body);
+        self.append_raw_log_elided(log.raw_log_record, elide);
         self.raw_resource
             .append_option(Some(log.raw_resource).filter(|bytes| !bytes.is_empty()));
         self.raw_scope
@@ -288,6 +712,195 @@ impl LogArrowBatcher {
 
         self.row_count += 1;
         self.approx_bytes += 48 + log.body.len() + log.raw_log_record.len();
+    }
+
+    /// Parse raw OTLP `ExportLogsServiceRequest` wire bytes directly into the columnar builders in
+    /// one pass: resource/scope dictionaries are interned once per envelope and canonical log
+    /// bodies are elided without rescanning each `LogRecord`.
+    fn push_otlp_logs_wire(&mut self, buf: &[u8], now: Instant) -> Result<(), WireError> {
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let (fnum, wt) = read_tag(buf, &mut pos)?;
+            if fnum == 1 && wt == WIRE_LEN {
+                let rl = read_len_delimited(buf, &mut pos)?;
+                self.push_resource_logs_wire(rl, now)?;
+            } else {
+                skip_field(buf, &mut pos, wt)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_resource_logs_wire(&mut self, rl: &[u8], now: Instant) -> Result<(), WireError> {
+        let mut raw_resource: &[u8] = &[];
+        let mut service_name: &[u8] = &[];
+        let mut pos = 0usize;
+        while pos < rl.len() {
+            let (fnum, wt) = read_tag(rl, &mut pos)?;
+            if fnum == 1 && wt == WIRE_LEN {
+                let res = read_len_delimited(rl, &mut pos)?;
+                raw_resource = res;
+                let svc = extract_resource_service_name(res)?;
+                if !svc.is_empty() {
+                    service_name = svc;
+                }
+            } else {
+                skip_field(rl, &mut pos, wt)?;
+            }
+        }
+        let svc = std::str::from_utf8(service_name)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let svc_key = self.service_name.intern(svc);
+        let res_key = self
+            .raw_resource
+            .intern_option(Some(raw_resource).filter(|b| !b.is_empty()));
+
+        pos = 0;
+        while pos < rl.len() {
+            let (fnum, wt) = read_tag(rl, &mut pos)?;
+            if fnum == 2 && wt == WIRE_LEN {
+                let sl = read_len_delimited(rl, &mut pos)?;
+                self.push_scope_logs_wire(sl, svc_key, res_key, now)?;
+            } else {
+                skip_field(rl, &mut pos, wt)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_scope_logs_wire(
+        &mut self,
+        sl: &[u8],
+        svc_key: i32,
+        res_key: Option<i32>,
+        now: Instant,
+    ) -> Result<(), WireError> {
+        let mut raw_scope: &[u8] = &[];
+        let mut pos = 0usize;
+        while pos < sl.len() {
+            let (fnum, wt) = read_tag(sl, &mut pos)?;
+            if fnum == 1 && wt == WIRE_LEN {
+                raw_scope = read_len_delimited(sl, &mut pos)?;
+            } else {
+                skip_field(sl, &mut pos, wt)?;
+            }
+        }
+        let scope_key = self
+            .raw_scope
+            .intern_option(Some(raw_scope).filter(|b| !b.is_empty()));
+
+        let mut pushed = 0usize;
+        let mut err = Ok(());
+        pos = 0;
+        while pos < sl.len() {
+            match read_tag(sl, &mut pos) {
+                Ok((2, WIRE_LEN)) => match read_len_delimited(sl, &mut pos) {
+                    Ok(raw_lr) => {
+                        if let Err(e) = self.push_log_record_wire(raw_lr, now) {
+                            err = Err(e);
+                            break;
+                        }
+                        pushed += 1;
+                    }
+                    Err(e) => {
+                        err = Err(e);
+                        break;
+                    }
+                },
+                Ok((_, wt)) => {
+                    if let Err(e) = skip_field(sl, &mut pos, wt) {
+                        err = Err(e);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    err = Err(e);
+                    break;
+                }
+            }
+        }
+        // Keep all column lengths synchronized even if a later record in the scope was truncated.
+        if pushed > 0 {
+            self.service_name.append_key_n(svc_key, pushed);
+            self.raw_resource.append_key_option_n(res_key, pushed);
+            self.raw_scope.append_key_option_n(scope_key, pushed);
+        }
+        err
+    }
+
+    fn push_log_record_wire(&mut self, raw: &[u8], now: Instant) -> Result<(), WireError> {
+        let mut time_unix_nano = 0u64;
+        let mut observed_time_unix_nano = 0u64;
+        let mut severity_number = 0u8;
+        let mut severity_text: &[u8] = &[];
+        let mut body: &[u8] = &[];
+        let mut trace_id: &[u8] = &[];
+        let mut span_id: &[u8] = &[];
+        let mut field5_count = 0usize;
+        let mut elide_range: Option<(usize, usize)> = None;
+
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let start = pos;
+            let (fnum, wt) = read_tag(raw, &mut pos)?;
+            match (fnum, wt) {
+                (1, WIRE_I64) => time_unix_nano = read_fixed64(raw, &mut pos)?,
+                (2, WIRE_VARINT) => {
+                    let v = read_varint(raw, &mut pos)?;
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        severity_number = (v & 0xFF) as u8;
+                    }
+                }
+                (3, WIRE_LEN) => severity_text = read_len_delimited(raw, &mut pos)?,
+                (5, WIRE_LEN) => {
+                    field5_count += 1;
+                    let any_bytes = read_len_delimited(raw, &mut pos)?;
+                    let (extracted, canonical_str) = extract_any_value_string(any_bytes, 4)?;
+                    body = extracted.unwrap_or(any_bytes);
+                    if field5_count == 1
+                        && canonical_str
+                        && !body.is_empty()
+                        && pos - start == 1 + varint_len(any_bytes.len()) + any_bytes.len()
+                    {
+                        elide_range = Some((start, pos));
+                    } else {
+                        elide_range = None;
+                    }
+                }
+                (5, other) => {
+                    field5_count += 1;
+                    elide_range = None;
+                    skip_field(raw, &mut pos, other)?;
+                }
+                (9, WIRE_LEN) => trace_id = read_len_delimited(raw, &mut pos)?,
+                (10, WIRE_LEN) => span_id = read_len_delimited(raw, &mut pos)?,
+                (11, WIRE_I64) => observed_time_unix_nano = read_fixed64(raw, &mut pos)?,
+                _ => skip_field(raw, &mut pos, wt)?,
+            }
+        }
+        let sev_text = std::str::from_utf8(severity_text).unwrap_or("");
+        if severity_number == 0 && !sev_text.is_empty() {
+            severity_number = severity_named(sev_text).unwrap_or(0);
+        }
+
+        self.record_log_timing(time_unix_nano, observed_time_unix_nano, now);
+        self.time_unix_nano
+            .append_value(i64::try_from(time_unix_nano).unwrap_or(i64::MAX));
+        self.observed_time_unix_nano
+            .append_value(i64::try_from(observed_time_unix_nano).unwrap_or(i64::MAX));
+        self.severity_number.append_value(severity_number);
+        self.severity_text.append_value(sev_text);
+        self.trace_id.append_bytes(trace_id);
+        self.span_id.append_bytes(span_id);
+        self.body.append_value(body);
+        self.append_raw_log_elided(raw, elide_range);
+
+        self.row_count += 1;
+        self.approx_bytes += 48 + body.len() + raw.len();
+        Ok(())
     }
 
     /// Returns `true` when any flush trigger (`max_rows`, `max_bytes`, or `flush_interval`) fires.
@@ -303,11 +916,7 @@ impl LogArrowBatcher {
             .is_some_and(|first| now.saturating_duration_since(first) >= self.flush_interval)
     }
 
-    /// Finish the current columnar log batch into an Apache Arrow `RecordBatch` and reset.
-    ///
-    /// # Errors
-    /// Returns [`ColdTapError::Arrow`] if Arrow construction fails.
-    pub fn finish_batch(
+    fn finish_columns(
         &mut self,
         fallback_unix_ns: u64,
     ) -> Result<Option<FlushedSpanBatch>, ColdTapError> {
@@ -322,25 +931,32 @@ impl LogArrowBatcher {
             fallback_unix_ns
         };
 
+        let raw_body = self.body.finish();
+        let raw_otlp = self.raw_otlp_log.finish();
+        let (body_col, raw_otlp_col) = finish_body_and_raw(&raw_body, raw_otlp);
+        let severity_text = self.severity_text.finish()?;
+        let service_name = self.service_name.finish()?;
+        let raw_resource = self.raw_resource.finish()?;
+        let raw_scope = self.raw_scope.finish()?;
+
         let columns: Vec<arrow_array::ArrayRef> = vec![
             Arc::new(self.time_unix_nano.finish()),
             Arc::new(self.observed_time_unix_nano.finish()),
             Arc::new(self.severity_number.finish()),
-            Arc::new(self.severity_text.finish()),
-            Arc::new(self.service_name.finish()),
+            Arc::new(severity_text),
+            Arc::new(service_name),
             Arc::new(self.trace_id.finish()),
             Arc::new(self.span_id.finish()),
-            Arc::new(self.body.finish()),
-            Arc::new(self.raw_otlp_log.finish()),
-            Arc::new(self.raw_resource.finish()),
-            Arc::new(self.raw_scope.finish()),
+            Arc::new(body_col),
+            Arc::new(raw_otlp_col),
+            Arc::new(raw_resource),
+            Arc::new(raw_scope),
         ];
 
         self.row_count = 0;
         self.approx_bytes = 0;
         self.first_log_at = None;
         self.min_ts_unix_ns = 0;
-        self.reset_builders();
 
         let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)
             .map_err(|e| ColdTapError::Arrow(e.to_string()))?;
@@ -350,6 +966,21 @@ impl LogArrowBatcher {
             raw_wire_bytes: raw_bytes,
             partition_unix_ns: partition_ns,
         }))
+    }
+
+    /// Finish the current columnar log batch into an Apache Arrow `RecordBatch` and reset.
+    ///
+    /// # Errors
+    /// Returns [`ColdTapError::Arrow`] if Arrow construction fails.
+    pub fn finish_batch(
+        &mut self,
+        fallback_unix_ns: u64,
+    ) -> Result<Option<FlushedSpanBatch>, ColdTapError> {
+        let out = self.finish_columns(fallback_unix_ns)?;
+        if out.is_some() {
+            self.reset_builders();
+        }
+        Ok(out)
     }
 }
 
@@ -928,11 +1559,7 @@ impl MetricArrowBatcher {
         );
     }
 
-    /// Finish the current columnar metrics batch into an Apache Arrow `RecordBatch` and reset.
-    ///
-    /// # Errors
-    /// Returns [`ColdTapError::Arrow`] if Arrow construction fails.
-    pub fn finish_batch(
+    fn finish_columns(
         &mut self,
         fallback_unix_ns: u64,
     ) -> Result<Option<FlushedSpanBatch>, ColdTapError> {
@@ -961,7 +1588,6 @@ impl MetricArrowBatcher {
         self.approx_bytes = 0;
         self.first_metric_at = None;
         self.min_ts_unix_ns = 0;
-        self.reset_builders();
 
         let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)
             .map_err(|e| ColdTapError::Arrow(e.to_string()))?;
@@ -971,6 +1597,21 @@ impl MetricArrowBatcher {
             raw_wire_bytes: raw_bytes,
             partition_unix_ns: partition_ns,
         }))
+    }
+
+    /// Finish the current columnar metrics batch into an Apache Arrow `RecordBatch` and reset.
+    ///
+    /// # Errors
+    /// Returns [`ColdTapError::Arrow`] if Arrow construction fails.
+    pub fn finish_batch(
+        &mut self,
+        fallback_unix_ns: u64,
+    ) -> Result<Option<FlushedSpanBatch>, ColdTapError> {
+        let out = self.finish_columns(fallback_unix_ns)?;
+        if out.is_some() {
+            self.reset_builders();
+        }
+        Ok(out)
     }
 
     /// Finish the current columnar metrics batch into `(RecordBatch, partition_unix_ns)` and reset.
@@ -1035,17 +1676,31 @@ impl FlushedSpanBatch {
     /// Cut it by the hour of the events. The folder of a file says which hour is in it, so readers do
     /// not find events of another one there. The first of the columns `times` that has one counts.
     fn by_hour(self, times: &[&str], now_ns: u64) -> Result<Vec<Self>, ColdTapError> {
-        let columns = times.iter().filter_map(|name| {
-            let column = self.batch.column_by_name(name)?;
-            column.as_primitive_opt::<TimestampNanosecondType>()
-        });
-        let columns: Vec<_> = columns.collect();
+        let columns: Vec<_> = times
+            .iter()
+            .filter_map(|name| {
+                let column = self.batch.column_by_name(name)?;
+                column.as_primitive_opt::<TimestampNanosecondType>()
+            })
+            .collect();
+        let rows = self.batch.num_rows();
+        if rows < 2 {
+            return Ok(vec![self]);
+        }
         let now_ns = i64::try_from(now_ns).unwrap_or(i64::MAX);
         let hour_of = |row: usize| {
-            let time = columns.iter().map(|column| column.value(row));
-            time.into_iter().find(|ns| *ns > 0).unwrap_or(now_ns) / HOUR_NS
+            columns
+                .iter()
+                .map(|column| column.value(row))
+                .find(|&ns| ns > 0)
+                .unwrap_or(now_ns)
+                / HOUR_NS
         };
-        let hours: Vec<i64> = (0..self.batch.num_rows()).map(hour_of).collect();
+        let first_hour = hour_of(0);
+        if (1..rows).all(|r| hour_of(r) == first_hour) {
+            return Ok(vec![self]);
+        }
+        let hours: Vec<i64> = (0..rows).map(hour_of).collect();
         let mut counts = BTreeMap::new();
         for hour in &hours {
             *counts.entry(*hour).or_insert(0_usize) += 1;
@@ -1260,11 +1915,7 @@ impl SpanArrowBatcher {
             .is_some_and(|t0| now.saturating_duration_since(t0) >= self.flush_interval)
     }
 
-    /// Finalize accumulated rows into a typed Arrow [`RecordBatch`] and reset the batcher cleanly.
-    ///
-    /// # Errors
-    /// Returns [`ColdTapError::Arrow`] if Arrow `RecordBatch` assembly fails.
-    pub fn finish_batch(
+    fn finish_columns(
         &mut self,
         fallback_unix_ns: u64,
     ) -> Result<Option<FlushedSpanBatch>, ColdTapError> {
@@ -1302,7 +1953,6 @@ impl SpanArrowBatcher {
         self.approx_bytes = 0;
         self.first_span_at = None;
         self.min_start_unix_ns = 0;
-        self.reset_builders();
 
         Ok(Some(FlushedSpanBatch {
             batch,
@@ -1310,6 +1960,38 @@ impl SpanArrowBatcher {
             raw_wire_bytes: raw_bytes,
             partition_unix_ns: part_ns,
         }))
+    }
+
+    /// Finalize accumulated rows into a typed Arrow [`RecordBatch`] and reset the batcher cleanly.
+    ///
+    /// # Errors
+    /// Returns [`ColdTapError::Arrow`] if Arrow `RecordBatch` assembly fails.
+    pub fn finish_batch(
+        &mut self,
+        fallback_unix_ns: u64,
+    ) -> Result<Option<FlushedSpanBatch>, ColdTapError> {
+        let out = self.finish_columns(fallback_unix_ns)?;
+        if out.is_some() {
+            self.reset_builders();
+        }
+        Ok(out)
+    }
+}
+
+/// Reusable index-building buffers kept per [`Encoder`] to avoid per-file allocations.
+struct IndexScratch {
+    words: WordIndexBuilder,
+    trigrams: TrigramSet,
+    index_bytes: Vec<u8>,
+}
+
+impl IndexScratch {
+    fn new_v2() -> Self {
+        Self {
+            words: WordIndexBuilder::v2(),
+            trigrams: TrigramSet::default(),
+            index_bytes: Vec::new(),
+        }
     }
 }
 
@@ -1320,85 +2002,164 @@ impl SpanArrowBatcher {
 /// Returns [`ColdTapError::Parquet`] if the Zstd level is invalid or Parquet serialization fails.
 pub fn encode_parquet_zstd(batch: &RecordBatch, zstd_level: i32) -> Result<Bytes, ColdTapError> {
     let mut out = Vec::with_capacity((batch.get_array_memory_size() / 4).max(4096));
-    encode_parquet_zstd_into(batch, zstd_level, None, &mut out)?;
+    let mut scratch = IndexScratch::new_v2();
+    encode_parquet_zstd_into(batch, zstd_level, None, &mut scratch, &mut out)?;
     Ok(Bytes::from(out))
 }
 
-/// The bytes of every row of a text or binary column, empty where it is null.
-fn column_bytes<'a>(batch: &'a RecordBatch, name: &str) -> Option<Vec<&'a [u8]>> {
-    let col = batch.column_by_name(name)?;
-    if let Some(col) = col.as_string_opt::<i32>() {
-        return Some(
-            col.iter()
-                .map(|s| s.unwrap_or_default().as_bytes())
-                .collect(),
-        );
-    }
-    if let Some(col) = col.as_binary_opt::<i32>() {
-        return Some(col.iter().map(Option::unwrap_or_default).collect());
-    }
-    if let Some(col) = col.as_fixed_size_binary_opt() {
-        return Some(col.iter().map(Option::unwrap_or_default).collect());
-    }
-    let dict = col.as_dictionary_opt::<Int32Type>()?;
-    let values = dict.values().as_string_opt::<i32>()?;
-    let text = |key: Option<i32>| {
-        let key = usize::try_from(key?).ok()?;
-        Some(values.value(key).as_bytes())
-    };
-    Some(
-        dict.keys()
-            .iter()
-            .map(|key| text(key).unwrap_or_default())
-            .collect(),
-    )
-}
-
-/// The word index of a batch and, for logs, the trigram filter of the bodies.
+#[cfg(test)]
 fn build_search_index(batch: &RecordBatch) -> (WordIndexBuilder, Option<BodyTokenFilter>) {
-    let bodies = column_bytes(batch, "body");
-    let is_log = bodies.is_some();
-    let texts = bodies.or_else(|| column_bytes(batch, "span_name"));
-    let trace_ids = column_bytes(batch, "trace_id");
-    let services = column_bytes(batch, "service_name");
-    let mut trigrams = TrigramSet::default();
     let mut words = WordIndexBuilder::default();
-    for row in 0..batch.num_rows() {
-        words.next_row();
-        if let Some(key) = trace_ids.as_ref().and_then(|ids| trace_id_key(ids[row])) {
-            words.add_key(key);
-        }
-        if let Some(services) = &services {
-            words.add_key(service_key(services[row]));
-        }
-        if let Some(texts) = &texts {
-            words.add_text(texts[row]);
-            if is_log {
-                trigrams.add_text(texts[row]);
-            }
-        }
-    }
-    let filter = texts.filter(|_| is_log).map(|bodies| {
-        let bytes = bodies.iter().map(|b| b.len()).sum();
-        let mut filter = BodyTokenFilter::with_body_bytes_hint(bytes);
-        filter.insert_trigrams(&trigrams);
-        filter
-    });
+    let mut trigrams = TrigramSet::default();
+    let filter = build_search_index_into(batch, &mut words, &mut trigrams);
     (words, filter)
 }
 
-fn encode_parquet_zstd_into(
+/// Build the word index and, for logs, the trigram filter directly from Arrow columns.
+#[allow(clippy::too_many_lines)]
+fn build_search_index_into(
+    batch: &RecordBatch,
+    words: &mut WordIndexBuilder,
+    trigrams: &mut TrigramSet,
+) -> Option<BodyTokenFilter> {
+    words.reset();
+    let rows = batch.num_rows();
+    let body_col = batch
+        .column_by_name("body")
+        .and_then(|c| c.as_string_opt::<i32>());
+    let is_log = body_col.is_some();
+    if is_log {
+        trigrams.clear();
+    }
+    let span_name_col = if is_log {
+        None
+    } else {
+        batch.column_by_name("span_name")
+    };
+    let span_name_plain = span_name_col.and_then(|c| c.as_string_opt::<i32>());
+    let span_name_dict = span_name_col
+        .and_then(|c| c.as_dictionary_opt::<Int32Type>())
+        .and_then(|d| Some((d, d.values().as_string_opt::<i32>()?)));
+
+    let trace_col = batch
+        .column_by_name("trace_id")
+        .filter(|c| c.null_count() < rows);
+    let trace_bin = trace_col.and_then(|c| c.as_binary_opt::<i32>());
+    let trace_fixed = trace_col.and_then(|c| c.as_fixed_size_binary_opt());
+
+    let svc_col = batch.column_by_name("service_name");
+    let svc_plain = svc_col.and_then(|c| c.as_string_opt::<i32>());
+    let svc_dict = svc_col
+        .and_then(|c| c.as_dictionary_opt::<Int32Type>())
+        .and_then(|d| {
+            let vals = d.values().as_string_opt::<i32>()?;
+            let keys: Vec<u64> = (0..vals.len())
+                .map(|i| service_key(vals.value(i).as_bytes()))
+                .collect();
+            Some((d, keys))
+        });
+    let empty_svc_key = service_key(b"");
+
+    let mut total_body_bytes = 0usize;
+    for row in 0..rows {
+        words.next_row();
+        if let Some(col) = trace_bin {
+            if !col.is_null(row)
+                && let Some(key) = trace_id_key(col.value(row))
+            {
+                words.add_key(key);
+            }
+        } else if let Some(col) = trace_fixed
+            && !col.is_null(row)
+            && let Some(key) = trace_id_key(col.value(row))
+        {
+            words.add_key(key);
+        }
+
+        if let Some((dict, ref keys)) = svc_dict {
+            let key = if dict.is_null(row) {
+                empty_svc_key
+            } else {
+                usize::try_from(dict.keys().value(row))
+                    .ok()
+                    .and_then(|idx| keys.get(idx).copied())
+                    .unwrap_or(empty_svc_key)
+            };
+            words.add_key(key);
+        } else if let Some(col) = svc_plain {
+            let bytes = if col.is_null(row) {
+                b""
+            } else {
+                col.value(row).as_bytes()
+            };
+            words.add_key(service_key(bytes));
+        }
+
+        if let Some(col) = body_col {
+            if !col.is_null(row) {
+                let bytes = col.value(row).as_bytes();
+                total_body_bytes += bytes.len();
+                words.add_text_with_trigrams(bytes, Some(&mut *trigrams));
+            }
+        } else if let Some(col) = span_name_plain {
+            if !col.is_null(row) {
+                words.add_text(col.value(row).as_bytes());
+            }
+        } else if let Some((dict, vals)) = span_name_dict
+            && !dict.is_null(row)
+            && let Ok(idx) = usize::try_from(dict.keys().value(row))
+        {
+            words.add_text(vals.value(idx).as_bytes());
+        }
+    }
+
+    is_log.then(|| {
+        let mut filter = BodyTokenFilter::with_body_bytes_hint(total_body_bytes);
+        filter.insert_trigrams(trigrams);
+        filter
+    })
+}
+
+fn is_small_dict_col(batch: &RecordBatch, name: &str) -> bool {
+    let Some(col) = batch.column_by_name(name) else {
+        return false;
+    };
+    let Some(dict) = col.as_dictionary_opt::<Int32Type>() else {
+        return false;
+    };
+    let vals = dict.values();
+    if vals.len() > 64 {
+        return false;
+    }
+    if let Some(s) = vals.as_string_opt::<i32>() {
+        s.value_data().len() <= 4096
+    } else if let Some(b) = vals.as_binary_opt::<i32>() {
+        b.value_data().len() <= 4096
+    } else {
+        false
+    }
+}
+
+fn is_all_null_col(batch: &RecordBatch, name: &str) -> bool {
+    let rows = batch.num_rows();
+    rows > 0
+        && batch
+            .column_by_name(name)
+            .is_some_and(|c| c.null_count() == rows)
+}
+
+fn build_parquet_writer_props(
     batch: &RecordBatch,
     zstd_level: i32,
-    meta: Option<KeyValue>,
-    out: &mut Vec<u8>,
-) -> Result<(), ColdTapError> {
+) -> Result<WriterProperties, ColdTapError> {
     let level = ZstdLevel::try_new(zstd_level).map_err(|e| ColdTapError::Parquet(e.to_string()))?;
     let mut props_builder = WriterProperties::builder()
         .set_compression(Compression::ZSTD(level))
         .set_dictionary_enabled(true)
         .set_statistics_enabled(EnabledStatistics::Page)
+        .set_write_batch_size(CHUNK_ROWS)
         .set_data_page_row_count_limit(CHUNK_ROWS)
+        .set_data_page_size_limit(4 * 1024 * 1024)
         .set_max_row_group_row_count(Some(batch.num_rows().max(1)));
 
     // Almost every row has its own value here. A dictionary would only be one more large page that
@@ -1419,8 +2180,66 @@ fn encode_parquet_zstd_into(
         props_builder = props_builder.set_column_dictionary_enabled(ColumnPath::from(name), false);
     }
 
-    let props = props_builder.build();
-    let (words, filter) = build_search_index(batch);
+    // Timestamps and durations delta-pack tightly without paying Zstd compression cost.
+    let schema = batch.schema();
+    for name in [
+        "time_unix_nano",
+        "observed_time_unix_nano",
+        "start_time_unix_nano",
+        "duration_ns",
+    ] {
+        if let Ok(field) = schema.field_with_name(name)
+            && matches!(
+                field.data_type(),
+                DataType::Int64 | DataType::Timestamp(TimeUnit::Nanosecond, _)
+            )
+        {
+            props_builder = props_builder
+                .set_column_encoding(ColumnPath::from(name), Encoding::DELTA_BINARY_PACKED)
+                .set_column_compression(ColumnPath::from(name), Compression::UNCOMPRESSED);
+        }
+    }
+
+    // Tiny dictionary/RLE and all-null pages are smaller without a Zstd frame header and avoid
+    // per-page Zstd compressor setup.
+    for name in [
+        "severity_number",
+        "status_code",
+        "span_kind",
+        "http_status_code",
+    ] {
+        if batch.column_by_name(name).is_some() {
+            props_builder = props_builder
+                .set_column_compression(ColumnPath::from(name), Compression::UNCOMPRESSED);
+        }
+    }
+    for name in ["severity_text", "service_name", "raw_resource", "raw_scope"] {
+        if is_small_dict_col(batch, name) {
+            props_builder = props_builder
+                .set_column_compression(ColumnPath::from(name), Compression::UNCOMPRESSED);
+        }
+    }
+    for name in ["trace_id", "span_id", "parent_span_id"] {
+        if is_all_null_col(batch, name) {
+            props_builder = props_builder
+                .set_column_compression(ColumnPath::from(name), Compression::UNCOMPRESSED);
+        }
+    }
+
+    Ok(props_builder.build())
+}
+
+fn encode_parquet_zstd_into(
+    batch: &RecordBatch,
+    zstd_level: i32,
+    meta: Option<KeyValue>,
+    scratch: &mut IndexScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), ColdTapError> {
+    let props = build_parquet_writer_props(batch, zstd_level)?;
+    let filter = build_search_index_into(batch, &mut scratch.words, &mut scratch.trigrams);
+    let elided_log_body =
+        batch.column_by_name("body").is_some() && batch.column_by_name("raw_otlp_log").is_some();
 
     out.clear();
     let mut writer = ArrowWriter::try_new(&mut *out, batch.schema(), Some(props))
@@ -1428,6 +2247,12 @@ fn encode_parquet_zstd_into(
     writer
         .write(batch)
         .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+    if elided_log_body {
+        writer.append_key_value_metadata(KeyValue::new(
+            LOG_BODY_ELIDED_META_KEY.to_owned(),
+            "1".to_owned(),
+        ));
+    }
     if let Some(meta) = meta {
         writer.append_key_value_metadata(meta);
     }
@@ -1437,16 +2262,16 @@ fn encode_parquet_zstd_into(
             filter.encode_metadata_value(),
         ));
     }
-    if let Some((index, mut layout)) = words.finish() {
+    if let Some(mut layout) = scratch.words.finish_into(&mut scratch.index_bytes) {
         writer
             .flush()
             .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
         layout.offset = writer.bytes_written() as u64;
         writer
-            .write_all(&index)
+            .write_all(&scratch.index_bytes)
             .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
         writer.append_key_value_metadata(KeyValue::new(
-            WORD_INDEX_META_KEY.to_owned(),
+            scratch.words.version().meta_key().to_owned(),
             layout.to_meta(),
         ));
     }
@@ -2295,7 +3120,8 @@ impl ColdPiiState {
 struct Encoder {
     pii: ColdPiiState,
     zstd_level: i32,
-    scratch: Vec<u8>,
+    index: IndexScratch,
+    last_parquet_len: usize,
 }
 
 /// The events for one file.
@@ -2340,19 +3166,32 @@ impl Encoder {
             ColdSignalKind::Metrics => &["time_unix_nano"],
         };
         let hours = flushed.by_hour(times, unix_now_ns())?.into_iter();
-        let files = hours.map(|hour| {
-            let (level, meta) = (self.zstd_level, meta.clone());
-            encode_parquet_zstd_into(&hour.batch, level, meta, &mut self.scratch)?;
-            Ok(EncodedFile {
-                parquet: Bytes::copy_from_slice(&self.scratch),
+        let mut files = Vec::new();
+        for hour in hours {
+            let cap = self
+                .last_parquet_len
+                .max(hour.batch.get_array_memory_size() / 4)
+                .clamp(4096, 32 * 1024 * 1024);
+            let mut out = Vec::with_capacity(cap);
+            encode_parquet_zstd_into(
+                &hour.batch,
+                self.zstd_level,
+                meta.clone(),
+                &mut self.index,
+                &mut out,
+            )?;
+            self.last_parquet_len = out.len().saturating_add(out.len() / 8);
+            files.push(EncodedFile {
+                parquet: Bytes::from(out),
                 rows: hour.row_count,
                 raw_bytes: hour.raw_wire_bytes,
                 partition_unix_ns: hour.partition_unix_ns,
-            })
-        });
-        let files = files.collect();
-        self.scratch.shrink_to(16 * 1024 * 1024);
-        files
+            });
+        }
+        if self.index.index_bytes.capacity() > 8 * 1024 * 1024 {
+            self.index.index_bytes.shrink_to(2 * 1024 * 1024);
+        }
+        Ok(files)
     }
 
     fn build(
@@ -2379,21 +3218,21 @@ impl Encoder {
                         let _ = columns.push_span(&span, now);
                     });
                 });
-                columns.finish_batch(unix_now_ns())
+                columns.finish_columns(unix_now_ns())
             }
             ColdSignalKind::Logs => {
                 let mut columns = LogArrowBatcher::new(rows, bytes, Duration::ZERO);
                 each_part(&mut |wire| {
-                    let _ = scan_export_logs_request(wire, |log| columns.push_log(&log, now));
+                    let _ = columns.push_otlp_logs_wire(wire, now);
                 });
-                columns.finish_batch(unix_now_ns())
+                columns.finish_columns(unix_now_ns())
             }
             ColdSignalKind::Metrics => {
                 let mut columns = MetricArrowBatcher::new(rows, bytes, Duration::ZERO);
                 each_part(&mut |wire| {
                     columns.push_otlp_metrics_wire_at(wire, now);
                 });
-                columns.finish_batch(unix_now_ns())
+                columns.finish_columns(unix_now_ns())
             }
         }
     }
@@ -2432,11 +3271,10 @@ impl ColdBatchers {
         let rows = job
             .count
             .unwrap_or_else(|| usize::try_from(count()).unwrap_or(usize::MAX));
-        // (columns have the text of a log twice, once by itself and once in the whole log, and what
-        // the points of a metric have in common once for each)
+        // (log bodies are elided from `raw_otlp_log`, so they are stored once; metric points
+        // repeat their shared head in each row)
         let (row, copies) = match job.kind {
-            ColdSignalKind::Traces => (48, 1),
-            ColdSignalKind::Logs => (48, 2),
+            ColdSignalKind::Traces | ColdSignalKind::Logs => (48, 1),
             ColdSignalKind::Metrics => (48 + MAX_REPEATED_METRIC_HEAD / 2, 2),
         };
         collected.rows += rows;
@@ -2836,7 +3674,8 @@ pub fn spawn_cold_tap_with_store_and_pii(
             .map(|_| Encoder {
                 pii: ColdPiiState::new(cfg.archive_raw, pii_rx.clone()),
                 zstd_level: cfg.zstd_level,
-                scratch: Vec::new(),
+                index: IndexScratch::new_v2(),
+                last_parquet_len: 0,
             });
         let encoders: Vec<_> = encoders.collect();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3276,9 +4115,8 @@ fn unix_now_ns() -> u64 {
 mod tests {
     use super::*;
     use crate::config::{ByteSize, HumanDuration};
-    use crate::wire::{STATUS_ERROR, encode_varint};
-    use arrow_array::cast::AsArray;
-    use arrow_array::{Array, BinaryArray, Float64Array, StringArray};
+    use crate::wire::STATUS_ERROR;
+    use arrow_array::Float64Array;
     use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
     use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
     use opentelemetry_proto::tonic::metrics::v1::{
@@ -4315,5 +5153,106 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&spool_dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn log_body_elision_restores_exact_bytes_including_odd_and_invalid_utf8() {
+        let make_log_record = |prefix: &[u8], body: &[u8], suffix: &[u8]| {
+            let mut lr = Vec::new();
+            lr.extend_from_slice(prefix);
+            let mut any = Vec::new();
+            append_len_field(1, body, &mut any);
+            append_len_field(5, &any, &mut lr);
+            lr.extend_from_slice(suffix);
+            lr
+        };
+        let mut ts_field = vec![(1u8 << 3) | WIRE_I64];
+        ts_field.extend_from_slice(&1_736_935_200_000_000_000u64.to_le_bytes());
+        let mut attr_kv = Vec::new();
+        append_len_field(1, b"env", &mut attr_kv);
+        let mut attr_val = Vec::new();
+        append_len_field(1, b"prod", &mut attr_val);
+        append_len_field(2, &attr_val, &mut attr_kv);
+        let mut attr_field = Vec::new();
+        append_len_field(6, &attr_kv, &mut attr_field);
+
+        // 1. Canonical UTF-8 body between timestamp and attributes (elided to 2 bytes, restored exact).
+        let normal = make_log_record(&ts_field, b"firewall allow src=10.0.0.1", &attr_field);
+        // 2. Attributes before body, timestamp after, multibyte UTF-8 (>128 bytes triggers 2-byte varint).
+        let multibyte_body = format!("caf\u{00e9} \u{20ac} \u{1f600} {}", "x".repeat(200));
+        let reordered = make_log_record(&attr_field, multibyte_body.as_bytes(), &ts_field);
+        // 3. Invalid UTF-8 bytes inside string_value: body becomes lossy, raw_otlp_log keeps exact raw bytes.
+        let invalid_utf8 = make_log_record(&ts_field, b"bad \xff\xfe\xc3\x28 utf8", &attr_field);
+        // 4. Non-string AnyValue (int_value = 42): must NOT be elided.
+        let mut int_lr = ts_field.clone();
+        let int_any = [3u8 << 3, 42];
+        append_len_field(5, &int_any, &mut int_lr);
+        int_lr.extend_from_slice(&attr_field);
+        // 5. Duplicate field 5: must NOT be elided.
+        let mut dup_lr = make_log_record(&ts_field, b"first", &[]);
+        let mut second_any = Vec::new();
+        append_len_field(1, b"second", &mut second_any);
+        append_len_field(5, &second_any, &mut dup_lr);
+        // 6. Empty string_value body: must NOT be elided.
+        let empty_lr = make_log_record(&ts_field, b"", &attr_field);
+
+        let originals = [normal, reordered, invalid_utf8, int_lr, dup_lr, empty_lr];
+
+        // Wrap all 6 into one ExportLogsServiceRequest and test BOTH push_otlp_logs_wire and push_log.
+        let mut sl = Vec::new();
+        for lr in &originals {
+            append_len_field(2, lr, &mut sl);
+        }
+        let mut rl = Vec::new();
+        append_len_field(2, &sl, &mut rl);
+        let mut req = Vec::new();
+        append_len_field(1, &rl, &mut req);
+
+        for use_wire in [true, false] {
+            let mut batcher = LogArrowBatcher::new(64, 1024 * 1024, Duration::ZERO);
+            let now = Instant::now();
+            if use_wire {
+                batcher.push_otlp_logs_wire(&req, now).unwrap();
+            } else {
+                scan_export_logs_request(&req, |log| batcher.push_log(&log, now)).unwrap();
+            }
+            let batch = batcher.finish_batch(1).unwrap().unwrap().batch;
+            let bodies = batch.column_by_name("body").unwrap().as_string::<i32>();
+            let raws = batch
+                .column_by_name("raw_otlp_log")
+                .unwrap()
+                .as_binary::<i32>();
+
+            // Valid UTF-8 rows 0 and 1 were elided (much shorter than original wire record).
+            assert!(raws.value(0).len() < originals[0].len() - 10);
+            assert!(raws.value(1).len() < originals[1].len() - 100);
+            // Invalid UTF-8 row 2 has lossy body and unelided raw_otlp_log preserving invalid bytes.
+            assert!(bodies.value(2).contains('\u{FFFD}'));
+            assert_eq!(raws.value(2), originals[2].as_slice());
+
+            let mut scratch = Vec::new();
+            for (i, orig) in originals.iter().enumerate() {
+                let restored =
+                    restore_log_body(raws.value(i), bodies.value(i).as_bytes(), &mut scratch);
+                assert_eq!(restored, orig.as_slice(), "use_wire={use_wire} row {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn v2_forged_key_collision_does_not_hide_words_from_trigram_filter() {
+        for word in [&b"abc"[..], &b"kestrel_breaker"[..]] {
+            let mut words = WordIndexBuilder::v2();
+            let mut trigrams = TrigramSet::default();
+            words.next_row();
+            let mut forged = None;
+            crate::word_index::for_each_word_v2(word, |k| forged = Some(k));
+            words.add_key(forged.unwrap());
+            words.add_text_with_trigrams(word, Some(&mut trigrams));
+            let mut filter = BodyTokenFilter::with_body_bytes_hint(4096);
+            filter.insert_trigrams(&trigrams);
+            assert!(filter.might_contain_literal(std::str::from_utf8(word).unwrap()));
+        }
     }
 }

@@ -12,6 +12,7 @@ import { createStore, reconcile } from 'solid-js/store';
 import {
   ApiError,
   apiFetch,
+  fmtAgoNs,
   fmtDateTimeNs,
   setAuthToken,
   type AlertEvent,
@@ -21,6 +22,7 @@ import {
   type CapturedEvent,
   type Destinations,
   type OverviewStats,
+  type PasskeyInfo,
   type PreviewInputEvent,
   type Role,
   type WhoAmI,
@@ -33,23 +35,35 @@ import PreviewView from './views/PreviewView';
 import OverviewView from './views/OverviewView';
 import AgentsView from './views/AgentsView';
 import AlertsView from './views/AlertsView';
+import SavingsView from './views/SavingsView';
+import StartView from './views/StartView';
 import SearchView from './views/SearchView';
 import FleetView from './views/FleetView';
 import LiveView from './views/LiveView';
 import PeopleView from './views/PeopleView';
 import { createLiveLogs } from './live';
+import type { Settings } from './changes';
 import { connectionsOf, type Connection } from './connections';
+import type { Tool } from './quick';
 import AddMachine from './components/AddMachine';
 import AskDialog from './components/AskDialog';
 import ChangeDialog from './components/ChangeDialog';
 import Logo from './components/Logo';
+import QuickConnect from './components/QuickConnect';
 import PasswordForm from './components/PasswordForm';
 import PlaceSelect, { askFor } from './components/PlaceSelect';
 import SendStored from './components/SendStored';
 import type { RatePoint } from './components/RateChart';
 import { can, roleTitle, setWhoami, whoami } from './session';
+import {
+  browserCanPasskey,
+  defaultPasskeyName,
+  passkeyError,
+  registerPasskey,
+} from './passkeys';
 
 type PageId =
+  | 'savings'
   | 'topology'
   | 'alerts'
   | 'tail'
@@ -66,6 +80,7 @@ type ThemeMode = 'system' | 'light' | 'dark';
 /** Page id, its address (`#/logs`), name and menu icon, in menu order. */
 const PAGES: { id: PageId; slug: string; title: string; icon: string }[][] = [
   [
+    { id: 'savings', slug: 'savings', title: 'Savings', icon: 'M8 1.8v12.4M11.2 4.6C10.6 3.7 9.5 3.2 8 3.2c-1.9 0-3.2.9-3.2 2.3C4.8 8.7 11.4 7 11.4 10.4c0 1.5-1.4 2.4-3.4 2.4-1.7 0-2.9-.6-3.5-1.7' },
     { id: 'topology', slug: 'overview', title: 'Overview', icon: 'M2.5 13.5v-4M6.2 13.5v-7M9.8 13.5V8.8M13.5 13.5v-11' },
     { id: 'alerts', slug: 'alerts', title: 'Alerts', icon: 'M3 11.5h10c-1-1-1.4-2-1.4-4.6A3.6 3.6 0 0 0 8 3.2a3.6 3.6 0 0 0-3.6 3.7C4.4 9.5 4 10.5 3 11.5ZM6.7 13.7a1.5 1.5 0 0 0 2.6 0' },
     { id: 'tail', slug: 'logs', title: 'Live logs', icon: 'M2 4h12M2 8h8.5M2 12h10.5' },
@@ -86,7 +101,7 @@ const PAGES: { id: PageId; slug: string; title: string; icon: string }[][] = [
 const ALL_PAGES = PAGES.flat();
 const pageInfo = (id: PageId) => ALL_PAGES.find((p) => p.id === id) ?? ALL_PAGES[0];
 const pageFromUrl = (): PageId =>
-  ALL_PAGES.find((p) => `#/${p.slug}` === location.hash)?.id ?? 'topology';
+  ALL_PAGES.find((p) => `#/${p.slug}` === location.hash)?.id ?? 'savings';
 
 function applyColorScheme(mode: ThemeMode) {
   const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
@@ -112,6 +127,8 @@ function readStoredTheme(): ThemeMode {
 
 const SIGNED_IN_WITH: Record<string, string> = {
   password: 'Name and password',
+  passkey: 'Passkey',
+  link: 'Sign-in link',
   company: 'Company login',
   token: 'Access token',
   key: 'Key',
@@ -123,10 +140,14 @@ const SIGNED_IN_WITH: Record<string, string> = {
 const ACTIONS: Record<string, string> = {
   'auth.sign_in': 'Signed in',
   'auth.sign_out': 'Signed out',
+  'auth.sign_out_all': 'Signed out everywhere',
   'auth.password': 'Changed their password',
   'user.add': 'Added a person',
   'user.change': 'Changed a person',
+  'user.link': 'Made a sign-in link',
   'user.remove': 'Removed a person',
+  'passkey.add': 'Added a passkey',
+  'passkey.remove': 'Removed a passkey',
   'key.add': 'Added a key',
   'key.remove': 'Removed a key',
   'machines.access': 'Changed who may connect',
@@ -150,6 +171,7 @@ const ACTIONS: Record<string, string> = {
   'cold.alerts.delete': 'Removed an alert',
   'cold.alerts.evaluate': 'Checked an alert',
   'agents.prices': 'Changed the prices of models',
+  'savings.price': 'Changed the price of a destination',
   'alerts.evaluate': 'Checked the alerts',
   'alerts.mute': 'Muted a problem',
   'alerts.channel.save': 'Saved an alert channel',
@@ -188,6 +210,16 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
   const [workbenchSeed, setWorkbenchSeed] = createSignal<PreviewInputEvent[]>([]);
   const [workbenchPack, setWorkbenchPack] = createSignal<TelemetryPack | null>(null);
 
+  /** The tool that someone connects, and what else changes with it. */
+  const [quick, setQuick] = createSignal<{
+    tool: Tool;
+    also?: (now: Settings) => Settings;
+  } | null>(null);
+  /** Someone connected a tool. The machines report it a little later. */
+  const [hasSent, setHasSent] = createSignal(false);
+  /** The connection that the full form should open with. */
+  const [fullForm, setFullForm] = createSignal<{ id: string; address: string } | null>(null);
+
   // Governance state
   const [auditData, setAuditData] = createSignal<AuditQueryResponse | null>(null);
   const [auditVerify, setAuditVerify] = createSignal<AuditVerifyReport | null>(null);
@@ -204,6 +236,11 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
   const [drawerOpen, setDrawerOpen] = createSignal(false);
   let drawerEnteredViewport = false;
   const [newPassword, setNewPassword] = createSignal(false);
+  const [myPasskeys, setMyPasskeys] = createSignal<PasskeyInfo[]>([]);
+  const [myHasPassword, setMyHasPassword] = createSignal(true);
+  const [pkName, setPkName] = createSignal(defaultPasskeyName());
+  const [pkBusy, setPkBusy] = createSignal(false);
+  const [pkError, setPkError] = createSignal('');
   const [dlqDest, setDlqDest] = createSignal('');
   const [dlqPlace, setDlqPlace] = createSignal('');
   const [busy, setBusy] = createSignal(false);
@@ -330,16 +367,73 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
     }
   }
 
-  async function signOut() {
+  const localAccount = () =>
+    mode() === 'leader' &&
+    !props.open &&
+    ['password', 'passkey', 'link'].includes(whoami()?.auth_method ?? '');
+
+  async function loadMyPasskeys() {
+    if (!localAccount()) return;
+    try {
+      const res = await apiFetch<{ passkeys: PasskeyInfo[]; has_password: boolean }>(
+        '/api/v1/auth/passkeys',
+      );
+      setMyPasskeys(res.passkeys);
+      setMyHasPassword(res.has_password);
+    } catch {
+      // ignore when unavailable
+    }
+  }
+
+  async function addMyPasskey(e: SubmitEvent) {
+    e.preventDefault();
+    setPkBusy(true);
+    setPkError('');
+    try {
+      await registerPasskey(pkName());
+      setPkName(defaultPasskeyName());
+      await loadMyPasskeys();
+      notify('Passkey added.');
+    } catch (err) {
+      setPkError(passkeyError(err));
+    } finally {
+      setPkBusy(false);
+    }
+  }
+
+  async function removeMyPasskey(pk: PasskeyInfo) {
+    setPkBusy(true);
+    setPkError('');
+    try {
+      await apiFetch(`/api/v1/auth/passkeys?id=${encodeURIComponent(pk.id)}`, {
+        method: 'DELETE',
+      });
+      await loadMyPasskeys();
+      notify(`Removed passkey ${pk.name}.`);
+    } catch (err) {
+      setPkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPkBusy(false);
+    }
+  }
+
+  async function signOut(everywhere = false) {
     setAuthToken('');
     accountDialogRef?.close();
-    if (mode() === 'leader') await apiFetch('/api/v1/auth/logout', { method: 'POST' });
+    if (mode() === 'leader') {
+      await apiFetch(everywhere ? '/api/v1/auth/logout?everywhere=1' : '/api/v1/auth/logout', {
+        method: 'POST',
+      });
+    }
     setWhoami(null);
     props.onAccountChange();
   }
 
   function openAccount() {
     setNewPassword(false);
+    setPkError('');
+    setPkName(defaultPasskeyName());
+    void loadMyPasskeys();
     accountDialogRef?.showModal();
   }
 
@@ -540,6 +634,9 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
 
   /** Problems that nobody muted */
   const problems = () => alerts().filter((a) => !a.muted_until_ms);
+  /** Nothing goes anywhere yet, so there is nothing to save. */
+  const isConnected = () => connections.length > 0 || hasSent();
+  const isFirst = () => page() === 'savings' && overview() !== null && !isConnected();
   /** Known at once. An alert waits until a problem lasts. */
   const broken = () => connections.filter((c) => c.failing > 0);
 
@@ -740,7 +837,7 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
             </button>
 
             <h1 id="main-view" class="page-title" tabindex="-1">
-              {pageInfo(page()).title}
+              {isFirst() ? 'Start' : pageInfo(page()).title}
             </h1>
           </div>
 
@@ -792,6 +889,28 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
 
         <main class="view-body">
           <Switch>
+            <Match when={page() === 'savings'}>
+              <Show
+                when={isFirst()}
+                fallback={
+                  <SavingsView
+                    onLeader={mode() === 'leader'}
+                    connected={isConnected()}
+                    onOpen={setPage}
+                    onNotify={notify}
+                  />
+                }
+              >
+                <StartView
+                  onLeader={mode() === 'leader'}
+                  machines={overview()?.workers_healthy ?? 0}
+                  onConnect={(tool, also) => setQuick({ tool, also })}
+                  onOpen={setPage}
+                  onNotify={notify}
+                />
+              </Show>
+            </Match>
+
             <Match when={page() === 'topology'}>
               <OverviewView
                 overview={overview()}
@@ -872,6 +991,9 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
                   dlqDialogRef?.showModal();
                 }}
                 onOpenStored={() => storedDialogRef?.showModal()}
+                onConnect={(tool) => setQuick({ tool })}
+                fullForm={fullForm()}
+                onFullFormOpen={() => setFullForm(null)}
               />
             </Match>
 
@@ -1060,6 +1182,20 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
       {/* Native Modal Dialogs */}
       <AskDialog onNotify={notify} />
       <AddMachine />
+      <QuickConnect
+        tool={quick()?.tool ?? null}
+        also={quick()?.also}
+        onClose={() => setQuick(null)}
+        onAllSettings={(tool, address) => {
+          setFullForm({ id: tool.id, address });
+          setPage('destinations');
+        }}
+        onSent={() => {
+          setHasSent(true);
+          void refreshCore();
+        }}
+        onNotify={notify}
+      />
       <ChangeDialog mode={mode} onNotify={notify} onSent={() => void refreshCore()} />
 
       <dialog
@@ -1068,30 +1204,108 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
         {...({ closedby: 'any' } as Record<string, string>)}
       >
         <h1 id="dlg-account-title" class="dlg-head">
-          {newPassword() ? 'Change your password' : (whoami()?.subject ?? 'Your account')}
+          {newPassword()
+            ? myHasPassword()
+              ? 'Change your password'
+              : 'Set your password'
+            : (whoami()?.subject ?? 'Your account')}
         </h1>
         <div class="dlg-body">
           <Show
             when={newPassword()}
             fallback={
-              <div class="kv-grid">
-                <span class="kv-k">Role</span>
-                <span class="kv-v">{roleTitle(whoami()?.role ?? 'viewer')}</span>
-                <span class="kv-k">Groups</span>
-                <span class="kv-v">
-                  {whoami()?.groups.includes('*') ? 'All groups' : whoami()?.groups.join(', ')}
-                </span>
-                <span class="kv-k">Signed in with</span>
-                <span class="kv-v">
-                  {props.open
-                    ? 'No sign-in is needed here'
-                    : (SIGNED_IN_WITH[whoami()?.auth_method ?? ''] ?? whoami()?.auth_method)}
-                </span>
-              </div>
+              <>
+                <div class="kv-grid">
+                  <span class="kv-k">Role</span>
+                  <span class="kv-v">{roleTitle(whoami()?.role ?? 'viewer')}</span>
+                  <span class="kv-k">Groups</span>
+                  <span class="kv-v">
+                    {whoami()?.groups.includes('*') ? 'All groups' : whoami()?.groups.join(', ')}
+                  </span>
+                  <span class="kv-k">Signed in with</span>
+                  <span class="kv-v">
+                    {props.open
+                      ? 'No sign-in is needed here'
+                      : (SIGNED_IN_WITH[whoami()?.auth_method ?? ''] ?? whoami()?.auth_method)}
+                  </span>
+                  <span class="kv-k">This program</span>
+                  <span class="kv-v">
+                    Hallow {overview()?.version},{' '}
+                    <a href="https://github.com/surya-koritala/Hallow">source code</a>
+                  </span>
+                </div>
+                <Show when={localAccount()}>
+                  <section class="passkey-section" aria-labelledby="dlg-passkeys-head">
+                    <h2 id="dlg-passkeys-head" class="passkey-heading">
+                      Passkeys ({myPasskeys().length}/10)
+                    </h2>
+                    <Show when={pkError()}>
+                      <p class="alert-inline" role="alert" aria-live="assertive">
+                        {pkError()}
+                      </p>
+                    </Show>
+                    <Show
+                      when={myPasskeys().length > 0}
+                      fallback={
+                        <p class="muted">
+                          No passkeys yet. Add one to sign in without typing a password.
+                        </p>
+                      }
+                    >
+                      <ul class="passkey-list">
+                        <For each={myPasskeys()}>
+                          {(pk) => (
+                            <li class="passkey-row">
+                              <div class="passkey-meta">
+                                <strong>{pk.name}</strong>
+                                <span class="muted">
+                                  Last used:{' '}
+                                  {pk.last_used_ns > 0 ? fmtAgoNs(pk.last_used_ns) : 'Never'}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                class="btn btn-xs btn-danger"
+                                disabled={pkBusy()}
+                                aria-label={`Remove passkey ${pk.name}`}
+                                onClick={() => void removeMyPasskey(pk)}
+                              >
+                                Remove
+                              </button>
+                            </li>
+                          )}
+                        </For>
+                      </ul>
+                    </Show>
+                    <Show when={browserCanPasskey() && myPasskeys().length < 10}>
+                      <form class="passkey-add" onSubmit={(e) => void addMyPasskey(e)}>
+                        <label for="acct-pk-name" class="sr-only">
+                          New passkey name
+                        </label>
+                        <input
+                          id="acct-pk-name"
+                          class="input"
+                          maxlength="64"
+                          placeholder="Passkey name"
+                          value={pkName()}
+                          onInput={(e) => setPkName(e.currentTarget.value)}
+                        />
+                        <button type="submit" class="btn" disabled={pkBusy()}>
+                          {pkBusy() ? 'Waiting…' : 'Add a passkey'}
+                        </button>
+                      </form>
+                    </Show>
+                  </section>
+                </Show>
+              </>
             }
           >
             <PasswordForm
               currentLabel="Current password"
+              skipCurrent={
+                whoami()?.auth_method === 'link' ||
+                (whoami()?.auth_method === 'passkey' && !myHasPassword())
+              }
               onCancel={() => setNewPassword(false)}
               onDone={() => {
                 accountDialogRef?.close();
@@ -1102,13 +1316,18 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
         </div>
         <Show when={!newPassword()}>
           <div class="dlg-foot">
-            <Show when={whoami()?.auth_method === 'password'}>
+            <Show when={localAccount()}>
               <button type="button" class="btn" onClick={() => setNewPassword(true)}>
-                Change password
+                {myHasPassword() ? 'Change password' : 'Set a password'}
+              </button>
+            </Show>
+            <Show when={localAccount()}>
+              <button type="button" class="btn" onClick={() => void signOut(true)}>
+                Sign out everywhere
               </button>
             </Show>
             <Show when={!props.open || mode() === 'standalone'}>
-              <button type="button" class="btn" onClick={() => void signOut()}>
+              <button type="button" class="btn" onClick={() => void signOut(false)}>
                 Sign out
               </button>
             </Show>

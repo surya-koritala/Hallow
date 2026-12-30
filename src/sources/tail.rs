@@ -70,7 +70,8 @@ pub struct FileTailConfig {
     pub multiline_max_lines: usize,
     /// Most lines in one OTLP batch on the standard path.
     pub batch_max_lines: usize,
-    /// Start from byte 0 on newly discovered files (`true`) or tail from EOF (`false`).
+    /// Whether to read what is in the files when Hallow sees them for the first time. Files that
+    /// are made later are always read from the start.
     pub start_at_beginning: bool,
     /// Container log envelope auto-unwrapping mode (`"auto"`, `"none"`, `"cri"`, `"docker"`).
     pub container_log_format: ContainerLogFormat,
@@ -198,7 +199,7 @@ pub(crate) fn pattern_error(raw: &str) -> Option<String> {
     Some(format!("sources.files.paths has '{raw}': {}", err.msg))
 }
 
-fn expand_watch_paths(patterns: &[String]) -> Vec<PathBuf> {
+pub(crate) fn expand_watch_paths(patterns: &[String]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for raw in patterns {
         let path = Path::new(raw);
@@ -277,18 +278,36 @@ struct Origin {
     machine: Machine,
 }
 
+/// The name of the container that writes this file, in the folders of Kubernetes and Docker.
+pub(crate) fn container_name(path: &Path) -> Option<String> {
+    if let Some(pod) = parse_k8s_pod_log_path(&path.to_string_lossy()) {
+        return Some(pod.container);
+    }
+    // containers/<id>/<id>-json.log, and the name is in a file next to it
+    let id = path.file_name()?.to_str()?.split_once("-json.log")?.0;
+    let folder = path.parent()?;
+    if id.is_empty() || folder.file_name()? != id {
+        return None;
+    }
+    let about = std::fs::read(folder.join("config.v2.json")).ok()?;
+    let mut name = String::new();
+    let _ = mini_json::for_each_object_field(&about, |key, value| {
+        if key == "Name" {
+            name = mini_json::value_as_string(value);
+        }
+    });
+    let name = name.trim_start_matches('/');
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 impl Origin {
     fn new(path: &Path, default_service: &str, machine: Machine) -> Self {
         let key = path.to_string_lossy().into_owned();
         let pod = parse_k8s_pod_log_path(&key);
-        let service = match &pod {
-            Some(pod) => pod.container.clone(),
-            None => path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(default_service)
-                .to_owned(),
-        };
+        let service = container_name(path).unwrap_or_else(|| {
+            let name = path.file_name().and_then(|name| name.to_str());
+            name.unwrap_or(default_service).to_owned()
+        });
         Self {
             path: key,
             service,
@@ -651,6 +670,8 @@ struct Reader {
     /// Only give out more of a file when its last chunk is done, to keep its logs in order.
     in_order: bool,
     machine: Machine,
+    /// Files that are not known now were made after the start.
+    has_looked: bool,
 }
 
 impl Reader {
@@ -717,7 +738,7 @@ impl Reader {
             false
         });
         for (path, id, len, was_known) in arrivals {
-            let from_start = was_known || cfg.start_at_beginning;
+            let from_start = was_known || cfg.start_at_beginning || self.has_looked;
             if let Some(before) = gone.iter().position(|old| old.path == path) {
                 let mut old = gone.swap_remove(before);
                 if old.is_gone(now) {
@@ -741,6 +762,7 @@ impl Reader {
             }
         }
         self.files = files;
+        self.has_looked = true;
         self.close_idle();
         self.files
             .iter()
@@ -1566,6 +1588,38 @@ mod tests {
         assert_eq!(said("/var/log/app.log", "", "node-1"), ["", ""]);
         assert_eq!(said(pod, "web-1", "node-1"), ["k8s.node.name", "node-1"]);
         assert_eq!(said(pod, "web-1", ""), ["", ""]);
+    }
+
+    #[test]
+    fn logs_of_docker_have_the_name_of_the_container() {
+        let dir = Dir::new("tail-docker");
+        let id = "ab".repeat(32);
+        let folder = dir.0.join(&id);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(format!("{id}-json.log"));
+        let service = |path: &Path| Origin::new(path, "files", Machine::default()).service;
+        assert_eq!(service(&file), format!("{id}-json.log"));
+        let about = r#"{"State":{"Name":"no"},"ID":"x","Name":"/shop-api"}"#;
+        std::fs::write(folder.join("config.v2.json"), about).unwrap();
+        assert_eq!(service(&file), "shop-api");
+        assert_eq!(service(&folder.join("other-json.log")), "other-json.log");
+    }
+
+    #[test]
+    fn files_that_are_made_later_are_read_from_their_start() {
+        let dir = Dir::new("tail-later");
+        let cfg = FileTailConfig {
+            start_at_beginning: false,
+            ..dir.cfg("*.log")
+        };
+        dir.append("old.log", "before\n");
+        let mut reader = Reader::new(&cfg);
+        assert!(read_all(&mut reader, &cfg).is_empty());
+        dir.append("new.log", "first\n");
+        dir.append("old.log", "after\n");
+        let mut logs = read_all(&mut reader, &cfg);
+        logs.sort();
+        assert_eq!(logs, ["new.log: first", "old.log: after"]);
     }
 
     #[test]

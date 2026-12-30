@@ -14,6 +14,7 @@ use crate::destinations::severity_num_to_text;
 use crate::destinations::shape::time_in;
 use crate::expr::{CompiledExpr, resolve_json_raw, unwind_json_array};
 use crate::log_types::{LogShapeCache, LogTypeRegistry};
+use crate::logs::mix64;
 use crate::lookup::LookupRegistry;
 use crate::obslog::RateLimitedLog;
 use crate::pii::{PiiCache, PiiFirewall};
@@ -2280,6 +2281,19 @@ impl PipelineEngine {
         }
     }
 
+    /// Finds the type of a log now, and not again when it is executed.
+    pub(crate) fn find_type_first(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        state: &mut PipelineVmState,
+        now_ms: u64,
+    ) {
+        state.is_untyped = false;
+        self.find_log_type(tape, event_idx, state, now_ms);
+        state.is_untyped = true;
+    }
+
     /// Adds the fields that the text of a log of a known type has.
     fn find_log_type(
         &self,
@@ -2656,16 +2670,18 @@ impl PipelineEngine {
                 }
                 CompiledOp::Sample { rate, key_field } => {
                     if *rate > 1 {
-                        let key_slice = if key_field.is_empty() {
-                            tape.event(event_idx)
-                                .map_or(&[][..], |e| tape.slice(e.body))
+                        let choice = if key_field.is_empty() {
+                            // (with its time, or a line that never changes is kept or dropped for good)
+                            tape.event(event_idx).map_or(0, |e| {
+                                mix64(fnv1a_64(tape.slice(e.body)) ^ mix64(e.timestamp_ns))
+                            })
                         } else {
                             match resolve_event_value(tape, event_idx, key_field) {
-                                Some(ResolvedVal::Str(s)) => s,
-                                _ => &[],
+                                Some(ResolvedVal::Str(s)) => fnv1a_64(s),
+                                _ => fnv1a_64(&[]),
                             }
                         };
-                        if !fnv1a_64(key_slice).is_multiple_of(u64::from(*rate)) {
+                        if !choice.is_multiple_of(u64::from(*rate)) {
                             if let Some(ev) = tape.event_mut(event_idx) {
                                 ev.dropped = true;
                             }

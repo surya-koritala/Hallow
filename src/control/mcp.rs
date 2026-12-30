@@ -299,6 +299,14 @@ const TOOLS: &[Spec] = &[
         ..READ
     },
     Spec {
+        name: "show_savings",
+        title: "Savings",
+        about: "How much of what comes in each destination gets, what it costs there when a price is \
+                set, and which logs could be left out, with a filter for a rule that does it.",
+        ask: Ask::Get("/api/v1/savings"),
+        ..READ
+    },
+    Spec {
         name: "list_log_types",
         title: "Log types",
         about: "Which types of logs were found, such as nginx or PostgreSQL, and how many logs of \

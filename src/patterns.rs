@@ -192,8 +192,19 @@ fn each_member<'a>(json: &'a [u8], mut take: impl FnMut(&'a [u8], &'a [u8])) {
     }
 }
 
+/// The name and the text of the message in a log in JSON.
+pub(crate) fn message_of(json: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut found = None;
+    each_member(json, |name, value| {
+        if found.is_none() && !value.is_empty() && role_of(name) == Role::Message {
+            found = Some((name, value));
+        }
+    });
+    found
+}
+
 /// Whether a log without a level sounds like a problem.
-fn sounds_bad(text: &[u8]) -> bool {
+pub(crate) fn sounds_bad(text: &[u8]) -> bool {
     const BAD: [&str; 16] = [
         "error",
         "fail",

@@ -55,7 +55,7 @@ object_store = { version = "0.14", default-features = false, features = ["fs", "
 openidconnect = { version = "4.1", default-features = false, optional = true }
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "simdutf8"] }
 redb = { version = "5", optional = true }
-regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "perf", "meta", "nfa", "dfa", "hybrid", "unicode-perl", "unicode-word-boundary"] }
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "perf", "meta", "nfa", "dfa", "hybrid", "unicode-case", "unicode-perl", "unicode-word-boundary"] }
 regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 ring = "0.17"
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-streamable-http-server"] }

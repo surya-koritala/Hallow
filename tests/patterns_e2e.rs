@@ -133,7 +133,8 @@ async fn the_most_common_logs_of_all_machines() {
         send(vec!["bye".to_owned()]).await;
         let mut now = patterns().await;
         for _ in 0..200 {
-            if rows(&now).len() == 2 {
+            // (logs of one batch may be counted by several threads)
+            if rows(&now).iter().map(|row| row.1).sum::<u64>() == 21 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

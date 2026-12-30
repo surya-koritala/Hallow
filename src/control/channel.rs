@@ -44,7 +44,8 @@ fn is_allowed(method: &Method, path: &str) -> bool {
         | "/api/v1/dlq/replay"
         | "/api/v1/stored/send"
         | "/api/v1/connections/test"
-        | "/api/v1/collectors/test" => method == Method::POST,
+        | "/api/v1/collectors/test"
+        | "/api/v1/found" => method == Method::POST,
         _ => false,
     }
 }

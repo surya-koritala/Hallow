@@ -1,0 +1,16 @@
+# Settings of Hallow on this machine. The console changes them too: http://127.0.0.1:9090
+#
+# All settings: https://hallow.to/docs/settings
+# A long example: /usr/share/doc/hallow/hallow.example.toml
+
+[ingress]
+# Only this machine can open the console. For others, write HALLOW_ADMIN_TOKEN=... into
+# /etc/hallow/hallow.env and use these two lines:
+# admin_addr = "0.0.0.0:9090"
+# admin_auth_token_env = "HALLOW_ADMIN_TOKEN"
+
+# A copy of all logs, to search them and to send them again. Nothing is deleted from it, so give it
+# enough space, or a bucket such as "s3://my-logs/hallow".
+# [cold_tap]
+# enabled = true
+# destination = "file:///var/lib/hallow/archive"

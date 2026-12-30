@@ -23,6 +23,7 @@ pub use router::{DestinationRouter, DlqReplaySummary};
 
 use crate::cold::Arrived;
 use crate::config::{ByteSize, ClientTlsConfig};
+use crate::control::savings::{Dollars, Price};
 use crate::pipeline::PipelinesConfig;
 use crate::wire::{append_len_field, encode_varint};
 use bytes::{Bytes, BytesMut};
@@ -666,6 +667,10 @@ pub struct DestinationConfig {
     pub tls: ClientTlsConfig,
     pub tls_enabled: bool,
     pub extra_headers: BTreeMap<String, String>,
+    /// What you pay there in dollars, for a gigabyte and for a million logs. The console counts with
+    /// it what Hallow saves.
+    pub price_per_gb: Dollars,
+    pub price_per_million: Dollars,
 }
 
 impl Default for DestinationConfig {
@@ -743,6 +748,8 @@ impl Default for DestinationConfig {
             tls: ClientTlsConfig::default(),
             tls_enabled: false,
             extra_headers: BTreeMap::new(),
+            price_per_gb: Dollars::default(),
+            price_per_million: Dollars::default(),
         }
     }
 }
@@ -759,6 +766,13 @@ fn usable_memory() -> usize {
 }
 
 impl DestinationConfig {
+    pub(crate) const fn price(&self) -> Price {
+        Price {
+            per_gb: self.price_per_gb,
+            per_million: self.price_per_million,
+        }
+    }
+
     /// The most bytes that may wait for this destination: what is set, or 1/64 of the memory that
     /// Hallow may use, from 32 MiB to 128 MiB. A fast network needs the larger queue to stay busy
     /// while a lost packet is sent again.

@@ -32,6 +32,11 @@ pub(crate) fn state_dir() -> PathBuf {
         .clone()
 }
 
+/// The settings that the console saves when nobody names a file.
+pub(crate) fn own_settings() -> PathBuf {
+    state_dir().join("hallow.toml")
+}
+
 /// systemd gives a service its own folder and says where. Who may not write to the `usual` one, like
 /// a user who tries Hallow, gets one at home.
 fn find_state_dir(env: impl Fn(&str) -> String, usual: &Path) -> PathBuf {
@@ -57,14 +62,14 @@ fn find_state_dir(env: impl Fn(&str) -> String, usual: &Path) -> PathBuf {
 
 /// Whether `dir` is a folder with write access, or can be made.
 #[cfg(unix)]
-fn can_write_to(dir: &Path) -> bool {
+pub(crate) fn can_write_to(dir: &Path) -> bool {
     use rustix::fs::{Access, access};
     let there = dir.ancestors().find(|dir| dir.exists());
     there.is_some_and(|dir| access(dir, Access::WRITE_OK | Access::EXEC_OK).is_ok())
 }
 
 #[cfg(not(unix))]
-const fn can_write_to(_dir: &Path) -> bool {
+pub(crate) const fn can_write_to(_dir: &Path) -> bool {
     true
 }
 
@@ -345,6 +350,9 @@ pub struct ClientTlsConfig {
     /// When empty, automatically honors `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` env vars.
     /// Set to `"none"` to bypass environment proxy variables explicitly.
     pub proxy_url: String,
+    /// SHA-256 of one certificate that is trusted as it is, whoever signed it and whatever name it
+    /// has, for servers that made their own. All others are checked as usual.
+    pub trusted_cert_sha256: String,
 }
 
 /// OTLP ingress and admin listener configuration.
@@ -677,7 +685,7 @@ pub struct ColdTapConfig {
     /// With a `spool_dir`, what comes in is written there first, so that a crash loses none of it:
     /// `"relaxed"` (default; safe if Hallow crashes) or `"fsync"` (also if the machine does).
     pub spool_sync_mode: String,
-    /// Zstd compression level (`1..=22`, default `3`).
+    /// Zstd compression level (`1..=22`, default `1`).
     pub zstd_level: i32,
     /// Maximum span rows buffered before flushing a Parquet file.
     pub max_rows: usize,
@@ -707,7 +715,7 @@ impl Default for ColdTapConfig {
             spool_dir: String::new(),
             spool_max_bytes: ByteSize::bytes(GIB),
             spool_sync_mode: "relaxed".to_owned(),
-            zstd_level: 3,
+            zstd_level: 1,
             max_rows: 65_536,
             max_bytes: ByteSize::bytes(32 * MIB),
             flush_interval: HumanDuration::from_duration(Duration::from_secs(30)),
@@ -2601,8 +2609,7 @@ batch_max_records = 256
             tls: Some(ClientTlsConfig {
                 ca_path: String::new(),
                 cert_path: "/only-cert.pem".to_owned(),
-                key_path: String::new(),
-                proxy_url: String::new(),
+                ..ClientTlsConfig::default()
             }),
         });
         cfg.cold_tap.destination = "ftp://invalid".to_owned();

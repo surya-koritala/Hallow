@@ -844,9 +844,22 @@ impl AuthManager {
 
     /// The person behind a session cookie, and whether they need a new password first.
     pub fn by_session(&self, headers: &HeaderMap) -> Option<(Principal, bool)> {
-        match self.accounts.session(session_cookie(headers)?)? {
-            Who::User(name) => self.accounts.person(&name),
-            Who::Token(hash) => self.by_token_hash(&hash).map(|p| (p, false)),
+        self.session_details(headers)
+            .map(|(principal, must_change, _)| (principal, must_change))
+    }
+
+    /// Like [`Self::by_session`], also reporting whether the session began with a one-time link.
+    pub fn session_details(&self, headers: &HeaderMap) -> Option<(Principal, bool, bool)> {
+        let info = self.accounts.session_info(session_cookie(headers)?)?;
+        match info.who {
+            Who::User(name) => {
+                let (mut principal, must_change) = self.accounts.person(&name)?;
+                if !info.method.is_empty() {
+                    principal.auth_method = info.method;
+                }
+                Some((principal, must_change, info.via_link))
+            }
+            Who::Token(hash) => self.by_token_hash(&hash).map(|p| (p, false, false)),
             Who::Fixed {
                 subject,
                 role,
@@ -859,6 +872,7 @@ impl AuthManager {
                     groups,
                     auth_method: method,
                 },
+                false,
                 false,
             )),
         }
