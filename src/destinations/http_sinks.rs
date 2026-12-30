@@ -1107,7 +1107,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = u64::try_from(z - era * 146_097).unwrap_or(0);

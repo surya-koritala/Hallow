@@ -93,13 +93,18 @@ use crate::destinations::fields::{
     value_text,
 };
 use crate::destinations::http_sinks::{
-    EncodedHttpBatch, append_path_if_missing, clickhouse_insert_uri, splunk_event_id, splunk_source,
+    EncodedHttpBatch, append_path_if_missing, civil_from_days, clickhouse_insert_uri,
+    splunk_event_id, splunk_source,
 };
 use crate::destinations::router::{SMALL_BATCH_BYTES, next_batch_uid};
-use crate::destinations::shape::{SPLUNK_SOURCE, SPLUNK_SOURCETYPE, needs_more_than_service};
+use crate::destinations::shape::{
+    LOKI_METADATA, Members, NEXT_TO_TEXT, SPLUNK_SOURCE, SPLUNK_SOURCETYPE, field_in, fill,
+    has_time, is_member, is_part_of, is_service_or_severity, members_of, names_in,
+    needs_more_than_service, number_first, time_form, time_in,
+};
 use crate::destinations::{
-    DestSignal, DestinationConfig, DestinationKind, DestinationRouter, FieldsForm, RouteLists,
-    compress_outbound, name_matches, severity_num_to_text, takes_all, utf8_lossy,
+    DestSignal, DestinationConfig, DestinationKind, DestinationRouter, FieldsForm, Learned,
+    RouteLists, compress_outbound, name_matches, severity_num_to_text, takes_all, utf8_lossy,
 };
 use crate::exporter::LogExporter;
 use crate::expr::interpolate_template;
@@ -109,6 +114,7 @@ use crate::patterns::{LogOf, Patterns, Seen, Session};
 use crate::pii::{MaskOut, PiiCache, PiiFirewall, RedactOutcome, match_email_at};
 use crate::pipeline::{PipelineEngine, PipelineVmState, Uses};
 use crate::server::{RuntimeMetrics, append_otlp_attr_kv, load_otlp_log_attrs_into_tape};
+use crate::sources::elastic::service_of_index;
 use crate::sources::records::{Attributes, is_severity};
 use crate::sources::syslog::MAX_SYSLOG_TEXTS;
 use crate::sources::{
@@ -116,16 +122,18 @@ use crate::sources::{
 };
 use crate::stateful::encode_ch_string;
 use crate::tape::{
-    ByteRange, EventKind, EventTape, FieldValue, MAX_KEY_BYTES, YEAR_FROM_CLOCK, parse_syslog_into,
-    parse_timestamp_ns,
+    ByteRange, EventKind, EventTape, FieldValue, MAX_KEY_BYTES, YEAR_FROM_CLOCK, is_inside,
+    parse_syslog_into, parse_timestamp_ns,
 };
 use crate::wire::{
     append_len_field, encode_varint, read_len_delimited, read_tag, read_varint,
     scan_export_logs_request, skip_field,
 };
 use bytes::Bytes;
+use chrono::DateTime;
 use memchr::{memchr, memchr2, memchr3};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::future::Future as _;
 use std::io::Write as _;
 use std::ops::Range;
@@ -348,7 +356,8 @@ impl DirectPathDecision {
 }
 
 /// Whether the direct path can write logs in the form that `d` gets (Webhook JSON, `ClickHouse`
-/// `JSONEachRow` or `RowBinary`, Splunk HEC, or OTLP).
+/// `JSONEachRow` or `RowBinary`, Splunk HEC, OTLP, Datadog Logs, Elasticsearch bulk, `OpenSearch`,
+/// or Grafana Loki).
 pub fn is_supported_direct_destination(d: &DestinationConfig) -> bool {
     d.failover_to.trim().is_empty() && direct_format(d).is_some()
 }
@@ -384,15 +393,17 @@ pub fn evaluate_direct_path_eligibility(cfg: &HallowConfig) -> DirectPathDecisio
         return without_destinations("no_enabled_destinations");
     }
 
-    let mut has_log_target = false;
+    let mut supported_log_targets = 0usize;
+    let mut unsupported_log_targets = 0usize;
     if cfg.destinations.routes.is_empty() {
         for d in &enabled_dests {
             if !d.accepts_signal(DestSignal::Logs) {
                 continue;
             }
-            has_log_target = true;
-            if !is_supported_direct_destination(d) {
-                return DirectPathDecision::Fallback("unsupported_destination");
+            if is_supported_direct_destination(d) {
+                supported_log_targets += 1;
+            } else {
+                unsupported_log_targets += 1;
             }
         }
     } else {
@@ -416,16 +427,19 @@ pub fn evaluate_direct_path_eligibility(cfg: &HallowConfig) -> DirectPathDecisio
                 if !dest.accepts_signal(DestSignal::Logs) {
                     continue;
                 }
-                has_log_target = true;
-                if !is_supported_direct_destination(dest) {
-                    return DirectPathDecision::Fallback("unsupported_destination");
+                if is_supported_direct_destination(dest) {
+                    supported_log_targets += 1;
+                } else {
+                    unsupported_log_targets += 1;
                 }
             }
         }
     }
 
-    if has_log_target {
+    if supported_log_targets > 0 {
         DirectPathDecision::Active
+    } else if unsupported_log_targets > 0 {
+        DirectPathDecision::Fallback("unsupported_destination")
     } else {
         without_destinations("no_log_destinations")
     }
@@ -443,6 +457,44 @@ pub enum DirectDestFormat {
     ClickhouseRowBinary,
     SplunkHec,
     OtlpHttp,
+    DatadogLogs,
+    ElasticBulk,
+    Opensearch,
+    Loki,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexMode {
+    Static,
+    ServiceOnly,
+    WithTime,
+    WithFields,
+}
+
+#[derive(Debug, Clone)]
+struct DirectDocConfig {
+    kind: DestinationKind,
+    fields_name: String,
+    is_flat: bool,
+    is_own: bool,
+    /// Plain syslog rows (or logs without extra fields) can skip `Members` construction.
+    fast_ok: bool,
+    bulk_index: String,
+    /// Pre-encoded `"<index>"}}\n` for static Elasticsearch/`OpenSearch` bulk action lines.
+    static_index_tail: Vec<u8>,
+    index_mode: IndexMode,
+    /// Shared live flag learned from Elasticsearch/`OpenSearch` data-stream responses.
+    is_data_stream: Learned,
+    /// Elasticsearch `logs-*-*` data stream template when `is_own` (`attributes_field = "."`).
+    stream_template: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DirectLokiConfig {
+    labels: Vec<(String, String)>,
+    labels_need_time: bool,
+    labels_need_fields: bool,
+    sends_json: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -466,6 +518,21 @@ pub(crate) struct DirectDestTarget {
     fields_name: String,
     /// The next batches wait and are sent together, see [`DestinationRouter::busy_flag`].
     is_busy: Arc<AtomicBool>,
+    /// Unsupported destination on a mixed route: send uncompressed OTLP to the normal worker.
+    send_as_otlp: bool,
+    doc: Option<DirectDocConfig>,
+    loki: Option<DirectLokiConfig>,
+}
+
+fn has_custom_shape(cfg: &DestinationConfig) -> bool {
+    !cfg.names.is_empty()
+        || !cfg.resource_field.trim().is_empty()
+        || !matches!(cfg.time_format.trim(), "" | "iso")
+}
+
+/// Whether `template` references any field other than service, severity, or time.
+fn template_needs_fields(template: &str) -> bool {
+    names_in(template).any(|name| !is_service_or_severity(name) && time_form(name).is_none())
 }
 
 /// The form in which logs can go straight to `cfg`. The rest is written from OTLP, which has all
@@ -493,19 +560,25 @@ fn direct_format(cfg: &DestinationConfig) -> Option<DirectDestFormat> {
                 return None;
             }
         }
+        DestinationKind::DatadogLogs if !has_custom_shape(cfg) => DirectDestFormat::DatadogLogs,
+        DestinationKind::ElasticBulk if !has_custom_shape(cfg) => DirectDestFormat::ElasticBulk,
+        DestinationKind::Opensearch if !has_custom_shape(cfg) => DirectDestFormat::Opensearch,
+        DestinationKind::Loki if !has_custom_shape(cfg) => DirectDestFormat::Loki,
         _ => return None,
     };
     Some(format)
 }
 
 impl DirectDestTarget {
+    #[allow(clippy::too_many_lines)]
     fn from_config(dest_idx: usize, cfg: &DestinationConfig) -> Option<Self> {
         let format = direct_format(cfg)?;
         let limits = cfg.effective_batch_limits();
         let compression = cfg.compression.trim().to_owned();
         let compressed =
             compression.eq_ignore_ascii_case("gzip") || compression.eq_ignore_ascii_case("zstd");
-        let vendor_cap_bytes = cfg.kind.vendor_payload_cap().map(|cap| {
+        let vendor_cap = cfg.kind.vendor_payload_cap();
+        let vendor_cap_bytes = vendor_cap.map(|cap| {
             let base = cap.max_uncompressed_bytes.min(cap.max_wire_bytes);
             if compressed {
                 base.saturating_sub(COMPRESSION_HEADROOM_BYTES)
@@ -513,6 +586,9 @@ impl DirectDestTarget {
                 base
             }
         });
+        let vendor_max_rows = vendor_cap
+            .and_then(|cap| cap.max_records)
+            .unwrap_or(usize::MAX);
         // Several batches fill a request for a slow destination. (a batch is full when it has this
         // size, so each leaves room for its last log)
         let request_bytes =
@@ -520,9 +596,9 @@ impl DirectDestTarget {
         let parts = request_bytes.div_ceil(MAX_DIRECT_BATCH_BYTES).max(1);
         let max_bytes = (request_bytes / parts / 32 * 31).max(4096);
         let max_rows = if cfg.batch_max_rows == 0 {
-            usize::MAX
+            vendor_max_rows
         } else {
-            limits.max_rows
+            limits.max_rows.min(vendor_max_rows)
         };
 
         let endpoint_base = cfg.endpoint.trim_end_matches('/').to_owned();
@@ -555,10 +631,94 @@ impl DirectDestTarget {
                     clickhouse_insert_uri(&endpoint_base, &database, &raw_table, fields, format)
                 }
             }
+            DirectDestFormat::DatadogLogs => append_path_if_missing(&cfg.endpoint, "/api/v2/logs"),
+            DirectDestFormat::ElasticBulk | DirectDestFormat::Opensearch => {
+                append_path_if_missing(&cfg.endpoint, "/_bulk")
+            }
+            DirectDestFormat::Loki => append_path_if_missing(&cfg.endpoint, "/loki/api/v1/push"),
         };
         let index = cfg.index.trim().to_owned();
         let index_has_template =
             format == DirectDestFormat::SplunkHec && crate::expr::has_template_vars(&index);
+        let fields_name = cfg.fields_name().to_owned();
+        let loki = (format == DirectDestFormat::Loki).then(|| {
+            let labels: Vec<(String, String)> = cfg
+                .labels
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let labels_need_time = labels.iter().any(|(_, v)| has_time(v));
+            let labels_need_fields = labels.iter().any(|(_, v)| template_needs_fields(v));
+            DirectLokiConfig {
+                labels,
+                labels_need_time,
+                labels_need_fields,
+                sends_json: cfg.sends_json(),
+            }
+        });
+        let needs_doc = matches!(
+            format,
+            DirectDestFormat::DatadogLogs
+                | DirectDestFormat::ElasticBulk
+                | DirectDestFormat::Opensearch
+        ) || loki.as_ref().is_some_and(|l| l.sends_json);
+        let doc = needs_doc.then(|| {
+            let is_flat = fields_name == NEXT_TO_TEXT;
+            let is_own = is_flat && cfg.attributes_field.is_some();
+            let bulk_index = if index.is_empty() {
+                "hallow-logs".to_owned()
+            } else {
+                index.clone()
+            };
+            let index_mode = if !crate::expr::has_template_vars(&bulk_index) {
+                IndexMode::Static
+            } else if template_needs_fields(&bulk_index) {
+                IndexMode::WithFields
+            } else if has_time(&bulk_index) {
+                IndexMode::WithTime
+            } else {
+                IndexMode::ServiceOnly
+            };
+            let mut static_index_tail = Vec::new();
+            if index_mode == IndexMode::Static {
+                push_json_bytes_lossy(&mut static_index_tail, bulk_index.as_bytes());
+                static_index_tail.extend_from_slice(b"}}\n");
+            }
+            let fast_ok = match cfg.kind {
+                DestinationKind::DatadogLogs => {
+                    !is_own && !matches!(fields_name.as_str(), "ddsource" | "hostname")
+                }
+                DestinationKind::ElasticBulk => {
+                    !is_own
+                        && !is_flat
+                        && !matches!(fields_name.as_str(), "service" | "log" | "log.level")
+                }
+                DestinationKind::Opensearch => {
+                    !is_own
+                        && !is_flat
+                        && !matches!(
+                            fields_name.as_str(),
+                            "service" | "severity" | "severity_number"
+                        )
+                }
+                _ => false,
+            };
+            let stream_template =
+                (is_own && cfg.kind == DestinationKind::ElasticBulk && index.starts_with("logs-"))
+                    .then(|| index.clone());
+            DirectDocConfig {
+                kind: cfg.kind,
+                fields_name: fields_name.clone(),
+                is_flat,
+                is_own,
+                fast_ok,
+                bulk_index,
+                static_index_tail,
+                index_mode,
+                is_data_stream: cfg.is_data_stream.clone(),
+                stream_template,
+            }
+        });
 
         Some(Self {
             dest_idx,
@@ -577,9 +737,44 @@ impl DirectDestTarget {
             max_bytes,
             vendor_cap_bytes,
             fields: FieldsForm::of(cfg),
-            fields_name: cfg.fields_name().to_owned(),
+            fields_name,
             is_busy: Arc::default(),
+            send_as_otlp: false,
+            doc,
+            loki,
         })
+    }
+
+    /// Target for an unsupported log destination on a mixed route: encodes uncompressed OTLP
+    /// protobuf and hands it to `DestinationRouter::send_logs_to` (the normal destination path).
+    fn normal_path(dest_idx: usize, cfg: &DestinationConfig) -> Self {
+        let limits = cfg.effective_batch_limits();
+        let max_rows = limits.max_rows.clamp(1, 2_048);
+        let max_bytes = limits.max_bytes.min(MAX_DIRECT_BATCH_BYTES).max(4096);
+        let none = String::new;
+        Self {
+            dest_idx,
+            format: DirectDestFormat::OtlpHttp,
+            static_uri: none(),
+            endpoint_base: none(),
+            database: none(),
+            raw_table: none(),
+            table_has_template: false,
+            index: none(),
+            index_has_template: false,
+            source: None,
+            sourcetype: None,
+            compression: none(),
+            max_rows,
+            max_bytes,
+            vendor_cap_bytes: None,
+            fields: FieldsForm::Otlp,
+            fields_name: none(),
+            is_busy: Arc::default(),
+            send_as_otlp: true,
+            doc: None,
+            loki: None,
+        }
     }
 
     /// What the archive gets, as if it were destination `dest_idx`.
@@ -609,7 +804,16 @@ impl DirectDestTarget {
             fields: FieldsForm::Otlp,
             fields_name: none(),
             is_busy: Arc::default(),
+            send_as_otlp: false,
+            doc: None,
+            loki: None,
         }
+    }
+
+    fn wants_fields(&self) -> bool {
+        self.fields.is_on()
+            || self.doc.is_some()
+            || self.loki.as_ref().is_some_and(|l| l.labels_need_fields)
     }
 
     fn resolve_clickhouse_uri(&self, service: &str, severity_text: &str) -> String {
@@ -726,14 +930,22 @@ impl DirectRoutingPlan {
     ) -> Option<Self> {
         let dest_count = router.dest_count();
         let mut targets = Vec::with_capacity(dest_count + 2);
+        let mut has_direct_dest = false;
         for idx in 0..dest_count {
             let dcfg = router.dest_config(idx)?;
             if dcfg.accepts_signal(DestSignal::Logs) {
-                let target = DirectDestTarget::from_config(idx, dcfg);
-                targets.push(target.map(|target| DirectDestTarget {
-                    is_busy: router.busy_flag(idx),
-                    ..target
-                }));
+                let target = if is_supported_direct_destination(dcfg) {
+                    DirectDestTarget::from_config(idx, dcfg).map(|target| {
+                        has_direct_dest = true;
+                        DirectDestTarget {
+                            is_busy: router.busy_flag(idx),
+                            ..target
+                        }
+                    })
+                } else {
+                    Some(DirectDestTarget::normal_path(idx, dcfg))
+                };
+                targets.push(target);
             } else {
                 targets.push(None);
             }
@@ -750,17 +962,9 @@ impl DirectRoutingPlan {
         let archive = taps.archive.is_some().then_some(targets.len());
         targets.extend(archive.map(|idx| Some(DirectDestTarget::archive(idx))));
 
-        // A destination that this path cannot write for must not go without logs.
-        let is_left_out = |idx: usize| {
-            let cfg = router.dest_config(idx);
-            targets[idx].is_none() && cfg.is_some_and(|cfg| cfg.accepts_signal(DestSignal::Logs))
-        };
         let has_routes = !cfg.destinations.routes.is_empty();
-        if !has_routes && (0..dest_count).any(is_left_out) {
-            return None;
-        }
         if !has_routes || dest_count == 0 {
-            if every_target.is_empty() && archive.is_none() {
+            if !has_direct_dest && exporter.is_none() && archive.is_none() {
                 return None;
             }
             return Some(Self {
@@ -778,6 +982,7 @@ impl DirectRoutingPlan {
         }
 
         let mut compiled_routes = Vec::new();
+        let mut has_routed_direct = false;
         for r in &cfg.destinations.routes {
             let sig = r.match_signal.trim().to_ascii_lowercase();
             if !sig.is_empty() && sig != "*" && sig != "logs" {
@@ -785,15 +990,16 @@ impl DirectRoutingPlan {
             }
             let mut route = DirectRoute::new(r, pipelines);
             for idx in r.targets.iter().filter_map(|name| router.dest_index(name)) {
-                if is_left_out(idx) {
-                    return None;
-                }
-                if targets[idx].is_some() {
+                if let Some(target) = targets[idx].as_ref() {
+                    has_routed_direct |= !target.send_as_otlp;
                     let weight = router.dest_config(idx).map_or(1, |d| d.weight);
                     route.add(idx, weight);
                 }
             }
             compiled_routes.push(route);
+        }
+        if !has_routed_direct && exporter.is_none() && archive.is_none() {
+            return None;
         }
 
         let is_per_batch_static = compiled_routes
@@ -1122,8 +1328,16 @@ impl DirectLogState {
         self.pipelines.is_some()
             || self.plan.as_ref().is_some_and(|plan| {
                 let mut targets = plan.targets.iter().flatten();
-                targets.any(|target| target.fields.is_on())
+                targets.any(DirectDestTarget::wants_fields)
             })
+    }
+
+    /// Whether `dest_idx` is an unsupported destination fed uncompressed OTLP on a mixed route.
+    fn is_normal_path(&self, dest_idx: usize) -> bool {
+        self.plan
+            .as_ref()
+            .and_then(|plan| plan.target(dest_idx))
+            .is_some_and(|target| target.send_as_otlp)
     }
 
     /// The exporter, if `batch` is for it.
@@ -1152,7 +1366,10 @@ impl DirectLogState {
         &self,
         batch: ReadyDirectBatch,
     ) -> Result<impl Future<Output = ()> + Send + 'static, Box<ReadyDirectBatch>> {
-        if self.exporter_for(&batch).is_some() || self.archive_for(&batch).is_some() {
+        if self.exporter_for(&batch).is_some()
+            || self.archive_for(&batch).is_some()
+            || self.is_normal_path(batch.dest_idx)
+        {
             return Err(Box::new(batch));
         }
         let (dest_idx, batch_uid) = (batch.dest_idx, batch.batch_uid);
@@ -1175,6 +1392,10 @@ impl DirectLogState {
             exporter.send(batch.batch.body, count).await;
         } else if let Some(archive) = self.archive_for(&batch) {
             archive.send(batch.batch.body, count).await;
+        } else if self.is_normal_path(batch.dest_idx) {
+            self.destinations
+                .send_logs_to(batch.dest_idx, &batch.batch.body)
+                .await;
         } else {
             self.destinations
                 .enqueue_preencoded_backpressured(batch.dest_idx, batch.batch, batch.batch_uid)
@@ -1189,6 +1410,10 @@ impl DirectLogState {
             exporter.count_dropped();
         } else if let Some(archive) = self.archive_for(&batch) {
             archive.send_now(batch.batch.body, batch.batch.event_count);
+        } else if self.is_normal_path(batch.dest_idx) {
+            self.destinations
+                .persist_logs(batch.dest_idx, batch.batch.body, batch.batch_uid)
+                .await;
         } else {
             self.destinations
                 .persist_preencoded(batch.dest_idx, batch.batch, batch.batch_uid)
@@ -2431,6 +2656,437 @@ fn push_seconds(out: &mut Vec<u8>, ts_ns: u64) {
     let _ = write!(out, "{secs:.3}");
 }
 
+/// Cached UTC `YYYY-MM-DDTHH:MM:SS.` prefix matching `shape::iso_time` byte-for-byte.
+#[derive(Debug, Default, Clone, Copy)]
+struct IsoTimeCache {
+    day: u64,
+    sec: u64,
+    prefix: [u8; 20],
+    day_valid: bool,
+    sec_valid: bool,
+}
+
+impl IsoTimeCache {
+    #[inline]
+    fn ensure_sec(&mut self, secs: u64) {
+        if self.sec_valid && self.sec == secs {
+            return;
+        }
+        let days = secs / 86_400;
+        let rem = secs % 86_400;
+        if !self.day_valid || self.day != days {
+            let (y, m, d) = civil_from_days(i64::try_from(days).unwrap_or(0));
+            let y = u64::try_from(y).unwrap_or(0);
+            self.prefix[0] = b'0' + u8::try_from((y / 1000) % 10).unwrap_or(0);
+            self.prefix[1] = b'0' + u8::try_from((y / 100) % 10).unwrap_or(0);
+            self.prefix[2] = b'0' + u8::try_from((y / 10) % 10).unwrap_or(0);
+            self.prefix[3] = b'0' + u8::try_from(y % 10).unwrap_or(0);
+            self.prefix[4] = b'-';
+            self.prefix[5] = b'0' + u8::try_from((m / 10) % 10).unwrap_or(0);
+            self.prefix[6] = b'0' + u8::try_from(m % 10).unwrap_or(0);
+            self.prefix[7] = b'-';
+            self.prefix[8] = b'0' + u8::try_from((d / 10) % 10).unwrap_or(0);
+            self.prefix[9] = b'0' + u8::try_from(d % 10).unwrap_or(0);
+            self.prefix[10] = b'T';
+            self.prefix[13] = b':';
+            self.prefix[16] = b':';
+            self.prefix[19] = b'.';
+            self.day = days;
+            self.day_valid = true;
+        }
+        let hh = rem / 3600;
+        let mm = (rem % 3600) / 60;
+        let ss = rem % 60;
+        self.prefix[11] = b'0' + u8::try_from(hh / 10).unwrap_or(0);
+        self.prefix[12] = b'0' + u8::try_from(hh % 10).unwrap_or(0);
+        self.prefix[14] = b'0' + u8::try_from(mm / 10).unwrap_or(0);
+        self.prefix[15] = b'0' + u8::try_from(mm % 10).unwrap_or(0);
+        self.prefix[17] = b'0' + u8::try_from(ss / 10).unwrap_or(0);
+        self.prefix[18] = b'0' + u8::try_from(ss % 10).unwrap_or(0);
+        self.sec = secs;
+        self.sec_valid = true;
+    }
+
+    /// Format `ns` into `dst` (at least 30 bytes) and return the written length (24, 27, or 30).
+    #[inline]
+    fn write_slice(&mut self, dst: &mut [u8], ns: u64) -> usize {
+        let secs = ns / 1_000_000_000;
+        let sub = ns % 1_000_000_000;
+        let millis = sub / 1_000_000;
+        let rest = sub % 1_000_000;
+        self.ensure_sec(secs);
+        dst[..20].copy_from_slice(&self.prefix);
+        dst[20] = b'0' + u8::try_from(millis / 100).unwrap_or(0);
+        dst[21] = b'0' + u8::try_from((millis / 10) % 10).unwrap_or(0);
+        dst[22] = b'0' + u8::try_from(millis % 10).unwrap_or(0);
+        if rest == 0 {
+            dst[23] = b'Z';
+            return 24;
+        }
+        if rest.is_multiple_of(1000) {
+            let us = rest / 1000;
+            dst[23] = b'0' + u8::try_from(us / 100).unwrap_or(0);
+            dst[24] = b'0' + u8::try_from((us / 10) % 10).unwrap_or(0);
+            dst[25] = b'0' + u8::try_from(us % 10).unwrap_or(0);
+            dst[26] = b'Z';
+            27
+        } else {
+            let hi = rest / 1000;
+            let lo = rest % 1000;
+            dst[23] = b'0' + u8::try_from(hi / 100).unwrap_or(0);
+            dst[24] = b'0' + u8::try_from((hi / 10) % 10).unwrap_or(0);
+            dst[25] = b'0' + u8::try_from(hi % 10).unwrap_or(0);
+            dst[26] = b'0' + u8::try_from(lo / 100).unwrap_or(0);
+            dst[27] = b'0' + u8::try_from((lo / 10) % 10).unwrap_or(0);
+            dst[28] = b'0' + u8::try_from(lo % 10).unwrap_or(0);
+            dst[29] = b'Z';
+            30
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, ns: u64, out: &mut Vec<u8>) {
+        let mut buf = [0u8; 30];
+        let len = self.write_slice(&mut buf, ns);
+        out.extend_from_slice(&buf[..len]);
+    }
+
+    #[inline]
+    fn date_bytes(&mut self, ns: u64) -> [u8; 10] {
+        self.ensure_sec(ns / 1_000_000_000);
+        let mut date = [0u8; 10];
+        date.copy_from_slice(&self.prefix[..10]);
+        date
+    }
+}
+
+/// Owned masked field value used by document and template encoders on the general path.
+enum MaskedField {
+    Text(Vec<u8>),
+    Any(Vec<u8>),
+    RawJson { text: Vec<u8>, json: Vec<u8> },
+}
+
+impl MaskedField {
+    fn text(&self) -> Cow<'_, [u8]> {
+        match self {
+            Self::Text(b) => Cow::Borrowed(b),
+            Self::Any(a) => value_text(a),
+            Self::RawJson { text, .. } => Cow::Borrowed(text),
+        }
+    }
+
+    fn push_json(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Text(b) => push_json_bytes_lossy(out, b),
+            Self::Any(a) => Value::Any(a).push_json(out),
+            Self::RawJson { json, .. } => out.extend_from_slice(json),
+        }
+    }
+}
+
+fn collect_masked_fields(
+    fields: &LogFields<'_>,
+    masking: &mut Masking<'_>,
+) -> Vec<(Vec<u8>, MaskedField)> {
+    let masked_resource = masking.resource(fields.resource);
+    let scoped = LogFields {
+        resource: &masked_resource,
+        ..*fields
+    };
+    let mut out = Vec::new();
+    scoped.for_each(|name, value| match value {
+        Value::Safe(b) => out.push((name.to_vec(), MaskedField::Text(b.to_vec()))),
+        Value::Text(b) => {
+            if let Some(text) = masking.field(name, Value::Text(b)) {
+                out.push((name.to_vec(), MaskedField::Text(text.into_owned())));
+            }
+        }
+        Value::Any(a) => {
+            if let Some(any) = masking.any(name, a) {
+                out.push((name.to_vec(), MaskedField::Any(any.into_owned())));
+            }
+        }
+        Value::SafeAny(a) => out.push((name.to_vec(), MaskedField::Any(a.to_vec()))),
+        Value::Tape(tape, fv) => {
+            let text = Value::Tape(tape, fv).text().into_owned();
+            let mut json = Vec::new();
+            Value::Tape(tape, fv).push_json(&mut json);
+            out.push((name.to_vec(), MaskedField::RawJson { text, json }));
+        }
+    });
+    out
+}
+
+/// Resolve `${name}` matching `ExtractedLog::value_of` (`shape.rs`).
+fn template_value<'a>(
+    name: &str,
+    ts_ns: u64,
+    date_str: &'a str,
+    svc: &'a str,
+    sev: &'a str,
+    masked_fields: &'a [(Vec<u8>, MaskedField)],
+) -> Option<Cow<'a, str>> {
+    match name {
+        "service" | "service.name" => return Some(Cow::Borrowed(svc)),
+        "severity" | "level" => return Some(Cow::Borrowed(sev)),
+        _ => {}
+    }
+    if let Some(form) = time_form(name) {
+        if form == "%Y-%m-%d" && !date_str.is_empty() {
+            return Some(Cow::Borrowed(date_str));
+        }
+        let time = i64::try_from(ts_ns).ok()?;
+        let mut text = String::new();
+        std::fmt::Write::write_fmt(
+            &mut text,
+            format_args!("{}", DateTime::from_timestamp_nanos(time).format(form)),
+        )
+        .ok()?;
+        return Some(Cow::Owned(text));
+    }
+    let field = field_in(name).as_bytes();
+    masked_fields
+        .iter()
+        .find(|(k, _)| k.as_slice() == field)
+        .map(|(_, val)| Cow::Owned(utf8_lossy(&val.text()).into_owned()))
+}
+
+fn direct_name_of<'n>(
+    kind: DestinationKind,
+    is_flat: bool,
+    old: &'n [u8],
+    taken_ddsource: bool,
+    taken_ddtags: bool,
+) -> Option<Cow<'n, [u8]>> {
+    if old.is_empty() {
+        return None;
+    }
+    if kind == DestinationKind::DatadogLogs {
+        for &(from, to, taken) in &[
+            (&b"dd.source"[..], &b"ddsource"[..], taken_ddsource),
+            (&b"dd.tags"[..], &b"ddtags"[..], taken_ddtags),
+        ] {
+            if old == from {
+                return (!taken).then_some(Cow::Borrowed(to));
+            }
+            if is_inside(old, from) {
+                let rest = &old[from.len()..];
+                if number_first(&rest[1..]).is_some() {
+                    return Some(Cow::Owned([to, rest].concat()));
+                }
+            }
+        }
+    }
+    let is_search = matches!(
+        kind,
+        DestinationKind::ElasticBulk | DestinationKind::Opensearch
+    );
+    if is_search && is_flat && old == b"es.index" {
+        return None;
+    }
+    Some(Cow::Borrowed(old))
+}
+
+fn write_bulk_action(
+    doc: &DirectDocConfig,
+    ts_ns: u64,
+    svc: &[u8],
+    sev_text: &[u8],
+    masked_fields: &[(Vec<u8>, MaskedField)],
+    iso: &mut IsoTimeCache,
+    out: &mut Vec<u8>,
+) {
+    let prefix: &[u8] = if doc.is_data_stream.is_so() {
+        b"{\"create\":{\"_index\":"
+    } else {
+        b"{\"index\":{\"_index\":"
+    };
+    out.extend_from_slice(prefix);
+    if doc.index_mode == IndexMode::Static {
+        out.extend_from_slice(&doc.static_index_tail);
+        return;
+    }
+    let svc_str = utf8_lossy(if svc.is_empty() { b"unknown" } else { svc });
+    let sev_str = utf8_lossy(sev_text);
+    let date_buf = (doc.index_mode != IndexMode::ServiceOnly).then(|| iso.date_bytes(ts_ns));
+    let date_str = date_buf
+        .as_ref()
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or("");
+    let resolved = interpolate_template(
+        &doc.bulk_index,
+        |k| template_value(k, ts_ns, date_str, &svc_str, &sev_str, masked_fields),
+        "hallow-logs",
+    )
+    .to_lowercase();
+    push_json_bytes_lossy(out, resolved.as_bytes());
+    out.extend_from_slice(b"}}\n");
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn write_direct_document(
+    doc: &DirectDocConfig,
+    doc_ts_ns: u64,
+    sev_num: u8,
+    sev_text: &[u8],
+    svc: &[u8],
+    body: &[u8],
+    masked_fields: &[(Vec<u8>, MaskedField)],
+    iso: &mut IsoTimeCache,
+    out: &mut Vec<u8>,
+) {
+    let is_datadog = doc.kind == DestinationKind::DatadogLogs;
+    let is_flat = doc.is_flat;
+    let [time_key, svc_key, sev_key, text_key] = match doc.kind {
+        DestinationKind::ElasticBulk if is_flat => {
+            ["@timestamp", "service.name", "log.level", "message"]
+        }
+        DestinationKind::ElasticBulk => ["@timestamp", "service", "log.level", "message"],
+        DestinationKind::Opensearch => ["@timestamp", "service", "severity", "body"],
+        DestinationKind::DatadogLogs => ["timestamp", "service", "status", "message"],
+        _ => ["timestamp", "service", "severity", "message"],
+    };
+    let sev_num_key = if doc.kind == DestinationKind::Opensearch && !doc.is_own {
+        "severity_number"
+    } else {
+        ""
+    };
+    let doc_fields = if doc.kind == DestinationKind::Loki && doc.fields_name == LOKI_METADATA {
+        ""
+    } else {
+        doc.fields_name.as_str()
+    };
+
+    let mut time = doc_ts_ns;
+    let body_str = utf8_lossy(body);
+    let svc_str = utf8_lossy(if svc.is_empty() { b"unknown" } else { svc });
+    let sev_str = utf8_lossy(sev_text);
+    let mut text = (!text_key.is_empty() && !body_str.is_empty()).then_some(&*body_str);
+    let mut members = if is_flat && body_str.starts_with('{') {
+        members_of(&body_str)
+    } else {
+        Vec::new()
+    };
+    let is_object = !members.is_empty();
+    let taken_ddsource = is_datadog && masked_fields.iter().any(|(n, _)| n == b"ddsource");
+    let taken_ddtags = is_datadog && masked_fields.iter().any(|(n, _)| n == b"ddtags");
+
+    let mut row = Members::default();
+    let mut inside = Members::default();
+    let mut host = String::new();
+    let mut has_service = svc_str != "unknown";
+
+    for (old, val) in masked_fields {
+        let old = old.as_slice();
+        if is_datadog && host.is_empty() && matches!(old, b"host" | b"host.name") {
+            host = utf8_lossy(&val.text()).into_owned();
+        }
+        if matches!(old, b"es.index" | b"fluent.tag" | b"agent.type") {
+            let text = val.text();
+            let named_so = utf8_lossy(&text);
+            has_service &= svc_str != named_so
+                && (old != b"es.index" || svc_str != service_of_index(&named_so));
+        }
+        members.retain(|member| !is_part_of(old, member.as_bytes()));
+        let Some(name) = direct_name_of(doc.kind, is_flat, old, taken_ddsource, taken_ddtags)
+        else {
+            continue;
+        };
+        let is_id = matches!(old, b"trace_id" | b"span_id")
+            || matches!(name.as_ref(), b"trace_id" | b"span_id");
+        if doc_fields.is_empty() && !is_id {
+            continue;
+        }
+        if !is_id && !is_flat {
+            inside.add(&name, |dst| val.push_json(dst));
+            continue;
+        }
+        let is = |part: &str| name.as_ref() == part.as_bytes();
+        if is(time_key)
+            && let Some(own) = time_in(&val.text())
+        {
+            time = own;
+            continue;
+        }
+        if is(text_key) && text.is_some_and(|t| is_member(text_key, t)) {
+            text = None;
+        }
+        let is_taken = is(time_key)
+            || (is(text_key) && text.is_some())
+            || (is_datadog && (is(svc_key) || is(sev_key)));
+        let name = if is_taken {
+            Cow::Owned([b"attributes.", name.as_ref()].concat())
+        } else {
+            name
+        };
+        row.add(&name, |dst| val.push_json(dst));
+    }
+    if is_object && members.is_empty() {
+        text = None;
+    }
+    row.end_list();
+
+    let mut first = Members::default();
+    if !time_key.is_empty() {
+        let dst = first.begin(time_key.as_bytes());
+        dst.push(b'"');
+        iso.push(time, dst);
+        dst.push(b'"');
+    }
+    if let Some(text) = text {
+        first.add_text(text_key, text);
+    }
+    if !inside.is_empty() {
+        let object = inside.into_object();
+        row.begin(doc_fields.as_bytes()).extend_from_slice(&object);
+    }
+
+    let svc_part =
+        (!svc_key.is_empty() && (has_service || !doc.is_own)).then_some((svc_key, &*svc_str));
+    let sev_part = (!sev_key.is_empty()).then_some((sev_key, &*sev_str));
+    let of_log = [svc_part, sev_part].into_iter().flatten();
+    if is_datadog {
+        for (name, val) in of_log {
+            first.add_text(name, val);
+        }
+        for (name, val) in [("ddsource", "hallow"), ("hostname", host.as_str())] {
+            if !val.is_empty() && !row.has(name) {
+                row.add_text(name, val);
+            }
+        }
+    } else {
+        for (name, val) in of_log {
+            row.add_if_new(name, val, &first);
+        }
+    }
+    if !sev_num_key.is_empty() && !(doc.is_own && (sev_num == 0 || row.has(sev_num_key))) {
+        push_u64_ascii(row.begin(sev_num_key.as_bytes()), u64::from(sev_num));
+    }
+    if let Some(stream_tmpl) = &doc.stream_template
+        && !row.has("data_stream")
+        && !row.has("data_stream.dataset")
+    {
+        let date_buf = iso.date_bytes(doc_ts_ns);
+        let date_str = std::str::from_utf8(&date_buf).unwrap_or("");
+        if let Some(name) = fill(stream_tmpl, |k| {
+            template_value(k, doc_ts_ns, date_str, &svc_str, &sev_str, masked_fields)
+        }) {
+            let parts: Vec<&str> = name.split('-').collect();
+            if let [kind, set, space] = parts.as_slice() {
+                let mut ds = Members::default();
+                for (k, v) in [("type", *kind), ("dataset", *set), ("namespace", *space)] {
+                    ds.add_text(k, v);
+                }
+                row.begin(b"data_stream")
+                    .extend_from_slice(&ds.into_object());
+            }
+        }
+    }
+    first.text.append(&mut row.text);
+    out.extend_from_slice(&first.into_object());
+}
+
 // ============================================================================
 // Direct Per-Destination Batch Session
 // ============================================================================
@@ -2586,6 +3242,12 @@ struct KeptHeaders {
     last: usize,
 }
 
+#[derive(Clone, Copy)]
+enum HeaderStyle<'a> {
+    Form(&'a FieldsForm),
+    Datadog(&'a str),
+}
+
 impl KeptHeaders {
     const FEWEST: usize = 16;
     const MOST: usize = 2048;
@@ -2614,6 +3276,27 @@ impl KeptHeaders {
         header: &SyslogHeader<'_>,
         masking: &mut Masking<'_>,
     ) -> usize {
+        self.find_styled(HeaderStyle::Form(form), header, masking)
+    }
+
+    /// Where `header` is, encoded with Datadog fields, `ddsource`, and `hostname`.
+    #[inline]
+    fn find_datadog(
+        &mut self,
+        fields_name: &str,
+        header: &SyslogHeader<'_>,
+        masking: &mut Masking<'_>,
+    ) -> usize {
+        self.find_styled(HeaderStyle::Datadog(fields_name), header, masking)
+    }
+
+    #[inline]
+    fn find_styled(
+        &mut self,
+        style: HeaderStyle<'_>,
+        header: &SyslogHeader<'_>,
+        masking: &mut Masking<'_>,
+    ) -> usize {
         if let Some(kept) = self.places.get(self.last)
             && same_name(&kept.raw, header.words)
             && kept.numbers == header.numbers
@@ -2630,16 +3313,16 @@ impl KeptHeaders {
                     && kept.masked == masking.fields
             })
         });
-        let at = found.unwrap_or_else(|| self.add(hash, form, header, masking));
+        let at = found.unwrap_or_else(|| self.add_styled(hash, style, header, masking));
         self.last = at;
         at
     }
 
     #[cold]
-    fn add(
+    fn add_styled(
         &mut self,
         hash: usize,
-        form: &FieldsForm,
+        style: HeaderStyle<'_>,
         header: &SyslogHeader<'_>,
         masking: &mut Masking<'_>,
     ) -> usize {
@@ -2657,7 +3340,7 @@ impl KeptHeaders {
         }
         let at = self.place(hash);
         self.replaced += usize::from(!self.places[at].raw.is_empty());
-        Self::encode(&mut self.places[at], form, header, masking);
+        Self::encode_styled(&mut self.places[at], style, header, masking);
         at
     }
 
@@ -2671,24 +3354,67 @@ impl KeptHeaders {
     }
 
     #[cold]
-    fn encode(
+    fn encode_styled(
         kept: &mut KeptHeader,
-        form: &FieldsForm,
+        style: HeaderStyle<'_>,
         header: &SyslogHeader<'_>,
         masking: &mut Masking<'_>,
     ) {
         kept.text.clear();
-        let mut keep = true;
-        header.for_each(|name, value| {
-            let text = masking.field(name, value);
-            // (what was masked is masked and counted again for the next log)
-            keep &= matches!(text, Some(Cow::Borrowed(_)));
-            if let Some(text) = text {
-                form.add(&mut kept.text, name, &text);
-            }
-        });
         kept.alone.clear();
-        form.write(&[&kept.text], &mut kept.alone);
+        let mut keep = true;
+        match style {
+            HeaderStyle::Form(form) => {
+                header.for_each(|name, value| {
+                    let text = masking.field(name, value);
+                    // (what was masked is masked and counted again for the next log)
+                    keep &= matches!(text, Some(Cow::Borrowed(_)));
+                    if let Some(text) = text {
+                        form.add(&mut kept.text, name, &text);
+                    }
+                });
+                form.write(&[&kept.text], &mut kept.alone);
+            }
+            HeaderStyle::Datadog(fields_name) => {
+                let is_flat = fields_name == NEXT_TO_TEXT;
+                let mut host = Vec::new();
+                let mut inside = Vec::new();
+                header.for_each(|name, value| {
+                    let text = masking.field(name, value);
+                    keep &= matches!(text, Some(Cow::Borrowed(_)));
+                    let Some(text) = text else {
+                        return;
+                    };
+                    if host.is_empty() && matches!(name, b"host" | b"host.name") && !text.is_empty()
+                    {
+                        host.extend_from_slice(&text);
+                    }
+                    if is_flat {
+                        kept.alone.push(b',');
+                        push_json_bytes_lossy(&mut kept.alone, name);
+                        kept.alone.push(b':');
+                        push_json_bytes_lossy(&mut kept.alone, &text);
+                    } else if !fields_name.is_empty() {
+                        inside.push(if inside.is_empty() { b'{' } else { b',' });
+                        push_json_bytes_lossy(&mut inside, name);
+                        inside.push(b':');
+                        push_json_bytes_lossy(&mut inside, &text);
+                    }
+                });
+                if !inside.is_empty() {
+                    inside.push(b'}');
+                    kept.alone.push(b',');
+                    push_json_bytes_lossy(&mut kept.alone, fields_name.as_bytes());
+                    kept.alone.push(b':');
+                    kept.alone.extend_from_slice(&inside);
+                }
+                kept.alone.extend_from_slice(b",\"ddsource\":\"hallow\"");
+                if !host.is_empty() {
+                    kept.alone.extend_from_slice(b",\"hostname\":");
+                    push_json_bytes_lossy(&mut kept.alone, &host);
+                }
+            }
+        }
         kept.raw.clear();
         kept.numbers = header.numbers;
         kept.masked = masking.fields;
@@ -2868,6 +3594,493 @@ impl RowFields {
     }
 }
 
+/// Maximum open streams in the flat cache-hot table before switching to `BTreeMap` grouping.
+const MAX_SMALL_LOKI_STREAMS: usize = 32;
+/// Hard ceiling on distinct open streams in one Loki batch to bound memory.
+const MAX_LOKI_BATCH_STREAMS: usize = 512;
+
+#[derive(Debug, Clone, Copy)]
+struct LokiEntry {
+    ts_ns: u64,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Debug, Default)]
+struct LokiStreamBody {
+    stream_json: Vec<u8>,
+    entries: Vec<LokiEntry>,
+    last_ts: u64,
+    is_sorted: bool,
+    active: bool,
+}
+
+impl LokiStreamBody {
+    fn new(stream_json: Vec<u8>) -> Self {
+        Self {
+            stream_json,
+            entries: Vec::new(),
+            last_ts: 0,
+            is_sorted: true,
+            active: false,
+        }
+    }
+
+    fn push(&mut self, entry: LokiEntry) {
+        if !self.entries.is_empty() && entry.ts_ns < self.last_ts {
+            self.is_sorted = false;
+        }
+        self.last_ts = entry.ts_ns;
+        self.entries.push(entry);
+        self.active = true;
+    }
+}
+
+#[derive(Debug)]
+struct LokiSmallStream {
+    labels: Vec<(String, String)>,
+    body: LokiStreamBody,
+}
+
+#[derive(Debug)]
+enum LokiUndoTarget {
+    Small(usize),
+    Overflow(Vec<(String, String)>),
+}
+
+#[derive(Debug)]
+struct LokiUndo {
+    target: LokiUndoTarget,
+    was_new_stream: bool,
+    prev_last_ts: u64,
+    prev_sorted: bool,
+    prev_exact_bytes: usize,
+}
+
+/// Bounded per-batch stream grouper for Grafana Loki `/loki/api/v1/push`.
+#[derive(Debug, Default)]
+struct LokiStreams {
+    small: Vec<LokiSmallStream>,
+    overflow: Option<BTreeMap<Vec<(String, String)>, LokiStreamBody>>,
+    active_streams: usize,
+    last_small: usize,
+    exact_bytes: usize,
+    last_undo: Option<LokiUndo>,
+    fast_active: bool,
+    fast_labels: Vec<(String, String)>,
+    fast_stream_json: Vec<u8>,
+    fast_entries: Vec<LokiEntry>,
+    fast_last_ts: u64,
+}
+
+#[inline]
+const fn u64_digits_or_now(ts_ns: u64) -> usize {
+    if ts_ns == 0 {
+        19
+    } else {
+        (ts_ns.ilog10() as usize) + 1
+    }
+}
+
+fn encode_loki_stream_json(labels: &[(String, String)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(labels.len() * 24 + 2);
+    for (i, (k, v)) in labels.iter().enumerate() {
+        out.push(if i == 0 { b'{' } else { b',' });
+        push_json_bytes_lossy(&mut out, k.as_bytes());
+        out.push(b':');
+        push_json_bytes_lossy(&mut out, v.as_bytes());
+    }
+    out.push(b'}');
+    out
+}
+
+fn loki_default_labels(svc: &str, sev: &str) -> Vec<(String, String)> {
+    let svc = if svc.is_empty() { "hallow" } else { svc };
+    let sev = if sev.is_empty() { "INFO" } else { sev };
+    vec![
+        ("service".to_owned(), svc.to_owned()),
+        ("level".to_owned(), sev.to_owned()),
+    ]
+}
+
+fn resolve_loki_labels(
+    loki: &DirectLokiConfig,
+    ts_ns: u64,
+    svc: &str,
+    sev: &str,
+    masked_fields: &[(Vec<u8>, MaskedField)],
+    iso: &mut IsoTimeCache,
+) -> Vec<(String, String)> {
+    if loki.labels.is_empty() {
+        return loki_default_labels(svc, sev);
+    }
+    let time = if ts_ns == 0 && loki.labels_need_time {
+        unix_now_ns()
+    } else {
+        ts_ns
+    };
+    let date_buf = loki.labels_need_time.then(|| iso.date_bytes(time));
+    let date_str = date_buf
+        .as_ref()
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or("");
+    let mut named = Vec::with_capacity(loki.labels.len());
+    for (k, tmpl) in &loki.labels {
+        if let Some(val) = fill(tmpl, |name| {
+            template_value(name, time, date_str, svc, sev, masked_fields)
+        }) {
+            named.push((k.clone(), val));
+        }
+    }
+    if named.is_empty() {
+        return loki_default_labels(svc, sev);
+    }
+    named
+}
+
+impl LokiStreams {
+    #[inline]
+    const fn is_fast_active(&self) -> bool {
+        self.fast_active
+    }
+
+    #[inline]
+    fn is_fast_same_stream(&self, labels: &[(String, String)]) -> bool {
+        self.fast_active && self.fast_labels.as_slice() == labels
+    }
+
+    #[inline]
+    const fn stream_count(&self) -> usize {
+        if self.fast_active {
+            1
+        } else {
+            self.active_streams
+        }
+    }
+
+    #[inline]
+    const fn exact_bytes(&self) -> usize {
+        self.exact_bytes
+    }
+
+    fn begin_fast(&mut self, labels: &[(String, String)], stream_json: &[u8]) {
+        self.fast_active = true;
+        self.fast_labels.clear();
+        self.fast_labels.extend_from_slice(labels);
+        self.fast_stream_json.clear();
+        self.fast_stream_json.extend_from_slice(stream_json);
+        self.fast_entries.clear();
+        self.fast_last_ts = 0;
+    }
+
+    #[inline]
+    fn push_fast_entry(&mut self, ts_ns: u64, start: usize, end: usize) {
+        self.fast_last_ts = ts_ns;
+        self.fast_entries.push(LokiEntry { ts_ns, start, end });
+    }
+
+    fn finish_fast(&mut self) {
+        self.fast_active = false;
+        self.fast_entries.clear();
+        self.fast_last_ts = 0;
+    }
+
+    /// Move single-stream fast entries into the multi-stream table without copying payload bytes.
+    #[cold]
+    fn demote_fast_to_slow(&mut self) {
+        if !self.fast_active {
+            return;
+        }
+        self.fast_active = false;
+        let entries = std::mem::take(&mut self.fast_entries);
+        if entries.is_empty() {
+            return;
+        }
+        let labels = std::mem::take(&mut self.fast_labels);
+        let stream_json = std::mem::take(&mut self.fast_stream_json);
+        let stream_len = stream_json.len();
+        let last_ts = self.fast_last_ts;
+        let mut bytes = 14 + 23 + stream_len;
+        for (i, e) in entries.iter().enumerate() {
+            bytes += usize::from(i > 0) + 5 + u64_digits_or_now(e.ts_ns) + (e.end - e.start);
+        }
+        let idx = if let Some(idx) = self.small.iter().position(|s| s.labels == labels) {
+            idx
+        } else {
+            if self.small.len() >= MAX_SMALL_LOKI_STREAMS {
+                self.small.clear();
+            }
+            self.small.push(LokiSmallStream {
+                labels,
+                body: LokiStreamBody::new(stream_json),
+            });
+            self.small.len() - 1
+        };
+        let body = &mut self.small[idx].body;
+        body.entries = entries;
+        body.last_ts = last_ts;
+        body.is_sorted = true;
+        body.active = true;
+        self.last_small = idx;
+        self.active_streams = 1;
+        self.exact_bytes = bytes;
+        self.last_undo = None;
+    }
+
+    #[inline]
+    fn matches_default(labels: &[(String, String)], svc: &str, sev: &str) -> bool {
+        matches!(
+            labels,
+            [(k0, v0), (k1, v1)] if k0 == "service" && v0 == svc && k1 == "level" && v1 == sev
+        )
+    }
+
+    fn add_default(&mut self, svc: &str, sev: &str, entry: LokiEntry) {
+        let svc = if svc.is_empty() { "hallow" } else { svc };
+        let sev = if sev.is_empty() { "INFO" } else { sev };
+        if self.overflow.is_none() {
+            if let Some(s) = self.small.get(self.last_small)
+                && Self::matches_default(&s.labels, svc, sev)
+            {
+                self.push_small(self.last_small, entry);
+                return;
+            }
+            if let Some(idx) = self
+                .small
+                .iter()
+                .position(|s| Self::matches_default(&s.labels, svc, sev))
+            {
+                self.last_small = idx;
+                self.push_small(idx, entry);
+                return;
+            }
+        }
+        self.add_labels(loki_default_labels(svc, sev), entry);
+    }
+
+    fn add_labels(&mut self, labels: Vec<(String, String)>, entry: LokiEntry) {
+        if self.overflow.is_none() {
+            if let Some(s) = self.small.get(self.last_small)
+                && s.labels == labels
+            {
+                self.push_small(self.last_small, entry);
+                return;
+            }
+            if let Some(idx) = self.small.iter().position(|s| s.labels == labels) {
+                self.last_small = idx;
+                self.push_small(idx, entry);
+                return;
+            }
+            if self.small.len() < MAX_SMALL_LOKI_STREAMS {
+                let stream_json = encode_loki_stream_json(&labels);
+                self.small.push(LokiSmallStream {
+                    labels,
+                    body: LokiStreamBody::new(stream_json),
+                });
+                let idx = self.small.len() - 1;
+                self.last_small = idx;
+                self.push_small(idx, entry);
+                return;
+            }
+            // Drop any stale inactive stream slot from previous batches before falling back.
+            if let Some(slot) = self.small.iter().position(|s| !s.body.active) {
+                let stream_json = encode_loki_stream_json(&labels);
+                self.small[slot] = LokiSmallStream {
+                    labels,
+                    body: LokiStreamBody::new(stream_json),
+                };
+                self.last_small = slot;
+                self.push_small(slot, entry);
+                return;
+            }
+            self.promote_to_overflow();
+        }
+        self.push_overflow(labels, entry);
+    }
+
+    fn push_small(&mut self, idx: usize, entry: LokiEntry) {
+        let prev_exact_bytes = self.exact_bytes;
+        let body = &mut self.small[idx].body;
+        let was_new_stream = !body.active;
+        let prev_last_ts = body.last_ts;
+        let prev_sorted = body.is_sorted;
+        let first_entry = body.entries.is_empty();
+        if was_new_stream {
+            if self.active_streams == 0 {
+                self.exact_bytes = 14 + 23 + body.stream_json.len();
+            } else {
+                self.exact_bytes += 24 + body.stream_json.len();
+            }
+            self.active_streams += 1;
+        }
+        self.exact_bytes += usize::from(!first_entry)
+            + 5
+            + u64_digits_or_now(entry.ts_ns)
+            + (entry.end - entry.start);
+        body.push(entry);
+        self.last_undo = Some(LokiUndo {
+            target: LokiUndoTarget::Small(idx),
+            was_new_stream,
+            prev_last_ts,
+            prev_sorted,
+            prev_exact_bytes,
+        });
+    }
+
+    #[cold]
+    fn promote_to_overflow(&mut self) {
+        let mut map = BTreeMap::new();
+        for stream in self.small.drain(..) {
+            if stream.body.active {
+                map.insert(stream.labels, stream.body);
+            }
+        }
+        self.last_small = 0;
+        self.overflow = Some(map);
+    }
+
+    fn push_overflow(&mut self, labels: Vec<(String, String)>, entry: LokiEntry) {
+        let prev_exact_bytes = self.exact_bytes;
+        let map = self.overflow.get_or_insert_with(BTreeMap::new);
+        let was_new_stream = !map.contains_key(&labels);
+        let key_for_undo = labels.clone();
+        let body = map
+            .entry(labels)
+            .or_insert_with(|| LokiStreamBody::new(encode_loki_stream_json(&key_for_undo)));
+        let prev_last_ts = body.last_ts;
+        let prev_sorted = body.is_sorted;
+        let first_entry = body.entries.is_empty();
+        if was_new_stream {
+            if self.active_streams == 0 {
+                self.exact_bytes = 14 + 23 + body.stream_json.len();
+            } else {
+                self.exact_bytes += 24 + body.stream_json.len();
+            }
+            self.active_streams += 1;
+        }
+        self.exact_bytes += usize::from(!first_entry)
+            + 5
+            + u64_digits_or_now(entry.ts_ns)
+            + (entry.end - entry.start);
+        body.push(entry);
+        self.last_undo = Some(LokiUndo {
+            target: LokiUndoTarget::Overflow(key_for_undo),
+            was_new_stream,
+            prev_last_ts,
+            prev_sorted,
+            prev_exact_bytes,
+        });
+    }
+
+    fn pop_last(&mut self) {
+        let Some(undo) = self.last_undo.take() else {
+            return;
+        };
+        self.exact_bytes = undo.prev_exact_bytes;
+        if undo.was_new_stream {
+            self.active_streams = self.active_streams.saturating_sub(1);
+        }
+        match undo.target {
+            LokiUndoTarget::Small(idx) => {
+                if let Some(stream) = self.small.get_mut(idx) {
+                    let _ = stream.body.entries.pop();
+                    stream.body.last_ts = undo.prev_last_ts;
+                    stream.body.is_sorted = undo.prev_sorted;
+                    if undo.was_new_stream {
+                        stream.body.active = false;
+                    }
+                }
+            }
+            LokiUndoTarget::Overflow(key) => {
+                if let Some(map) = &mut self.overflow {
+                    if undo.was_new_stream {
+                        map.remove(&key);
+                    } else if let Some(body) = map.get_mut(&key) {
+                        let _ = body.entries.pop();
+                        body.last_ts = undo.prev_last_ts;
+                        body.is_sorted = undo.prev_sorted;
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_stream(
+        body: &mut LokiStreamBody,
+        first_stream: bool,
+        logs: &[u8],
+        now_ns: &mut u64,
+        out: &mut Vec<u8>,
+    ) {
+        if !first_stream {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"{\"stream\":");
+        out.extend_from_slice(&body.stream_json);
+        out.extend_from_slice(b",\"values\":[");
+        if !body.is_sorted {
+            body.entries.sort_by_key(|e| e.ts_ns);
+        }
+        for (i, entry) in body.entries.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            let ts = if entry.ts_ns == 0 {
+                if *now_ns == 0 {
+                    *now_ns = unix_now_ns();
+                }
+                *now_ns
+            } else {
+                entry.ts_ns
+            };
+            out.extend_from_slice(b"[\"");
+            push_u64_ascii(out, ts);
+            out.extend_from_slice(b"\",");
+            out.extend_from_slice(&logs[entry.start..entry.end]);
+            out.push(b']');
+        }
+        out.extend_from_slice(b"]}");
+        body.entries.clear();
+        body.last_ts = 0;
+        body.is_sorted = true;
+        body.active = false;
+    }
+
+    fn finish(&mut self, logs: &[u8], out: &mut Vec<u8>) {
+        out.extend_from_slice(b"{\"streams\":[");
+        let mut now_ns = 0u64;
+        if let Some(map) = self.overflow.take() {
+            for (i, (_, mut body)) in map.into_iter().enumerate() {
+                Self::write_stream(&mut body, i == 0, logs, &mut now_ns, out);
+            }
+        } else {
+            let mut order: Vec<usize> = (0..self.small.len())
+                .filter(|&i| self.small[i].body.active)
+                .collect();
+            order.sort_by(|&a, &b| self.small[a].labels.cmp(&self.small[b].labels));
+            for (i, idx) in order.into_iter().enumerate() {
+                Self::write_stream(&mut self.small[idx].body, i == 0, logs, &mut now_ns, out);
+            }
+            if self
+                .small
+                .iter()
+                .any(|s| s.body.stream_json.len() > MAX_KEPT_NAME_BYTES * 2)
+            {
+                self.small.clear();
+                self.last_small = 0;
+            }
+        }
+        out.extend_from_slice(b"]}");
+        self.active_streams = 0;
+        self.exact_bytes = 0;
+        self.last_undo = None;
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Debug)]
 struct DirectDestBuffer {
     /// The last one is for long names and is emptied after each row.
@@ -2885,6 +4098,10 @@ struct DirectDestBuffer {
     resolved_uri: Option<String>,
     otlp: OtlpGroups,
     fields: RowFields,
+    iso: IsoTimeCache,
+    loki: LokiStreams,
+    /// Scratch buffer for Loki `format = "json"` documents before JSON-string escaping.
+    scratch: Vec<u8>,
 }
 
 /// A tag and a length take at most this many bytes.
@@ -3196,6 +4413,9 @@ impl DirectDestBuffer {
             resolved_uri: None,
             otlp: OtlpGroups::default(),
             fields: RowFields::default(),
+            iso: IsoTimeCache::default(),
+            loki: LokiStreams::default(),
+            scratch: Vec::new(),
         }
     }
 
@@ -3203,6 +4423,9 @@ impl DirectDestBuffer {
     fn exit_fast(&mut self) {
         if let Some(len) = self.fast_len.take() {
             self.buf.truncate(len);
+        }
+        if self.loki.is_fast_active() {
+            self.loki.demote_fast_to_slow();
         }
     }
 
@@ -3307,6 +4530,12 @@ impl DirectDestBuffer {
         self.otlp.reset();
         self.fields = RowFields::default();
         self.middles = Default::default();
+        self.iso = IsoTimeCache::default();
+        self.loki.reset();
+        self.scratch.clear();
+        if self.scratch.capacity() > 64 * 1024 {
+            self.scratch = Vec::new();
+        }
     }
 
     #[inline]
@@ -3426,12 +4655,35 @@ impl DirectDestBuffer {
                     append_len_field(3, sev_text, out);
                 }
             }
+            DirectDestFormat::DatadogLogs => {
+                out.extend_from_slice(b",\"service\":");
+                push_json_bytes_lossy(out, svc);
+                out.extend_from_slice(b",\"status\":");
+                push_json_bytes_lossy(out, sev_text);
+            }
+            DirectDestFormat::ElasticBulk => {
+                out.extend_from_slice(b",\"service\":");
+                push_json_bytes_lossy(out, svc);
+                out.extend_from_slice(b",\"log.level\":");
+                push_json_bytes_lossy(out, sev_text);
+                out.extend_from_slice(b"}\n");
+            }
+            DirectDestFormat::Opensearch => {
+                out.extend_from_slice(b",\"service\":");
+                push_json_bytes_lossy(out, svc);
+                out.extend_from_slice(b",\"severity\":");
+                push_json_bytes_lossy(out, sev_text);
+                out.extend_from_slice(b",\"severity_number\":");
+                push_u64_ascii(out, u64::from(sev_num));
+                out.extend_from_slice(b"}\n");
+            }
+            DirectDestFormat::Loki => {}
         }
         m.len = out.len();
         out.resize(m.len.max(64), 0);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn append_encoded(
         &mut self,
         target: &DirectDestTarget,
@@ -3467,6 +4719,21 @@ impl DirectDestBuffer {
                 self.resolved_uri = Some(target.resolve_clickhouse_uri(&svc_s, &sev_s));
             }
         }
+        match target.format {
+            DirectDestFormat::DatadogLogs
+            | DirectDestFormat::ElasticBulk
+            | DirectDestFormat::Opensearch => {
+                self.append_document_row(
+                    target, ts_ns, sev_num, sev_text, svc, body, fields, masking,
+                );
+                return;
+            }
+            DirectDestFormat::Loki => {
+                self.append_loki_row(target, ts_ns, sev_num, sev_text, svc, body, fields, masking);
+                return;
+            }
+            _ => {}
+        }
         let of_splunk = names_of_splunk(target.format, fields, &mut masking);
         let middle = self.middle(target, sev_num, sev_text, svc, &of_splunk);
         let row_id = self.rows;
@@ -3498,6 +4765,10 @@ impl DirectDestBuffer {
                 self.rows += 1;
                 return;
             }
+            DirectDestFormat::DatadogLogs
+            | DirectDestFormat::ElasticBulk
+            | DirectDestFormat::Opensearch
+            | DirectDestFormat::Loki => return,
         }
         self.middles[middle].write(buf);
         if target.format == DirectDestFormat::SplunkHec {
@@ -3544,25 +4815,285 @@ impl DirectDestBuffer {
         self.rows += 1;
     }
 
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn append_document_row(
+        &mut self,
+        target: &DirectDestTarget,
+        ts_ns: u64,
+        sev_num: u8,
+        sev_text: &[u8],
+        svc: &[u8],
+        body: LogText<'_>,
+        fields: &LogFields<'_>,
+        mut masking: Masking<'_>,
+    ) {
+        let Some(doc) = &target.doc else {
+            return;
+        };
+        let mut masked_body = Vec::new();
+        let body = match &mut masking.with {
+            Some((pii, cache)) if masking.body => mask_first(body, pii, cache, &mut masked_body),
+            _ => body,
+        };
+        let svc = if svc.is_empty() { b"unknown" } else { svc };
+        let doc_ts_ns = if ts_ns == 0 { unix_now_ns() } else { ts_ns };
+        let has_extra = !fields.trace_id.is_empty()
+            || !fields.span_id.is_empty()
+            || !fields.list.is_empty()
+            || !fields.own.is_empty()
+            || !fields.record.is_empty()
+            || !fields.resource.is_empty()
+            || fields.tape.is_some();
+        let plain_syslog = !has_extra
+            && fields
+                .syslog
+                .is_none_or(|s| (1..=MAX_KEPT_NAME_BYTES).contains(&s.words.len()));
+        let can_fast = doc.fast_ok
+            && plain_syslog
+            && doc.index_mode != IndexMode::WithFields
+            && (!doc.is_flat || !body.text.starts_with(b"{"));
+
+        if can_fast {
+            let middle = self.middle(target, sev_num, sev_text, svc, &[Vec::new(), Vec::new()]);
+            let buf = &mut self.buf;
+            match target.format {
+                DirectDestFormat::DatadogLogs => {
+                    buf.push(if self.rows == 0 { b'[' } else { b',' });
+                    buf.extend_from_slice(b"{\"timestamp\":\"");
+                    self.iso.push(doc_ts_ns, buf);
+                    buf.push(b'"');
+                    if !body.text.is_empty() {
+                        buf.extend_from_slice(b",\"message\":\"");
+                        RowBody::Text(body).write::<true>(buf);
+                        buf.push(b'"');
+                    }
+                    self.middles[middle].write(buf);
+                    if let Some(syslog) = fields.syslog {
+                        let at = self.fields.headers.find_datadog(
+                            &doc.fields_name,
+                            syslog,
+                            &mut masking,
+                        );
+                        buf.extend_from_slice(&self.fields.headers.places[at].alone);
+                    } else {
+                        buf.extend_from_slice(b",\"ddsource\":\"hallow\"");
+                    }
+                    buf.push(b'}');
+                }
+                DirectDestFormat::ElasticBulk | DirectDestFormat::Opensearch => {
+                    write_bulk_action(doc, doc_ts_ns, svc, sev_text, &[], &mut self.iso, buf);
+                    buf.extend_from_slice(b"{\"@timestamp\":\"");
+                    self.iso.push(doc_ts_ns, buf);
+                    buf.push(b'"');
+                    if !body.text.is_empty() {
+                        let key = if target.format == DirectDestFormat::ElasticBulk {
+                            &b",\"message\":\""[..]
+                        } else {
+                            &b",\"body\":\""[..]
+                        };
+                        buf.extend_from_slice(key);
+                        RowBody::Text(body).write::<true>(buf);
+                        buf.push(b'"');
+                    }
+                    self.fields.write(&target.fields, fields, &mut masking, buf);
+                    self.middles[middle].write(buf);
+                }
+                _ => {}
+            }
+            if middle == ROW_MIDDLES {
+                self.middles[middle] = RowMiddle::default();
+            }
+            self.rows += 1;
+            return;
+        }
+
+        let masked_fields = collect_masked_fields(fields, &mut masking);
+        match target.format {
+            DirectDestFormat::DatadogLogs => {
+                self.buf.push(if self.rows == 0 { b'[' } else { b',' });
+                write_direct_document(
+                    doc,
+                    doc_ts_ns,
+                    sev_num,
+                    sev_text,
+                    svc,
+                    body.text,
+                    &masked_fields,
+                    &mut self.iso,
+                    &mut self.buf,
+                );
+            }
+            DirectDestFormat::ElasticBulk | DirectDestFormat::Opensearch => {
+                write_bulk_action(
+                    doc,
+                    doc_ts_ns,
+                    svc,
+                    sev_text,
+                    &masked_fields,
+                    &mut self.iso,
+                    &mut self.buf,
+                );
+                write_direct_document(
+                    doc,
+                    doc_ts_ns,
+                    sev_num,
+                    sev_text,
+                    svc,
+                    body.text,
+                    &masked_fields,
+                    &mut self.iso,
+                    &mut self.buf,
+                );
+                self.buf.push(b'\n');
+            }
+            _ => {}
+        }
+        self.rows += 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_loki_row(
+        &mut self,
+        target: &DirectDestTarget,
+        ts_ns: u64,
+        sev_num: u8,
+        sev_text: &[u8],
+        svc: &[u8],
+        body: LogText<'_>,
+        fields: &LogFields<'_>,
+        mut masking: Masking<'_>,
+    ) {
+        let Some(loki) = &target.loki else {
+            return;
+        };
+        let mut masked_body = Vec::new();
+        let body = match &mut masking.with {
+            Some((pii, cache)) if masking.body => mask_first(body, pii, cache, &mut masked_body),
+            _ => body,
+        };
+        let svc = if svc.is_empty() { b"unknown" } else { svc };
+        let svc_str = utf8_lossy(svc);
+        let sev_str = utf8_lossy(sev_text);
+        let start = self.buf.len();
+
+        let needs_collect = loki.sends_json || loki.labels_need_fields;
+        let masked_fields = needs_collect.then(|| collect_masked_fields(fields, &mut masking));
+
+        if let (Some(doc), Some(collected)) = (&target.doc, &masked_fields)
+            && loki.sends_json
+        {
+            let doc_ts_ns = if ts_ns == 0 { unix_now_ns() } else { ts_ns };
+            self.scratch.clear();
+            write_direct_document(
+                doc,
+                doc_ts_ns,
+                sev_num,
+                sev_text,
+                svc,
+                body.text,
+                collected,
+                &mut self.iso,
+                &mut self.scratch,
+            );
+            push_json_bytes_lossy(&mut self.buf, &self.scratch);
+        } else {
+            self.buf.push(b'"');
+            RowBody::Text(body).write::<true>(&mut self.buf);
+            self.buf.push(b'"');
+        }
+
+        if target.fields.is_on() {
+            if let Some(collected) = &masked_fields {
+                if !collected.is_empty() {
+                    self.buf.extend_from_slice(b",{");
+                    for (i, (k, val)) in collected.iter().enumerate() {
+                        if i > 0 {
+                            self.buf.push(b',');
+                        }
+                        push_json_bytes_lossy(&mut self.buf, k);
+                        self.buf.push(b':');
+                        push_json_bytes_lossy(&mut self.buf, &val.text());
+                    }
+                    self.buf.push(b'}');
+                }
+            } else {
+                self.fields
+                    .write(&target.fields, fields, &mut masking, &mut self.buf);
+            }
+        }
+
+        let entry = LokiEntry {
+            ts_ns,
+            start,
+            end: self.buf.len(),
+        };
+        if loki.labels.is_empty() {
+            self.loki.add_default(&svc_str, &sev_str, entry);
+        } else {
+            let labels = resolve_loki_labels(
+                loki,
+                ts_ns,
+                &svc_str,
+                &sev_str,
+                masked_fields.as_deref().unwrap_or(&[]),
+                &mut self.iso,
+            );
+            self.loki.add_labels(labels, entry);
+        }
+        self.rows += 1;
+    }
+
+    #[inline]
+    fn encoded_bytes(&self, target: &DirectDestTarget) -> usize {
+        match target.format {
+            DirectDestFormat::OtlpHttp => self.buf.len() + self.otlp.extra(),
+            DirectDestFormat::WebhookJson | DirectDestFormat::DatadogLogs => {
+                self.fast_len.unwrap_or(self.buf.len()) + usize::from(self.rows > 0)
+            }
+            DirectDestFormat::Loki => {
+                if self.loki.is_fast_active() {
+                    self.fast_len.unwrap_or(self.buf.len()) + 4
+                } else {
+                    self.loki.exact_bytes()
+                }
+            }
+            _ => self.fast_len.unwrap_or(self.buf.len()),
+        }
+    }
+
+    fn rollback_last(&mut self, target: &DirectDestTarget, prev_len: usize) {
+        if target.format == DirectDestFormat::Loki {
+            self.loki.pop_last();
+        }
+        self.buf.truncate(prev_len);
+        self.rows -= 1;
+    }
+
     #[inline]
     fn finish_if_full(
         &mut self,
         target: &DirectDestTarget,
         source_max_rows: usize,
     ) -> Option<ReadyDirectBatch> {
-        let len = self.fast_len.unwrap_or(self.buf.len()) + self.otlp.extra();
-        let is_full = self.rows >= target.max_rows.min(source_max_rows.max(1));
+        let len = self.encoded_bytes(target);
+        let is_full = self.rows >= target.max_rows.min(source_max_rows.max(1))
+            || (target.format == DirectDestFormat::Loki
+                && self.loki.stream_count() >= MAX_LOKI_BATCH_STREAMS);
         let max_bytes = target.max_bytes.min(crate::sources::stream_batch_bytes());
         (is_full || len >= max_bytes).then(|| self.finish(target))?
     }
 
+    #[allow(clippy::too_many_lines)]
     fn finish(&mut self, target: &DirectDestTarget) -> Option<ReadyDirectBatch> {
         if self.rows == 0 {
             self.fast_len = None;
             return None;
         }
         let mut fast_len = self.fast_len.take();
-        if target.format == DirectDestFormat::WebhookJson {
+        if matches!(
+            target.format,
+            DirectDestFormat::WebhookJson | DirectDestFormat::DatadogLogs
+        ) {
             match &mut fast_len {
                 Some(len) if *len < self.buf.len() => {
                     self.buf[*len] = b']';
@@ -3573,6 +5104,30 @@ impl DirectDestBuffer {
                     *len = self.buf.len();
                 }
                 None => self.buf.push(b']'),
+            }
+        } else if target.format == DirectDestFormat::Loki {
+            if self.loki.is_fast_active() {
+                let len = fast_len.unwrap_or(self.buf.len());
+                let need = len + 4;
+                if self.buf.len() < need {
+                    self.buf.resize(need, 0);
+                }
+                self.buf[len..need].copy_from_slice(b"]}]}");
+                fast_len = Some(need);
+                self.loki.finish_fast();
+            } else {
+                if let Some(len) = fast_len.take() {
+                    self.buf.truncate(len);
+                }
+                let logs = std::mem::take(&mut self.buf);
+                let tracked = std::mem::take(&mut self.tracked_cap);
+                let out_cap = self.loki.exact_bytes();
+                self.ensure_buf(out_cap);
+                self.buf.clear();
+                self.loki.finish(&logs, &mut self.buf);
+                if let Some(pool) = self.output_pool.as_ref().filter(|_| tracked > 0) {
+                    pool.recycle(logs, tracked);
+                }
             }
         } else if let Some(len) = fast_len.take() {
             self.buf.truncate(len);
@@ -3602,7 +5157,9 @@ impl DirectDestBuffer {
             target.format,
             DirectDestFormat::ClickhouseJsonEachRow | DirectDestFormat::ClickhouseRowBinary
         );
-        let waits = raw_encoded_bytes < SMALL_BATCH_BYTES || target.is_busy.load(Ordering::Relaxed);
+        let waits = !target.send_as_otlp
+            && target.format != DirectDestFormat::Loki
+            && (raw_encoded_bytes < SMALL_BATCH_BYTES || target.is_busy.load(Ordering::Relaxed));
         let raw = self.take_body(raw_encoded_bytes);
         let (body, content_encoding) = if waits && !(needs_compression && is_clickhouse) {
             // It is compressed together with the others that it is sent with.
@@ -3611,8 +5168,13 @@ impl DirectDestBuffer {
             compress_outbound(&target.compression, raw)
         };
         let content_type = match target.format {
-            DirectDestFormat::WebhookJson | DirectDestFormat::SplunkHec => "application/json",
-            DirectDestFormat::ClickhouseJsonEachRow => "application/x-ndjson",
+            DirectDestFormat::WebhookJson
+            | DirectDestFormat::SplunkHec
+            | DirectDestFormat::DatadogLogs
+            | DirectDestFormat::Loki => "application/json",
+            DirectDestFormat::ClickhouseJsonEachRow
+            | DirectDestFormat::ElasticBulk
+            | DirectDestFormat::Opensearch => "application/x-ndjson",
             DirectDestFormat::ClickhouseRowBinary => BINARY,
             DirectDestFormat::OtlpHttp => PROTOBUF,
         };
@@ -3964,6 +5526,169 @@ pub(crate) fn is_json_list(batch: &EncodedHttpBatch) -> bool {
         && batch.body.ends_with(b"]")
 }
 
+/// Whether `raw` is an Elasticsearch/`OpenSearch` `_bulk` NDJSON payload (two lines per event).
+fn is_bulk_ndjson(raw: &[u8]) -> bool {
+    raw.starts_with(b"{\"index\":{\"_index\":") || raw.starts_with(b"{\"create\":{\"_index\":")
+}
+
+/// Byte offset immediately after `rows` bulk `(action\ndoc\n)` pairs.
+fn end_of_bulk_rows(raw: &[u8], rows: usize) -> Option<usize> {
+    let mut at = 0usize;
+    let lines = rows.checked_mul(2)?;
+    for _ in 0..lines {
+        let rel = memchr(b'\n', raw.get(at..)?)?;
+        at += rel + 1;
+    }
+    Some(at)
+}
+
+/// Split a Grafana Loki `{"streams":[...]}` JSON push payload into two valid push payloads holding
+/// the first `first_rows` entries and the remaining entries.
+fn split_loki_push(raw: &[u8], first_rows: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut streams_arr: &[u8] = &[];
+    if !mini_json::for_each_object_field(raw, |k, v| {
+        if k == "streams" {
+            streams_arr = v;
+        }
+    }) || streams_arr.is_empty()
+    {
+        return None;
+    }
+    let mut left = b"{\"streams\":[".to_vec();
+    let mut right = b"{\"streams\":[".to_vec();
+    let (mut left_streams, mut right_streams) = (0usize, 0usize);
+    let mut seen = 0usize;
+    let ok = mini_json::for_each_array_item(streams_arr, |stream_obj| {
+        let (mut labels, mut values) = (&b""[..], &b""[..]);
+        let _ = mini_json::for_each_object_field(stream_obj, |k, v| match k {
+            "stream" => labels = v,
+            "values" => values = v,
+            _ => {}
+        });
+        if labels.is_empty() || values.is_empty() {
+            return;
+        }
+        let (mut left_open, mut right_open) = (false, false);
+        let _ = mini_json::for_each_array_item(values, |entry| {
+            let (dst, open, streams) = if seen < first_rows {
+                (&mut left, &mut left_open, &mut left_streams)
+            } else {
+                (&mut right, &mut right_open, &mut right_streams)
+            };
+            if *open {
+                dst.push(b',');
+            } else {
+                if *streams > 0 {
+                    dst.push(b',');
+                }
+                dst.extend_from_slice(b"{\"stream\":");
+                dst.extend_from_slice(labels);
+                dst.extend_from_slice(b",\"values\":[");
+                *open = true;
+                *streams += 1;
+            }
+            dst.extend_from_slice(entry);
+            seen += 1;
+        });
+        if left_open {
+            left.extend_from_slice(b"]}");
+        }
+        if right_open {
+            right.extend_from_slice(b"]}");
+        }
+    });
+    if !ok || seen <= first_rows || left_streams == 0 || right_streams == 0 {
+        return None;
+    }
+    left.extend_from_slice(b"]}");
+    right.extend_from_slice(b"]}");
+    Some((left, right))
+}
+
+/// Partition a pre-encoded Elasticsearch/`OpenSearch` `_bulk` request into `[again, refused]`
+/// batches by 0-based row index, rewriting `{"index":` to `{"create":` on `again` rows when
+/// `to_create` is set (learned data stream).
+pub(crate) fn partition_encoded_bulk_rows(
+    batch: &EncodedHttpBatch,
+    parts: &[Bytes],
+    again: &[usize],
+    refused: &[usize],
+    to_create: bool,
+) -> [Option<EncodedHttpBatch>; 2] {
+    if again.is_empty() && refused.is_empty() {
+        return [None, None];
+    }
+    let wire = if parts.len() == 1 {
+        parts[0].clone()
+    } else {
+        Bytes::from(parts.concat())
+    };
+    let encoding = batch.content_encoding.unwrap_or("");
+    let Ok(raw) = decompress_http_body(encoding, &wire, batch.raw_encoded_bytes) else {
+        return [None, None];
+    };
+    let mut tags = vec![0u8; batch.event_count];
+    for &idx in again {
+        if let Some(slot) = tags.get_mut(idx) {
+            *slot = 1;
+        }
+    }
+    for &idx in refused {
+        if let Some(slot) = tags.get_mut(idx) {
+            *slot = 2;
+        }
+    }
+    let (mut again_buf, mut refused_buf) = (Vec::new(), Vec::new());
+    let (mut again_count, mut refused_count) = (0usize, 0usize);
+    let mut at = 0usize;
+    for tag in tags {
+        let Some(action_nl) = memchr(b'\n', &raw[at..]) else {
+            return [None, None];
+        };
+        let action_end = at + action_nl + 1;
+        let Some(doc_nl) = memchr(b'\n', &raw[action_end..]) else {
+            return [None, None];
+        };
+        let doc_end = action_end + doc_nl + 1;
+        match tag {
+            1 => {
+                let action = &raw[at..action_end];
+                if to_create && let Some(rest) = action.strip_prefix(b"{\"index\":") {
+                    again_buf.extend_from_slice(b"{\"create\":");
+                    again_buf.extend_from_slice(rest);
+                } else {
+                    again_buf.extend_from_slice(action);
+                }
+                again_buf.extend_from_slice(&raw[action_end..doc_end]);
+                again_count += 1;
+            }
+            2 => {
+                refused_buf.extend_from_slice(&raw[at..doc_end]);
+                refused_count += 1;
+            }
+            _ => {}
+        }
+        at = doc_end;
+    }
+    let wrap = |buf: Vec<u8>, count: usize| -> Option<EncodedHttpBatch> {
+        if count == 0 {
+            return None;
+        }
+        let raw_encoded_bytes = buf.len();
+        Some(EncodedHttpBatch {
+            content_encoding: None,
+            body: Bytes::from(buf),
+            raw_encoded_bytes,
+            event_count: count,
+            ..batch.clone()
+        })
+    };
+    [
+        wrap(again_buf, again_count),
+        wrap(refused_buf, refused_count),
+    ]
+}
+
 /// The two halves of a batch with at least two rows, each a complete batch.
 pub(crate) fn split_encoded_batch(
     batch: &EncodedHttpBatch,
@@ -3979,6 +5704,15 @@ pub(crate) fn split_encoded_batch(
     } else if batch.content_type == BINARY {
         let has_fields = end_of_binary_rows(&raw, batch.event_count, false) != Some(raw.len());
         let (left, right) = raw.split_at(end_of_binary_rows(&raw, first_rows, has_fields)?);
+        (left.to_vec(), right.to_vec())
+    } else if batch.content_type == "application/json" && raw.starts_with(b"{\"streams\":[") {
+        split_loki_push(&raw, first_rows)?
+    } else if is_bulk_ndjson(&raw) {
+        let split = end_of_bulk_rows(&raw, first_rows)?;
+        let (left, right) = raw.split_at(split);
+        if right.is_empty() {
+            return None;
+        }
         (left.to_vec(), right.to_vec())
     } else {
         let (left, right) = raw.split_at(end_of_rows(&raw, first_rows)?);
@@ -4020,7 +5754,7 @@ impl Drop for DirectDestBuffer {
     }
 }
 
-/// Cached RFC 5424 header and pre-encoded Webhook JSON framing reused across matching logs.
+/// Cached RFC 5424 header and pre-encoded framing reused across matching logs.
 #[derive(Debug, Default)]
 struct FastSyslogHeader {
     dest_idx: usize,
@@ -4030,9 +5764,18 @@ struct FastSyslogHeader {
     ts_len: u8,
     after_ts: Vec<u8>,
     head: Vec<u8>,
+    /// Static text written immediately after the ISO timestamp (Datadog, Elastic, `OpenSearch`).
+    after_iso: &'static [u8],
+    iso: IsoTimeCache,
     last_ns: u64,
     last_sec: u64,
     suffix: Vec<u8>,
+    /// Learned `is_data_stream` state baked into `head` for Elastic/`OpenSearch`.
+    is_data_stream: bool,
+    /// Pre-encoded `{"streams":[{"stream":{...},"values":[` prefix for Loki fast mode.
+    loki_prefix: Vec<u8>,
+    loki_stream_json: Vec<u8>,
+    loki_labels: Vec<(String, String)>,
 }
 
 impl FastSyslogHeader {
@@ -4089,9 +5832,24 @@ fn fast_plan(state: &DirectLogState) -> Option<(usize, &DirectDestTarget, FastEm
     {
         return None;
     }
-    let target = plan
-        .target(dest_idx)
-        .filter(|t| t.format == DirectDestFormat::WebhookJson && t.vendor_cap_bytes.is_none())?;
+    let target = plan.target(dest_idx).filter(|t| {
+        !t.send_as_otlp
+            && match t.format {
+                DirectDestFormat::WebhookJson => t.vendor_cap_bytes.is_none(),
+                DirectDestFormat::DatadogLogs => t.doc.as_ref().is_some_and(|d| d.fast_ok),
+                DirectDestFormat::ElasticBulk | DirectDestFormat::Opensearch => {
+                    t.doc.as_ref().is_some_and(|d| {
+                        d.fast_ok
+                            && matches!(d.index_mode, IndexMode::Static | IndexMode::ServiceOnly)
+                    })
+                }
+                DirectDestFormat::Loki => t
+                    .loki
+                    .as_ref()
+                    .is_some_and(|l| !l.sends_json && !l.labels_need_time && !l.labels_need_fields),
+                _ => false,
+            }
+    })?;
     let email = if !state.pii.is_enabled() {
         FastEmail::Off
     } else if let Some(repl) = state.pii.email_static_replacement() {
@@ -4216,6 +5974,166 @@ fn encode_fast_webhook(
             FastStep::Done(end, blen, next, hits)
         }
         other => other,
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn encode_fast_iso(
+    dbuf: &mut DirectDestBuffer,
+    h: &mut FastSyslogHeader,
+    target: &DirectDestTarget,
+    start: usize,
+    ts_ns: u64,
+    src: &[u8],
+    max_body: usize,
+    at_end: bool,
+    email: FastEmail<'_>,
+) -> FastStep {
+    let is_datadog = target.format == DirectDestFormat::DatadogLogs;
+    if is_datadog && target.doc.as_ref().is_some_and(|d| d.is_flat) && src.first() == Some(&b'{') {
+        return FastStep::SlowPath;
+    }
+    if is_datadog && !h.head.is_empty() {
+        h.head[0] = if dbuf.rows == 0 { b'[' } else { b',' };
+    }
+    let (head, after_iso, suf) = (&h.head[..], h.after_iso, &h.suffix[..]);
+    dbuf.ensure_fast_room(start, head.len() + 30 + after_iso.len() + suf.len() + 4096);
+    let ts_pos = start + head.len();
+    let lim = dbuf.buf.len().saturating_sub(suf.len());
+    if ts_pos + 30 + after_iso.len() >= lim {
+        return FastStep::SlowPath;
+    }
+    dbuf.buf[start..ts_pos].copy_from_slice(head);
+    let ts_len = h.iso.write_slice(&mut dbuf.buf[ts_pos..], ts_ns);
+    let body_dst = ts_pos + ts_len + after_iso.len();
+    dbuf.buf[ts_pos + ts_len..body_dst].copy_from_slice(after_iso);
+    match copy_body_fast(src, max_body, at_end, &mut dbuf.buf[body_dst..lim], email) {
+        FastStep::Done(0, ..) => FastStep::SlowPath,
+        FastStep::Done(w, blen, next, hits) => {
+            let end = body_dst + w + suf.len();
+            let close_extra = usize::from(is_datadog);
+            if dbuf.rows > 0
+                && let Some(vcap) = target.vendor_cap_bytes
+                && end + close_extra > vcap
+            {
+                return FastStep::SlowPath;
+            }
+            dbuf.buf[body_dst + w..end].copy_from_slice(suf);
+            FastStep::Done(end, blen, next, hits)
+        }
+        other => other,
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn encode_fast_loki(
+    dbuf: &mut DirectDestBuffer,
+    h: &mut FastSyslogHeader,
+    target: &DirectDestTarget,
+    start: usize,
+    ts_ns: u64,
+    src: &[u8],
+    max_body: usize,
+    at_end: bool,
+    email: FastEmail<'_>,
+) -> FastStep {
+    const E8: u64 = 100_000_000;
+    const E9: u64 = 1_000_000_000;
+    if !(1_000_000_000_000_000_000..10_000_000_000_000_000_000).contains(&ts_ns) {
+        return FastStep::SlowPath;
+    }
+    if dbuf.rows > 0
+        && (!dbuf.loki.is_fast_same_stream(&h.loki_labels) || ts_ns < dbuf.loki.fast_last_ts)
+    {
+        return FastStep::SlowPath;
+    }
+    let Some(slot) = h.head.get_mut(3..22) else {
+        return FastStep::SlowPath;
+    };
+    if ts_ns != h.last_ns {
+        let sec = ts_ns / E9;
+        if sec == h.last_sec {
+            let sub = ts_ns - sec * E9;
+            slot[10] = b'0' + u8::try_from(sub / E8).unwrap_or(0);
+            slot[11..19].copy_from_slice(&eight_digits(sub % E8));
+        } else {
+            slot[..3].copy_from_slice(&eight_digits(ts_ns / E8 / E8)[5..]);
+            slot[3..11].copy_from_slice(&eight_digits(ts_ns / E8 % E8));
+            slot[11..19].copy_from_slice(&eight_digits(ts_ns % E8));
+            h.last_sec = sec;
+        }
+        h.last_ns = ts_ns;
+    }
+    let prefix = if dbuf.rows == 0 {
+        &h.loki_prefix[..]
+    } else {
+        &[][..]
+    };
+    let head = if dbuf.rows == 0 {
+        &h.head[1..]
+    } else {
+        &h.head[..]
+    };
+    let suf = &h.suffix[..];
+    dbuf.ensure_fast_room(start, prefix.len() + head.len() + suf.len() + 4096);
+    let head_pos = start + prefix.len();
+    let body_dst = head_pos + head.len();
+    let lim = dbuf.buf.len().saturating_sub(suf.len());
+    if body_dst >= lim {
+        return FastStep::SlowPath;
+    }
+    if !prefix.is_empty() {
+        dbuf.buf[start..head_pos].copy_from_slice(prefix);
+    }
+    dbuf.buf[head_pos..body_dst].copy_from_slice(head);
+    match copy_body_fast(src, max_body, at_end, &mut dbuf.buf[body_dst..lim], email) {
+        FastStep::Done(w, blen, next, hits) => {
+            let end = body_dst + w + suf.len();
+            if dbuf.rows > 0
+                && let Some(vcap) = target.vendor_cap_bytes
+                && end + 4 > vcap
+            {
+                return FastStep::SlowPath;
+            }
+            dbuf.buf[body_dst + w..end].copy_from_slice(suf);
+            if dbuf.rows == 0 {
+                dbuf.loki.begin_fast(&h.loki_labels, &h.loki_stream_json);
+            }
+            dbuf.loki.push_fast_entry(ts_ns, body_dst - 1, end - 1);
+            FastStep::Done(end, blen, next, hits)
+        }
+        other => other,
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn encode_fast_row(
+    dbuf: &mut DirectDestBuffer,
+    h: &mut FastSyslogHeader,
+    target: &DirectDestTarget,
+    start: usize,
+    ts_ns: u64,
+    src: &[u8],
+    max_body: usize,
+    at_end: bool,
+    email: FastEmail<'_>,
+) -> FastStep {
+    match target.format {
+        DirectDestFormat::WebhookJson => {
+            encode_fast_webhook(dbuf, h, start, ts_ns, src, max_body, at_end, email)
+        }
+        DirectDestFormat::DatadogLogs
+        | DirectDestFormat::ElasticBulk
+        | DirectDestFormat::Opensearch => {
+            encode_fast_iso(dbuf, h, target, start, ts_ns, src, max_body, at_end, email)
+        }
+        DirectDestFormat::Loki => {
+            encode_fast_loki(dbuf, h, target, start, ts_ns, src, max_body, at_end, email)
+        }
+        _ => FastStep::SlowPath,
     }
 }
 
@@ -4416,8 +6334,13 @@ impl DirectBatchSession {
         if dest_idx >= self.buffers.len() {
             return 0;
         }
+        let live_data_stream = target
+            .doc
+            .as_ref()
+            .is_some_and(|d| d.is_data_stream.is_so());
         if self.fast_header.pri_len > 0
             && (self.fast_header.dest_idx != dest_idx
+                || self.fast_header.is_data_stream != live_data_stream
                 || self.fast_header.default_service.as_slice() != default_service)
         {
             self.fast_header.pri_len = 0;
@@ -4447,13 +6370,17 @@ impl DirectBatchSession {
             {
                 matched = true;
                 let body_start = pos + hdr_len;
-                if hdr_len <= max_line_bytes {
+                let can_enter = target.format != DirectDestFormat::Loki
+                    || self.buffers[dest_idx].rows == 0
+                    || self.buffers[dest_idx].loki.is_fast_active();
+                if hdr_len <= max_line_bytes && can_enter {
                     let start = self.buffers[dest_idx].enter_fast(target);
                     let max_body = max_line_bytes - hdr_len;
                     let limit = body_start.saturating_add(max_body).saturating_add(2);
-                    match encode_fast_webhook(
+                    match encode_fast_row(
                         &mut self.buffers[dest_idx],
                         &mut self.fast_header,
+                        target,
                         start,
                         ts_ns,
                         &data[body_start..limit.min(data.len())],
@@ -4476,7 +6403,14 @@ impl DirectBatchSession {
                                     p_red + hits as u64,
                                 );
                             }
-                            if dbuf.rows >= max_rows || new_written >= max_bytes {
+                            let batch_bytes = match target.format {
+                                DirectDestFormat::WebhookJson | DirectDestFormat::DatadogLogs => {
+                                    new_written + 1
+                                }
+                                DirectDestFormat::Loki => new_written + 4,
+                                _ => new_written,
+                            };
+                            if dbuf.rows >= max_rows || batch_bytes >= max_bytes {
                                 ready.extend(dbuf.finish(target));
                             }
                             continue;
@@ -4539,6 +6473,7 @@ impl DirectBatchSession {
     }
 
     #[cold]
+    #[allow(clippy::too_many_lines)]
     fn populate_fast_header(
         &mut self,
         frame: &[u8],
@@ -4611,34 +6546,140 @@ impl DirectBatchSession {
             &mut self.buffers[dest_idx],
             &mut self.fast_header,
         );
-        let mid_idx = dbuf.middle(
-            target,
-            rec.severity_number,
-            rec.severity_text,
-            svc,
-            &[Vec::new(), Vec::new()],
-        );
-        let mid = &dbuf.middles[mid_idx];
+        let mut masking = Masking {
+            with: Some((pii, &mut self.pii_cache)).filter(|(p, _)| p.is_enabled()),
+            body: false,
+            fields: true,
+        };
         fh.head.clear();
-        fh.head
-            .extend_from_slice(b",{\"timestamp_ns\":0000000000000000000");
-        fh.head.extend_from_slice(&mid.encoded[..mid.len]);
         fh.suffix.clear();
-        fh.suffix.push(b'"');
-        if target.fields.is_on() {
-            let mut masking = Masking {
-                with: Some((pii, &mut self.pii_cache)).filter(|(p, _)| p.is_enabled()),
-                body: false,
-                fields: true,
-            };
-            let at = dbuf
-                .fields
-                .headers
-                .find(&target.fields, &header, &mut masking);
-            fh.suffix
-                .extend_from_slice(&dbuf.fields.headers.places[at].alone);
+        fh.after_iso = b"";
+        fh.is_data_stream = false;
+        fh.loki_prefix.clear();
+        fh.loki_stream_json.clear();
+        fh.loki_labels.clear();
+        match target.format {
+            DirectDestFormat::WebhookJson => {
+                let mid_idx = dbuf.middle(
+                    target,
+                    rec.severity_number,
+                    rec.severity_text,
+                    svc,
+                    &[Vec::new(), Vec::new()],
+                );
+                let mid = &dbuf.middles[mid_idx];
+                fh.head
+                    .extend_from_slice(b",{\"timestamp_ns\":0000000000000000000");
+                fh.head.extend_from_slice(&mid.encoded[..mid.len]);
+                fh.suffix.push(b'"');
+                if target.fields.is_on() {
+                    let at = dbuf
+                        .fields
+                        .headers
+                        .find(&target.fields, &header, &mut masking);
+                    fh.suffix
+                        .extend_from_slice(&dbuf.fields.headers.places[at].alone);
+                }
+                fh.suffix.push(b'}');
+            }
+            DirectDestFormat::DatadogLogs => {
+                let Some(doc) = &target.doc else {
+                    return false;
+                };
+                let mid_idx = dbuf.middle(
+                    target,
+                    rec.severity_number,
+                    rec.severity_text,
+                    svc,
+                    &[Vec::new(), Vec::new()],
+                );
+                let mid = &dbuf.middles[mid_idx];
+                fh.head.extend_from_slice(b",{\"timestamp\":\"");
+                fh.after_iso = b"\",\"message\":\"";
+                fh.suffix.push(b'"');
+                fh.suffix.extend_from_slice(&mid.encoded[..mid.len]);
+                let at = dbuf
+                    .fields
+                    .headers
+                    .find_datadog(&doc.fields_name, &header, &mut masking);
+                fh.suffix
+                    .extend_from_slice(&dbuf.fields.headers.places[at].alone);
+                fh.suffix.push(b'}');
+            }
+            DirectDestFormat::ElasticBulk | DirectDestFormat::Opensearch => {
+                let Some(doc) = &target.doc else {
+                    return false;
+                };
+                fh.is_data_stream = doc.is_data_stream.is_so();
+                write_bulk_action(
+                    doc,
+                    rec.timestamp_ns,
+                    svc,
+                    rec.severity_text,
+                    &[],
+                    &mut fh.iso,
+                    &mut fh.head,
+                );
+                fh.head.extend_from_slice(b"{\"@timestamp\":\"");
+                fh.after_iso = if target.format == DirectDestFormat::ElasticBulk {
+                    b"\",\"message\":\""
+                } else {
+                    b"\",\"body\":\""
+                };
+                let mid_idx = dbuf.middle(
+                    target,
+                    rec.severity_number,
+                    rec.severity_text,
+                    svc,
+                    &[Vec::new(), Vec::new()],
+                );
+                fh.suffix.push(b'"');
+                if target.fields.is_on() {
+                    let at = dbuf
+                        .fields
+                        .headers
+                        .find(&target.fields, &header, &mut masking);
+                    fh.suffix
+                        .extend_from_slice(&dbuf.fields.headers.places[at].alone);
+                }
+                let mid = &dbuf.middles[mid_idx];
+                fh.suffix.extend_from_slice(&mid.encoded[..mid.len]);
+            }
+            DirectDestFormat::Loki => {
+                let Some(loki) = &target.loki else {
+                    return false;
+                };
+                let svc_str = utf8_lossy(svc);
+                let sev_str = utf8_lossy(rec.severity_text);
+                let labels = resolve_loki_labels(
+                    loki,
+                    rec.timestamp_ns,
+                    &svc_str,
+                    &sev_str,
+                    &[],
+                    &mut fh.iso,
+                );
+                let stream_json = encode_loki_stream_json(&labels);
+                fh.loki_prefix
+                    .extend_from_slice(b"{\"streams\":[{\"stream\":");
+                fh.loki_prefix.extend_from_slice(&stream_json);
+                fh.loki_prefix.extend_from_slice(b",\"values\":[");
+                fh.loki_stream_json = stream_json;
+                fh.loki_labels = labels;
+                fh.head.extend_from_slice(b",[\"0000000000000000000\",\"");
+                fh.suffix.push(b'"');
+                if target.fields.is_on() {
+                    let at = dbuf
+                        .fields
+                        .headers
+                        .find(&target.fields, &header, &mut masking);
+                    fh.suffix
+                        .extend_from_slice(&dbuf.fields.headers.places[at].alone);
+                }
+                fh.suffix.push(b']');
+            }
+            _ => return false,
         }
-        fh.suffix.push(b'}');
         (fh.last_ns, fh.last_sec, fh.dest_idx, fh.ts_len) = (0, 0, dest_idx, ts_len);
         fh.pri[..pri_len].copy_from_slice(&line[..pri_len]);
         fh.pri_len = u8::try_from(pri_len).unwrap_or(0);
@@ -5214,31 +7255,32 @@ impl DirectBatchSession {
                 },
             );
 
-            // Enforce hard vendor payload cap (e.g. Splunk HEC 5 MiB) before emitting.
+            // Enforce hard vendor payload cap (e.g. Datadog 5 MiB, Loki 4 MiB, Elastic 10 MiB)
+            // before emitting.
             if had_rows
                 && let Some(vcap) = target.vendor_cap_bytes
-                && dbuf.buf.len() > vcap
+                && dbuf.encoded_bytes(target) > vcap
             {
-                dbuf.buf.truncate(prev_len);
-                dbuf.rows -= 1;
+                dbuf.rollback_last(target, prev_len);
                 if let Some(batch) = dbuf.finish(target) {
                     ready.push(batch);
                 }
-                dbuf.append_encoded(
-                    target,
-                    ts_ns,
-                    rec.severity_number,
-                    rec.severity_text,
-                    svc,
-                    body,
-                    fields,
-                    Masking {
-                        with: Some((&*state.pii, &mut self.pii_cache))
-                            .filter(|(pii, _)| pii.is_enabled()),
-                        body: false,
-                        fields: unmasked.fields,
-                    },
-                );
+                self.pii_cache.uncounted(|cache| {
+                    dbuf.append_encoded(
+                        target,
+                        ts_ns,
+                        rec.severity_number,
+                        rec.severity_text,
+                        svc,
+                        body,
+                        fields,
+                        Masking {
+                            with: Some((&*state.pii, cache)).filter(|(pii, _)| pii.is_enabled()),
+                            body: false,
+                            fields: unmasked.fields,
+                        },
+                    );
+                });
             }
 
             ready.extend(dbuf.finish_if_full(target, source_max_rows));
@@ -6507,25 +8549,55 @@ mod tests {
             DirectPathDecision::Fallback("unsupported_destination")
         );
 
-        // (next to one that gets them in the usual form, too)
+        // Custom-shape destination alone falls back; next to a supported one it stays active.
         for own in ["resource_field = \"from\"", "names = { text = \"m\" }"] {
             let mut c = base.clone();
-            let own = format!("name = \"own\"\nkind = \"webhook\"\nendpoint = \"http://h\"\n{own}");
-            c.destinations
-                .destinations
-                .push(toml::from_str(&own).unwrap());
+            let own_cfg: DestinationConfig = toml::from_str(&format!(
+                "name = \"own\"\nkind = \"webhook\"\nendpoint = \"http://h\"\n{own}"
+            ))
+            .unwrap();
+            c.destinations.destinations = vec![own_cfg.clone()];
             assert_eq!(
                 evaluate_direct_path_eligibility(&c),
                 DirectPathDecision::Fallback("unsupported_destination")
             );
+            let mut mixed = base.clone();
+            mixed.destinations.destinations.push(own_cfg);
+            assert_eq!(
+                evaluate_direct_path_eligibility(&mixed),
+                DirectPathDecision::Active
+            );
         }
 
         let mut c = base.clone();
-        c.destinations.destinations[0].kind = DestinationKind::DatadogLogs;
+        c.destinations.destinations[0].kind = DestinationKind::Snowflake;
         assert_eq!(
             evaluate_direct_path_eligibility(&c),
             DirectPathDecision::Fallback("unsupported_destination")
         );
+
+        for kind in [
+            DestinationKind::DatadogLogs,
+            DestinationKind::ElasticBulk,
+            DestinationKind::Opensearch,
+            DestinationKind::Loki,
+        ] {
+            let mut c = base.clone();
+            c.destinations.destinations[0].kind = kind;
+            assert_eq!(
+                evaluate_direct_path_eligibility(&c),
+                DirectPathDecision::Active,
+                "{kind:?}"
+            );
+            c.destinations.destinations[0]
+                .names
+                .insert("text".to_owned(), "m".to_owned());
+            assert_eq!(
+                evaluate_direct_path_eligibility(&c),
+                DirectPathDecision::Fallback("unsupported_destination"),
+                "{kind:?} with custom names"
+            );
+        }
 
         let mut c = base.clone();
         c.destinations.destinations[0].failover_to = "backup".to_owned();
@@ -6711,6 +8783,43 @@ final_route = true
                 name: "wh_gz".to_owned(),
                 kind: DestinationKind::Webhook,
                 endpoint: "http://127.0.0.1:19080/gz".to_owned(),
+                compression: "gzip".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "dd".to_owned(),
+                kind: DestinationKind::DatadogLogs,
+                endpoint: "http://127.0.0.1:19081".to_owned(),
+                compression: "none".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "es".to_owned(),
+                kind: DestinationKind::ElasticBulk,
+                endpoint: "http://127.0.0.1:9200".to_owned(),
+                index: "logs-${service}-${severity}".to_owned(),
+                compression: "none".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "os".to_owned(),
+                kind: DestinationKind::Opensearch,
+                endpoint: "http://127.0.0.1:9201".to_owned(),
+                index: "Os-Logs".to_owned(),
+                compression: "none".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "loki".to_owned(),
+                kind: DestinationKind::Loki,
+                endpoint: "http://127.0.0.1:3100".to_owned(),
+                compression: "none".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "loki_gz".to_owned(),
+                kind: DestinationKind::Loki,
+                endpoint: "http://127.0.0.1:3100".to_owned(),
                 compression: "gzip".to_owned(),
                 ..Default::default()
             },
@@ -6942,6 +9051,32 @@ final_route = true
                 index: "idx-${service}".to_owned(),
                 ..Default::default()
             },
+            DestinationConfig {
+                name: "dd".to_owned(),
+                kind: DestinationKind::DatadogLogs,
+                endpoint: "http://127.0.0.1:19081".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "es".to_owned(),
+                kind: DestinationKind::ElasticBulk,
+                endpoint: "http://127.0.0.1:9200".to_owned(),
+                index: "idx-${service}".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "os".to_owned(),
+                kind: DestinationKind::Opensearch,
+                endpoint: "http://127.0.0.1:9201".to_owned(),
+                index: "idx-${severity}".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "loki".to_owned(),
+                kind: DestinationKind::Loki,
+                endpoint: "http://127.0.0.1:3100".to_owned(),
+                ..Default::default()
+            },
         ];
 
         for dcfg in &dests {
@@ -7027,6 +9162,32 @@ final_route = true
                 kind: DestinationKind::SplunkHec,
                 endpoint: "http://127.0.0.1:8088".to_owned(),
                 index: "idx-${severity}".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "dd".to_owned(),
+                kind: DestinationKind::DatadogLogs,
+                endpoint: "http://127.0.0.1:19081".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "es".to_owned(),
+                kind: DestinationKind::ElasticBulk,
+                endpoint: "http://127.0.0.1:9200".to_owned(),
+                index: "logs-${service}".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "os".to_owned(),
+                kind: DestinationKind::Opensearch,
+                endpoint: "http://127.0.0.1:9201".to_owned(),
+                index: "logs-${severity}".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "loki".to_owned(),
+                kind: DestinationKind::Loki,
+                endpoint: "http://127.0.0.1:3100".to_owned(),
                 ..Default::default()
             },
         ];
@@ -7224,6 +9385,21 @@ final_route = true
                 (DestinationKind::Clickhouse, "row_binary", None),
                 (DestinationKind::Clickhouse, "row_binary", Some("fields")),
                 (DestinationKind::OtlpHttp, "", None),
+                (DestinationKind::DatadogLogs, "", None),
+                (DestinationKind::DatadogLogs, "", Some(".")),
+                (DestinationKind::DatadogLogs, "", Some("attributes")),
+                (DestinationKind::DatadogLogs, "", Some("")),
+                (DestinationKind::ElasticBulk, "", None),
+                (DestinationKind::ElasticBulk, "", Some("custom")),
+                (DestinationKind::ElasticBulk, "", Some(".")),
+                (DestinationKind::ElasticBulk, "", Some("")),
+                (DestinationKind::Opensearch, "", None),
+                (DestinationKind::Opensearch, "", Some(".")),
+                (DestinationKind::Opensearch, "", Some("")),
+                (DestinationKind::Loki, "", None),
+                (DestinationKind::Loki, "", Some("structured_metadata")),
+                (DestinationKind::Loki, "json", None),
+                (DestinationKind::Loki, "json", Some("structured_metadata")),
             ] {
                 let dest = DestinationConfig {
                     name: "out".to_owned(),
@@ -8747,7 +10923,7 @@ final_route = true
             ),
             pri in 0u16..200,
             use_5424 in proptest::prelude::any::<bool>(),
-            kind_idx in 0usize..4,
+            kind_idx in 0usize..8,
         ) {
             let mut frames: Vec<Vec<u8>> = Vec::with_capacity(raw_frames.len() + 1);
             for mut f in raw_frames {
@@ -8790,10 +10966,35 @@ final_route = true
                     format: ["json_each_row", "row_binary"][kind_idx - 1].to_owned(),
                     ..Default::default()
                 },
-                _ => DestinationConfig {
+                3 => DestinationConfig {
                     name: "hec".to_owned(),
                     kind: DestinationKind::SplunkHec,
                     endpoint: "http://127.0.0.1:8088".to_owned(),
+                    ..Default::default()
+                },
+                4 => DestinationConfig {
+                    name: "dd".to_owned(),
+                    kind: DestinationKind::DatadogLogs,
+                    endpoint: "http://127.0.0.1:19081".to_owned(),
+                    ..Default::default()
+                },
+                5 => DestinationConfig {
+                    name: "es".to_owned(),
+                    kind: DestinationKind::ElasticBulk,
+                    endpoint: "http://127.0.0.1:9200".to_owned(),
+                    index: "logs-${service}".to_owned(),
+                    ..Default::default()
+                },
+                6 => DestinationConfig {
+                    name: "os".to_owned(),
+                    kind: DestinationKind::Opensearch,
+                    endpoint: "http://127.0.0.1:9201".to_owned(),
+                    ..Default::default()
+                },
+                _ => DestinationConfig {
+                    name: "loki".to_owned(),
+                    kind: DestinationKind::Loki,
+                    endpoint: "http://127.0.0.1:3100".to_owned(),
                     ..Default::default()
                 },
             };
@@ -9163,5 +11364,580 @@ final_route = true
         assert!(sess.tape.as_ref().unwrap().capacity_bytes() > 64 * 1024);
         sess.reset_for_reuse();
         assert!(sess.tape.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn new_formats_templates_labels_tags_flat_mode_and_data_stream_match_standard() {
+        let mut enc = OtlpLogBatchEncoder::new("rich-test");
+        // Datadog tags/source/host/collisions/list reconstruction/JSON-body elision/timestamp override
+        enc.push_record(
+            b"checkout",
+            1_776_000_005_123_456_789,
+            17,
+            b"ERROR",
+            br#"{"k":"v","email":"alice@example.com"}"#,
+            &[
+                (b"k", b"v"),
+                (b"email", b"alice@example.com"),
+                (b"dd.source", b"custom-src"),
+                (b"dd.tags", b"env:prod,team:pay"),
+                (b"host.name", b"node-7"),
+                (b"service", b"collide-svc"),
+                (b"status", b"collide-status"),
+                (b"tags.0", b"alpha"),
+                (b"tags.1", b"beta"),
+                (b"env", b"Prod-US"),
+            ],
+        );
+        // Existing ddsource wins over dd.source; timestamp field overrides @timestamp/timestamp
+        enc.push_record(
+            b"billing",
+            1_776_000_001_000_000_000,
+            13,
+            b"WARN",
+            b"plain utf8 caf\xc3\xa9 \"q\"\\\t\n user=bob@example.com",
+            &[
+                (b"ddsource", b"kept-src"),
+                (b"dd.source", b"ignored-src"),
+                (b"timestamp", b"2026-04-12T10:05:00.500Z"),
+                (b"@timestamp", b"2026-04-12T10:05:00.500Z"),
+                (b"es.index", b"billing-2026.04.12"),
+                (b"env", b"staging"),
+            ],
+        );
+        // Empty body + unknown service + missing template fields
+        enc.push_record(
+            b"",
+            1_776_000_003_000_000_000,
+            9,
+            b"INFO",
+            b"",
+            &[(b"host", b"edge-1")],
+        );
+        // Many services (> MAX_SMALL_LOKI_STREAMS = 32) & out-of-order timestamps
+        for i in (0..45u64).rev() {
+            let svc = format!("svc-{i:02}");
+            let body = format!("msg-{i} user=u{i}@example.com");
+            let env = if i.is_multiple_of(2) { "prod" } else { "" };
+            let (sev_num, sev_text): (u8, &[u8]) = if i.is_multiple_of(3) {
+                (17, b"ERROR")
+            } else {
+                (9, b"INFO")
+            };
+            let env_attr = [(b"env".as_slice(), env.as_bytes())];
+            let attrs: &[(&[u8], &[u8])] = if env.is_empty() { &[] } else { &env_attr };
+            enc.push_record(
+                svc.as_bytes(),
+                1_776_000_010_000_000_000 + i * 1_000_000,
+                sev_num,
+                sev_text,
+                body.as_bytes(),
+                attrs,
+            );
+        }
+        let (wire, _) = enc.finish().unwrap();
+
+        let pii = Arc::new(
+            PiiFirewall::compile(&PiiConfig {
+                enabled: true,
+                detect_email: true,
+                detect_ssn: false,
+                detect_credit_card: false,
+                detect_jwt: false,
+                detect_aws_key: false,
+                detect_gcp_key: false,
+                detect_github_token: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+
+        let mut custom_labels = BTreeMap::new();
+        custom_labels.insert("app".to_owned(), "${service}".to_owned());
+        custom_labels.insert("env".to_owned(), "${env}".to_owned());
+        custom_labels.insert("day".to_owned(), "${date}".to_owned());
+
+        let mut fallback_labels = BTreeMap::new();
+        fallback_labels.insert("missing".to_owned(), "${no_such_field}".to_owned());
+
+        let es_data_stream = DestinationConfig {
+            name: "es_ds".to_owned(),
+            kind: DestinationKind::ElasticBulk,
+            endpoint: "http://127.0.0.1:9200".to_owned(),
+            index: "logs-${service}-${env}".to_owned(),
+            attributes_field: Some(".".to_owned()),
+            ..Default::default()
+        };
+        es_data_stream.is_data_stream.learn();
+
+        let dests = vec![
+            DestinationConfig {
+                name: "dd_default".to_owned(),
+                kind: DestinationKind::DatadogLogs,
+                endpoint: "http://127.0.0.1:19081".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "dd_nested".to_owned(),
+                kind: DestinationKind::DatadogLogs,
+                endpoint: "http://127.0.0.1:19081".to_owned(),
+                attributes_field: Some("attributes".to_owned()),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "dd_empty".to_owned(),
+                kind: DestinationKind::DatadogLogs,
+                endpoint: "http://127.0.0.1:19081".to_owned(),
+                attributes_field: Some(String::new()),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "es_tmpl".to_owned(),
+                kind: DestinationKind::ElasticBulk,
+                endpoint: "http://127.0.0.1:9200".to_owned(),
+                index: "logs-${service}-${date}-${env}".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "es_log_field".to_owned(),
+                kind: DestinationKind::ElasticBulk,
+                endpoint: "http://127.0.0.1:9200".to_owned(),
+                index: "Static-Case".to_owned(),
+                attributes_field: Some("log".to_owned()),
+                ..Default::default()
+            },
+            es_data_stream,
+            DestinationConfig {
+                name: "os_tmpl".to_owned(),
+                kind: DestinationKind::Opensearch,
+                endpoint: "http://127.0.0.1:9201".to_owned(),
+                index: "os-${severity}-${time:%Y.%m}".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "os_flat".to_owned(),
+                kind: DestinationKind::Opensearch,
+                endpoint: "http://127.0.0.1:9201".to_owned(),
+                attributes_field: Some(".".to_owned()),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "loki_many_default".to_owned(),
+                kind: DestinationKind::Loki,
+                endpoint: "http://127.0.0.1:3100".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "loki_custom_labels".to_owned(),
+                kind: DestinationKind::Loki,
+                endpoint: "http://127.0.0.1:3100".to_owned(),
+                labels: custom_labels,
+                attributes_field: Some("structured_metadata".to_owned()),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "loki_fallback_labels".to_owned(),
+                kind: DestinationKind::Loki,
+                endpoint: "http://127.0.0.1:3100".to_owned(),
+                labels: fallback_labels,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "loki_json".to_owned(),
+                kind: DestinationKind::Loki,
+                endpoint: "http://127.0.0.1:3100".to_owned(),
+                format: "json".to_owned(),
+                ..Default::default()
+            },
+        ];
+
+        for dcfg in &dests {
+            let std_batch = encode_standard_path(&wire, &[], 0, &pii, dcfg, 11).unwrap();
+            let dir_batch = encode_otlp_logs_direct_for_dest(&wire, &pii, dcfg, 11).unwrap();
+            assert_eq!(dir_batch.uri, std_batch.uri, "uri {}", dcfg.name);
+            assert_eq!(
+                dir_batch.content_type, std_batch.content_type,
+                "ct {}",
+                dcfg.name
+            );
+            assert_eq!(
+                dir_batch.event_count, std_batch.event_count,
+                "count {}",
+                dcfg.name
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&dir_batch.body),
+                String::from_utf8_lossy(&std_batch.body),
+                "body {}",
+                dcfg.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vendor_caps_split_datadog_and_loki_cleanly() {
+        // 1. Datadog Logs 1,000-record hard cap splits 1,050 logs into <= 1,000-row valid arrays.
+        let mut cfg = minimal_eligible_config();
+        cfg.destinations.destinations[0] = DestinationConfig {
+            name: "dd".to_owned(),
+            kind: DestinationKind::DatadogLogs,
+            endpoint: "http://127.0.0.1:19081".to_owned(),
+            signals: vec!["logs".to_owned()],
+            batch_max_rows: 5_000,
+            batch_max_bytes: 5 * 1024 * 1024,
+            ..Default::default()
+        };
+        let pii = Arc::new(PiiFirewall::compile(&PiiConfig::default()).unwrap());
+        let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+        let state = state_for(&cfg, Arc::clone(&pii), Arc::clone(&router), None);
+        assert_eq!(
+            state.plan.as_ref().unwrap().target(0).unwrap().max_rows,
+            1_000
+        );
+        let mut sess = DirectBatchSession::new(&state);
+        let mut ready = Vec::new();
+        for i in 0..1_050u64 {
+            let line = format!("<134>1 2026-04-12T10:00:00Z h1 app 1 - - m{i}");
+            sess.push_syslog_frame(line.as_bytes(), b"syslog", &state, 5_000, &mut ready);
+        }
+        sess.flush_all(&state, &mut ready);
+        let total: usize = ready.iter().map(|b| b.batch.event_count).sum();
+        assert_eq!(total, 1_050);
+        for b in &ready {
+            assert!(b.batch.event_count <= 1_000);
+            assert!(b.batch.raw_encoded_bytes <= 5 * 1024 * 1024);
+            let parsed: serde_json::Value = serde_json::from_slice(&b.batch.body).unwrap();
+            assert_eq!(parsed.as_array().unwrap().len(), b.batch.event_count);
+        }
+        router.shutdown().await;
+
+        // 2. Loki 4 MiB hard cap rolls back cleanly and keeps every batch valid JSON <= 4 MiB.
+        let mut cfg = minimal_eligible_config();
+        cfg.destinations.destinations[0] = DestinationConfig {
+            name: "loki".to_owned(),
+            kind: DestinationKind::Loki,
+            endpoint: "http://127.0.0.1:3100".to_owned(),
+            signals: vec!["logs".to_owned()],
+            batch_max_bytes: 4 * 1024 * 1024,
+            ..Default::default()
+        };
+        let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+        let state = state_for(&cfg, Arc::clone(&pii), Arc::clone(&router), None);
+        let mut sess = DirectBatchSession::new(&state);
+        let mut ready = Vec::new();
+        let small = "s".repeat(150_000);
+        let big = "a".repeat(4_100_000);
+        for (i, payload) in [(0u64, &small), (1, &big), (2, &small)] {
+            let svc = format!("svc-{i}");
+            let rec = DirectLogRecord {
+                timestamp_ns: 1_776_000_000_000_000_000 + i,
+                severity_number: 9,
+                severity_text: b"INFO",
+                service_name: svc.as_bytes(),
+                body: payload.as_bytes(),
+            };
+            sess.push_record(&rec, &LogFields::default(), &state, &mut ready);
+        }
+        sess.flush_all(&state, &mut ready);
+        assert_eq!(ready.len(), 3);
+        let total: usize = ready.iter().map(|b| b.batch.event_count).sum();
+        assert_eq!(total, 3);
+        for b in &ready {
+            assert_eq!(b.batch.event_count, 1);
+            assert!(b.batch.raw_encoded_bytes <= 4 * 1024 * 1024);
+            let parsed: serde_json::Value = serde_json::from_slice(&b.batch.body).unwrap();
+            assert_eq!(parsed["streams"].as_array().unwrap().len(), 1);
+        }
+        router.shutdown().await;
+    }
+
+    #[test]
+    fn split_encoded_batch_and_partition_bulk_rows_preserve_every_log() {
+        let pii = PiiFirewall::compile(&PiiConfig::default()).unwrap();
+        let mut enc = OtlpLogBatchEncoder::new("split-test");
+        for i in 0..5u64 {
+            enc.push_record(
+                if i < 3 { b"svc-a" } else { b"svc-b" },
+                1_776_000_000_000_000_000 + i,
+                9,
+                b"INFO",
+                format!("row-{i}").as_bytes(),
+                &[],
+            );
+        }
+        let (wire, _) = enc.finish().unwrap();
+
+        for (kind, compression) in [
+            (DestinationKind::DatadogLogs, "none"),
+            (DestinationKind::ElasticBulk, "none"),
+            (DestinationKind::Opensearch, "gzip"),
+            (DestinationKind::Loki, "none"),
+            (DestinationKind::Loki, "gzip"),
+        ] {
+            let cfg = DestinationConfig {
+                name: "d".to_owned(),
+                kind,
+                endpoint: "http://127.0.0.1:9999".to_owned(),
+                compression: compression.to_owned(),
+                ..Default::default()
+            };
+            let mut batch = encode_otlp_logs_direct_for_dest(&wire, &pii, &cfg, 1).unwrap();
+            if batch.content_encoding.is_none() && compression != "none" {
+                (batch.body, batch.content_encoding) = compress_outbound(compression, batch.body);
+            }
+            let (left, right) = split_encoded_batch(&batch).unwrap();
+            assert_eq!(left.event_count, 2, "{kind:?}");
+            assert_eq!(right.event_count, 3, "{kind:?}");
+            for half in [&left, &right] {
+                let raw = decompress_http_body(
+                    half.content_encoding.unwrap_or(""),
+                    &half.body,
+                    half.raw_encoded_bytes,
+                )
+                .unwrap();
+                match kind {
+                    DestinationKind::DatadogLogs => {
+                        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                        assert_eq!(v.as_array().unwrap().len(), half.event_count);
+                    }
+                    DestinationKind::ElasticBulk | DestinationKind::Opensearch => {
+                        let lines: Vec<&str> = std::str::from_utf8(&raw).unwrap().lines().collect();
+                        assert_eq!(lines.len(), half.event_count * 2);
+                        for line in lines {
+                            let _: serde_json::Value = serde_json::from_str(line).unwrap();
+                        }
+                    }
+                    DestinationKind::Loki => {
+                        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                        let count: usize = v["streams"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|s| s["values"].as_array().unwrap().len())
+                            .sum();
+                        assert_eq!(count, half.event_count);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Partial Elasticsearch bulk partitioning + data-stream create rewrite.
+        let es_cfg = DestinationConfig {
+            name: "es".to_owned(),
+            kind: DestinationKind::ElasticBulk,
+            endpoint: "http://127.0.0.1:9200".to_owned(),
+            index: "logs-app".to_owned(),
+            ..Default::default()
+        };
+        let bulk = encode_otlp_logs_direct_for_dest(&wire, &pii, &es_cfg, 1).unwrap();
+        let parts = vec![bulk.body.clone()];
+        let [again, refused] = partition_encoded_bulk_rows(&bulk, &parts, &[1, 4], &[2], true);
+        let again = again.unwrap();
+        let refused = refused.unwrap();
+        assert_eq!(again.event_count, 2);
+        assert_eq!(refused.event_count, 1);
+        let again_s = std::str::from_utf8(&again.body).unwrap();
+        assert!(again_s.contains("{\"create\":{\"_index\":\"logs-app\"}}"));
+        assert!(!again_s.contains("{\"index\":"));
+        assert!(again_s.contains("row-1") && again_s.contains("row-4"));
+        let refused_s = std::str::from_utf8(&refused.body).unwrap();
+        assert!(refused_s.contains("{\"index\":{\"_index\":\"logs-app\"}}"));
+        assert!(refused_s.contains("row-2"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn syslog_chunk_fast_matches_slow_path_for_datadog_elastic_opensearch_and_loki() {
+        let mut corpus = Vec::new();
+        let h1 = b"<134>1 2026-04-12T10:00:00Z web-01 checkout 42 - - ";
+        let h1_earlier = b"<134>1 2026-04-12T09:59:59.5Z web-01 checkout 42 - - ";
+        let h1_next = b"<134>1 2026-04-12T10:00:01.123456Z web-01 checkout 42 - - ";
+        let h2 = b"<131>1 2026-04-12T10:00:02Z web-02 billing 99 - - ";
+        corpus.extend_from_slice(h1);
+        corpus.extend_from_slice(b"first plain alice@example.com\n");
+        corpus.extend_from_slice(h1);
+        corpus.extend_from_slice(b"second plain \"q\"\\path\r\n");
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice(b"subsecond bob@example.com\n");
+        // Empty body & JSON body (must fall back cleanly for Datadog/Elastic/OpenSearch)
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice(b"\n");
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice(br#"{"host":"web-01","app_name":"checkout"}"#);
+        corpus.extend_from_slice(b"\n");
+        // Out-of-order timestamp (must demote Loki fast mode cleanly and sort)
+        corpus.extend_from_slice(h1_earlier);
+        corpus.extend_from_slice(b"earlier line\n");
+        // Switch header/service (multi-stream Loki batch + new cached header)
+        corpus.extend_from_slice(h2);
+        corpus.extend_from_slice(b"billing line carol@example.com\n");
+        corpus.extend_from_slice(h2);
+        corpus.extend_from_slice(b"bad utf8 \xff\xfe and ctrl \x01\n");
+        for i in 0..20u32 {
+            corpus.extend_from_slice(h2);
+            corpus.extend(std::iter::repeat_n(b'z', 900));
+            corpus.extend_from_slice(format!(" i={i} u=u{i}@example.com\n").as_bytes());
+        }
+
+        let pii_cfg = PiiConfig {
+            enabled: true,
+            detect_email: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            ..Default::default()
+        };
+
+        for (kind, attrs, index) in [
+            (DestinationKind::DatadogLogs, None, "hallow-logs"),
+            (DestinationKind::DatadogLogs, Some(""), "hallow-logs"),
+            (DestinationKind::ElasticBulk, None, "logs-${service}"),
+            (DestinationKind::Opensearch, None, "os-logs"),
+            (DestinationKind::Loki, None, "hallow-logs"),
+            (
+                DestinationKind::Loki,
+                Some("structured_metadata"),
+                "hallow-logs",
+            ),
+        ] {
+            let mut cfg = minimal_eligible_config();
+            cfg.pii = pii_cfg.clone();
+            cfg.destinations.destinations[0] = DestinationConfig {
+                name: "out".to_owned(),
+                kind,
+                endpoint: "http://127.0.0.1:19090".to_owned(),
+                signals: vec!["logs".to_owned()],
+                attributes_field: attrs.map(str::to_owned),
+                index: index.to_owned(),
+                batch_max_bytes: 12 * 1024,
+                ..Default::default()
+            };
+            let pii_fast = Arc::new(PiiFirewall::compile(&pii_cfg).unwrap());
+            let pii_slow = Arc::new(PiiFirewall::compile(&pii_cfg).unwrap());
+            let router_fast = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let router_slow = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let state_fast = state_for(&cfg, Arc::clone(&pii_fast), Arc::clone(&router_fast), None);
+            let state_slow = state_for(&cfg, Arc::clone(&pii_slow), Arc::clone(&router_slow), None);
+            let mut sess_fast = DirectBatchSession::new(&state_fast);
+            let mut sess_slow = DirectBatchSession::new(&state_slow);
+            assert!(sess_fast.can_fast_syslog(&state_fast), "{kind:?} {attrs:?}");
+
+            let mut rf = Vec::new();
+            let used = sess_fast.push_syslog_chunk_fast(
+                &corpus,
+                1024 * 1024,
+                b"syslog",
+                &state_fast,
+                10_000,
+                &mut rf,
+            );
+            assert_eq!(used, corpus.len(), "{kind:?}");
+            let cf = sess_fast.flush_all(&state_fast, &mut rf);
+
+            let mut rs = Vec::new();
+            let mut now_ns = 0;
+            for line in corpus.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                let frame = line.strip_suffix(b"\r").unwrap_or(line);
+                sess_slow.push_syslog_text_at(
+                    LogText::unmarked(frame),
+                    b"syslog",
+                    &state_slow,
+                    10_000,
+                    &mut now_ns,
+                    &mut rs,
+                );
+            }
+            let cs = sess_slow.flush_all(&state_slow, &mut rs);
+
+            assert_eq!(cf, cs, "{kind:?} {attrs:?}");
+            assert_eq!(rf.len(), rs.len(), "{kind:?} {attrs:?}");
+            for (idx, (f, s)) in rf.iter().zip(&rs).enumerate() {
+                assert_eq!(
+                    String::from_utf8_lossy(&f.batch.body),
+                    String::from_utf8_lossy(&s.batch.body),
+                    "{kind:?} {attrs:?} batch {idx}"
+                );
+            }
+            assert_eq!(
+                pii_fast.metrics().events_scanned.load(Ordering::Relaxed),
+                pii_slow.metrics().events_scanned.load(Ordering::Relaxed),
+                "{kind:?} {attrs:?} events_scanned"
+            );
+            assert_eq!(
+                pii_fast.metrics().fields_scanned.load(Ordering::Relaxed),
+                pii_slow.metrics().fields_scanned.load(Ordering::Relaxed),
+                "{kind:?} {attrs:?} fields_scanned"
+            );
+            assert_eq!(
+                pii_fast.metrics().redactions_total.load(Ordering::Relaxed),
+                pii_slow.metrics().redactions_total.load(Ordering::Relaxed),
+                "{kind:?} {attrs:?} redactions_total"
+            );
+            router_fast.shutdown().await;
+            router_slow.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_supported_and_unsupported_destinations_route_each_log_once() {
+        let mut cfg = minimal_eligible_config();
+        let mut custom_wh = DestinationConfig {
+            name: "custom_wh".to_owned(),
+            kind: DestinationKind::Webhook,
+            endpoint: "http://127.0.0.1:19082/logs".to_owned(),
+            signals: vec!["logs".to_owned()],
+            ..Default::default()
+        };
+        custom_wh.names.insert("text".to_owned(), "msg".to_owned());
+        cfg.destinations.destinations = vec![
+            DestinationConfig {
+                name: "dd_direct".to_owned(),
+                kind: DestinationKind::DatadogLogs,
+                endpoint: "http://127.0.0.1:19081".to_owned(),
+                signals: vec!["logs".to_owned()],
+                ..Default::default()
+            },
+            custom_wh,
+        ];
+        cfg.destinations.routes = vec![DestinationRouteConfig {
+            name: "mixed".to_owned(),
+            match_signal: "logs".to_owned(),
+            match_service: "*".to_owned(),
+            targets: vec!["dd_direct".to_owned(), "custom_wh".to_owned()],
+            pool_mode: "fanout".to_owned(),
+            final_route: true,
+            ..Default::default()
+        }];
+        assert_eq!(
+            evaluate_direct_path_eligibility(&cfg),
+            DirectPathDecision::Active
+        );
+        let pii = Arc::new(PiiFirewall::compile(&PiiConfig::default()).unwrap());
+        let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+        let state = state_for(&cfg, Arc::clone(&pii), Arc::clone(&router), None);
+        let plan = state.plan.as_ref().unwrap();
+        assert!(!plan.target(0).unwrap().send_as_otlp);
+        assert!(plan.target(1).unwrap().send_as_otlp);
+
+        let mut sess = DirectBatchSession::new(&state);
+        let mut ready = Vec::new();
+        for i in 0..4u64 {
+            let line = format!("<134>1 2026-04-12T10:00:0{i}Z h1 app 1 - - mixed-{i}");
+            sess.push_syslog_frame(line.as_bytes(), b"syslog", &state, 16, &mut ready);
+        }
+        sess.flush_all(&state, &mut ready);
+        assert_eq!(ready.len(), 2);
+        assert_eq!(ready[0].dest_idx, 0);
+        assert_eq!(ready[0].batch.content_type, "application/json");
+        assert_eq!(ready[0].batch.event_count, 4);
+        assert_eq!(ready[1].dest_idx, 1);
+        assert_eq!(ready[1].batch.content_type, PROTOBUF);
+        assert_eq!(ready[1].batch.event_count, 4);
+        router.shutdown().await;
     }
 }

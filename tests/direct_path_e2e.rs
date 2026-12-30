@@ -2669,3 +2669,821 @@ signals = ["logs"]
     sink.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn parse_datadog_records(batches: &[(String, Vec<u8>)]) -> Vec<(String, serde_json::Value)> {
+    let mut out = Vec::new();
+    for (uri, raw) in batches {
+        assert_eq!(uri, "/api/v2/logs");
+        let parsed: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        let arr = parsed.as_array().unwrap();
+        // Also keep exact object bytes from the wire array for deterministic-order checks.
+        let s = std::str::from_utf8(raw).unwrap();
+        assert!(s.starts_with('[') && s.ends_with(']'));
+        let raw_objs = split_json_array_objects(s);
+        assert_eq!(raw_objs.len(), arr.len());
+        for (raw_obj, val) in raw_objs.into_iter().zip(arr.iter().cloned()) {
+            out.push((raw_obj, val));
+        }
+    }
+    out
+}
+
+fn split_json_array_objects(s: &str) -> Vec<String> {
+    let inner = &s[1..s.len() - 1];
+    let mut out = Vec::new();
+    let (mut depth, mut in_str, mut esc, mut start) = (0usize, false, false, 0usize);
+    for (i, b) in inner.bytes().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    start = i;
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    out.push(inner[start..=i].to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_bulk_pairs(batches: &[(String, Vec<u8>)]) -> Vec<(String, serde_json::Value)> {
+    let mut out = Vec::new();
+    for (uri, raw) in batches {
+        assert_eq!(uri, "/_bulk");
+        let lines: Vec<&str> = std::str::from_utf8(raw).unwrap().lines().collect();
+        assert!(lines.len().is_multiple_of(2), "odd bulk lines: {lines:?}");
+        for pair in lines.chunks_exact(2) {
+            let raw_pair = format!("{}\n{}", pair[0], pair[1]);
+            let val = serde_json::json!([
+                serde_json::from_str::<serde_json::Value>(pair[0]).unwrap(),
+                serde_json::from_str::<serde_json::Value>(pair[1]).unwrap(),
+            ]);
+            out.push((raw_pair, val));
+        }
+    }
+    out
+}
+
+fn parse_loki_entries(batches: &[(String, Vec<u8>)]) -> Vec<(String, serde_json::Value)> {
+    let mut out = Vec::new();
+    for (uri, raw) in batches {
+        assert_eq!(uri, "/loki/api/v1/push");
+        let v: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        for stream in v["streams"].as_array().unwrap() {
+            let labels = stream["stream"].clone();
+            for entry in stream["values"].as_array().unwrap() {
+                let pair = serde_json::json!([labels, entry]);
+                let key = serde_json::to_string(&pair).unwrap();
+                out.push((key, pair));
+            }
+        }
+    }
+    out
+}
+
+struct NewSinksOutput {
+    dd_raw: Vec<Vec<u8>>,
+    es_raw: Vec<Vec<u8>>,
+    os_raw: Vec<Vec<u8>>,
+    loki_raw: Vec<Vec<u8>>,
+    loki_lbl_raw: Vec<Vec<u8>>,
+    dd: Vec<(String, serde_json::Value)>,
+    es: Vec<(String, serde_json::Value)>,
+    os: Vec<(String, serde_json::Value)>,
+    loki: Vec<(String, serde_json::Value)>,
+    loki_lbl: Vec<(String, serde_json::Value)>,
+}
+
+async fn run_new_sinks_otlp_scenario(direct_path: bool) -> NewSinksOutput {
+    let dd_sink = MockHttpSink::start().await;
+    let es_sink = MockHttpSink::start().await;
+    let os_sink = MockHttpSink::start().await;
+    let loki_sink = MockHttpSink::start().await;
+    let loki_lbl_sink = MockHttpSink::start().await;
+
+    let mut custom_labels = std::collections::BTreeMap::new();
+    custom_labels.insert("app".to_owned(), "${service}".to_owned());
+    custom_labels.insert("env".to_owned(), "${env}".to_owned());
+
+    let dests = DestinationsConfig {
+        enabled: true,
+        destinations: vec![
+            DestinationConfig {
+                name: "dd".to_owned(),
+                kind: DestinationKind::DatadogLogs,
+                endpoint: format!("http://{}", dd_sink.addr),
+                signals: vec!["logs".to_owned()],
+                batch_max_rows: 256,
+                batch_max_bytes: 2 * 1024 * 1024,
+                batch_max_wait_ms: 50,
+                concurrency: 1,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "es".to_owned(),
+                kind: DestinationKind::ElasticBulk,
+                endpoint: format!("http://{}", es_sink.addr),
+                signals: vec!["logs".to_owned()],
+                index: "logs-${service}-${severity}".to_owned(),
+                batch_max_rows: 256,
+                batch_max_bytes: 2 * 1024 * 1024,
+                batch_max_wait_ms: 50,
+                concurrency: 1,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "os".to_owned(),
+                kind: DestinationKind::Opensearch,
+                endpoint: format!("http://{}", os_sink.addr),
+                signals: vec!["logs".to_owned()],
+                index: "Os-Logs".to_owned(),
+                batch_max_rows: 256,
+                batch_max_bytes: 2 * 1024 * 1024,
+                batch_max_wait_ms: 50,
+                concurrency: 1,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "loki".to_owned(),
+                kind: DestinationKind::Loki,
+                endpoint: format!("http://{}", loki_sink.addr),
+                signals: vec!["logs".to_owned()],
+                attributes_field: Some("structured_metadata".to_owned()),
+                batch_max_rows: 256,
+                batch_max_bytes: 2 * 1024 * 1024,
+                batch_max_wait_ms: 50,
+                concurrency: 1,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "loki_lbl".to_owned(),
+                kind: DestinationKind::Loki,
+                endpoint: format!("http://{}", loki_lbl_sink.addr),
+                signals: vec!["logs".to_owned()],
+                labels: custom_labels,
+                batch_max_rows: 256,
+                batch_max_bytes: 2 * 1024 * 1024,
+                batch_max_wait_ms: 50,
+                concurrency: 1,
+                ..Default::default()
+            },
+        ],
+        routes: vec![DestinationRouteConfig {
+            name: "all_new".to_owned(),
+            match_signal: "logs".to_owned(),
+            match_service: "*".to_owned(),
+            targets: vec![
+                "dd".to_owned(),
+                "es".to_owned(),
+                "os".to_owned(),
+                "loki".to_owned(),
+                "loki_lbl".to_owned(),
+            ],
+            pool_mode: "fanout".to_owned(),
+            final_route: true,
+            ..Default::default()
+        }],
+    };
+    let mut cfg = base_server_config(direct_path, dests);
+    cfg.sources.syslog.enabled = false;
+    cfg.logs.batch_max_records = 256;
+
+    let running = server::start(cfg).await.unwrap();
+    assert_eq!(
+        running.metrics.direct_path_active.load(Ordering::Relaxed),
+        u64::from(direct_path)
+    );
+
+    // Build one OTLP batch containing JSON text, UTF-8, escapes, empty text, very long text,
+    // 40 services (> Loki small stream map), attributes, tags, and PII values.
+    let mut enc = OtlpLogBatchEncoder::new("e2e-new-sinks");
+    enc.push_record(
+        b"checkout",
+        1_776_000_010_123_456_789,
+        17,
+        b"ERROR",
+        br#"{"action":"pay","user":"alice@example.com","ssn":"123-45-6789"}"#,
+        &[
+            (b"dd.source", b"payments-edge"),
+            (b"dd.tags", b"env:prod,tier:1"),
+            (b"host.name", b"node-01"),
+            (b"env", b"prod"),
+            (b"tags.0", b"t0"),
+            (b"tags.1", b"t1"),
+        ],
+    );
+    enc.push_record(
+        b"utf8-svc",
+        1_776_000_011_000_000_000,
+        13,
+        b"WARN",
+        "caf\u{e9} \u{1f680} \"quote\" \\slash\t\n\x08 card=4111-1111-1111-1111".as_bytes(),
+        &[(b"env", b"staging")],
+    );
+    enc.push_record(
+        b"empty-svc",
+        1_776_000_012_000_000_000,
+        9,
+        b"INFO",
+        b"",
+        &[],
+    );
+    let long_body = format!("{} bob@example.com", "z".repeat(24_000));
+    enc.push_record(
+        b"long-svc",
+        1_776_000_013_000_000_000,
+        9,
+        b"INFO",
+        long_body.as_bytes(),
+        &[(b"env", b"prod")],
+    );
+    for i in (0..40u64).rev() {
+        let svc = format!("svc-{i:02}");
+        let body = format!("item-{i} user=u{i}@example.com");
+        let env_attr = [(b"env".as_slice(), b"prod".as_slice())];
+        let attrs: &[(&[u8], &[u8])] = if i.is_multiple_of(2) { &env_attr } else { &[] };
+        enc.push_record(
+            svc.as_bytes(),
+            1_776_000_020_000_000_000 + i * 1_000_000,
+            if i.is_multiple_of(3) { 17 } else { 9 },
+            if i.is_multiple_of(3) {
+                b"ERROR"
+            } else {
+                b"INFO"
+            },
+            body.as_bytes(),
+            attrs,
+        );
+    }
+    let expected = 44usize;
+    let (wire, _) = enc.finish().unwrap();
+
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{}/v1/logs", running.http_addr))
+        .header("content-type", "application/x-protobuf")
+        .body(Full::new(wire))
+        .unwrap();
+    assert_eq!(client.request(req).await.unwrap().status(), StatusCode::OK);
+
+    wait_until("all 5 sinks received all logs", || {
+        parse_datadog_records(&dd_sink.take_bodies()).len() >= expected
+            && parse_bulk_pairs(&es_sink.take_bodies()).len() >= expected
+            && parse_bulk_pairs(&os_sink.take_bodies()).len() >= expected
+            && parse_loki_entries(&loki_sink.take_bodies()).len() >= expected
+            && parse_loki_entries(&loki_lbl_sink.take_bodies()).len() >= expected
+    })
+    .await;
+    running.shutdown().await;
+
+    let dd_batches = dd_sink.take_bodies();
+    let es_batches = es_sink.take_bodies();
+    let os_batches = os_sink.take_bodies();
+    let loki_batches = loki_sink.take_bodies();
+    let loki_lbl_batches = loki_lbl_sink.take_bodies();
+
+    let out = NewSinksOutput {
+        dd_raw: dd_batches.iter().map(|(_, b)| b.clone()).collect(),
+        es_raw: es_batches.iter().map(|(_, b)| b.clone()).collect(),
+        os_raw: os_batches.iter().map(|(_, b)| b.clone()).collect(),
+        loki_raw: loki_batches.iter().map(|(_, b)| b.clone()).collect(),
+        loki_lbl_raw: loki_lbl_batches.iter().map(|(_, b)| b.clone()).collect(),
+        dd: parse_datadog_records(&dd_batches),
+        es: parse_bulk_pairs(&es_batches),
+        os: parse_bulk_pairs(&os_batches),
+        loki: parse_loki_entries(&loki_batches),
+        loki_lbl: parse_loki_entries(&loki_lbl_batches),
+    };
+    dd_sink.abort();
+    es_sink.abort();
+    os_sink.abort();
+    loki_sink.abort();
+    loki_lbl_sink.abort();
+    out
+}
+
+#[tokio::test]
+async fn live_datadog_elastic_opensearch_loki_otlp_matches_standard_bytes_and_json() {
+    let dir = run_new_sinks_otlp_scenario(true).await;
+    let std = run_new_sinks_otlp_scenario(false).await;
+
+    // Exact wire-byte equality on single-batch delivery across all 4 formats.
+    assert_eq!(dir.dd_raw, std.dd_raw, "datadog wire bytes mismatch");
+    assert_eq!(dir.es_raw, std.es_raw, "elastic wire bytes mismatch");
+    assert_eq!(dir.os_raw, std.os_raw, "opensearch wire bytes mismatch");
+    assert_eq!(dir.loki_raw, std.loki_raw, "loki wire bytes mismatch");
+    assert_eq!(
+        dir.loki_lbl_raw, std.loki_lbl_raw,
+        "loki custom labels wire bytes mismatch"
+    );
+
+    // Parsed JSON equality & zero unmasked PII across every sink.
+    for (name, d, s) in [
+        ("dd", &dir.dd, &std.dd),
+        ("es", &dir.es, &std.es),
+        ("os", &dir.os, &std.os),
+        ("loki", &dir.loki, &std.loki),
+        ("loki_lbl", &dir.loki_lbl, &std.loki_lbl),
+    ] {
+        assert_eq!(d.len(), 44, "{name}");
+        assert_eq!(d, s, "{name} parsed JSON mismatch");
+        for (raw, _) in d {
+            assert!(!raw.contains("@example.com"), "unmasked email in {name}");
+            assert!(!raw.contains("123-45-6789"), "unmasked ssn in {name}");
+            assert!(
+                !raw.contains("4111-1111-1111-1111"),
+                "unmasked card in {name}"
+            );
+        }
+    }
+}
+
+async fn run_new_sinks_syslog_scenario(direct_path: bool) -> NewSinksOutput {
+    let dd_sink = MockHttpSink::start().await;
+    let es_sink = MockHttpSink::start().await;
+    let os_sink = MockHttpSink::start().await;
+    let loki_sink = MockHttpSink::start().await;
+    let loki_lbl_sink = MockHttpSink::start().await;
+
+    let dests = DestinationsConfig {
+        enabled: true,
+        destinations: vec![
+            DestinationConfig {
+                name: "dd".to_owned(),
+                kind: DestinationKind::DatadogLogs,
+                endpoint: format!("http://{}", dd_sink.addr),
+                signals: vec!["logs".to_owned()],
+                batch_max_rows: 1,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "es".to_owned(),
+                kind: DestinationKind::ElasticBulk,
+                endpoint: format!("http://{}", es_sink.addr),
+                signals: vec!["logs".to_owned()],
+                index: "logs-${service}".to_owned(),
+                batch_max_rows: 1,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "os".to_owned(),
+                kind: DestinationKind::Opensearch,
+                endpoint: format!("http://{}", os_sink.addr),
+                signals: vec!["logs".to_owned()],
+                batch_max_rows: 1,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "loki".to_owned(),
+                kind: DestinationKind::Loki,
+                endpoint: format!("http://{}", loki_sink.addr),
+                signals: vec!["logs".to_owned()],
+                batch_max_rows: 1,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "loki_json".to_owned(),
+                kind: DestinationKind::Loki,
+                endpoint: format!("http://{}", loki_lbl_sink.addr),
+                signals: vec!["logs".to_owned()],
+                format: "json".to_owned(),
+                batch_max_rows: 1,
+                ..Default::default()
+            },
+        ],
+        routes: vec![DestinationRouteConfig {
+            name: "all".to_owned(),
+            match_signal: "logs".to_owned(),
+            match_service: "*".to_owned(),
+            targets: vec![
+                "dd".to_owned(),
+                "es".to_owned(),
+                "os".to_owned(),
+                "loki".to_owned(),
+                "loki_json".to_owned(),
+            ],
+            pool_mode: "fanout".to_owned(),
+            final_route: true,
+            ..Default::default()
+        }],
+    };
+    let cfg = base_server_config(direct_path, dests);
+    let running = server::start(cfg).await.unwrap();
+    assert_eq!(
+        running.metrics.direct_path_active.load(Ordering::Relaxed),
+        u64::from(direct_path)
+    );
+
+    let mut cli = TcpStream::connect(running.source_addrs.syslog_tcp.unwrap())
+        .await
+        .unwrap();
+    let mut payload = Vec::new();
+    payload.extend_from_slice(
+        b"<165>1 2026-04-12T10:00:00Z fw1 checkout 42 - [meta env=\"prod\"] user=alice@example.com ssn=123-45-6789\n",
+    );
+    payload.extend_from_slice(
+        b"<131>May  1 12:00:01 host1 api[7]: \"quoted\" \\path\tctrl=\x00\x08\x0c card=4111-1111-1111-1111\r\n",
+    );
+    payload.extend_from_slice(
+        b"<134>1 2026-04-12T10:00:02Z h2 utf8-svc 1 - - caf\xc3\xa9 bad=\xff\xfe\n",
+    );
+    payload.extend_from_slice(b"<134>1 2026-04-12T10:00:03Z h2 empty-svc 1 - - \n");
+    payload.extend_from_slice(
+        b"<134>1 2026-04-12T10:00:04Z h2 json-svc 1 - - {\"k\":\"v\",\"u\":\"bob@example.com\"}\n",
+    );
+    let long_line = format!(
+        "<134>1 2026-04-12T10:00:05Z h2 long-svc 1 - - {} end\n",
+        "q".repeat(20_000)
+    );
+    payload.extend_from_slice(long_line.as_bytes());
+    cli.write_all(&payload).await.unwrap();
+    cli.shutdown().await.unwrap();
+
+    let expected = 6usize;
+    wait_until("all 5 sinks received all syslog logs", || {
+        parse_datadog_records(&dd_sink.take_bodies()).len() >= expected
+            && parse_bulk_pairs(&es_sink.take_bodies()).len() >= expected
+            && parse_bulk_pairs(&os_sink.take_bodies()).len() >= expected
+            && parse_loki_entries(&loki_sink.take_bodies()).len() >= expected
+            && parse_loki_entries(&loki_lbl_sink.take_bodies()).len() >= expected
+    })
+    .await;
+    running.shutdown().await;
+
+    let mut dd = parse_datadog_records(&dd_sink.take_bodies());
+    let mut es = parse_bulk_pairs(&es_sink.take_bodies());
+    let mut os = parse_bulk_pairs(&os_sink.take_bodies());
+    let mut loki = parse_loki_entries(&loki_sink.take_bodies());
+    let mut loki_lbl = parse_loki_entries(&loki_lbl_sink.take_bodies());
+    dd.sort_by(|a, b| a.0.cmp(&b.0));
+    es.sort_by(|a, b| a.0.cmp(&b.0));
+    os.sort_by(|a, b| a.0.cmp(&b.0));
+    loki.sort_by(|a, b| a.0.cmp(&b.0));
+    loki_lbl.sort_by(|a, b| a.0.cmp(&b.0));
+
+    dd_sink.abort();
+    es_sink.abort();
+    os_sink.abort();
+    loki_sink.abort();
+    loki_lbl_sink.abort();
+    NewSinksOutput {
+        dd_raw: Vec::new(),
+        es_raw: Vec::new(),
+        os_raw: Vec::new(),
+        loki_raw: Vec::new(),
+        loki_lbl_raw: Vec::new(),
+        dd,
+        es,
+        os,
+        loki,
+        loki_lbl,
+    }
+}
+
+#[tokio::test]
+async fn live_datadog_elastic_opensearch_loki_syslog_matches_standard() {
+    let dir = run_new_sinks_syslog_scenario(true).await;
+    let std = run_new_sinks_syslog_scenario(false).await;
+    assert_eq!(dir.dd, std.dd, "datadog syslog mismatch");
+    assert_eq!(dir.es, std.es, "elastic syslog mismatch");
+    assert_eq!(dir.os, std.os, "opensearch syslog mismatch");
+    assert_eq!(dir.loki, std.loki, "loki syslog mismatch");
+    assert_eq!(dir.loki_lbl, std.loki_lbl, "loki json syslog mismatch");
+}
+
+#[tokio::test]
+async fn live_elastic_partial_bulk_errors_and_data_stream_switch_on_direct_path() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_requests);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen_i = Arc::clone(&seen_c);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let seen_r = Arc::clone(&seen_i);
+                    async move {
+                        let bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes().to_vec())
+                            .unwrap_or_default();
+                        let text = String::from_utf8(bytes).unwrap();
+                        let req_no = {
+                            let mut guard = seen_r.lock().unwrap();
+                            guard.push(text);
+                            guard.len()
+                        };
+                        let body = if req_no == 1 {
+                            // Row 0 succeeds, row 1 triggers data-stream create retry, row 2 is refused.
+                            r#"{"errors":true,"items":[{"index":{"status":201}},{"index":{"status":400,"error":{"type":"illegal_argument_exception","reason":"only write ops with an op_type of create are allowed in data streams"}}},{"index":{"status":400,"error":{"type":"mapper_parsing_exception","reason":"bad mapping"}}}]}"#
+                        } else {
+                            r#"{"errors":false,"items":[{"create":{"status":201}}]}"#
+                        };
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                            body.as_bytes(),
+                        ))))
+                    }
+                });
+                let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let root = new_test_dir("es-partial-direct");
+    let dests = DestinationsConfig {
+        enabled: true,
+        destinations: vec![DestinationConfig {
+            name: "es".to_owned(),
+            kind: DestinationKind::ElasticBulk,
+            endpoint: format!("http://{addr}"),
+            signals: vec!["logs".to_owned()],
+            index: "logs-app-prod".to_owned(),
+            batch_max_rows: 3,
+            batch_max_wait_ms: 50,
+            concurrency: 1,
+            max_retries: 2,
+            quarantine_dir: root.join("q").to_string_lossy().into_owned(),
+            ..Default::default()
+        }],
+        routes: Vec::new(),
+    };
+    let mut cfg = base_server_config(true, dests);
+    cfg.sources.syslog.enabled = false;
+    let running = server::start(cfg).await.unwrap();
+    assert_eq!(
+        running.metrics.direct_path_active.load(Ordering::Relaxed),
+        1
+    );
+
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let mut enc1 = OtlpLogBatchEncoder::new("es-ds-1");
+    for i in 0..3u64 {
+        enc1.push_record(
+            b"app",
+            1_776_000_000_000_000_000 + i,
+            9,
+            b"INFO",
+            format!("doc-{i}").as_bytes(),
+            &[],
+        );
+    }
+    let (wire1, _) = enc1.finish().unwrap();
+    let req1 = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{}/v1/logs", running.http_addr))
+        .header("content-type", "application/x-protobuf")
+        .body(Full::new(wire1))
+        .unwrap();
+    assert_eq!(client.request(req1).await.unwrap().status(), StatusCode::OK);
+
+    wait_until("retry completed", || {
+        seen_requests.lock().unwrap().len() >= 2
+    })
+    .await;
+
+    // Now send a fresh log: direct path must immediately emit `create` from learned state.
+    let mut enc2 = OtlpLogBatchEncoder::new("es-ds-2");
+    enc2.push_record(
+        b"app",
+        1_776_000_001_000_000_000,
+        9,
+        b"INFO",
+        b"doc-after-learn",
+        &[],
+    );
+    let (wire2, _) = enc2.finish().unwrap();
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{}/v1/logs", running.http_addr))
+        .header("content-type", "application/x-protobuf")
+        .body(Full::new(wire2))
+        .unwrap();
+    assert_eq!(client.request(req2).await.unwrap().status(), StatusCode::OK);
+
+    wait_until("third request received", || {
+        seen_requests.lock().unwrap().len() >= 3
+    })
+    .await;
+    let dm = running.current_destination_metrics();
+    let m = &dm.per_dest[0].2;
+    let sent = m.events_sent.load(Ordering::Relaxed);
+    let quarantined = m.quarantined_events.load(Ordering::Relaxed);
+    let dropped = m.dropped_events.load(Ordering::Relaxed);
+    running.shutdown().await;
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&root);
+
+    let reqs = seen_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[0].contains("{\"index\":{\"_index\":\"logs-app-prod\"}}"));
+    assert!(reqs[1].contains("{\"create\":{\"_index\":\"logs-app-prod\"}}"));
+    assert!(reqs[1].contains("doc-1"));
+    assert!(!reqs[1].contains("doc-0") && !reqs[1].contains("doc-2"));
+    assert!(reqs[2].contains("{\"create\":{\"_index\":\"logs-app-prod\"}}"));
+    assert!(reqs[2].contains("doc-after-learn"));
+    assert_eq!((sent, quarantined, dropped), (3, 1, 0));
+}
+
+#[tokio::test]
+async fn live_loki_400_splits_batch_and_delivers_healthy_entries_on_direct_path() {
+    let sink = MockHttpSink::start().await;
+    let root = new_test_dir("loki-split-direct");
+    let dests = DestinationsConfig {
+        enabled: true,
+        destinations: vec![DestinationConfig {
+            name: "loki".to_owned(),
+            kind: DestinationKind::Loki,
+            endpoint: format!("http://{}", sink.addr),
+            signals: vec!["logs".to_owned()],
+            batch_max_rows: 16,
+            batch_max_wait_ms: 50,
+            concurrency: 1,
+            max_retries: 0,
+            quarantine_dir: root.join("q").to_string_lossy().into_owned(),
+            ..Default::default()
+        }],
+        routes: Vec::new(),
+    };
+    let mut cfg = base_server_config(true, dests);
+    cfg.sources.syslog.enabled = false;
+    let running = server::start(cfg).await.unwrap();
+    assert_eq!(
+        running.metrics.direct_path_active.load(Ordering::Relaxed),
+        1
+    );
+
+    let mut enc = OtlpLogBatchEncoder::new("loki-split");
+    for i in 0..8u64 {
+        let body = if i == 5 {
+            format!("bad-{POISON}-entry")
+        } else {
+            format!("healthy-{i}")
+        };
+        enc.push_record(
+            if i < 4 { b"svc-a" } else { b"svc-b" },
+            1_776_000_000_000_000_000 + i,
+            9,
+            b"INFO",
+            body.as_bytes(),
+            &[],
+        );
+    }
+    let (wire, _) = enc.finish().unwrap();
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{}/v1/logs", running.http_addr))
+        .header("content-type", "application/x-protobuf")
+        .body(Full::new(wire))
+        .unwrap();
+    assert_eq!(client.request(req).await.unwrap().status(), StatusCode::OK);
+
+    wait_until("loki healthy delivered and poison quarantined", || {
+        let dm = running.current_destination_metrics();
+        let m = &dm.per_dest[0].2;
+        m.events_sent.load(Ordering::Relaxed) >= 7
+            && m.quarantined_events.load(Ordering::Relaxed) >= 1
+    })
+    .await;
+    let dm = running.current_destination_metrics();
+    let m = &dm.per_dest[0].2;
+    let sent = m.events_sent.load(Ordering::Relaxed);
+    let quarantined = m.quarantined_events.load(Ordering::Relaxed);
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let entries = parse_loki_entries(&sink.take_bodies());
+    sink.abort();
+    assert_eq!((sent, quarantined), (7, 1));
+    assert_eq!(entries.len(), 7);
+    for (raw, _) in &entries {
+        assert!(!raw.contains(POISON));
+    }
+}
+
+async fn run_mixed_scenario(
+    direct_path: bool,
+) -> (Vec<(String, serde_json::Value)>, Vec<serde_json::Value>) {
+    let es_sink = MockHttpSink::start().await;
+    let custom_sink = MockHttpSink::start().await;
+    let mut custom_wh = DestinationConfig {
+        name: "custom_wh".to_owned(),
+        kind: DestinationKind::Webhook,
+        endpoint: format!("http://{}/logs", custom_sink.addr),
+        signals: vec!["logs".to_owned()],
+        batch_max_rows: 1,
+        ..Default::default()
+    };
+    custom_wh.names.insert("text".to_owned(), "msg".to_owned());
+    let dests = DestinationsConfig {
+        enabled: true,
+        destinations: vec![
+            DestinationConfig {
+                name: "es".to_owned(),
+                kind: DestinationKind::ElasticBulk,
+                endpoint: format!("http://{}", es_sink.addr),
+                signals: vec!["logs".to_owned()],
+                batch_max_rows: 1,
+                ..Default::default()
+            },
+            custom_wh,
+        ],
+        routes: vec![DestinationRouteConfig {
+            name: "mixed".to_owned(),
+            match_signal: "logs".to_owned(),
+            match_service: "*".to_owned(),
+            targets: vec!["es".to_owned(), "custom_wh".to_owned()],
+            pool_mode: "fanout".to_owned(),
+            final_route: true,
+            ..Default::default()
+        }],
+    };
+    let cfg = base_server_config(direct_path, dests);
+    let running = server::start(cfg).await.unwrap();
+    assert_eq!(
+        running.metrics.direct_path_active.load(Ordering::Relaxed),
+        u64::from(direct_path)
+    );
+    let mut cli = TcpStream::connect(running.source_addrs.syslog_tcp.unwrap())
+        .await
+        .unwrap();
+    for i in 0..5u64 {
+        let line =
+            format!("<134>1 2026-04-12T10:00:0{i}Z h1 app 1 - - mixed-{i} alice{i}@example.com\n");
+        cli.write_all(line.as_bytes()).await.unwrap();
+    }
+    cli.shutdown().await.unwrap();
+
+    wait_until("both mixed destinations received 5 logs", || {
+        let custom_n: usize = custom_sink
+            .take_bodies()
+            .iter()
+            .map(|(_, raw)| {
+                serde_json::from_slice::<serde_json::Value>(raw)
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        parse_bulk_pairs(&es_sink.take_bodies()).len() >= 5 && custom_n >= 5
+    })
+    .await;
+    running.shutdown().await;
+
+    let mut es = parse_bulk_pairs(&es_sink.take_bodies());
+    es.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut custom: Vec<serde_json::Value> = custom_sink
+        .take_bodies()
+        .into_iter()
+        .flat_map(|(_, raw)| serde_json::from_slice::<Vec<serde_json::Value>>(&raw).unwrap())
+        .collect();
+    custom.sort_by_key(|v| serde_json::to_string(v).unwrap());
+    es_sink.abort();
+    custom_sink.abort();
+    (es, custom)
+}
+
+#[tokio::test]
+async fn live_mixed_supported_and_unsupported_destinations_deliver_once_each() {
+    let (dir_es, dir_custom) = run_mixed_scenario(true).await;
+    let (std_es, std_custom) = run_mixed_scenario(false).await;
+    assert_eq!(dir_es.len(), 5);
+    assert_eq!(dir_custom.len(), 5);
+    assert_eq!(dir_es, std_es);
+    assert_eq!(dir_custom, std_custom);
+    for row in &dir_custom {
+        let msg = row["msg"].as_str().unwrap();
+        assert!(msg.contains("[REDACTED:EMAIL]"));
+        assert!(!msg.contains("@example.com"));
+    }
+}

@@ -5,7 +5,7 @@
 use crate::cold::build_object_store;
 use crate::config::{ColdTapConfig, LogLevel};
 use crate::control::secrets::{SecretsConfig, SecretsResolver, is_destination_reference};
-use crate::destinations::answers::NotTaken;
+use crate::destinations::answers::{self, NotTaken};
 use crate::destinations::buffer::{self, DiskBuffer, Stored, Taken};
 use crate::destinations::http_sinks::{
     EncodedHttpBatch, HttpDeliverOutcome, HttpFailureClass, cloudwatch_order,
@@ -20,7 +20,9 @@ use crate::destinations::{
     combine_otlp_items, compress_outbound, extract_otlp_logs, extract_otlp_metrics, name_matches,
     push_json_str, takes_all,
 };
-use crate::direct_path::{is_json_list, merge_encoded_batches, split_encoded_batch};
+use crate::direct_path::{
+    is_json_list, merge_encoded_batches, partition_encoded_bulk_rows, split_encoded_batch,
+};
 use crate::exporter::{ExportJob, ExportKind};
 use crate::obslog::{RateLimitedLog, log_event};
 use crate::sources::collectors::encode_base64;
@@ -308,7 +310,8 @@ impl BatchPayload {
         match self {
             Self::Otlp(_) => true,
             Self::PreEncoded(batch) => {
-                kind == DestinationKind::Clickhouse || batch.body.len() < SMALL_BATCH_BYTES
+                kind != DestinationKind::Loki
+                    && (kind == DestinationKind::Clickhouse || batch.body.len() < SMALL_BATCH_BYTES)
             }
         }
     }
@@ -318,7 +321,8 @@ impl BatchPayload {
         match (self, other) {
             (Self::Otlp(_), Self::Otlp(_)) => true,
             (Self::PreEncoded(a), Self::PreEncoded(b)) => {
-                a.uri == b.uri
+                kind != DestinationKind::Loki
+                    && a.uri == b.uri
                     && a.content_type == b.content_type
                     && a.content_encoding == b.content_encoding
                     && a.extra_header == b.extra_header
@@ -339,6 +343,15 @@ impl BatchPayload {
                 .min(cap.max_uncompressed_bytes)
                 .min(cap.max_wire_bytes)
         })
+    }
+
+    /// How many rows of this form one request may have.
+    fn row_limit(&self, limits: BatchLimits, kind: DestinationKind) -> usize {
+        let cap = kind
+            .vendor_payload_cap()
+            .filter(|_| self.is_preencoded())
+            .and_then(|cap| cap.max_records);
+        cap.map_or(limits.max_rows, |cap| limits.max_rows.min(cap))
     }
 
     fn event_count(&self, signal: DestSignal) -> u64 {
@@ -622,11 +635,13 @@ impl DestJob {
         let (limits, kind) = (cfg.effective_batch_limits(), cfg.kind);
         let first = self.items.first()?;
         let max_bytes = first.payload.byte_limit(limits, kind);
-        // (the direct path has no limit of its own for rows)
+        // (the direct path has no limit of its own for rows beyond vendor caps)
         let max_rows = if cfg.batch_max_rows == 0 && first.payload.is_preencoded() {
-            usize::MAX
+            kind.vendor_payload_cap()
+                .and_then(|cap| cap.max_records)
+                .unwrap_or(usize::MAX)
         } else {
-            limits.max_rows
+            first.payload.row_limit(limits, kind)
         };
         let (mut rows, mut bytes) = (self.rows(), self.total_bytes());
         while let Ok(mut next) = queue.try_recv() {
@@ -2452,6 +2467,15 @@ impl DestinationRouter {
         }
     }
 
+    /// Keep an OTLP log batch that destination `idx` has no room for at shutdown.
+    pub(crate) async fn persist_logs(&self, idx: usize, logs: Bytes, batch_uid: u64) {
+        if let Some(w) = self.workers.get(idx) {
+            let payload = BatchPayload::Otlp(logs);
+            persist_overflow_on_shutdown(&w.rt, DestSignal::Logs, batch_uid, &payload, &w.dlq_seq)
+                .await;
+        }
+    }
+
     /// Notify backpressured callers that external ingress has stopped and shutdown is draining,
     /// so batches waiting on a full WAL persist via shutdown overflow rather than blocking drain.
     pub fn begin_ingress_drain(&self) {
@@ -3105,10 +3129,11 @@ impl Iterator for Parts<'_> {
         };
         let limits = cfg.effective_batch_limits();
         let max_bytes = payload.byte_limit(limits, cfg.kind);
+        let max_rows = payload.row_limit(limits, cfg.kind);
         let (mut rows, mut bytes) = (payload.event_count(signal), payload.byte_len());
         let batch_uid = first.batch_uid;
         part.items.push((place, BatchItem { payload, batch_uid }));
-        while limits.max_rows > 1
+        while max_rows > 1
             && let Some((place, next)) = self.frames.peek()
             && next.job.kind == first.job.kind
             && let Some(payload) = read(next)
@@ -3116,7 +3141,7 @@ impl Iterator for Parts<'_> {
         {
             rows = rows.saturating_add(payload.event_count(signal));
             bytes = bytes.saturating_add(payload.byte_len());
-            if rows > limits.max_rows as u64 || bytes > max_bytes {
+            if rows > max_rows as u64 || bytes > max_bytes {
                 break;
             }
             let batch_uid = next.batch_uid;
@@ -3601,12 +3626,13 @@ async fn ingest_into_batcher(
     let job_bytes = job.total_bytes();
     let first = job.items.first().map(|item| &item.payload);
     let max_bytes = first.map_or(limits.max_bytes, |first| first.byte_limit(limits, kind));
+    let max_rows = first.map_or(limits.max_rows, |first| first.row_limit(limits, kind));
 
     let would_overflow = open_batch.as_ref().is_some_and(|b| {
         let together = b.items.first().zip(first);
         b.signal != job.signal
             || together.is_some_and(|(open, new)| !open.payload.goes_with(new, kind))
-            || (b.rows > 0 && b.rows.saturating_add(job_rows) > limits.max_rows)
+            || (b.rows > 0 && b.rows.saturating_add(job_rows) > max_rows)
             || (b.bytes > 0 && b.bytes.saturating_add(job_bytes) > max_bytes)
     });
     if would_overflow
@@ -3635,7 +3661,7 @@ async fn ingest_into_batcher(
             u64::try_from(b.bytes).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
-        b.rows >= limits.max_rows || b.bytes >= max_bytes
+        b.rows >= max_rows || b.bytes >= max_bytes
     });
     if should_flush_now {
         return flush_open_batch(
@@ -4021,34 +4047,118 @@ async fn send_items(
         .await
         .map_err(DeliverError::retryable)?;
     let cfg = cfg.as_ref();
-    let encoded: Vec<&EncodedHttpBatch> = items
-        .iter()
-        .filter_map(|item| match &item.payload {
-            BatchPayload::PreEncoded(batch) => Some(batch),
-            BatchPayload::Otlp(_) => None,
-        })
-        .collect();
-    if let Some((mut batch, mut parts)) = merge_encoded_batches(&encoded) {
-        let mode = cfg.compression.trim();
-        if batch.content_encoding.is_none() && !matches!(mode, "" | "none") {
-            let body;
-            (body, batch.content_encoding) = compress_outbound(mode, parts.concat().into());
-            parts = vec![body];
-        }
-        let outcome =
-            send_http_destination_parts(&dest.client, cfg, &batch, &parts, Some(&dest.shutdown_rx))
-                .await;
-        let not_taken = record_http_deliver_outcome(dest, signal, outcome, sent)?;
-        // (the kinds that name single rows do not get encoded batches)
-        if !not_taken.again.is_empty() {
-            return Err(DeliverError::retryable(not_taken.reason));
-        }
-        return Ok(());
+    if items.iter().any(|item| item.payload.is_preencoded()) {
+        return send_encoded_items(dest, cfg, signal, items, sent).await;
     }
     if cfg.kind.is_wire() {
         return send_over_wire(dest, cfg, items, sent).await;
     }
     send_requests(dest, cfg, signal, items, sent).await
+}
+
+async fn send_encoded_items(
+    dest: &DestRuntime,
+    cfg: &DestinationConfig,
+    signal: DestSignal,
+    items: &[BatchItem],
+    sent: &mut Sent,
+) -> Result<(), DeliverError> {
+    let batch_uid = items.first().map_or(0, |item| item.batch_uid);
+    let mut left: Option<Vec<BatchItem>> = None;
+    let mut tries = 0u32;
+    loop {
+        let current = left.as_deref().unwrap_or(items);
+        let encoded: Vec<&EncodedHttpBatch> = current
+            .iter()
+            .filter_map(|item| match &item.payload {
+                BatchPayload::PreEncoded(batch) => Some(batch),
+                BatchPayload::Otlp(_) => None,
+            })
+            .collect();
+        let Some((mut batch, mut parts)) = merge_encoded_batches(&encoded) else {
+            return Ok(());
+        };
+        let mode = cfg.compression.trim();
+        let mut uncompressed = None;
+        if batch.content_encoding.is_none() && !matches!(mode, "" | "none") {
+            if answers::names_rows(cfg.kind) {
+                uncompressed = Some((batch.clone(), parts.clone()));
+            }
+            let body;
+            (body, batch.content_encoding) = compress_outbound(mode, parts.concat().into());
+            parts = vec![body];
+        }
+        if cfg.kind == DestinationKind::Opensearch {
+            // AWS SigV4 hashes `batch.body`, which `merge_encoded_batches` empties into `parts`.
+            let body = if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                Bytes::from(parts.concat())
+            };
+            batch.body = body.clone();
+            parts = vec![body];
+        }
+        let outcome =
+            send_http_destination_parts(&dest.client, cfg, &batch, &parts, Some(&dest.shutdown_rx))
+                .await;
+        let not_taken = match record_http_deliver_outcome(dest, signal, outcome, sent) {
+            Ok(not_taken) => not_taken,
+            Err(err) => return Err(DeliverError { rest: left, ..err }),
+        };
+        if not_taken.count() == 0 {
+            return Ok(());
+        }
+        if !answers::names_rows(cfg.kind) {
+            if !not_taken.again.is_empty() {
+                return Err(DeliverError {
+                    rest: left,
+                    ..DeliverError::retryable(not_taken.reason)
+                });
+            }
+            return Ok(());
+        }
+        let (part_batch, part_slices) = uncompressed
+            .as_ref()
+            .map_or((&batch, parts.as_slice()), |(b, p)| (b, p.as_slice()));
+        let [again_batch, refused_batch] = partition_encoded_bulk_rows(
+            part_batch,
+            part_slices,
+            &not_taken.again,
+            &not_taken.refused,
+            not_taken.is_data_stream,
+        );
+        if let Some(refused) = refused_batch {
+            sent.refused.push(BatchItem {
+                payload: BatchPayload::PreEncoded(refused),
+                batch_uid,
+            });
+        }
+        let Some(again) = again_batch else {
+            if !not_taken.again.is_empty() {
+                return Err(DeliverError {
+                    rest: left,
+                    ..DeliverError::retryable(not_taken.reason)
+                });
+            }
+            return Ok(());
+        };
+        sent.was_retried = true;
+        let next_items = vec![BatchItem {
+            payload: BatchPayload::PreEncoded(again),
+            batch_uid,
+        }];
+        if tries < cfg.max_retries.min(10) {
+            tries += 1;
+            dest.metrics.retries.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(25 << tries.min(5))).await;
+            left = Some(next_items);
+            continue;
+        }
+        return Err(DeliverError {
+            rest: Some(next_items),
+            ..DeliverError::retryable(not_taken.reason)
+        });
+    }
 }
 
 async fn send_over_wire(
