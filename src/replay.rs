@@ -703,7 +703,7 @@ fn dict_bytes_at<'a>(batch: &'a RecordBatch, col_name: &str, row: usize) -> &'a 
     b""
 }
 
-#[allow(clippy::cast_sign_loss)]
+#[allow(clippy::cast_sign_loss, clippy::too_many_lines)]
 fn extract_parquet_log_batches(
     raw: Bytes,
     filter: &CompiledFilter,

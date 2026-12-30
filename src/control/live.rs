@@ -47,7 +47,14 @@ pub struct CapturedEvent {
     pub attributes: Vec<(String, String)>,
 }
 
+const CUT: &str = "...[truncated]";
+
 impl CapturedEvent {
+    /// Whether some of the text is missing here.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.body.len() + 4 > MAX_TEXT && self.body.ends_with(CUT)
+    }
+
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(self.body.len() + 192);
         self.write_json(&mut out);
@@ -153,6 +160,8 @@ impl CaptureFilter {
 #[derive(Debug)]
 struct Watcher {
     filter: CaptureFilter,
+    /// Not Hallow itself, which looks at some logs too.
+    is_person: bool,
     /// The most events a second. All of them may come at once.
     per_second: i64,
     room: AtomicI64,
@@ -242,8 +251,10 @@ impl LiveCaptureHub {
         self.version.load(Ordering::Relaxed) != 0
     }
 
+    /// How many people watch.
     pub fn watcher_count(&self) -> usize {
-        lock(&self.watchers).len()
+        let watchers = lock(&self.watchers);
+        watchers.iter().filter(|watcher| watcher.is_person).count()
     }
 
     /// Events shown since the start.
@@ -253,10 +264,20 @@ impl LiveCaptureHub {
 
     /// Get up to `per_second` events that fit `filter`, until the returned [`Watch`] is dropped.
     pub fn watch(self: &Arc<Self>, filter: CaptureFilter, per_second: Option<u32>) -> Watch {
+        self.watch_as(filter, per_second, true)
+    }
+
+    fn watch_as(
+        self: &Arc<Self>,
+        filter: CaptureFilter,
+        per_second: Option<u32>,
+        is_person: bool,
+    ) -> Watch {
         let per_second = per_second.map_or(DEFAULT_PER_SECOND, |n| n.clamp(1, MAX_PER_SECOND));
         let (out, events) = mpsc::channel(per_second as usize);
         let watcher = Arc::new(Watcher {
             filter,
+            is_person,
             per_second: i64::from(per_second),
             room: AtomicI64::new(i64::from(per_second)),
             looks: AtomicI64::new(0),
@@ -395,7 +416,26 @@ impl LiveCaptureHub {
         wait: Duration,
     ) -> Vec<Arc<CapturedEvent>> {
         let max = filter.max_events;
-        let mut watch = self.watch(filter, Some(MAX_PER_SECOND));
+        let watch = self.watch(filter, Some(MAX_PER_SECOND));
+        Self::first_of(watch, max, wait).await
+    }
+
+    /// The same for up to `max` logs that Hallow looks at itself.
+    pub(crate) async fn sample(
+        self: &Arc<Self>,
+        max: usize,
+        wait: Duration,
+    ) -> Vec<Arc<CapturedEvent>> {
+        let filter = CaptureFilter {
+            signal: Some("logs".to_owned()),
+            max_events: max,
+            ..CaptureFilter::default()
+        };
+        let watch = self.watch_as(filter, Some(MAX_PER_SECOND), false);
+        Self::first_of(watch, max, wait).await
+    }
+
+    async fn first_of(mut watch: Watch, max: usize, wait: Duration) -> Vec<Arc<CapturedEvent>> {
         let mut found = Vec::new();
         let _ = tokio::time::timeout(wait, async {
             while found.len() < max {
@@ -486,10 +526,7 @@ fn cut(text: &[u8]) -> String {
     if text.len() <= MAX_TEXT {
         return text.into_owned();
     }
-    format!(
-        "{}...[truncated]",
-        &text[..text.floor_char_boundary(MAX_TEXT)]
-    )
+    format!("{}{CUT}", &text[..text.floor_char_boundary(MAX_TEXT)])
 }
 
 /// A service with everything personal hidden.

@@ -848,6 +848,252 @@
     }
   }
 
+  /* Savings: one board with one number, and what else could go */
+  .savings {
+    display: flex;
+    flex-direction: column;
+    gap: 56px;
+  }
+
+  .savings .link-btn {
+    padding-inline: 0;
+  }
+
+  .flow-money .link-btn {
+    margin-inline-start: 14px;
+  }
+
+  .savings-top {
+    display: flex;
+    flex-direction: column;
+    gap: 26px;
+
+    & > .btn {
+      align-self: flex-start;
+    }
+  }
+
+  .led-board {
+    --led-on: #ffc42e;
+    --led-off: light-dark(#2a2720, #1c1a16);
+    display: block;
+    box-sizing: border-box;
+    inline-size: 100%;
+    block-size: clamp(130px, 21vw, 252px);
+    border-radius: 22px;
+    background: #050505;
+    border: 1px solid light-dark(#000000, #26231c);
+    font-family: var(--font-sans);
+  }
+
+  .savings-say {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px 24px;
+
+    & h1 {
+      flex: 1 1 420px;
+      font-size: clamp(21px, 2.3vw, 30px);
+      font-weight: 640;
+      line-height: 1.2;
+    }
+  }
+
+  .flows {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 30px;
+
+    & > li {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+  }
+
+  .flow-head,
+  .flow-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 24px;
+  }
+
+  .flow-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    font-weight: 600;
+  }
+
+  .flow-money {
+    color: var(--text-secondary);
+
+    & b {
+      color: var(--text-primary);
+      font-weight: 640;
+    }
+  }
+
+  .flow-bar {
+    display: flex;
+    gap: 2px;
+    block-size: 34px;
+
+    & > div {
+      flex-basis: 0;
+      min-inline-size: 3px;
+
+      &:first-child {
+        border-start-start-radius: 9px;
+        border-end-start-radius: 9px;
+      }
+      &:last-child {
+        border-start-end-radius: 9px;
+        border-end-end-radius: 9px;
+      }
+    }
+  }
+
+  .flow-got {
+    background: var(--rate-out);
+  }
+
+  .flow-rest {
+    background: var(--rate-in);
+  }
+
+  .flow-foot {
+    font-size: 14px;
+    color: var(--text-secondary);
+  }
+
+  .flow-key {
+    display: inline-block;
+    inline-size: 10px;
+    block-size: 10px;
+    margin-inline-end: 8px;
+    border-radius: 3px;
+  }
+
+  .price-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-block-start: 6px;
+
+    & label {
+      font-weight: 560;
+      margin-inline-end: 6px;
+    }
+    & .input {
+      inline-size: 110px;
+    }
+  }
+
+  .price-usd {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .ideas-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px 24px;
+    color: var(--text-secondary);
+
+    & h2 {
+      font-size: clamp(19px, 1.9vw, 25px);
+      font-weight: 640;
+      color: var(--text-primary);
+    }
+  }
+
+  .ideas {
+    list-style: none;
+    margin: 12px 0 0;
+    padding: 0;
+
+    & > li {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 210px 132px;
+      align-items: center;
+      gap: 12px 36px;
+      padding-block: 20px;
+      border-block-end: 1px solid var(--line);
+
+      &:last-child {
+        border-block-end: 0;
+      }
+    }
+  }
+
+  .idea-what {
+    min-inline-size: 0;
+
+    & h3 {
+      display: inline;
+      margin-inline-end: 12px;
+      font-size: 16.5px;
+      font-weight: 620;
+    }
+    & code {
+      display: block;
+      margin-block-start: 8px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+
+  .idea-worth {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    color: var(--text-secondary);
+
+    & b {
+      font-size: 18.5px;
+      font-weight: 640;
+      color: var(--text-primary);
+    }
+  }
+
+  .idea-bar {
+    block-size: 5px;
+    border-radius: 3px;
+    background: var(--bg-hover);
+    overflow: hidden;
+
+    & > div {
+      block-size: 100%;
+      min-inline-size: 3px;
+      border-radius: 3px;
+      background: var(--rate-out);
+    }
+  }
+
+  @media (max-width: 760px) {
+    .ideas > li {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+    .idea-what {
+      grid-column: 1 / -1;
+    }
+  }
+
   /* Problems */
   .alert-list {
     list-style: none;
@@ -2908,6 +3154,116 @@
     background: var(--danger-bg);
     color: var(--danger);
     font-size: 14px;
+  }
+
+  /* Passkeys, one-time links, and sign-in layout */
+  .sign-in-head {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 10px;
+  }
+
+  .sign-in-mark {
+    inline-size: 38px;
+    block-size: 38px;
+    color: var(--cta-bg);
+  }
+
+  .sign-in-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .sign-in-links {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sign-in-divider {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    color: var(--text-muted);
+    font-size: 13px;
+
+    &::before,
+    &::after {
+      content: "";
+      flex: 1;
+      border-block-start: 1px solid var(--line);
+    }
+  }
+
+  .secret-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .secret-label {
+    font-size: 13.5px;
+    font-weight: 560;
+    color: var(--text-secondary);
+  }
+
+  .passkey-section {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-block-start: 16px;
+    border-block-start: 1px solid var(--line);
+  }
+
+  .passkey-heading {
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  .passkey-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .passkey-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+  }
+
+  .passkey-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-inline-size: 0;
+
+    & > strong {
+      font-weight: 560;
+      overflow-wrap: anywhere;
+    }
+  }
+
+  .passkey-add {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+
+    & > .input {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+    }
   }
 }
 

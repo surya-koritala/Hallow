@@ -9,6 +9,7 @@
 
 use crate::control::hex_encode;
 use crate::destinations::push_json_str;
+use crate::needless;
 use crate::sources::cloud_streams::decode_base64;
 use crate::sources::collectors::encode_base64;
 use crate::sources::{mini_json, unix_now_ns};
@@ -43,7 +44,7 @@ const I64_INCLUSIVE_LOWER_F64: f64 = -9_223_372_036_854_775_808.0;
 
 /// Canonical catalog of all `Hallow-QL` v2 built-in function names.
 const BUILTIN_FUNCTION_NAMES: &[&str] = &[
-    // Strings (37)
+    // Strings (40)
     "lower",
     "upper",
     "trim",
@@ -78,6 +79,9 @@ const BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "escape_html",
     "mask_email",
     "redact_digits",
+    "is_health_check",
+    "is_static_file",
+    "is_debug",
     "regex_match",
     "regex_extract",
     "regex_replace",
@@ -390,6 +394,9 @@ enum StringFn {
     EscapeHtml,
     MaskEmail,
     RedactDigits,
+    IsHealthCheck,
+    IsStaticFile,
+    IsDebug,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -554,6 +561,9 @@ impl Ast {
                         | StringFn::EndsWith
                         | StringFn::IsEmpty
                         | StringFn::IsAscii
+                        | StringFn::IsHealthCheck
+                        | StringFn::IsStaticFile
+                        | StringFn::IsDebug
                 ) | Json(JsonFn::JsonHas)
                     | Net(NetFn::IsPrivateIp
                         | NetFn::IsLoopbackIp
@@ -1275,6 +1285,9 @@ fn lookup_string_builtin(name: &str) -> Option<(BuiltinFn, usize, Option<usize>)
         "escape_html" => (StringFn::EscapeHtml, 1, Some(1)),
         "mask_email" => (StringFn::MaskEmail, 1, Some(1)),
         "redact_digits" => (StringFn::RedactDigits, 1, Some(1)),
+        "is_health_check" => (StringFn::IsHealthCheck, 1, Some(1)),
+        "is_static_file" => (StringFn::IsStaticFile, 1, Some(1)),
+        "is_debug" => (StringFn::IsDebug, 1, Some(1)),
         _ => return None,
     };
     Some((BuiltinFn::String(func), min_a, max_a))
@@ -1671,6 +1684,11 @@ fn eval_string_fn(func: StringFn, args: &[Ast], tape: &EventTape, event_idx: usi
             }
             return ExprValue::Str(out);
         }
+        StringFn::IsHealthCheck => {
+            return is_kind(needless::is_health_check, args, tape, event_idx);
+        }
+        StringFn::IsStaticFile => return is_kind(needless::is_static_file, args, tape, event_idx),
+        StringFn::IsDebug => return is_kind(needless::is_debug, args, tape, event_idx),
         _ => {}
     }
 
@@ -1724,6 +1742,14 @@ fn eval_string_fn(func: StringFn, args: &[Ast], tape: &EventTape, event_idx: usi
         }
         other => eval_string_ext_fn(other, &first, &s, args, tape, event_idx),
     }
+}
+
+/// Whether a text is of a kind. The text of the log is not copied for it.
+fn is_kind(is: fn(&[u8]) -> bool, args: &[Ast], tape: &EventTape, event_idx: usize) -> ExprValue {
+    ExprValue::Bool(match (&args[0], tape.event(event_idx)) {
+        (Ast::Field(name), Some(event)) if name == "body" => is(tape.slice(event.body)),
+        (text, _) => is(eval_ast(text, tape, event_idx).as_str().as_bytes()),
+    })
 }
 
 fn eval_string_ext_fn(
@@ -4816,16 +4842,17 @@ mod tests {
                 "now_ns" | "now_ms" | "now_secs" => format!("{name}()"),
                 "lower" | "upper" | "trim" | "trim_start" | "trim_end" | "len" | "reverse"
                 | "capitalize" | "title_case" | "slugify" | "word_count" | "is_empty"
-                | "is_ascii" | "escape_html" | "mask_email" | "redact_digits" | "json_len"
-                | "json_keys" | "json_type" | "encode_json_str" | "url_encode" | "url_decode"
-                | "url_scheme" | "url_host" | "url_port" | "url_path" | "url_query"
-                | "ip_version" | "is_private_ip" | "is_loopback_ip" | "is_ipv4" | "is_ipv6"
-                | "ua_browser" | "ua_os" | "ua_is_bot" | "base64_encode" | "base64_decode"
-                | "hex_encode" | "hex_decode" | "sha256" | "sha512" | "fnv1a_64" | "int"
-                | "to_int" | "float" | "to_float" | "str" | "to_string" | "to_bool" | "abs"
-                | "round" | "floor" | "ceil" | "sqrt" | "log10" | "sign" | "is_number"
-                | "parse_rfc3339_ms" | "format_epoch_iso" | "epoch_year" | "epoch_month"
-                | "epoch_day" | "epoch_hour" | "coalesce" | "exists" | "is_null" | "type_of" => {
+                | "is_ascii" | "is_health_check" | "is_static_file" | "is_debug"
+                | "escape_html" | "mask_email" | "redact_digits" | "json_len" | "json_keys"
+                | "json_type" | "encode_json_str" | "url_encode" | "url_decode" | "url_scheme"
+                | "url_host" | "url_port" | "url_path" | "url_query" | "ip_version"
+                | "is_private_ip" | "is_loopback_ip" | "is_ipv4" | "is_ipv6" | "ua_browser"
+                | "ua_os" | "ua_is_bot" | "base64_encode" | "base64_decode" | "hex_encode"
+                | "hex_decode" | "sha256" | "sha512" | "fnv1a_64" | "int" | "to_int" | "float"
+                | "to_float" | "str" | "to_string" | "to_bool" | "abs" | "round" | "floor"
+                | "ceil" | "sqrt" | "log10" | "sign" | "is_number" | "parse_rfc3339_ms"
+                | "format_epoch_iso" | "epoch_year" | "epoch_month" | "epoch_day"
+                | "epoch_hour" | "coalesce" | "exists" | "is_null" | "type_of" => {
                     format!("{name}('1')")
                 }
                 "concat" => "concat('a', 'b')".to_owned(),

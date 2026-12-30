@@ -4123,10 +4123,9 @@ async fn rows_by_word_index(
     }
     let (version, raw) = if let Some(raw) = kv_meta_str(&file.meta, WORD_INDEX_META_KEY_V2) {
         (WordIndexVersion::V2, raw)
-    } else if let Some(raw) = kv_meta_str(&file.meta, WORD_INDEX_META_KEY) {
-        (WordIndexVersion::V1, raw)
     } else {
-        return None;
+        let raw = kv_meta_str(&file.meta, WORD_INDEX_META_KEY)?;
+        (WordIndexVersion::V1, raw)
     };
     let keys = needed_keys(&ctx.filter, schema_kind, version);
     if keys.is_empty() {

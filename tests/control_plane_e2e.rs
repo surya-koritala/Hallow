@@ -676,7 +676,11 @@ enabled = false
         (&worker_a, "worker-alpha", "seen-on-a"),
         (&worker_b, "worker-beta", "seen-on-b"),
     ] {
-        assert!(wait_until(Duration::from_secs(5), || worker.capture.is_active()).await);
+        assert!(
+            wait_until(Duration::from_secs(5), || worker.capture.watcher_count()
+                > 0)
+            .await
+        );
         send_otlp_log(&client, worker.http_addr, "checkout-api", text).await;
         let seen = read_until(&mut live, &format!("{text}\"")).await;
         let event = seen.lines().find(|line| line.contains(text)).unwrap();
@@ -686,7 +690,11 @@ enabled = false
     }
     drop(live);
     for worker in [&worker_a, &worker_b] {
-        assert!(wait_until(Duration::from_secs(5), || !worker.capture.is_active()).await);
+        assert!(
+            wait_until(Duration::from_secs(5), || worker.capture.watcher_count()
+                == 0)
+            .await
+        );
     }
     let (st, snapshot) = http_req(
         &client,

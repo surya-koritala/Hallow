@@ -3,6 +3,21 @@
 All notable changes to **Hallow** are documented in this file.
 
 ## [Unreleased]
+### Added (Savings)
+- **The first page of the console says what Hallow saves:** How much of your logs each destination gets, and what that saves a month once you say what you pay there. It counts what is sent, and looks at a few logs every few seconds for their size.
+- **It proposes what else could go:** Health checks, requests for pictures and scripts, debug logs, and lines that repeat. Each has an example and its cost. One click makes the rule, after a look at the change. It never proposes to drop warnings or errors.
+- **`price_per_gb` and `price_per_million` for a destination.** A leader keeps the prices itself, so machines with older versions do not see them.
+
+### Added (Easier Sign-In)
+- **A start link:** The first start of a leader prints a link that signs you in. It works once, for 24 hours. New people get such a link for 7 days, and `hallow leader sign-in-link --name NAME` makes one for someone who is locked out.
+- **Passkeys:** Sign in with your fingerprint, face or screen lock. They need HTTPS or localhost.
+
+### Performance
+- **About 10% more logs of 1 KB and larger on the same cores:** Batches went through one more copy in memory before they were sent over HTTP. On two cores, Hallow now delivers 3.7 million logs of 1 KB per second (3.4 before), 1.37 million of 3 KB (1.25) and 0.54 million of 8 KB (0.49).
+
+### Fixed
+- **Patterns with `(?i)` and `.` or `[^ ]` work:** `(?i)error.*timeout` was refused by the published program, and only by that one, so our tests did not see it.
+- **`sample` without `key_field` kept or dropped every copy of a line that never changes.** It now also looks at the time of a log, so 1 in N of them stay.
 
 ## [0.29.0] - 2026-12-30
 ### Added (Own Network Layer, an Experiment)

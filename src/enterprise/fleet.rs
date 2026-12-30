@@ -36,6 +36,7 @@ use crate::enterprise::machines::{Machine, Machines};
 use crate::enterprise::oidc::CompanyLogin;
 use crate::enterprise::prices::{PRICE_LIST, Prices, stored_prices};
 use crate::enterprise::saml::SamlLogin;
+use crate::enterprise::savings::DestinationPrices;
 use crate::enterprise::signin::{self, CONSOLE_HEADER, Conn};
 use crate::enterprise::upgrades::{Upgrades, UpgradesConfig};
 use crate::enterprise::{MAX_API_BODY_BYTES, read_body_bounded};
@@ -218,6 +219,31 @@ impl LeaderConfig {
     pub fn resolve_signing_secret(&self) -> Option<String> {
         resolve_secret(&self.signing_secret_env, &self.signing_secret)
     }
+
+    /// Base address where people open the console in a browser.
+    pub fn console_url(&self) -> String {
+        console_url_for(
+            &self.auth.public_url,
+            self.bind_addr,
+            self.server_tls.enabled,
+        )
+    }
+}
+
+fn console_url_for(public_url: &str, bind_addr: SocketAddr, tls: bool) -> String {
+    let configured = public_url.trim().trim_end_matches('/');
+    if !configured.is_empty() {
+        return configured.to_owned();
+    }
+    let scheme = if tls { "https" } else { "http" };
+    let host = if bind_addr.ip().is_unspecified() || bind_addr.ip().is_loopback() {
+        "localhost".to_owned()
+    } else if bind_addr.ip().is_ipv6() {
+        format!("[{}]", bind_addr.ip())
+    } else {
+        bind_addr.ip().to_string()
+    };
+    format!("{scheme}://{host}:{}", bind_addr.port())
 }
 
 // ============================================================================
@@ -361,6 +387,7 @@ pub struct FleetManager {
     pub(super) kept: Kept,
     pub(super) upgrades: Upgrades,
     pub(super) prices: Prices,
+    pub(super) destination_prices: DestinationPrices,
     pub auth: Arc<AuthManager>,
     pub audit: Arc<AuditLog>,
     pub(crate) machines: Arc<Machines>,
@@ -373,6 +400,12 @@ pub struct FleetManager {
     pub company: Option<CompanyLogin>,
     /// The same with SAML.
     pub saml: Option<SamlLogin>,
+    /// Configured public address of this leader (empty if unset).
+    pub(super) public_url: String,
+    /// Where people open the console in a browser.
+    pub(super) console_url: String,
+    /// In-memory one-time `WebAuthn` challenges.
+    pub(super) passkeys: crate::enterprise::passkeys::Challenges,
     /// Hours until people have to sign in again.
     pub session_hours: u64,
     /// The first admin is made here, because the settings let nobody in.
@@ -392,7 +425,7 @@ type Access = (Instant, Result<(), String>);
 const ACCESS_KNOWN: Duration = Duration::from_mins(5);
 
 /// Name of the shared file with people, keys and sessions.
-const ACCOUNTS_FILE: &str = "accounts.json";
+pub(crate) const ACCOUNTS_FILE: &str = "accounts.json";
 
 impl FleetManager {
     /// Initialize a [`FleetManager`], reloading any persisted worker groups & audit trail.
@@ -462,6 +495,7 @@ impl FleetManager {
             machines: Arc::new(Machines::new(http_client.clone())),
             upgrades: Upgrades::open(cfg.data_dir.as_deref(), &cfg.upgrades, http_client.clone())?,
             prices: Prices::new(&cfg.model_prices, http_client.clone()),
+            destination_prices: DestinationPrices::stored(cfg.data_dir.as_deref())?,
             http_client,
             inner: RwLock::new(inner),
             alerts,
@@ -476,6 +510,9 @@ impl FleetManager {
             cold_alerts,
             company,
             saml,
+            public_url: cfg.auth.public_url.trim().trim_end_matches('/').to_owned(),
+            console_url: cfg.console_url(),
+            passkeys: crate::enterprise::passkeys::Challenges::default(),
             session_hours: cfg.auth.session_hours.clamp(1, 24 * 30),
             needs_admin: !cfg.auth.lets_people_in(),
             ran_without_sign_in,
@@ -513,6 +550,7 @@ impl FleetManager {
             .ok()
             .filter(|p| !p.is_empty());
         let made = accounts.set_admin(chosen.as_deref())?;
+        let link_key = accounts.add_sign_in_link("admin", 24)?;
         // Machines that already report here keep doing so. The console asks to give them keys.
         let had_machines = self.ran_without_sign_in
             || self
@@ -523,14 +561,19 @@ impl FleetManager {
             accounts.set_open_machines(true)?;
         }
         self.share_accounts().await?;
+        let base = &self.console_url;
+        let link_line =
+            format!("Open {base}/#/start/{link_key} to begin. It works once, for 24 hours.");
         let mut text = match made {
             Some(password) => format!(
-                "Sign in to the console with the name admin and this password:\n\n    {password}\n\n\
+                "{link_line}\n\n\
+                 Or sign in with the name admin and this password:\n\n    {password}\n\n\
                  It is shown only now, and you choose your own at the first sign-in."
             ),
-            None => "Sign in to the console with the name admin and the password from \
-                     HALLOW_ADMIN_PASSWORD."
-                .to_owned(),
+            None => format!(
+                "{link_line}\n\n\
+                 Or sign in with the name admin and the password from HALLOW_ADMIN_PASSWORD."
+            ),
         };
         if self.data_dir.is_none() && self.ha.is_none() {
             text.push_str("\nThere is no --data-dir, so accounts are gone when the leader stops.");
@@ -1275,6 +1318,9 @@ impl FleetManager {
             }
             if hb.log_types.is_none() {
                 hb.log_types = before.hb.log_types.take();
+            }
+            if hb.savings.is_none() {
+                hb.savings = before.hb.savings.take();
             }
             trouble
         } else {
@@ -2128,6 +2174,7 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
     let addr = listener
         .local_addr()
         .map_err(|e| format!("failed reading leader local_addr: {e}"))?;
+    cfg.bind_addr = addr;
 
     if cfg.ha.enabled && cfg.ha.resolve_advertise_url().is_empty() {
         let scheme = if cfg.server_tls.enabled {
@@ -4336,6 +4383,19 @@ mod tests {
         let kept = call(Method::GET, path, None).await.1;
         assert_eq!(kept, format!("{{\"prices\":{prices}}}"));
 
+        // So is the price of a destination, and it counts for its group.
+        let path = "/api/v1/savings/prices";
+        let price = r#"{"group":"web","destination":"splunk","per_gb":2.5}"#;
+        assert_eq!(call(Method::PUT, path, Some(price)).await.0, StatusCode::OK);
+        let bad = r#"{"group":"web","destination":"splunk","per_gb":-2.5}"#;
+        assert_eq!(
+            call(Method::PUT, path, Some(bad)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let savings = call(Method::GET, "/api/v1/savings", None).await;
+        assert_eq!(savings.0, StatusCode::OK);
+        assert!(savings.1.starts_with(r#"{"groups":["#), "{}", savings.1);
+
         // Live logs, without a machine that has any
         assert_eq!(
             call(Method::GET, "/api/v1/capture?service=pay", None)
@@ -4675,6 +4735,8 @@ mod tests {
             (Method::GET, "/api/v1/agents"),
             (Method::GET, "/api/v1/patterns"),
             (Method::GET, "/api/v1/log-types"),
+            (Method::GET, "/api/v1/savings"),
+            (Method::PUT, "/api/v1/savings/prices"),
             (Method::GET, "/api/v1/agents/prices"),
             (Method::GET, "/api/v1/agents/prices/listed?models=a"),
             (Method::PUT, "/api/v1/agents/prices"),

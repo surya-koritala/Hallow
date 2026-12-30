@@ -3,6 +3,7 @@
 
 use crate::agents::AgentsReport;
 use crate::config::{ColdTapConfig, LogLevel};
+use crate::control::savings::SavingsReport;
 use crate::control::upgrade::{SIGNATURE_FILE, UpgradeReport, Upgrader, archive_file};
 use crate::control::{ControlPlaneConfig, hex_decode, hex_encode};
 use crate::destinations::push_json_str;
@@ -158,6 +159,9 @@ pub struct WorkerHeartbeat {
     /// The types of logs that were found. Not in every report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_types: Option<LogTypesReport>,
+    /// What the destinations got of what came in. Not in every report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub savings: Option<SavingsReport>,
 }
 
 const fn yes() -> bool {
@@ -287,6 +291,10 @@ pub trait WorkerTelemetrySource: Send + Sync + 'static {
     fn log_types(&self) -> Option<LogTypesReport> {
         None
     }
+    /// What the destinations got of what came in.
+    fn savings(&self) -> Option<SavingsReport> {
+        None
+    }
     /// Changes the version of this machine when the leader says so.
     fn upgrader(&self) -> Option<&Arc<Upgrader>> {
         None
@@ -398,6 +406,7 @@ pub fn spawn_worker_agent(
         last.agents = source.agents();
         last.patterns = source.patterns();
         last.log_types = source.log_types();
+        last.savings = source.savings();
         let leader = agent_state.leader();
         let goodbye = worker_post_json(
             &client,
@@ -618,6 +627,7 @@ pub(crate) async fn run_worker_sync_cycle_candidates(
         hb.agents = source.agents();
         hb.patterns = source.patterns();
         hb.log_types = source.log_types();
+        hb.savings = source.savings();
     }
 
     let answer = worker_post_json(

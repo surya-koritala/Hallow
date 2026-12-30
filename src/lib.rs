@@ -31,6 +31,7 @@ pub mod logs;
 pub mod lookup;
 pub mod metric_transforms;
 pub mod migrate;
+mod needless;
 pub mod obslog;
 pub mod otlp_json;
 #[cfg(all(feature = "own-net", target_os = "linux"))]
@@ -152,19 +153,24 @@ struct ReplayCliArgs {
 #[derive(Debug, Args)]
 struct LeaderCliArgs {
     /// Optional Leader TOML configuration file.
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     config: Option<PathBuf>,
     /// Override HTTP bind address (default `0.0.0.0:9095`).
     #[arg(long)]
     bind: Option<std::net::SocketAddr>,
     /// Persistent state directory for worker group bundles and hash-chained audit log.
-    #[arg(long)]
+    #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
     /// Shared HMAC-SHA256 signing secret for cryptographic bundle verification.
     #[arg(long, env = "HALLOW_BUNDLE_SIGNING_SECRET", hide_env_values = true)]
     signing_secret: Option<String>,
     /// Access token with the role admin, for scripts. People sign in with a name and password.
-    #[arg(long, env = "HALLOW_LEADER_ADMIN_TOKEN", hide_env_values = true)]
+    #[arg(
+        long,
+        global = true,
+        env = "HALLOW_LEADER_ADMIN_TOKEN",
+        hide_env_values = true
+    )]
     admin_token: Option<String>,
     /// Key that machines use to report in and get their settings. More keys can be made in the
     /// console.
@@ -177,7 +183,7 @@ struct LeaderCliArgs {
     #[arg(long)]
     no_sign_in: bool,
     /// Optional object-store URI (`s3://...`, `file://...`) enabling Active-Standby HA Leader election.
-    #[arg(long)]
+    #[arg(long, global = true)]
     ha_store_uri: Option<String>,
     /// Optional explicit HA node ID override.
     #[arg(long)]
@@ -185,6 +191,22 @@ struct LeaderCliArgs {
     /// Optional advertised HTTP URL used for standby `307` leader redirects.
     #[arg(long)]
     ha_advertise_url: Option<String>,
+    #[command(subcommand)]
+    action: Option<LeaderAction>,
+}
+
+#[derive(Debug, Subcommand)]
+#[cfg_attr(not(feature = "enterprise"), allow(dead_code))]
+enum LeaderAction {
+    /// Make a one-time sign-in link for somebody who is locked out.
+    SignInLink {
+        /// Name of the person, such as `admin` or `ana@example.com`.
+        #[arg(long)]
+        name: String,
+        /// Ask a running leader over HTTP instead of editing the stored accounts file.
+        #[arg(long)]
+        url: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -433,11 +455,186 @@ fn run_leader_cli<W: Write, E: Write>(
 }
 
 #[cfg(feature = "enterprise")]
+fn sign_in_link_via_http(
+    cfg: &enterprise::fleet::LeaderConfig,
+    leader_url: &str,
+    token: &str,
+    name: &str,
+) -> Result<String, (String, ExitCode)> {
+    use bytes::Bytes;
+    use http::header::{AUTHORIZATION, CONTENT_TYPE};
+    use http::{Method, Request};
+    use http_body_util::{BodyExt, Full};
+
+    let client = tls::build_http_client(&cfg.tls, false).map_err(|err| {
+        (
+            format!("cannot build HTTP client: {err}"),
+            ExitCode::FAILURE,
+        )
+    })?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| {
+            (
+                "failed to initialize async runtime".to_owned(),
+                ExitCode::FAILURE,
+            )
+        })?;
+    let endpoint = format!("{}/api/v1/users/link", leader_url.trim_end_matches('/'));
+    let body = serde_json::json!({ "name": name }).to_string();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(&endpoint)
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|err| {
+            (
+                format!("bad --url '{leader_url}': {err}"),
+                ExitCode::from(2),
+            )
+        })?;
+    rt.block_on(async {
+        let fail = |msg| (msg, ExitCode::FAILURE);
+        let resp = client
+            .request(req)
+            .await
+            .map_err(|e| fail(format!("cannot reach leader at {leader_url}: {e}")))?;
+        let status = resp.status();
+        let raw = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| fail(format!("failed reading leader response: {e}")))?
+            .to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+        if status.is_success()
+            && let Some(link) = parsed["link"].as_str()
+        {
+            Ok(link.to_owned())
+        } else {
+            let msg = parsed["error"]
+                .as_str()
+                .map_or_else(|| format!("HTTP {}", status.as_u16()), str::to_owned);
+            Err((msg, ExitCode::FAILURE))
+        }
+    })
+}
+
+#[cfg(feature = "enterprise")]
+fn sign_in_link_from_storage(
+    cfg: &enterprise::fleet::LeaderConfig,
+    name: &str,
+) -> Result<String, (String, ExitCode)> {
+    let key = if cfg.ha.enabled {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| {
+                (
+                    "failed to initialize async runtime".to_owned(),
+                    ExitCode::FAILURE,
+                )
+            })?;
+        let ha =
+            enterprise::ha::HaCoordinator::new(&cfg.ha).map_err(|err| (err, ExitCode::from(2)))?;
+        let local_path = cfg
+            .data_dir
+            .as_ref()
+            .map(|d| d.join(enterprise::fleet::ACCOUNTS_FILE));
+        rt.block_on(async {
+            let accounts = enterprise::accounts::Accounts::open(local_path)?;
+            if let Some(raw) = ha.load_state(enterprise::fleet::ACCOUNTS_FILE).await? {
+                accounts.replace(&raw)?;
+            }
+            let key = accounts.add_sign_in_link(name, 24)?;
+            ha.save_state(enterprise::fleet::ACCOUNTS_FILE, accounts.to_json()?)
+                .await?;
+            Ok(key)
+        })
+        .map_err(|err: String| (err, ExitCode::FAILURE))?
+    } else {
+        let Some(ref dir) = cfg.data_dir else {
+            return Err((
+                "pass --data-dir or --config (or --url with --admin-token)".to_owned(),
+                ExitCode::from(2),
+            ));
+        };
+        let path = dir.join(enterprise::fleet::ACCOUNTS_FILE);
+        let accounts = enterprise::accounts::Accounts::open(Some(path))
+            .map_err(|err| (err, ExitCode::FAILURE))?;
+        accounts
+            .add_sign_in_link(name, 24)
+            .map_err(|err| (err, ExitCode::FAILURE))?
+    };
+    Ok(format!("{}/#/start/{key}", cfg.console_url()))
+}
+
+#[cfg(feature = "enterprise")]
+fn run_sign_in_link_cli<W: Write, E: Write>(
+    name: &str,
+    url: Option<&str>,
+    args: &LeaderCliArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let mut cfg = match args.config {
+        Some(ref path) => match enterprise::fleet::LeaderConfig::from_file(path) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = writeln!(stderr, "{err}");
+                return ExitCode::from(2);
+            }
+        },
+        None => enterprise::fleet::LeaderConfig::default(),
+    };
+    if let Some(bind) = args.bind {
+        cfg.bind_addr = bind;
+    }
+    if let Some(ref dir) = args.data_dir {
+        cfg.data_dir = Some(dir.clone());
+    }
+    if let Some(ref store_uri) = args.ha_store_uri {
+        cfg.ha.enabled = true;
+        cfg.ha.store_uri.clone_from(store_uri);
+    }
+
+    let made = if let Some(leader_url) = url {
+        let Some(ref token) = args.admin_token else {
+            let _ = writeln!(
+                stderr,
+                "pass --admin-token (or set HALLOW_LEADER_ADMIN_TOKEN) when using --url"
+            );
+            return ExitCode::from(2);
+        };
+        sign_in_link_via_http(&cfg, leader_url, token, name)
+    } else {
+        sign_in_link_from_storage(&cfg, name)
+    };
+    match made {
+        Ok(link) => {
+            if writeln!(stdout, "Open {link} to begin. It works once, for 24 hours.").is_err() {
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Err((err, code)) => {
+            let _ = writeln!(stderr, "{err}");
+            code
+        }
+    }
+}
+
+#[cfg(feature = "enterprise")]
 fn run_leader_cli<W: Write, E: Write>(
     args: LeaderCliArgs,
     stdout: &mut W,
     stderr: &mut E,
 ) -> ExitCode {
+    if let Some(LeaderAction::SignInLink { ref name, ref url }) = args.action {
+        return run_sign_in_link_cli(name, url.as_deref(), &args, stdout, stderr);
+    }
     let mut cfg = match args.config {
         Some(ref path) => match enterprise::fleet::LeaderConfig::from_file(path) {
             Ok(c) => c,
@@ -1676,6 +1873,112 @@ mod tests {
             String::from_utf8(err)
                 .unwrap()
                 .contains("operator reconcile error")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn leader_sign_in_link_cli_creates_one_time_link_and_validates_args() {
+        let dir = std::env::temp_dir().join(format!("hallow-cli-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let accounts_path = dir.join("accounts.json");
+        let accounts = enterprise::accounts::Accounts::open(Some(accounts_path.clone())).unwrap();
+        accounts.set_admin(Some("correct horse battery")).unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "leader",
+                    "sign-in-link",
+                    "--name",
+                    "admin",
+                    "--data-dir",
+                    dir.to_str().unwrap()
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::SUCCESS
+        );
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.contains("Open http://localhost:9095/#/start/"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("It works once, for 24 hours."),
+            "{printed}"
+        );
+        let key = printed
+            .split("/#/start/")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let reopened = enterprise::accounts::Accounts::open(Some(accounts_path)).unwrap();
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            reopened.use_sign_in_link(key, ip),
+            Ok(("admin".to_owned(), false))
+        );
+        assert_eq!(
+            reopened.use_sign_in_link(key, ip),
+            Err(enterprise::accounts::SignInError::Wrong)
+        );
+
+        // Missing --data-dir / --config exits 2; missing user fails; --url without token exits 2.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&["hallow", "leader", "sign-in-link", "--name", "admin"]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "leader",
+                    "sign-in-link",
+                    "--name",
+                    "nobody",
+                    "--data-dir",
+                    dir.to_str().unwrap()
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::FAILURE
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "leader",
+                    "sign-in-link",
+                    "--name",
+                    "admin",
+                    "--url",
+                    "http://127.0.0.1:1"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
         );
 
         let _ = fs::remove_dir_all(&dir);

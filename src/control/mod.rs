@@ -11,6 +11,7 @@ pub(crate) mod mcp;
 pub mod operator;
 pub mod packs;
 pub mod preview;
+pub mod savings;
 pub mod secrets;
 pub mod ui_assets;
 pub mod upgrade;

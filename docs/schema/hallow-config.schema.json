@@ -4745,6 +4745,18 @@
           },
           "description": "Additional custom HTTP headers sent to this destination."
         },
+        "price_per_gb": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0,
+          "description": "What you pay there for a gigabyte of logs, in dollars. The console counts with it what Hallow saves."
+        },
+        "price_per_million": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0,
+          "description": "What you pay there for a million logs, in dollars, if it is not by size."
+        },
         "region": {
           "type": "string",
           "default": "",

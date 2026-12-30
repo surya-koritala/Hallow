@@ -9,10 +9,11 @@ use crate::enterprise::accounts::{NewKey, SignInError, UserChange, Who};
 use crate::enterprise::auth::{Action, AuthError, Principal, Role, cookie, session_cookie};
 use crate::enterprise::fleet::{FleetManager, auth_err_resp};
 use crate::enterprise::oidc::{CALLBACK_PATH, CompanyUser, Pending};
+use crate::enterprise::passkeys::{LoginResponse, RegisterResponse, Rp};
 use crate::enterprise::saml::ANSWER_PATH;
 use crate::enterprise::{MAX_API_BODY_BYTES, read_body_bounded};
 use bytes::Bytes;
-use http::header::{CONTENT_TYPE, HeaderValue, LOCATION, SET_COOKIE};
+use http::header::{CONTENT_TYPE, HOST, HeaderValue, LOCATION, SET_COOKIE};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use serde::Deserialize;
@@ -59,7 +60,7 @@ impl Default for Conn {
 pub fn owns(path: &str) -> bool {
     matches!(
         path,
-        "/api/v1/users" | "/api/v1/keys" | "/api/v1/machines/access"
+        "/api/v1/users" | "/api/v1/users/link" | "/api/v1/keys" | "/api/v1/machines/access"
     ) || path.starts_with("/api/v1/auth/")
 }
 
@@ -110,6 +111,37 @@ fn is_https(headers: &HeaderMap, conn: Conn) -> bool {
         || headers
             .get("x-forwarded-proto")
             .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"))
+}
+
+fn request_base_url(
+    fleet: &FleetManager,
+    headers: &HeaderMap,
+    uri: &http::Uri,
+    conn: Conn,
+) -> String {
+    if !fleet.public_url.is_empty() {
+        return fleet.public_url.clone();
+    }
+    let mut hosts = headers.get_all(HOST).iter();
+    let single_host = hosts.next().filter(|_| hosts.next().is_none());
+    let host = single_host
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.authority().map(http::uri::Authority::as_str))
+        .map(str::trim)
+        .filter(|h| {
+            !h.is_empty()
+                && !h.contains(['/', '?', '#', '@', '\\'])
+                && h.bytes().all(|b| b > b' ' && b < 0x7f)
+        });
+    if let Some(host) = host {
+        let scheme = if is_https(headers, conn) {
+            "https"
+        } else {
+            "http"
+        };
+        return format!("{scheme}://{host}");
+    }
+    fleet.console_url.clone()
 }
 
 fn stranger(name: &str) -> Principal {
@@ -166,6 +198,18 @@ pub async fn handle(
             (&Method::POST, "login") => login(req, fleet, conn).await,
             (&Method::POST, "logout") => logout(&req, fleet, conn).await,
             (&Method::POST, "password") => password(req, fleet, conn).await,
+            (&Method::GET, "passkeys") => Ok(list_passkeys(&req, fleet, peer_cert)),
+            (&Method::DELETE, "passkeys") => Ok(remove_passkey(&req, fleet, peer_cert).await),
+            (&Method::POST, "passkeys/register/start") => {
+                Ok(passkey_register_start(&req, fleet, conn).await)
+            }
+            (&Method::POST, "passkeys/register/finish") => {
+                passkey_register_finish(req, fleet, conn).await
+            }
+            (&Method::POST, "passkeys/login/start") => Ok(passkey_login_start(&req, fleet, conn)),
+            (&Method::POST, "passkeys/login/finish") => {
+                passkey_login_finish(req, fleet, conn).await
+            }
             (&Method::GET, "oidc/login") => Ok(company_start(&req, fleet, conn).await),
             (&Method::GET, "oidc/callback") => Ok(company_finish(&req, fleet, conn).await),
             (&Method::GET, "saml/login") => Ok(saml_start(fleet).await),
@@ -180,7 +224,7 @@ pub async fn handle(
                 .authorize_with_peer_cert(req.headers(), peer_cert, Action::Admin, None)
         });
         match allowed {
-            Ok(admin) => people_and_keys(req, fleet, &admin).await,
+            Ok(admin) => people_and_keys(req, fleet, &admin, conn).await,
             Err(e) => Ok(auth_err_resp(&e)),
         }
     };
@@ -189,7 +233,8 @@ pub async fn handle(
 
 /// What the sign-in page needs to know before anyone signed in.
 fn options(req: &Request<Incoming>, fleet: &FleetManager) -> Answer {
-    let session = fleet.auth.by_session(req.headers());
+    let session = fleet.auth.session_details(req.headers());
+    let accounts = &fleet.auth.accounts;
     let oidc = fleet.company.as_ref().map(|c| (c.name(), OIDC_LOGIN));
     let saml = fleet.saml.as_ref().map(|c| (c.name(), SAML_LOGIN));
     let company: Vec<Value> = [oidc, saml]
@@ -197,12 +242,17 @@ fn options(req: &Request<Incoming>, fleet: &FleetManager) -> Answer {
         .flatten()
         .map(|(name, path)| json!({ "name": name, "path": path }))
         .collect();
+    let signed_in = session.as_ref().map(|(p, _, _)| p.subject.as_str());
     done(&json!({
         "open": !fleet.auth.is_enforced(),
-        "password": fleet.auth.accounts.has_people(),
+        "password": accounts.has_people(),
+        "passkeys": accounts.has_passkeys(),
         "company": company,
-        "signed_in": session.as_ref().map(|(p, _)| &p.subject),
-        "must_change": session.as_ref().is_some_and(|(_, must_change)| *must_change),
+        "signed_in": signed_in,
+        "must_change": session.as_ref().is_some_and(|(_, must_change, _)| *must_change),
+        "via_link": session.as_ref().is_some_and(|(_, _, via_link)| *via_link),
+        "has_passkey": signed_in.is_some_and(|name| accounts.user_has_passkey(name)),
+        "has_password": signed_in.is_some_and(|name| accounts.has_password(name)),
     }))
 }
 
@@ -213,6 +263,52 @@ struct Login {
     password: String,
     /// An access token or key instead of a name and password.
     token: String,
+    /// A one-time sign-in key from a start or invite link.
+    link: String,
+}
+
+async fn login_with_link(fleet: &FleetManager, key: &str, conn: Conn, https: bool) -> Answer {
+    let accounts = &fleet.auth.accounts;
+    match accounts.use_sign_in_link(key, conn.ip) {
+        Ok((name, must_change)) => {
+            let Some((mut principal, _)) = accounts.person(&name) else {
+                return error(StatusCode::UNAUTHORIZED, "sign in again");
+            };
+            "link".clone_into(&mut principal.auth_method);
+            signed_in_session(
+                fleet,
+                &principal,
+                Who::User(name),
+                fleet.session_hours,
+                must_change,
+                true,
+                https,
+            )
+            .await
+        }
+        Err(SignInError::Wrong) => {
+            fleet.audit.record(
+                &stranger("sign-in link"),
+                "auth.sign_in",
+                "console",
+                "denied",
+                &format!("wrong or expired sign-in link, from {}", conn.ip),
+            );
+            error(
+                StatusCode::UNAUTHORIZED,
+                "This sign-in link does not work anymore. Ask an admin for a new link, or \
+                 sign in another way.",
+            )
+        }
+        Err(SignInError::Wait(secs)) => {
+            let msg = format!("Too many wrong tries. Try again in {secs} seconds.");
+            let mut resp = error(StatusCode::TOO_MANY_REQUESTS, &msg);
+            resp.headers_mut()
+                .insert(http::header::RETRY_AFTER, HeaderValue::from(secs));
+            resp
+        }
+        Err(SignInError::Failed(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 async fn login(
@@ -228,6 +324,10 @@ async fn login(
     }
     let https = is_https(req.headers(), conn);
     let sent: Login = read_json(req).await?;
+    if !sent.link.is_empty() {
+        return Ok(login_with_link(fleet, &sent.link, conn, https).await);
+    }
+    let accounts = &fleet.auth.accounts;
     if !sent.token.is_empty() {
         return Ok(match fleet.auth.token_owner(&sent.token) {
             Ok((principal, who)) => {
@@ -250,7 +350,6 @@ async fn login(
             }
         });
     }
-    let accounts = &fleet.auth.accounts;
     match accounts
         .check_password(&sent.name, &sent.password, conn.ip)
         .await
@@ -302,10 +401,31 @@ async fn signed_in(
     must_change: bool,
     https: bool,
 ) -> Answer {
-    let secret = match fleet.auth.accounts.start_session(who, hours) {
-        Ok(secret) => secret,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    signed_in_session(fleet, principal, who, hours, must_change, false, https).await
+}
+
+async fn signed_in_session(
+    fleet: &FleetManager,
+    principal: &Principal,
+    who: Who,
+    hours: u64,
+    must_change: bool,
+    via_link: bool,
+    https: bool,
+) -> Answer {
+    let has_passkey = match &who {
+        Who::User(name) => fleet.auth.accounts.user_has_passkey(name),
+        _ => false,
     };
+    let secret =
+        match fleet
+            .auth
+            .accounts
+            .start_session_with(who, hours, &principal.auth_method, via_link)
+        {
+            Ok(secret) => secret,
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        };
     if let Err(e) = fleet.share_accounts().await {
         return error(StatusCode::SERVICE_UNAVAILABLE, &e);
     }
@@ -316,7 +436,12 @@ async fn signed_in(
         "ok",
         &principal.auth_method,
     );
-    let mut resp = done(&json!({ "signed_in": principal.subject, "must_change": must_change }));
+    let mut resp = done(&json!({
+        "signed_in": principal.subject,
+        "must_change": must_change,
+        "via_link": via_link,
+        "has_passkey": has_passkey,
+    }));
     set_cookie(
         &mut resp,
         super::auth::SESSION_COOKIE,
@@ -336,13 +461,29 @@ async fn logout(
     if let Err(e) = check_same_site(req.method(), req.headers()) {
         return Ok(auth_err_resp(&e));
     }
+    let everywhere = extract_query_param(req.uri().query(), "everywhere")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if let Some(secret) = session_cookie(req.headers()) {
-        if let Some((who, _)) = fleet.auth.by_session(req.headers()) {
-            fleet
-                .audit
-                .record(&who, "auth.sign_out", "console", "ok", "");
-        }
-        if let Err(e) = fleet.auth.accounts.end_session(secret) {
+        let info = fleet.auth.accounts.session_info(secret);
+        let who = fleet.auth.by_session(req.headers()).map(|(p, _)| p);
+        let user_name = info.as_ref().and_then(|i| match &i.who {
+            Who::User(name) => Some(name.as_str()),
+            _ => None,
+        });
+        let ended = if let Some(name) = user_name.filter(|_| everywhere) {
+            if let Some(ref p) = who {
+                fleet
+                    .audit
+                    .record(p, "auth.sign_out_all", "console", "ok", "");
+            }
+            fleet.auth.accounts.end_all_sessions(name)
+        } else {
+            if let Some(ref p) = who {
+                fleet.audit.record(p, "auth.sign_out", "console", "ok", "");
+            }
+            fleet.auth.accounts.end_session(secret)
+        };
+        if let Err(e) = ended {
             return Ok(error(StatusCode::INTERNAL_SERVER_ERROR, &e));
         }
         if let Err(e) = fleet.share_accounts().await {
@@ -370,30 +511,304 @@ async fn password(
     if let Err(e) = check_same_site(req.method(), req.headers()) {
         return Ok(auth_err_resp(&e));
     }
-    let person = fleet
+    let accounts = &fleet.auth.accounts;
+    let Some((mut person, _, via_link)) = fleet
         .auth
-        .by_session(req.headers())
-        .filter(|(p, _)| p.auth_method == "password");
-    let Some((person, _)) = person else {
+        .session_details(req.headers())
+        .filter(|(p, _, _)| accounts.is_local_user(&p.subject))
+    else {
         return Ok(error(
             StatusCode::UNAUTHORIZED,
-            "sign in with your name and password first",
+            "sign in with your account first",
         ));
     };
     let https = is_https(req.headers(), conn);
     let sent: NewPassword = read_json(req).await?;
-    let accounts = &fleet.auth.accounts;
-    if let Err(e) = accounts
-        .change_password(&person.subject, &sent.current, &sent.new, conn.ip)
-        .await
-    {
+    // Someone who only has a passkey has no current one to type.
+    let has_none = person.auth_method == "passkey" && !accounts.has_password(&person.subject);
+    let changed = if via_link || has_none {
+        accounts
+            .set_first_password(&person.subject, &sent.new)
+            .await
+    } else {
+        accounts
+            .change_password(&person.subject, &sent.current, &sent.new, conn.ip)
+            .await
+    };
+    if let Err(e) = changed {
         return Ok(bad(&e));
     }
     fleet
         .audit
         .record(&person, "auth.password", &person.subject, "ok", "");
+    "password".clone_into(&mut person.auth_method);
     let who = Who::User(person.subject.clone());
-    Ok(signed_in(fleet, &person, who, fleet.session_hours, false, https).await)
+    Ok(signed_in_session(
+        fleet,
+        &person,
+        who,
+        fleet.session_hours,
+        false,
+        false,
+        https,
+    )
+    .await)
+}
+
+fn list_passkeys(
+    req: &Request<Incoming>,
+    fleet: &FleetManager,
+    peer_cert: Option<&[u8]>,
+) -> Answer {
+    let accounts = &fleet.auth.accounts;
+    let asked = extract_query_param(req.uri().query(), "name")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let session = fleet.auth.session_details(req.headers());
+    let target = if asked.is_empty() {
+        let Some((person, _, _)) = session.filter(|(p, _, _)| accounts.is_local_user(&p.subject))
+        else {
+            return error(StatusCode::UNAUTHORIZED, "sign in first");
+        };
+        person.subject
+    } else if session
+        .as_ref()
+        .is_some_and(|(p, must_change, _)| !*must_change && p.subject == asked)
+    {
+        asked
+    } else {
+        match fleet
+            .auth
+            .authorize_with_peer_cert(req.headers(), peer_cert, Action::Admin, None)
+        {
+            Ok(_) => asked,
+            Err(e) => return auth_err_resp(&e),
+        }
+    };
+    let Some(passkeys) = accounts.passkeys_of(&target) else {
+        return error(StatusCode::NOT_FOUND, "there is no such person");
+    };
+    done(&json!({
+        "name": target,
+        "has_password": accounts.has_password(&target),
+        "passkeys": passkeys.iter().map(super::passkeys::Passkey::json).collect::<Vec<_>>(),
+    }))
+}
+
+async fn passkey_register_start(
+    req: &Request<Incoming>,
+    fleet: &FleetManager,
+    conn: Conn,
+) -> Answer {
+    if let Err(e) = check_same_site(req.method(), req.headers()) {
+        return auth_err_resp(&e);
+    }
+    let accounts = &fleet.auth.accounts;
+    let Some((person, _, _)) = fleet
+        .auth
+        .session_details(req.headers())
+        .filter(|(p, _, _)| accounts.is_local_user(&p.subject))
+    else {
+        return error(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let rp = match Rp::from_request(
+        &fleet.public_url,
+        req.headers(),
+        req.uri(),
+        is_https(req.headers(), conn),
+    ) {
+        Ok(rp) => rp,
+        Err(e) => return bad(&e),
+    };
+    let (handle, existing_ids) = match accounts.ensure_user_handle(&person.subject) {
+        Ok(pair) => pair,
+        Err(e) => return bad(&e),
+    };
+    if let Err(e) = fleet.share_accounts().await {
+        return error(StatusCode::SERVICE_UNAVAILABLE, &e);
+    }
+    match fleet
+        .passkeys
+        .start_register(&person.subject, &handle, &existing_ids, rp, conn.ip)
+    {
+        Ok(opts) => done(&opts),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+async fn passkey_register_finish(
+    req: Request<Incoming>,
+    fleet: &FleetManager,
+    conn: Conn,
+) -> Result<Answer, Box<Answer>> {
+    if let Err(e) = check_same_site(req.method(), req.headers()) {
+        return Ok(auth_err_resp(&e));
+    }
+    let accounts = &fleet.auth.accounts;
+    let Some((person, _, _)) = fleet
+        .auth
+        .session_details(req.headers())
+        .filter(|(p, _, _)| accounts.is_local_user(&p.subject))
+    else {
+        return Ok(error(StatusCode::UNAUTHORIZED, "sign in first"));
+    };
+    let rp = match Rp::from_request(
+        &fleet.public_url,
+        req.headers(),
+        req.uri(),
+        is_https(req.headers(), conn),
+    ) {
+        Ok(rp) => rp,
+        Err(e) => return Ok(bad(&e)),
+    };
+    let sent: RegisterResponse = read_json(req).await?;
+    let verified = match fleet.passkeys.finish_register(&person.subject, &rp, &sent) {
+        Ok(v) => v,
+        Err(e) => return Ok(bad(&e)),
+    };
+    let saved = match accounts.add_passkey(&person.subject, verified) {
+        Ok(pk) => pk,
+        Err(e) => return Ok(bad(&e)),
+    };
+    if let Err(e) = fleet.share_accounts().await {
+        return Ok(error(StatusCode::SERVICE_UNAVAILABLE, &e));
+    }
+    fleet
+        .audit
+        .record(&person, "passkey.add", &person.subject, "ok", &saved.name);
+    Ok(json_resp(StatusCode::CREATED, saved.json().to_string()))
+}
+
+fn passkey_login_start(req: &Request<Incoming>, fleet: &FleetManager, conn: Conn) -> Answer {
+    if !req.headers().contains_key(CONSOLE_HEADER) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "this sign-in did not come from the console",
+        );
+    }
+    let rp = match Rp::from_request(
+        &fleet.public_url,
+        req.headers(),
+        req.uri(),
+        is_https(req.headers(), conn),
+    ) {
+        Ok(rp) => rp,
+        Err(e) => return bad(&e),
+    };
+    match fleet.passkeys.start_login(rp, conn.ip) {
+        Ok(opts) => done(&opts),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+async fn passkey_login_finish(
+    req: Request<Incoming>,
+    fleet: &FleetManager,
+    conn: Conn,
+) -> Result<Answer, Box<Answer>> {
+    if !req.headers().contains_key(CONSOLE_HEADER) {
+        return Ok(error(
+            StatusCode::FORBIDDEN,
+            "this sign-in did not come from the console",
+        ));
+    }
+    let https = is_https(req.headers(), conn);
+    let rp = match Rp::from_request(&fleet.public_url, req.headers(), req.uri(), https) {
+        Ok(rp) => rp,
+        Err(e) => return Ok(bad(&e)),
+    };
+    let sent: LoginResponse = read_json(req).await?;
+    let accounts = &fleet.auth.accounts;
+    let verified = match fleet
+        .passkeys
+        .finish_login(&rp, &sent, |cred_id| accounts.find_passkey(cred_id))
+    {
+        Ok(v) => v,
+        Err(why) => {
+            let who = stranger("passkey");
+            fleet
+                .audit
+                .record(&who, "auth.sign_in", "console", "denied", &why);
+            return Ok(error(StatusCode::UNAUTHORIZED, &why));
+        }
+    };
+    let (user, cred, count) = (&verified.user, &verified.credential_id, verified.sign_count);
+    if let Err(why) = accounts.record_passkey_use(user, cred, count) {
+        fleet
+            .audit
+            .record(&stranger(user), "auth.sign_in", "console", "denied", &why);
+        return Ok(error(StatusCode::UNAUTHORIZED, &why));
+    }
+    let Some((mut principal, must_change)) = accounts.person(&verified.user) else {
+        return Ok(error(
+            StatusCode::UNAUTHORIZED,
+            "This account is turned off.",
+        ));
+    };
+    "passkey".clone_into(&mut principal.auth_method);
+    Ok(signed_in_session(
+        fleet,
+        &principal,
+        Who::User(verified.user),
+        fleet.session_hours,
+        must_change,
+        false,
+        https,
+    )
+    .await)
+}
+
+async fn remove_passkey(
+    req: &Request<Incoming>,
+    fleet: &FleetManager,
+    peer_cert: Option<&[u8]>,
+) -> Answer {
+    if let Err(e) = check_same_site(req.method(), req.headers()) {
+        return auth_err_resp(&e);
+    }
+    let id = extract_query_param(req.uri().query(), "id").unwrap_or_default();
+    let asked = extract_query_param(req.uri().query(), "name")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let accounts = &fleet.auth.accounts;
+    let session = fleet.auth.session_details(req.headers());
+    let is_own = |(p, _, _): &(Principal, bool, bool)| {
+        accounts.is_local_user(&p.subject) && (asked.is_empty() || p.subject == asked)
+    };
+    let (actor, target) = if let Some((person, must_change, _)) = session.filter(is_own) {
+        if must_change {
+            return error(StatusCode::FORBIDDEN, "choose your own password first");
+        }
+        let target = person.subject.clone();
+        let is_last = accounts.passkeys_of(&target).is_some_and(|p| p.len() <= 1);
+        if is_last && !accounts.has_password(&target) {
+            return bad("This is your only way to sign in. Choose a password first.");
+        }
+        (person, target)
+    } else if asked.is_empty() {
+        return error(StatusCode::UNAUTHORIZED, "sign in first");
+    } else {
+        match fleet
+            .auth
+            .authorize_with_peer_cert(req.headers(), peer_cert, Action::Admin, None)
+        {
+            Ok(admin) => (admin, asked),
+            Err(e) => return auth_err_resp(&e),
+        }
+    };
+    let removed = match accounts.remove_passkey(&target, &id) {
+        Ok(name) => name,
+        Err(e) => return bad(&e),
+    };
+    if let Err(e) = fleet.share_accounts().await {
+        return error(StatusCode::SERVICE_UNAVAILABLE, &e);
+    }
+    fleet
+        .audit
+        .record(&actor, "passkey.remove", &target, "ok", &removed);
+    done(&json!({ "id": id, "name": target }))
 }
 
 async fn company_start(req: &Request<Incoming>, fleet: &FleetManager, conn: Conn) -> Answer {
@@ -546,96 +961,139 @@ async fn saml_finish(
     Ok(resp)
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LinkRequest {
+    name: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MachineAccess {
     require_key: bool,
 }
 
+type AuditChange = Result<(&'static str, String, String, StatusCode, Value), String>;
+
+async fn mutate_people(
+    method: &Method,
+    path: &str,
+    req: Request<Incoming>,
+    fleet: &FleetManager,
+    base: &str,
+) -> Result<AuditChange, Box<Answer>> {
+    let accounts = &fleet.auth.accounts;
+    let name = extract_query_param(req.uri().query(), "name").unwrap_or_default();
+    Ok(match (method, path) {
+        (&Method::POST, "/api/v1/users") => {
+            let new: UserChange = read_json(req).await?;
+            let details = describe(new.role, new.groups.as_deref());
+            accounts.add_user(new).await.map(|(name, password, key)| {
+                let link = format!("{base}/#/start/{key}");
+                let body = json!({ "name": name, "password": password, "link": link });
+                ("user.add", name, details, StatusCode::CREATED, body)
+            })
+        }
+        (&Method::POST, "/api/v1/users/link") => {
+            let asked: LinkRequest = read_json(req).await?;
+            let name = asked.name.trim().to_ascii_lowercase();
+            accounts.add_sign_in_link(&name, 24).map(|key| {
+                let link = format!("{base}/#/start/{key}");
+                let body = json!({ "name": name, "link": link });
+                (
+                    "user.link",
+                    name,
+                    "24h sign-in link".to_owned(),
+                    StatusCode::CREATED,
+                    body,
+                )
+            })
+        }
+        (&Method::PATCH, "/api/v1/users") => {
+            let change: UserChange = read_json(req).await?;
+            let name = change.name.clone();
+            let mut details = describe(change.role, change.groups.as_deref());
+            if let Some(off) = change.disabled {
+                details.push_str(if off { " turned off" } else { " turned on" });
+            }
+            if change.reset_password {
+                details.push_str(" new password");
+            }
+            let details = details.trim().to_owned();
+            accounts.change_user(change).await.map(|password| {
+                let body = json!({ "name": name, "password": password });
+                ("user.change", name, details, StatusCode::OK, body)
+            })
+        }
+        (&Method::DELETE, "/api/v1/users") => accounts.remove_user(&name).map(|()| {
+            let body = json!({ "name": name });
+            ("user.remove", name, String::new(), StatusCode::OK, body)
+        }),
+        _ => {
+            return Err(Box::new(error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "not possible here",
+            )));
+        }
+    })
+}
+
 async fn people_and_keys(
     req: Request<Incoming>,
     fleet: &FleetManager,
     admin: &Principal,
+    conn: Conn,
 ) -> Result<Answer, Box<Answer>> {
     let accounts = &fleet.auth.accounts;
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
+    let base = request_base_url(fleet, req.headers(), req.uri(), conn);
     let query = |name| extract_query_param(req.uri().query(), name).unwrap_or_default();
-    // (action, what, details, status, answer)
-    let changed: Result<(&str, String, String, StatusCode, Value), String> =
-        match (&method, path.as_str()) {
-            (&Method::GET, "/api/v1/users") => return Ok(done(&accounts.users_json())),
-            (&Method::GET, "/api/v1/keys" | "/api/v1/machines/access") => {
-                return Ok(done(&accounts.keys_json()));
-            }
-            (&Method::POST, "/api/v1/users") => {
-                let new: UserChange = read_json(req).await?;
-                let details = describe(new.role, new.groups.as_deref());
-                accounts.add_user(new).await.map(|(name, password)| {
-                    let body = json!({ "name": name, "password": password });
-                    ("user.add", name, details, StatusCode::CREATED, body)
-                })
-            }
-            (&Method::PATCH, "/api/v1/users") => {
-                let change: UserChange = read_json(req).await?;
-                let name = change.name.clone();
-                let mut details = describe(change.role, change.groups.as_deref());
-                if let Some(off) = change.disabled {
-                    details.push_str(if off { " turned off" } else { " turned on" });
-                }
-                if change.reset_password {
-                    details.push_str(" new password");
-                }
-                let details = details.trim().to_owned();
-                accounts.change_user(change).await.map(|password| {
-                    let body = json!({ "name": name, "password": password });
-                    ("user.change", name, details, StatusCode::OK, body)
-                })
-            }
-            (&Method::DELETE, "/api/v1/users") => {
-                let name = query("name");
-                accounts.remove_user(&name).map(|()| {
-                    let body = json!({ "name": name });
-                    ("user.remove", name, String::new(), StatusCode::OK, body)
-                })
-            }
-            (&Method::POST, "/api/v1/keys") => {
-                let new: NewKey = read_json(req).await?;
-                let name = new.name.clone();
-                let details = describe(Some(new.role), Some(&new.groups));
-                accounts.add_key(new, &admin.subject).map(|(id, key)| {
-                    let body = json!({ "id": id, "name": name, "key": key });
-                    ("key.add", name, details, StatusCode::CREATED, body)
-                })
-            }
-            (&Method::DELETE, "/api/v1/keys") => {
-                let id = query("id");
-                accounts.remove_key(&id).map(|name| {
-                    let body = json!({ "id": id });
-                    ("key.remove", name, id, StatusCode::OK, body)
-                })
-            }
-            (&Method::POST, "/api/v1/machines/access") => {
-                let want: MachineAccess = read_json(req).await?;
-                accounts.set_open_machines(!want.require_key).map(|()| {
-                    let details = if want.require_key {
-                        "machines need a key"
-                    } else {
-                        "machines need no key"
-                    };
-                    let body = json!({ "machines_need_key": want.require_key });
-                    let what = "machines".to_owned();
-                    (
-                        "machines.access",
-                        what,
-                        details.to_owned(),
-                        StatusCode::OK,
-                        body,
-                    )
-                })
-            }
-            _ => return Ok(error(StatusCode::METHOD_NOT_ALLOWED, "not possible here")),
-        };
+    let changed: AuditChange = match (&method, path.as_str()) {
+        (&Method::GET, "/api/v1/users") => return Ok(done(&accounts.users_json())),
+        (&Method::GET, "/api/v1/keys" | "/api/v1/machines/access") => {
+            return Ok(done(&accounts.keys_json()));
+        }
+        (_, "/api/v1/users" | "/api/v1/users/link") => {
+            mutate_people(&method, &path, req, fleet, &base).await?
+        }
+        (&Method::POST, "/api/v1/keys") => {
+            let new: NewKey = read_json(req).await?;
+            let name = new.name.clone();
+            let details = describe(Some(new.role), Some(&new.groups));
+            accounts.add_key(new, &admin.subject).map(|(id, key)| {
+                let body = json!({ "id": id, "name": name, "key": key });
+                ("key.add", name, details, StatusCode::CREATED, body)
+            })
+        }
+        (&Method::DELETE, "/api/v1/keys") => {
+            let id = query("id");
+            accounts.remove_key(&id).map(|name| {
+                let body = json!({ "id": id });
+                ("key.remove", name, id, StatusCode::OK, body)
+            })
+        }
+        (&Method::POST, "/api/v1/machines/access") => {
+            let want: MachineAccess = read_json(req).await?;
+            accounts.set_open_machines(!want.require_key).map(|()| {
+                let details = if want.require_key {
+                    "machines need a key"
+                } else {
+                    "machines need no key"
+                };
+                let body = json!({ "machines_need_key": want.require_key });
+                let what = "machines".to_owned();
+                (
+                    "machines.access",
+                    what,
+                    details.to_owned(),
+                    StatusCode::OK,
+                    body,
+                )
+            })
+        }
+        _ => return Ok(error(StatusCode::METHOD_NOT_ALLOWED, "not possible here")),
+    };
     Ok(match changed {
         Ok((action, what, details, status, body)) => {
             if let Err(e) = fleet.share_accounts().await {

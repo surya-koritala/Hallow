@@ -750,7 +750,7 @@ impl DirectDestTarget {
     fn normal_path(dest_idx: usize, cfg: &DestinationConfig) -> Self {
         let limits = cfg.effective_batch_limits();
         let max_rows = limits.max_rows.clamp(1, 2_048);
-        let max_bytes = limits.max_bytes.min(MAX_DIRECT_BATCH_BYTES).max(4096);
+        let max_bytes = limits.max_bytes.clamp(4096, MAX_DIRECT_BATCH_BYTES);
         let none = String::new;
         Self {
             dest_idx,
@@ -2852,13 +2852,13 @@ fn template_value<'a>(
         .map(|(_, val)| Cow::Owned(utf8_lossy(&val.text()).into_owned()))
 }
 
-fn direct_name_of<'n>(
+fn direct_name_of(
     kind: DestinationKind,
     is_flat: bool,
-    old: &'n [u8],
+    old: &[u8],
     taken_ddsource: bool,
     taken_ddtags: bool,
-) -> Option<Cow<'n, [u8]>> {
+) -> Option<Cow<'_, [u8]>> {
     if old.is_empty() {
         return None;
     }
@@ -8511,6 +8511,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn eligibility_falls_back_for_every_unsupported_setting() {
         let base = minimal_eligible_config();
 

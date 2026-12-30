@@ -35,7 +35,9 @@ jobs:
           HALLOW_TEST_POSTGRES: postgres://postgres@127.0.0.1:5432/postgres
         run: ./scripts/check.sh
       - name: Validate example production config
-        run: cargo run --bin hallow -- validate -c deploy/hallow.example.toml
+        run: |
+          cargo run --bin hallow -- validate -c deploy/hallow.example.toml
+          cargo run --bin hallow -- validate -c tests/data/patterns.toml
 
   open-source-build:
     name: Apache-2.0 Build (No Enterprise Code)

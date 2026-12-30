@@ -4,7 +4,9 @@
 //! The protocol itself (signatures, times, audience, encryption) is done by the `samael` crate.
 
 use crate::config::ClientTlsConfig;
-use crate::enterprise::oidc::{CompanyRole, CompanyUser, allow, check_settings, fetch, values};
+use crate::enterprise::oidc::{
+    CompanyRole, CompanyUser, allow, check_settings, fetch, provider_label, values,
+};
 use crate::tls::{HallowHttpClient, build_http_client, full_error};
 use samael::attribute::Attribute;
 use samael::prelude::*;
@@ -140,7 +142,7 @@ impl SamlLogin {
 
     /// Text on the sign-in button.
     pub fn name(&self) -> &str {
-        &self.cfg.name
+        provider_label(&self.cfg.metadata, &self.cfg.name)
     }
 
     /// Who Hallow is, for the login server. It has no end date, because many login servers read

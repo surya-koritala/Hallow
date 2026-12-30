@@ -23,6 +23,7 @@ use crate::control::channel::spawn_channel;
 use crate::control::handover::{self, Ports};
 use crate::control::live::LiveCaptureHub;
 use crate::control::preview::{PreviewEngine, parse_preview_request_json};
+use crate::control::savings::{self, GroupSavings, Savings, SavingsReport, savings_json};
 use crate::control::secrets::SecretsConfig;
 use crate::control::upgrade::{self, Upgrader};
 use crate::control::worker::{
@@ -2369,6 +2370,65 @@ fn spawn_metric_downsample_flusher(
     })
 }
 
+/// Take some logs every few seconds, and find out what the destinations get of them.
+fn spawn_savings(
+    savings: Arc<Savings>,
+    capture: Arc<LiveCaptureHub>,
+    reloader: Arc<ConfigReloader>,
+    transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
+    destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let metrics = Arc::clone(&reloader.metrics);
+        let mut tick = tokio::time::interval(savings::EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = tick.tick() => {}
+            }
+            // (nothing is taken before the first look at the counts, nor while nothing comes in)
+            let came_in = || {
+                let snap = Arc::clone(&transform_rx.borrow());
+                let dropped = snap
+                    .pipelines
+                    .metrics()
+                    .events_dropped
+                    .load(Ordering::Relaxed);
+                metrics
+                    .logs_ingested
+                    .load(Ordering::Relaxed)
+                    .saturating_add(dropped)
+            };
+            let logs = if came_in() == 0 {
+                Vec::new()
+            } else {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    logs = Savings::take(&capture) => logs,
+                }
+            };
+            let router = Arc::clone(&*destinations_rx.borrow());
+            let to = router.metrics().per_dest.iter().map(|(name, _, m)| {
+                let sent = m.events_sent.load(Ordering::Relaxed);
+                let held_back = m.held_back_events.load(Ordering::Relaxed);
+                (name.trim().to_owned(), sent, held_back)
+            });
+            let counts = savings::Counts {
+                logs: came_in(),
+                spans: metrics.spans_ingested.load(Ordering::Relaxed),
+                to: to.collect(),
+            };
+            let version = metrics.config_reloads.load(Ordering::Relaxed);
+            savings.learn(&logs, counts, unix_now_ns() / 1_000_000, version, || {
+                let lookups = Arc::clone(&transform_rx.borrow().lookups);
+                (reloader.current_config(), lookups)
+            });
+        }
+    })
+}
+
 struct ServerWorkerTelemetry {
     worker_id: String,
     group: String,
@@ -2381,6 +2441,7 @@ struct ServerWorkerTelemetry {
     own_parts: Vec<String>,
     exporter_metrics: Arc<ExporterMetrics>,
     patterns: Arc<Patterns>,
+    savings: Arc<Savings>,
     upgrader: Arc<Upgrader>,
 }
 
@@ -2455,6 +2516,7 @@ impl WorkerTelemetrySource for ServerWorkerTelemetry {
             agents: None,
             patterns: None,
             log_types: None,
+            savings: None,
         }
     }
 
@@ -2469,6 +2531,10 @@ impl WorkerTelemetrySource for ServerWorkerTelemetry {
 
     fn log_types(&self) -> Option<LogTypesReport> {
         Some(self.transform_rx.borrow().log_types_report())
+    }
+
+    fn savings(&self) -> Option<SavingsReport> {
+        Some(self.savings.report())
     }
 
     fn upgrader(&self) -> Option<&Arc<Upgrader>> {
@@ -2774,6 +2840,7 @@ async fn start_with_config_path_inner(
         direct_ctx.clone(),
     );
 
+    let savings = Arc::new(Savings::default());
     let upgrader = Arc::new(Upgrader::new(reloader.config_path.clone()));
     let (worker_agent, worker_agent_task) = if cfg.control_plane.enabled {
         // (an address that means another machine elsewhere is of no use to the leader)
@@ -2795,6 +2862,7 @@ async fn start_with_config_path_inner(
             own_parts: reloader.own_parts(),
             exporter_metrics: Arc::clone(&exporter_metrics),
             patterns: Arc::clone(&patterns),
+            savings: Arc::clone(&savings),
             upgrader: Arc::clone(&upgrader),
         });
         let (st, task) = spawn_worker_agent(&cfg.control_plane, telemetry, shutdown_rx.clone())
@@ -2819,6 +2887,7 @@ async fn start_with_config_path_inner(
     let admin = AdminState {
         metrics: Arc::clone(&metrics),
         patterns,
+        savings: Arc::clone(&savings),
         exporter_metrics: Arc::clone(&exporter_metrics),
         cold_metrics: Arc::clone(&cold_metrics),
         cardinality: Arc::clone(&cardinality),
@@ -2869,6 +2938,16 @@ async fn start_with_config_path_inner(
         &shutdown_rx,
     );
     tasks.extend(line_task);
+    if cfg.control_plane.enabled || cfg.control_plane.ui_enabled {
+        tasks.push(spawn_savings(
+            savings,
+            Arc::clone(&capture),
+            Arc::clone(&reloader),
+            transform_rx.clone(),
+            destinations_rx.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
     tasks.push(spawn_metric_downsample_flusher(
         transform_rx,
         Arc::clone(&cardinality),
@@ -4696,6 +4775,7 @@ async fn handle_grpc_otlp(
 struct AdminState {
     metrics: Arc<RuntimeMetrics>,
     patterns: Arc<Patterns>,
+    savings: Arc<Savings>,
     exporter_metrics: Arc<ExporterMetrics>,
     cold_metrics: Arc<ColdTapMetrics>,
     cardinality: Arc<CardinalityFirewall>,
@@ -5408,6 +5488,10 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
         "/api/v1/patterns" => {
             let on = state.transform_rx.borrow().only_new_from.is_some();
             json_resp(StatusCode::OK, patterns_json(&[state.patterns.report(on)]))
+        }
+        "/api/v1/savings" => {
+            let group = GroupSavings::of("", &[state.savings.report()]);
+            json_resp(StatusCode::OK, savings_json(&[group]))
         }
         "/api/v1/log-types" => {
             let report = state.transform_rx.borrow().log_types_report();

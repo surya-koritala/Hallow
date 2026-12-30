@@ -11,6 +11,7 @@ use crate::enterprise::auth::{Action, AuthError, Principal};
 use crate::enterprise::fleet::{FleetManager, WorkerRecord, auth_err_resp};
 use crate::enterprise::history::{Of, day_of, grown};
 use crate::enterprise::prices::{self, PRICES_FILE, PRICES_PATH};
+use crate::enterprise::savings::{self, DESTINATION_PRICES_FILE};
 use crate::enterprise::upgrades::{self, UPGRADES_FILE};
 use crate::enterprise::{MAX_API_BODY_BYTES, read_body_bounded};
 use crate::log_types::log_types_json;
@@ -440,6 +441,9 @@ impl FleetManager {
             let prices = prices::read_prices(prices.as_bytes())?;
             self.history.set_prices(prices);
         }
+        if let Some(prices) = ha.load_state(DESTINATION_PRICES_FILE).await? {
+            self.destination_prices.replace(prices.as_bytes())?;
+        }
         if let Some(machines) = ha.load_state(MACHINES_FILE).await? {
             let machines = read_machines(machines.as_bytes())?;
             if let Ok(mut fleet) = self.inner.write() {
@@ -559,6 +563,7 @@ fn minutes_of(asked: &BTreeMap<String, String>) -> Result<u32, String> {
 /// Whether `path` is answered here.
 pub(super) fn is_ours(method: &Method, path: &str) -> bool {
     upgrades::is_ours(path)
+        || savings::is_ours(path)
         || path == "/api/v1/alerts"
         || path.starts_with("/api/v1/alerts/")
         || path == "/api/v1/history"
@@ -605,6 +610,8 @@ pub(super) async fn handle(
     } else {
         let body = if req.uri().path().starts_with(PRICES_PATH) {
             prices::answer(req, fleet, peer_cert).await
+        } else if savings::is_ours(req.uri().path()) {
+            savings::answer(req, fleet, peer_cert).await
         } else {
             answer(req, fleet, peer_cert).await
         };

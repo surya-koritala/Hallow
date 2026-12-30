@@ -1976,7 +1976,9 @@ fn parse_archive(dir: &Path) -> Vec<String> {
                 }
                 let log = parse_otlp_records(&[("/v1/logs".to_owned(), request)]);
                 let (service, text) = (service.unwrap(), text.unwrap());
-                out.push(format!("{service}: {text} in {}", log.concat()));
+                // (the text is stored once, except when some of it is not UTF-8)
+                let rest = log.concat().replace(text, "");
+                out.push(format!("{service}: {text} in {rest}"));
             }
         }
     }
@@ -3301,14 +3303,14 @@ async fn live_elastic_partial_bulk_errors_and_data_stream_switch_on_direct_path(
     srv.abort();
     let _ = std::fs::remove_dir_all(&root);
 
-    let reqs = seen_requests.lock().unwrap().clone();
-    assert_eq!(reqs.len(), 3);
-    assert!(reqs[0].contains("{\"index\":{\"_index\":\"logs-app-prod\"}}"));
-    assert!(reqs[1].contains("{\"create\":{\"_index\":\"logs-app-prod\"}}"));
-    assert!(reqs[1].contains("doc-1"));
-    assert!(!reqs[1].contains("doc-0") && !reqs[1].contains("doc-2"));
-    assert!(reqs[2].contains("{\"create\":{\"_index\":\"logs-app-prod\"}}"));
-    assert!(reqs[2].contains("doc-after-learn"));
+    let seen = seen_requests.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[0].contains("{\"index\":{\"_index\":\"logs-app-prod\"}}"));
+    assert!(seen[1].contains("{\"create\":{\"_index\":\"logs-app-prod\"}}"));
+    assert!(seen[1].contains("doc-1"));
+    assert!(!seen[1].contains("doc-0") && !seen[1].contains("doc-2"));
+    assert!(seen[2].contains("{\"create\":{\"_index\":\"logs-app-prod\"}}"));
+    assert!(seen[2].contains("doc-after-learn"));
     assert_eq!((sent, quarantined, dropped), (3, 1, 0));
 }
 

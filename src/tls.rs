@@ -760,6 +760,17 @@ impl hyper::rt::Write for ProxiedStream {
     ) -> Poll<Result<usize, std::io::Error>> {
         Pin::new(&mut self.io).poll_write(cx, buf)
     }
+    // Without these two, hyper copies every body next to its head before it sends it.
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
