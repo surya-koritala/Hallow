@@ -137,11 +137,11 @@ export default function RatePanel(props: {
       <Show when={!isDestination()}>
         <div class="chart-legend rate-legend">
           <span>
-            <span class="legend-dot" style="background: var(--noise)" />
+            <span class="legend-dot" style="background: var(--rate-in)" />
             Received
           </span>
           <span>
-            <span class="legend-dot" style="background: var(--text-primary)" />
+            <span class="legend-dot" style="background: var(--rate-out)" />
             Kept
           </span>
         </div>

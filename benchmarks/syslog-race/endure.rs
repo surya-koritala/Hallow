@@ -528,6 +528,34 @@ fn tpl(sizes: &[usize], hec: bool, text: Option<&mut Rng>) -> Tpl {
     }
     Tpl { buf, at }
 }
+/// Templates of `k` real logs each, from every `threads`th record on.
+fn real_tpls(data: &[u8], k: usize, t: usize, threads: usize) -> Vec<Tpl> {
+    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+    let (mut at, mut n, mut all) = (0, 0usize, Vec::new());
+    let mut one = Tpl { buf: Vec::new(), at: Vec::new() };
+    while at + 12 <= data.len() {
+        let (a, b, c) = (word(at), word(at + 4), word(at + 8));
+        let r = &data[at + 12..at + 12 + a + b + c];
+        at += 12 + a + b + c;
+        n += 1;
+        if n % threads != t {
+            continue;
+        }
+        one.buf.extend_from_slice(&r[..a]);
+        one.buf.extend_from_slice(b"user=alice@example.com ");
+        let m = one.buf.len();
+        one.buf.extend_from_slice(b"~zaaaaa-aaaaaaaaaaaa-aaaaaaaaaaaaaaaa ");
+        one.buf.extend_from_slice(&r[a..a + b]);
+        one.buf.push(b' ');
+        one.at.push((m, one.buf.len()));
+        one.buf.extend_from_slice(b"~eaaaa");
+        one.buf.extend_from_slice(&r[a + b..]);
+        if one.at.len() == k {
+            all.push(std::mem::replace(&mut one, Tpl { buf: Vec::new(), at: Vec::new() }));
+        }
+    }
+    all
+}
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -580,11 +608,21 @@ fn load(a: &HashMap<String, String>) {
         None => vec![(n("size", 1024), 1)],
     };
     let real_text = a.contains_key("varied");
+    let real_logs = Arc::new(a.get("real").map(|p| std::fs::read(p).unwrap()));
+    let real_avg = real_logs.as_ref().as_ref().map(|d| {
+        let (mut at, mut n) = (0usize, 0usize);
+        while at + 12 <= d.len() {
+            at += 12 + (0..3).map(|i| u32::from_le_bytes(d[at + 4 * i..at + 4 * i + 4].try_into().unwrap()) as usize).sum::<usize>();
+            n += 1;
+        }
+        d.len() / n + 60
+    });
     let (conns, reconnect, drain) = (n("conns", 8), n("reconnect", 0), n("drain", 60));
     let threads = n("threads", conns.min(8)).min(conns);
     let target = n("batch-kb", 128) << 10;
     let weight: u64 = mix.iter().map(|m| m.1).sum();
     let avg = mix.iter().map(|m| m.0 as u64 * m.1).sum::<u64>() / weight;
+    let avg = real_avg.map_or(avg, |a| a as u64);
     let full = (target / avg as usize).clamp(1, 512);
     let sh = Arc::new(Shared {
         sent: (0..conns).map(|_| AtomicU64::new(0)).collect(),
@@ -604,11 +642,15 @@ fn load(a: &HashMap<String, String>) {
     let mut hs = Vec::new();
     for t in 0..threads {
         let (sh, to, mix) = (sh.clone(), to.clone(), mix.clone());
+        let real_logs = real_logs.clone();
         hs.push(thread::spawn(move || {
             let mine: Vec<usize> = (t..conns).step_by(threads).collect();
             let mut wires: Vec<Wire> = mine.iter().map(|_| Wire { s: None, n: 0 }).collect();
             let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (t as u64 + 1));
             let mut pick = |k: usize| -> Vec<Tpl> {
+                if let Some(data) = real_logs.as_ref() {
+                    return real_tpls(data, k, t, threads);
+                }
                 (0..if mix.len() > 1 || real_text { 32 } else { 1 })
                     .map(|_| {
                         let sizes: Vec<usize> = (0..k)

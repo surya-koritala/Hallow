@@ -11,6 +11,10 @@ All notable changes to **Hallow** are documented in this file.
 
 ### Performance (Everything)
 - **Faster without any setting:** On two cores, Hallow delivers 11.3 million syslog messages of 160 bytes per second, 3.4 million of 1 KB and 1.3 million of 3 KB. `v0.28.4` delivered 7.6, 2.9 and 1.1 million in the same test ([`benchmarks/syslog-race`](benchmarks/syslog-race)).
+- **A test with real logs (`benchmarks/syslog-race/volume.py`):** It finds out how many terabytes a day a program can take, with public logs of firewalls, network sensors and a web server.
+
+### Changed (Look of the Console)
+- **The console is black and yellow, and opens dark.** Yellow marks what you can press, what is kept and what was hidden. The switch at the bottom left has the light theme and the one of your system.
 
 ### Added (Sign-In for the Leader)
 > **Action required if you run a leader:** It now asks people to sign in. The first start makes the account `admin` and prints its password (or takes it from `HALLOW_ADMIN_PASSWORD`). Machines that already report to a leader without a token keep working, and the console asks you to give them keys. Tokens in `[[auth.tokens]]` work as before. `--no-sign-in` brings back the old behavior for tests on one computer.

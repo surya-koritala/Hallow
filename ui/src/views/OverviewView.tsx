@@ -89,7 +89,7 @@ export default function OverviewView(props: Props) {
           </span>
         </div>
         <img class="through-ring" src={ringUrl} alt="" width="350" height="400" />
-        <div class="through-side">
+        <div class="through-side through-out">
           <span>Kept</span>
           <span class="through-num">{fmtNumber(received() - removed())}</span>
           <span>

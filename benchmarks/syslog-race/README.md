@@ -14,4 +14,18 @@ python3 race.py hallow=/usr/local/bin/hallow vector=/usr/bin/vector fluent-bit=/
 - At 1 KB and 3 KB Fluent Bit pauses its input when its buffer is full, and messages are lost. At 3 KB we also tried its input without threads, and buffers from 64 MB to 1 GB.
 - The numbers in the main README are the middle of three rounds of 60 seconds.
 
+## Terabytes a day
+
+`volume.py` answers another question: how many terabytes a day can a program take, and what does it need for that? The logs are real ones from firewalls, network sensors and a web server ([Boss of the SOC v1](https://github.com/splunk/botsv1) by Splunk, CC0).
+
+```bash
+python3 real.py       # downloads the logs and makes real.rec
+python3 volume.py hallow=/usr/local/bin/hallow vector=/usr/bin/vector
+python3 volume.py --cores 8 vector=/usr/bin/vector
+```
+
+- The logs arrive at the speed of 10 TB a day for a minute, then 25, 50, 75, 100 and 125, until the program falls behind.
+- A program keeps up when it delivers at least 98% of the speed, the senders wait for less than 0.2 seconds at the end of the minute, and 99% of the logs arrive within a second.
+- Each log gets an email address, which has to be masked, and a number of its own.
+
 If you know a faster setup for any of them, open an issue or a pull request.
