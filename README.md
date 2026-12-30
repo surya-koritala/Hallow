@@ -2,45 +2,160 @@
   <a href="https://hallow.to/benchmarks/"><img alt="Hallow delivers 16 million logs a second on two CPU cores over a 50 Gbps network, with its own network layer, and Vector 1.04 million. The normal download delivers 11,335,677 a second on one machine. With the same job, Fluent Bit delivers 878,014, Vector 784,399 and the OpenTelemetry Collector 309,069. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector. A million of these logs take 1.1 seconds of CPU time, against 14.2 for Fluent Bit, 17.8 for the OpenTelemetry Collector and 35.2 for Vector. At full speed Hallow uses 63 MB of memory, Vector 162, Fluent Bit 260 and the OpenTelemetry Collector 366. In one hour it moved 4.8 billion logs and lost none." src="docs/assets/speed.svg" width="100%" /></a>
 </p>
 
+<h1 align="center">Ultra-fast telemetry router that cuts observability &amp; SIEM bills up to 95%.</h1>
+
 <p align="center">
-  <strong>Ultra-fast telemetry router that cuts observability &amp; SIEM bills up to 95%.</strong>
+  You pay for every log, even the ones nobody reads. <b>Hallow</b> sits in front of Splunk, Datadog and Elastic.<br />
+  It sends them the logs that matter and can keep all of them in your own storage. Open source, one small program.
+</p>
+
+<p align="center">
+  <a href="https://hallow.to/">Website</a> &nbsp;&nbsp;
+  <a href="https://hallow.to/install/">Install</a> &nbsp;&nbsp;
+  <a href="https://hallow.to/docs/">Docs</a> &nbsp;&nbsp;
+  <a href="https://hallow.to/benchmarks/">Benchmarks</a> &nbsp;&nbsp;
+  <a href="https://github.com/surya-koritala/Hallow/releases">Releases</a>
 </p>
 
 <p align="center">
   <a href="https://github.com/surya-koritala/Hallow/actions/workflows/ci.yml"><img src="https://github.com/surya-koritala/Hallow/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="LICENSING.md"><img src="https://img.shields.io/badge/license-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
-  <img src="https://img.shields.io/badge/rust-1.97%2B-orange.svg" alt="Rust 1.97+" />
-  <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg" alt="#![forbid(unsafe_code)]" />
-  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.29.0-111111.svg" alt="v0.29.0" /></a>
-</p>
-
-<p align="center">
-  <a href="https://hallow.to/install/">Install</a> &nbsp;&nbsp;
-  <a href="https://hallow.to/docs/">Docs</a> &nbsp;&nbsp;
-  <a href="https://hallow.to/benchmarks/">Benchmarks</a> &nbsp;&nbsp;
-  <a href="https://hallow.to/">Website</a>
+  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.29.0-ffc42e.svg" alt="Release v0.29.0" /></a>
+  <a href="LICENSING.md"><img src="https://img.shields.io/badge/license-Apache_2.0-111111.svg" alt="License: Apache 2.0" /></a>
 </p>
 
 ```bash
 curl -fsSL https://hallow.to/install.sh | sh
 ```
 
----
+<p align="center">
+  <a href="https://hallow.to/benchmarks/"><img alt="Hallow takes in 100 TB of logs a day, loses none, uses 1.4 CPU cores and costs nothing per gigabyte." src="docs/assets/numbers.svg" width="100%" /></a>
+</p>
 
-**Hallow** is an open source telemetry router written in Rust. It is a single **51 MiB** program that sits in front of any SIEM, observability vendor, or data lake. It ingests logs, metrics, and traces from any source, cuts hot vendor spend up to **95%** without losing a single error, and archives **100%** of raw telemetry to Zstd Parquet on S3, GCS, or Azure.
+## What it does
 
-### Why Hallow
+<p align="center">
+  <img alt="Your systems send every log to Hallow. It drops the noise, hides personal data, keeps a full copy in your own storage, and sends what matters to Splunk, Datadog or Elastic." src="docs/assets/how-it-works.svg" width="100%" />
+</p>
 
-| Metric | Verified Result |
-| :--- | :--- |
-| **Speed** | **11.3M syslog messages/s** on two cores: Fluent Bit `5.2.2` delivers 878k, Vector `0.64.0` 784k and OTel Collector `0.167.0` 309k with the same job. **16.0M/s** with our own network layer, an experiment that is off by default. **3.49M logs/s** from Kubernetes files on 8 cores: Vector delivers 110k, Fluent Bit 75k and OTel Collector 66k. [All results](https://hallow.to/benchmarks/). |
-| **Bounded Memory & Durability** | **0 B** steady-state hot-path allocations; **491M-event 1-hr soak** inside `512 MiB` RAM (`+0.68 MiB/hr` drift, `0` OOMs). Verified live on **k3s Kubernetes Helm** (`1.92 s` forced pod `SIGKILL` HA failover), **zero-downtime rolling upgrades** (`v0.25 → v0.26`: `100.0%` sequenced delivery, `153 ms` leader handoff, `0` drops), & 6-node AWS chaos soak (**`2.70M / 2.70M`** ClickHouse WAL durability). |
-| **Telemetry Volume Firewall** | **90–95%** trace cut with **100% error & slow recall** + exact RED metrics; **99.89%** metric cardinality quarantine; only new logs for the tools that bill by volume, all of them in your archive (`only_new`); single-pass PII redaction (Mask, SHA-256, NIST FF1 FPE). |
-| **Hardening & Safety** | `#![forbid(unsafe_code)]`, **160M ASan fuzz executions** across 16 untrusted parsers (`0` crashes), **95%+ line coverage**, optional Linux `--features io-uring` and `--features fips` (FIPS 140-3). |
+<table>
+  <tr>
+    <td width="50%" valign="top"><h3>Stop paying for noise</h3>Keep health checks, debug lines and repeats out of Splunk and Datadog, and off the bill.</td>
+    <td width="50%" valign="top"><h3>Delete nothing</h3>Every log can go to your own storage first, for about 2 cents a gigabyte a month on Amazon S3. Search it there or send it on later.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><h3>Personal data stays home</h3>Emails, card numbers and keys are blacked out before a log leaves your network.</td>
+    <td width="50%" valign="top"><h3>Your log tool can go down</h3>Turn on the disk queue and logs wait on disk, then go out when the tool is back.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><h3>Look before you change</h3>The console shows your own logs before and after a rule. One click takes a change back.</td>
+    <td width="50%" valign="top"><h3>Leave Cribl in one command</h3><code>hallow migrate</code> brings your settings over, from Vector, Fluent Bit and OpenTelemetry too.</td>
+  </tr>
+</table>
 
----
+<p align="center">
+  <img alt="The Hallow web console: logs received, logs kept, share removed and personal values hidden" src="docs/assets/console.png" width="100%" />
+</p>
 
-### Capabilities
+## 8 to 32 times faster than Vector
+
+Same machine, same job: take logs in, hide email addresses, send them on. Logs per second:
+
+| | Hallow | Vector | Fluent Bit | OpenTelemetry |
+| :--- | ---: | ---: | ---: | ---: |
+| Short logs, 2 cores | **11,335,677** | 784,399 | 878,014 | 309,069 |
+| 1 KB logs, 2 cores | **3,445,890** | 443,652 | lost logs | 70,389 |
+| Kubernetes logs, 8 cores | **3,494,738** | 109,790 | 74,868 | 66,027 |
+
+Do not take our word for it. [The scripts are here](benchmarks), and [all results](https://hallow.to/benchmarks/) include the one test where Vector is faster.
+
+## How it compares
+
+| | Hallow | Cribl Stream | Vector | Fluent Bit | OpenTelemetry |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Open source | Yes | No | Yes | Yes | Yes |
+| Web console | Yes | Yes | No | No | No |
+| Free, with no data limit | Yes | 1 TB a day | Yes | Yes | Yes |
+| Search the stored logs | Yes | Extra product | No | No | No |
+
+Cribl details are from its public pages, December 2026. Read more: [a Cribl alternative](https://hallow.to/cribl-alternative/) and [a Vector alternative](https://hallow.to/vector-alternative/).
+
+## Start in two minutes
+
+Save this as `hallow.toml`:
+
+```toml
+# Take syslog in
+[sources.syslog]
+enabled = true
+tcp_addr = "0.0.0.0:5140"
+
+# Hide emails, card numbers and keys
+[pii]
+enabled = true
+
+# Keep every log. A folder works too: "file:///var/log/copy"
+[cold_tap]
+enabled = true
+destination = "s3://your-bucket/logs"
+
+# Send them to Splunk
+[destinations]
+enabled = true
+
+[[destinations.destinations]]
+name = "splunk"
+kind = "splunk_hec"
+endpoint = "https://splunk.example.com:8088/services/collector/event"
+token_env = "SPLUNK_HEC_TOKEN"
+```
+
+Then start it and open the console at `http://127.0.0.1:9090`:
+
+```bash
+hallow run --config hallow.toml
+```
+
+<details>
+<summary><b>Docker and Kubernetes</b></summary>
+
+```bash
+docker run -v "$PWD/hallow.toml:/etc/hallow.toml" -p 5140:5140/tcp \
+  ghcr.io/surya-koritala/hallow:0.29.0 run --config /etc/hallow.toml
+```
+
+```bash
+helm install hallow oci://ghcr.io/surya-koritala/charts/hallow --version 0.29.0
+```
+
+</details>
+
+## Works with what you have
+
+**Logs come from** OpenTelemetry, syslog, files, Kubernetes, Splunk forwarders, Datadog Agent, Elastic Beats, Fluent Bit, Prometheus, Kafka, AWS, Google Cloud, Azure, Windows, Okta, CrowdStrike, Microsoft 365, GitHub, Cloudflare and more.
+
+**Logs go to** Splunk, Datadog, Elasticsearch, OpenSearch, Microsoft Sentinel, Grafana Loki, ClickHouse, Snowflake, BigQuery, Amazon S3, Google SecOps, Azure Monitor, Kafka, Postgres, Slack, PagerDuty, any webhook and more.
+
+[See every connection](https://hallow.to/connections/)
+
+## Guides
+
+- [Reduce Splunk costs](https://hallow.to/reduce-splunk-costs/)
+- [Reduce Datadog log costs](https://hallow.to/reduce-datadog-log-costs/)
+- [Hide personal data in logs](https://hallow.to/hide-personal-data-in-logs/)
+- [Collect Kubernetes logs](https://hallow.to/docs/kubernetes/)
+- [Search old logs in S3](https://hallow.to/docs/search/)
+- [See what your AI agents do and cost](https://hallow.to/docs/ai-agents/)
+
+## Questions
+
+**Is it free?** Yes. The router is open source for every company, with no limit on data. The leader, which runs many machines from one console, is free for companies up to US $100M in yearly revenue.
+
+**Does it replace Splunk or Datadog?** No. You keep your searches, dashboards and alerts, and send them less.
+
+**Where does my data go?** Only where you send it. Hallow runs on your own machines, and you do not need an account.
+
+<details>
+<summary><b>All features in detail</b></summary>
 
 | Layer | Built-In Support |
 | :--- | :--- |
@@ -49,21 +164,10 @@ curl -fsSL https://hallow.to/install.sh | sh
 | **Destinations & Lakes (30+)** | ClickHouse (`ArrowStream`, `RowBinary` & `JSONEachRow`), OTLP (`otlp_grpc` HTTP/2 & `otlp_http`), OpenSearch & AWS CloudWatch Logs (native AWS SigV4 + IRSA/IMDSv2/ECS IAM chain), GCP Cloud Logging (auto Metadata OAuth2), Azure Monitor DCR (auto IMDS OAuth2), Elasticsearch, Splunk (HEC & S2S), Datadog (Logs & Series), Grafana Loki, Prometheus Remote Write, Kafka/Redpanda (`RecordBatch v2` Zstd, SASL `PLAIN`/`SCRAM-SHA-256`/`512`/`OAUTHBEARER`/`AWS_MSK_IAM` + TLS/mTLS), NATS, Kinesis, Data Firehose, SQS, Pub/Sub, Event Hubs, Redis, Postgres, JSON files in S3/GCS/Azure/MinIO, Syslog, Snowflake, BigQuery, Microsoft Sentinel, LogScale, Google SecOps, Slack, PagerDuty, Webhooks (all with `HTTP_PROXY`/`HTTPS_PROXY`/`CONNECT` tunnel support), Tri-Signal S3/GCS/Azure Zstd Parquet + Iceberg REST + **Distributed Pipe Cold Lake Search (`hallow search --query`)** + `hallow replay`. |
 | **Control Plane & Ops** | Embedded SolidJS Web Console (`:9090` standalone / `:9095` `hallow leader`, mobile drawer), Distributed Pipe Lake Search + **Scheduled Cold-Lake Alerts** (Webhook/Slack/PagerDuty) + Saved Queries + CSV/JSON Export & SVG Timechart, **Kubernetes CRD Operator (`hallow operator`, `HallowPipeline`/`HallowSource`/`HallowDestination`)**, **OpenTelemetry OpAMP** server (`POST /v1/opamp`) & Fleet tab, in-browser `hallow test` runner (`POST /api/v1/test`), Visual Pipeline Builder, 8 1-click Solution Packs, Live SSE Capture & Before/After Preview, Active-Standby HA Leader (object-store CAS), Canary rollouts & 1-click Rollback, GitOps sync, RBAC with access tokens, JWT or client certificates, hash-chained audit log, AWS SM/KMS/K8s secrets, zero-downtime hot-reload, `hallow doctor`, `hallow test`, `hallow migrate` (`cribl`/`vector`/`otel`/`fluent-bit`), Helm umbrella stack, Windows Service installer & Grafana dashboard. |
 
----
+</details>
 
-## Architecture
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
-    <img alt="Hallow Architecture" src="docs/assets/architecture-light.svg" width="100%" />
-  </picture>
-</p>
-
----
-
-## Benchmarks
+<details>
+<summary><b>All benchmark numbers</b></summary>
 
 December 2026. Logs are counted where they arrive, and each number is the middle of three runs.
 
@@ -86,59 +190,32 @@ December 2026. Logs are counted where they arrive, and each number is the middle
 
 At 1 KB and 3 KB Fluent Bit did not deliver every message at full speed, so it has no number there. The script and all settings are in [`benchmarks/syslog-race`](benchmarks/syslog-race).
 
+**Terabytes a day.** Real logs of firewalls, network sensors and a web server ([Boss of the SOC v1](https://github.com/splunk/botsv1), 636 bytes on average) on two cores of an AWS `c7a.4xlarge`, email addresses masked. Each step ran for a minute, in three rounds, and every program did the same in all three. No log was lost. The table shows the CPU cores used:
+
+| Logs a day | Hallow 0.29.0 | Vector 0.64.0 |
+| :--- | ---: | ---: |
+| 10 TB | **0.18** | 0.69 |
+| 25 TB | **0.42** | 1.59 |
+| 50 TB | **0.74** | fell behind |
+| 75 TB | **1.09** | – |
+| 100 TB | **1.43** | – |
+| 125 TB | **1.76** | – |
+
+Hallow also ran at 100 TB a day for an hour: 6.56 billion logs, none lost, 1.44 cores and at most 127 MB of memory. The script is [`benchmarks/syslog-race/volume.py`](benchmarks/syslog-race/volume.py).
+
 **Our own network layer (experiment).** Hallow can take packets straight from the network card, without the network code of Linux. Over a 50 Gbps network it delivered **16.0 million** logs of 160 bytes per second on two cores, and Vector delivered 1.04 million. It is in the Linux downloads and off by default. How to turn it on, its limits and all results: [`benchmarks/network-layer`](benchmarks/network-layer).
 
 **Crash test** (`v0.28.0`) with the disk queue always on: the process was killed three times, and all 2,405,600 confirmed logs arrived.
 
 These numbers use the direct path, which is on by default. Steps that have to remember earlier logs take the normal path, which is slower: 693,000 logs per second at 160 bytes with `v0.28.0`. The [benchmarks page](https://hallow.to/benchmarks/) shows both, along with a case where Vector is faster. Scripts are in [`benchmarks/aws`](benchmarks/aws), and reports for older versions in [`benchmarks/results`](benchmarks/results).
 
----
+</details>
 
-## Quickstart
+## Help
 
-### Binary (Linux amd64/arm64, macOS arm64, Windows amd64)
-```bash
-curl -fsSL https://hallow.to/install.sh | sh
+Something does not work, or your tool is missing? [Open an issue](https://github.com/surya-koritala/Hallow/issues). If Hallow helps you, a star helps others find it.
 
-# Preflight check host limits, memory sizing & config
-hallow doctor -c deploy/hallow.example.toml
-
-# Run standalone node (Web Console at http://127.0.0.1:9090)
-hallow run -c deploy/hallow.example.toml
-
-# Or run an HA Fleet Leader (Web Console at http://127.0.0.1:9095)
-hallow leader --bind 0.0.0.0:9095 --ha-store-uri s3://your-bucket/hallow-ha
-```
-
-### Docker, Kubernetes (Helm) & Cold Lake Query
-```bash
-# Live demo with official OTel SDK + Jaeger + DuckDB cold query
-./scripts/demo_real_jaeger.sh
-
-# Helm umbrella stack (Workers + HA Leader + HPA + ServiceMonitor)
-helm install hallow oci://ghcr.io/surya-koritala/charts/hallow --version 0.29.0 \
-  --set config.hotExport.endpoint=http://tempo:4317 \
-  --set config.coldTap.enabled=true \
-  --set config.coldTap.destination=s3://your-bucket/hallow
-```
-
-```sql
-SELECT service_name, span_name, count(*) AS spans
-FROM read_parquet('s3://your-bucket/hallow/traces/year=*/month=*/day=*/hour=*/*.parquet')
-WHERE status_code = 2
-GROUP BY 1, 2 ORDER BY spans DESC;
-```
-
----
-
-## Links & Docs
-
-- **Docs:** [Quickstart](https://hallow.to/docs/quickstart/) · [All settings](https://hallow.to/docs/settings/) · [Move from Vector, Cribl, OTel or Fluent Bit](https://hallow.to/docs/migrate/) · [Sizing](https://hallow.to/docs/sizing/) · [Articles](https://hallow.to/articles/) · [JSON Schema](docs/schema/hallow-config.schema.json) · [Compatibility Policy](docs/COMPATIBILITY_POLICY.md)
-- **Configuration:** [`deploy/hallow.example.toml`](deploy/hallow.example.toml) · [RFC-0001: Slab Arena](docs/rfcs/0001-arena-and-wire-scanner.md) · [ADR-0002: Iceberg REST](docs/adr/0002-iceberg-rest-catalog.md)
-- **Live Verification:** `./scripts/check.sh` (`>=95%` coverage) · [`v0.17` Live Vendor & AWS E2E Report](benchmarks/results/v0.17-live-ecosystem-and-aws-e2e.md) · CI runs live ClickHouse, Loki, Redis & S3 HA containers on every PR
-- **Project:** [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
-
----
+[Quickstart](https://hallow.to/docs/quickstart/) · [All settings](https://hallow.to/docs/settings/) · [Move from another tool](https://hallow.to/docs/migrate/) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## License
 
