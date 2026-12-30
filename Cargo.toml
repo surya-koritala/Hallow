@@ -86,6 +86,7 @@ pulp = { version = "0.22", default-features = false, features = ["std", "x86-v3"
 
 [target.'cfg(unix)'.dependencies]
 listenfd = "1"
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }

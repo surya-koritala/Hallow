@@ -195,6 +195,17 @@ jobs:
           cargo test --lib sources::evtx
           cargo test --test windows_live_e2e -- --nocapture
 
+  macos-check:
+    name: Native macOS Build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Check full build and start the program on macOS
+        run: |
+          cargo check --all-targets
+          cargo run --bin hallow -- --version
+
   live-container-e2e:
     name: Live Container E2E (ClickHouse, Loki, Redis, S3 HA & SIGKILL WAL)
     runs-on: ubuntu-latest
