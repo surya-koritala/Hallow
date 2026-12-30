@@ -34,36 +34,40 @@
       color-scheme: light;
     }
 
-    /* Paper, Mist, Noise, Slate, Ink. Colour is kept for trouble: Fault for errors, Amber for warnings. */
+    /* Paper, Mist, Noise, Slate, Ink and one bright yellow for what you can press and what was changed.
+       Trouble has its own colours: Fault for errors, orange for warnings. */
     --bg-canvas: light-dark(#ffffff, #000000);
-    --bg-rail: light-dark(#f3f4f6, #101012);
+    --bg-rail: light-dark(#f6f4ef, #0e0c09);
     --bg-panel: light-dark(#ffffff, #000000);
-    --bg-float: light-dark(#ffffff, #1a1a1d);
-    --bg-subtle: light-dark(#f3f4f6, #141416);
-    --bg-hover: light-dark(#e8eaee, #222226);
-    --bg-code: light-dark(#f3f4f6, #141416);
+    --bg-float: light-dark(#ffffff, #1a1712);
+    --bg-subtle: light-dark(#f6f4ef, #14120d);
+    --bg-hover: light-dark(#ebe8e0, #231f17);
+    --bg-code: light-dark(#f6f4ef, #14120d);
 
-    --text-primary: light-dark(#1d1d1f, #f5f5f7);
-    --text-secondary: light-dark(#5a606a, #a4a9b3);
-    --text-muted: light-dark(#6b717c, #8b919c);
-    --noise: light-dark(#a9afb9, #5d636d);
+    --text-primary: light-dark(#1a1814, #faf7f0);
+    --text-secondary: light-dark(#5f594d, #b3ab9b);
+    --text-muted: light-dark(#706a5c, #8f8778);
+    --noise: light-dark(#b0a998, #5f584b);
 
-    --line: light-dark(#e3e5ea, #26262a);
-    --line-strong: light-dark(#cfd3da, #3a3a40);
+    --line: light-dark(#e6e2d8, #2a261d);
+    --line-strong: light-dark(#d3cdbf, #423c2f);
 
-    --cta-bg: light-dark(#1d1d1f, #f5f5f7);
-    --cta-fg: light-dark(#ffffff, #000000);
-    --cta-hover: light-dark(#3a3b40, #ffffff);
-    --focus: light-dark(#2f6fed, #7aa5ff);
+    --cta-bg: #ffc42e;
+    --cta-fg: #000000;
+    --cta-hover: light-dark(#f2b200, #ffd566);
+    --focus: light-dark(#8a6100, #ffc42e);
 
     --ok: var(--text-primary);
     --ok-bg: var(--bg-subtle);
     --info: var(--text-primary);
     --info-bg: var(--bg-subtle);
-    --warn: light-dark(#8a5a00, #e8b04a);
-    --warn-bg: light-dark(#fdf3dc, #2b2110);
-    --danger: light-dark(#d42f1d, #ff6f5e);
+    --warn: light-dark(#a04a00, #ff9a3d);
+    --warn-bg: light-dark(#fdeedd, #2e1c0c);
+    --danger: light-dark(#d42f1d, #ff6b5c);
     --danger-bg: light-dark(#fdeeec, #2e1411);
+
+    --rate-in: light-dark(#d8d2c4, #4a4335);
+    --rate-out: light-dark(#eeb000, #ffc42e);
 
     /* Code stays quiet: names in Slate, values in Ink */
     --syn-key: var(--text-secondary);
@@ -139,7 +143,7 @@
     margin: 0;
     flex-shrink: 0;
     border-radius: 99px;
-    background: light-dark(#cfd3da, #45454c);
+    background: light-dark(#cbc5b6, #4a4335);
     position: relative;
     cursor: pointer;
     transition: background-color 150ms ease;
@@ -275,9 +279,13 @@
     }
 
     &[aria-current="page"] {
-      background: light-dark(#ffffff, #2a2a2e);
+      background: light-dark(#ffffff, #2a251a);
       color: var(--text-primary);
       font-weight: 620;
+
+      .rail-icon {
+        color: light-dark(#8a6100, #ffc42e);
+      }
     }
   }
 
@@ -363,7 +371,7 @@
     }
 
     &[aria-pressed="true"] {
-      background: light-dark(#ffffff, #3a3a40);
+      background: light-dark(#ffffff, #3a3427);
       color: var(--text-primary);
     }
   }
@@ -616,7 +624,7 @@
 
   .ratio-fill {
     block-size: 100%;
-    background: var(--text-primary);
+    background: var(--cta-bg);
   }
 
   /* Overview: what came in, the ring, what went out */
@@ -652,8 +660,12 @@
     color: var(--text-primary);
   }
 
+  .through-out .through-num {
+    color: light-dark(#1a1814, #ffc42e);
+  }
+
   .through-in .through-num {
-    color: light-dark(#858b96, #868c97);
+    color: light-dark(#8d8676, #8f8778);
   }
 
   .through-ring {
@@ -740,10 +752,10 @@
   }
 
   .rate-in {
-    fill: light-dark(#cdd1d8, #3f434b);
+    fill: var(--rate-in);
   }
   .rate-out {
-    fill: var(--text-primary);
+    fill: var(--rate-out);
   }
   .rate-grid,
   .rate-base,
@@ -915,7 +927,7 @@
     transition: background-color 110ms ease;
 
     &:hover:not(:disabled) {
-      background: light-dark(#dcdfe5, #303036);
+      background: light-dark(#dfdacd, #332d21);
     }
 
     &:disabled {
@@ -993,7 +1005,7 @@
 
     &[aria-pressed="true"],
     &[aria-selected="true"] {
-      background: light-dark(#ffffff, #3a3a40);
+      background: light-dark(#ffffff, #3a3427);
       color: var(--text-primary);
       font-weight: 600;
     }
@@ -1059,8 +1071,8 @@
     background: var(--danger-bg);
   }
   .tag-ink {
-    color: var(--bg-canvas);
-    background: var(--text-primary);
+    color: var(--cta-fg);
+    background: var(--cta-bg);
   }
   .tag-info {
     background: var(--bg-hover);
@@ -1490,8 +1502,8 @@
     font-style: italic;
   }
   .tok-redacted {
-    background: var(--text-primary);
-    color: var(--bg-canvas);
+    background: var(--cta-bg);
+    color: var(--cta-fg);
     border-radius: 3px;
     padding: 1px 6px;
     font-weight: 500;
@@ -2009,7 +2021,7 @@
   }
 
   dialog::backdrop {
-    background: light-dark(rgb(29 29 31 / 0.35), rgb(0 0 0 / 0.65));
+    background: light-dark(rgb(26 24 20 / 0.35), rgb(0 0 0 / 0.7));
     overflow: hidden;
     overscroll-behavior: contain;
   }
@@ -2458,7 +2470,7 @@
     cursor: pointer;
 
     &:hover {
-      background: light-dark(#dcdfe5, #303036);
+      background: light-dark(#dfdacd, #332d21);
     }
   }
 

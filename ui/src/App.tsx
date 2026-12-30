@@ -94,8 +94,7 @@ function applyColorScheme(mode: ThemeMode) {
     meta.content = mode === 'system' ? 'light dark' : mode;
   }
   try {
-    if (mode === 'system') localStorage.removeItem('color-scheme');
-    else localStorage.setItem('color-scheme', mode);
+    localStorage.setItem('color-scheme', mode);
   } catch {
     // ignore
   }
@@ -104,11 +103,11 @@ function applyColorScheme(mode: ThemeMode) {
 function readStoredTheme(): ThemeMode {
   try {
     const v = localStorage.getItem('color-scheme');
-    if (v === 'light' || v === 'dark') return v;
+    if (v === 'light' || v === 'dark' || v === 'system') return v;
   } catch {
     // ignore
   }
-  return 'system';
+  return 'dark';
 }
 
 const SIGNED_IN_WITH: Record<string, string> = {

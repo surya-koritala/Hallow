@@ -486,11 +486,11 @@ export default function AgentsView(props: {
               <Show when={!showCost()}>
                 <div class="chart-legend rate-legend">
                   <span>
-                    <span class="legend-dot" style="background: var(--noise)" />
+                    <span class="legend-dot" style="background: var(--rate-in)" />
                     Input
                   </span>
                   <span>
-                    <span class="legend-dot" style="background: var(--text-primary)" />
+                    <span class="legend-dot" style="background: var(--rate-out)" />
                     Output
                   </span>
                 </div>
