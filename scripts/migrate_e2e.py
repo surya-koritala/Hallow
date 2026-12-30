@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-only
 """Send the same logs to another tool and then to Hallow with the settings that `hallow migrate` makes
 from those of the tool, and compare what arrives.
 

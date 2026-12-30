@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-only
 """Send logs to real servers that people search in (in Docker), and read them there afterwards.
 
     HALLOW_BIN=target/release/hallow DOCKER="sudo docker" python3 scripts/search_e2e.py [output …]

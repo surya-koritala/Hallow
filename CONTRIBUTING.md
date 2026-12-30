@@ -56,7 +56,7 @@ npm run build
 4. Open a Pull Request against `main` filling out the PR template checklist.
 5. Wait for all CI checks (`rust-check`, `ui-check`, `packaging-check`) to pass before merge.
 
-Contributions are under the Apache License 2.0. Contributions to `src/enterprise` are under the terms in [its license](src/enterprise/LICENSE).
+Contributions are under the license of the part that they change, see [LICENSING.md](LICENSING.md). When you contribute, you also agree that the copyright holder of Hallow may license your contribution under other terms, such as a commercial license. You keep the copyright, and you confirm that the work is yours to give.
 
 ## Reporting Issues
 

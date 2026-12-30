@@ -41,7 +41,7 @@ jobs:
           cargo run --bin hallow -- validate -c tests/data/patterns.toml
 
   open-source-build:
-    name: Apache-2.0 Build (No Enterprise Code)
+    name: Build Without Enterprise Code
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

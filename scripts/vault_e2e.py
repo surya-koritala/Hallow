@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-only
 """Check that Hallow reads its secrets from a real Vault server (OpenBao, in Docker).
 
     HALLOW_BIN=target/release/hallow DOCKER="sudo docker" python3 scripts/vault_e2e.py

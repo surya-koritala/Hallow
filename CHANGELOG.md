@@ -3,6 +3,13 @@
 All notable changes to **Hallow** are documented in this file.
 
 ## [Unreleased]
+
+## [0.30.0] - 2026-12-30
+> **Action required if you keep a full copy (`[cold_tap]`) and replay it with an older version:** Older versions can search the new files, but when they replay them, the logs arrive without their text. Replay with this version. It reads the old files too.
+
+### Changed (License)
+- **The router is under the GNU AGPL v3 (`LICENSE`):** It stays open source and free for every company. Run it as it is and nothing changes for you. If you change its code and others use your version, they can ask you for its source. `v0.29.0` stays under the Apache License 2.0, and the leader keeps its own license. Settings, Helm chart, examples and documentation are under the Apache License 2.0. [Questions and answers](LICENSING.md)
+
 ### Added (Savings)
 - **The first page of the console says what Hallow saves:** How much of your logs each destination gets, and what that saves a month once you say what you pay there. It counts what is sent, and looks at a few logs every few seconds for their size.
 - **It proposes what else could go:** Health checks, requests for pictures and scripts, debug logs, and lines that repeat. Each has an example and its cost. One click makes the rule, after a look at the change. It never proposes to drop warnings or errors.
@@ -20,8 +27,10 @@ All notable changes to **Hallow** are documented in this file.
 - **Logs of Docker containers carry the name of the container,** and no longer its long ID.
 
 ### Performance
+- **Datadog, Elasticsearch, OpenSearch and Loki get logs 6 to 10 times faster:** They are on the direct path now, as Splunk and webhooks are. On two cores, 1 KB logs per second: Datadog 3.2 million (0.35 before), Elasticsearch 3.7 (0.37), OpenSearch 3.7 (0.35) and Loki 3.5 (0.57).
+- **The full copy is written 35% faster and needs about half the space:** The text of a log is stored once.
 - **About 10% more logs of 1 KB and larger on the same cores:** Batches went through one more copy in memory before they were sent over HTTP. On two cores, Hallow now delivers 3.8 million logs of 1 KB per second (334 TB a day), 0.56 million of 8 KB (396 TB) and 75,000 of 64 KB (425 TB).
-- **OpenSearch without AWS credentials is about 10 times faster:** Every request asked the metadata service of AWS for keys first, and all others waited for the answer. Hallow now asks again after 10 seconds, and only when you set a region. On two cores that is 3.7 million logs of 1 KB per second (0.35 before).
+- **OpenSearch without AWS credentials no longer waits for them:** Every request asked the metadata service of AWS for keys first, and all others waited for the answer. Hallow now asks again after 10 seconds, and only when you set a region.
 
 ### Fixed
 - **The `.deb` and `.rpm` packages start:** Their settings stored logs in a folder that the service may not write to, so it stopped at once. They now come with a short settings file that works. The service has its own user `hallow`, which may read the logs of the system and save settings from the console. If you changed `/etc/hallow/hallow.toml`, it stays as it is. To save settings from the console, it has to belong to the new user: `sudo chown hallow:hallow /etc/hallow/hallow.toml`.

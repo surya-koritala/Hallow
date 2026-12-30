@@ -19,8 +19,8 @@
 
 <p align="center">
   <a href="https://github.com/surya-koritala/Hallow/actions/workflows/ci.yml"><img src="https://github.com/surya-koritala/Hallow/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.29.0-ffc42e.svg" alt="Release v0.29.0" /></a>
-  <a href="LICENSING.md"><img src="https://img.shields.io/badge/license-Apache_2.0-111111.svg" alt="License: Apache 2.0" /></a>
+  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.30.0-ffc42e.svg" alt="Release v0.30.0" /></a>
+  <a href="LICENSING.md"><img src="https://img.shields.io/badge/license-AGPL_v3-111111.svg" alt="License: AGPL v3" /></a>
 </p>
 
 ```bash
@@ -148,11 +148,11 @@ hallow run --config hallow.toml
 
 ```bash
 docker run -v "$PWD/hallow.toml:/etc/hallow.toml" -p 5140:5140/tcp \
-  ghcr.io/surya-koritala/hallow:0.29.0 run --config /etc/hallow.toml
+  ghcr.io/surya-koritala/hallow:0.30.0 run --config /etc/hallow.toml
 ```
 
 ```bash
-helm install hallow oci://ghcr.io/surya-koritala/charts/hallow --version 0.29.0
+helm install hallow oci://ghcr.io/surya-koritala/charts/hallow --version 0.30.0
 ```
 
 </details>
@@ -256,6 +256,6 @@ Something does not work, or your tool is missing? [Open an issue](https://github
 
 ## License
 
-The router is open source under the [Apache License 2.0](LICENSE), for every company. That covers every source, destination and rule, search, the web console and the Kubernetes operator.
+The router is open source under the [GNU AGPL v3](LICENSE) and free for every company. That covers every source, destination and rule, search, the web console and the Kubernetes operator. Run it as it is and you owe nothing. Change it for others to use, and you share your changes.
 
 The leader, which manages many machines, is in [`src/enterprise`](src/enterprise) and has [its own license](src/enterprise/LICENSE). It is free for companies up to US $100M in yearly revenue. Larger companies get a 90-day free trial and then need a commercial license. [Questions and answers](LICENSING.md)

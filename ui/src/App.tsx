@@ -740,7 +740,7 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
         <div class="rail-top">
           <div class="rail-brand">
             <Logo />
-            <span class="brand-ver">v{overview()?.version ?? '0.29.0'}</span>
+            <span class="brand-ver">v{overview()?.version ?? '0.30.0'}</span>
           </div>
 
           <nav class="rail-nav" aria-label="Primary">
@@ -782,7 +782,7 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
                   />
                 </svg>
                 <span>Hallow</span>
-                <span class="brand-ver">v{overview()?.version ?? '0.29.0'}</span>
+                <span class="brand-ver">v{overview()?.version ?? '0.30.0'}</span>
               </div>
               <button
                 type="button"
