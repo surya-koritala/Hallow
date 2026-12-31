@@ -23,12 +23,16 @@ A search that counts logs gets lower numbers in the log tool. The 10th, 100th an
 
 ## What that does to a bill
 
+A log tool with one flat price for each gigabyte costs 96.6% less with the logs of the 29 days, as it gets 96.6% less data. The storage and machines for Hallow come on top: about $10,600 a year for 1 TB a day.
+
+With a yearly contract by the gigabytes a day, each gigabyte costs more when you send less:
+
 | Logs a day | List price a year | With Hallow: log tool | storage and machines | Together | Less |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | 1 TB | $822,250 | $63,250 | $10,613 | $73,863 | 91% |
 | 5 TB | $3,823,750 | $172,533 | $47,984 | $220,517 | 94% |
 
-- **The price** is the public list price of a leading cloud log tool that charges by the gigabytes a day, for one year (a reseller's list for the UK public sector, January 2026, in dollars): $822.25 for each at 1,000 GB, $764.75 at 5,000, $1,012 at 100 to 199, and $1,265 at 50 to 99, which is also the smallest contract. Less data costs more per gigabyte, so 96% less data is not 96% off the bill. Large customers pay less than the list, before and after.
+- **The price** is the public list price of a leading cloud log tool that charges by the gigabytes a day, for one year (a reseller's list for the UK public sector, January 2026, in dollars): $822.25 for each at 1,000 GB, $764.75 at 5,000, $1,012 at 100 to 199, and $1,265 at 50 to 99, which is also the smallest contract. Large customers pay less than the list, before and after.
 - **Storage** is Amazon S3 at $0.023 a gigabyte a month, with every log kept for a year. **Machines** are two `c7g.large` at $0.0725 an hour each.
 - We assume that your logs are like those of the 29 days. Yours will differ: try it with your own.
 

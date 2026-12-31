@@ -1,4 +1,4 @@
-//! Hallow: ultra-fast telemetry router that cuts observability & SIEM bills up to 95%.
+//! Hallow: ultra-fast logs, metrics, traces and security in one. Cuts log bills by up to 96.6%.
 
 #![forbid(unsafe_code)]
 
@@ -79,7 +79,7 @@ pub fn version_banner() -> String {
 #[command(
     name = "hallow",
     version = VERSION,
-    about = "Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%."
+    about = "Ultra-fast logs, metrics, traces and security in one. Cuts log bills by up to 96.6%."
 )]
 struct Cli {
     #[command(subcommand)]

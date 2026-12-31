@@ -22,7 +22,7 @@ RUN cargo build --release --bin hallow --features fast-gzip \
 FROM gcr.io/distroless/cc-debian13:nonroot
 
 LABEL org.opencontainers.image.title="Hallow" \
-      org.opencontainers.image.description="Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%." \
+      org.opencontainers.image.description="Ultra-fast logs, metrics, traces and security in one. Cuts log bills by up to 96.6%." \
       org.opencontainers.image.source="https://github.com/surya-koritala/Hallow" \
       org.opencontainers.image.url="https://github.com/surya-koritala/Hallow" \
       org.opencontainers.image.licenses="AGPL-3.0-only AND LicenseRef-Hallow-Enterprise"
