@@ -12,7 +12,7 @@ mod journal;
 
 use self::journal::{Journal, KeptIn, Synced};
 use crate::config::{ColdTapConfig, LogLevel};
-use crate::destinations::fields::next_field;
+use crate::destinations::fields::{for_each_attribute, next_field, value_text};
 use crate::destinations::push_json_str;
 use crate::exporter::ExportKind;
 use crate::obslog::RateLimitedLog;
@@ -24,7 +24,10 @@ use crate::wire::{
     extract_resource_service_name, read_fixed64, read_len_delimited, read_tag, read_varint,
     scan_export_logs_request, scan_export_trace_request, skip_field,
 };
-use crate::word_index::{CHUNK_ROWS, WordIndexBuilder, service_key, trace_id_key};
+use crate::word_index::{
+    CHUNK_ROWS, WORD_INDEX_ATTRS_META_KEY, WordIndexBuilder, WordIndexVersion, for_each_word,
+    for_each_word_v2, service_key, trace_id_key,
+};
 use arrow_array::builder::{
     BinaryBuilder, BinaryDictionaryBuilder, FixedSizeBinaryBuilder, Float64Builder, Int8Builder,
     Int32Builder, Int64Builder, StringBuilder, StringDictionaryBuilder, TimestampNanosecondBuilder,
@@ -33,7 +36,8 @@ use arrow_array::builder::{
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, TimestampNanosecondType};
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, DictionaryArray, Int32Array, RecordBatch, StringArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, Int32Array, RecordBatch,
+    StringArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow_select::filter::filter_record_batch;
@@ -45,10 +49,24 @@ use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::ArrowWriter;
-use parquet::basic::{Compression, Encoding, ZstdLevel};
-use parquet::file::metadata::KeyValue;
+use parquet::arrow::arrow_writer::{ArrowColumnWriter, compute_leaves};
+use parquet::basic::{
+    BoundaryOrder, Compression, Encoding, EncodingMask, PageType, Type as PhysicalType, ZstdLevel,
+};
+use parquet::column::page::{CompressedPage, Page, PageWriter};
+use parquet::column::writer::ColumnCloseResult;
+use parquet::data_type::{
+    ByteArray, ByteArrayType as ParquetByteArrayType, Int32Type as ParquetInt32Type,
+    Int64Type as ParquetInt64Type,
+};
+use parquet::file::metadata::{
+    ColumnChunkMetaData, ColumnIndexBuilder, KeyValue, OffsetIndexBuilder, PageEncodingStats,
+};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use parquet::schema::types::ColumnPath;
+use parquet::file::reader::{ChunkReader, Length};
+use parquet::file::statistics::{Statistics, ValueStatistics};
+use parquet::file::writer::{SerializedPageWriter, SerializedRowGroupWriter, TrackedWrite};
+use parquet::schema::types::{ColumnDescPtr, ColumnPath};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
@@ -195,6 +213,7 @@ pub(crate) fn restore_log_body<'a>(
 struct FastStringDictBuilder {
     keys: Vec<i32>,
     values: StringBuilder,
+    values_bytes: usize,
     map: HashMap<Box<str>, i32>,
     last_key: Option<i32>,
     last_value: String,
@@ -205,6 +224,7 @@ impl FastStringDictBuilder {
         Self {
             keys: Vec::with_capacity(key_cap),
             values: StringBuilder::with_capacity(dict_items, dict_bytes),
+            values_bytes: 0,
             map: HashMap::with_capacity(dict_items),
             last_key: None,
             last_value: String::new(),
@@ -223,6 +243,7 @@ impl FastStringDictBuilder {
         } else {
             let next = i32::try_from(self.map.len()).unwrap_or(i32::MAX);
             self.values.append_value(value);
+            self.values_bytes += value.len();
             self.map.insert(Box::<str>::from(value), next);
             next
         };
@@ -243,9 +264,33 @@ impl FastStringDictBuilder {
         self.keys.resize(self.keys.len() + count, key);
     }
 
+    #[inline]
+    fn is_small(&self) -> bool {
+        self.map.len() <= 64 && self.values_bytes <= 4096
+    }
+
+    fn clear(&mut self) {
+        self.keys.clear();
+        if self.keys.capacity() > MAX_KEPT_ROW_CAP {
+            self.keys.shrink_to(65_536);
+        }
+        let _ = self.values.finish();
+        self.values_bytes = 0;
+        self.map.clear();
+        if self.map.capacity() > 1024 {
+            self.map.shrink_to(64);
+        }
+        self.last_key = None;
+        self.last_value.clear();
+        if self.last_value.capacity() > 4096 {
+            self.last_value.shrink_to(256);
+        }
+    }
+
     fn finish(&mut self) -> Result<DictionaryArray<Int32Type>, ColdTapError> {
         let keys = Int32Array::from(std::mem::take(&mut self.keys));
         let values = Arc::new(self.values.finish());
+        self.values_bytes = 0;
         self.map.clear();
         self.last_key = None;
         self.last_value.clear();
@@ -260,6 +305,7 @@ struct FastBinaryDictBuilder {
     keys: Vec<i32>,
     nullable: Option<Int32Builder>,
     values: BinaryBuilder,
+    values_bytes: usize,
     map: HashMap<Box<[u8]>, i32>,
     last_key: Option<i32>,
     last_value: Vec<u8>,
@@ -272,6 +318,7 @@ impl FastBinaryDictBuilder {
             keys: Vec::new(),
             nullable: None,
             values: BinaryBuilder::with_capacity(dict_items, dict_bytes),
+            values_bytes: 0,
             map: HashMap::with_capacity(dict_items),
             last_key: None,
             last_value: Vec::new(),
@@ -291,6 +338,7 @@ impl FastBinaryDictBuilder {
         } else {
             let next = i32::try_from(self.map.len()).unwrap_or(i32::MAX);
             self.values.append_value(bytes);
+            self.values_bytes += bytes.len();
             self.map.insert(Box::<[u8]>::from(bytes), next);
             next
         };
@@ -363,6 +411,31 @@ impl FastBinaryDictBuilder {
         }
     }
 
+    #[inline]
+    fn is_small(&self) -> bool {
+        self.map.len() <= 64 && self.values_bytes <= 4096
+    }
+
+    fn clear(&mut self) {
+        self.all_null_len = 0;
+        self.keys.clear();
+        if self.keys.capacity() > MAX_KEPT_ROW_CAP {
+            self.keys.shrink_to(65_536);
+        }
+        self.nullable = None;
+        let _ = self.values.finish();
+        self.values_bytes = 0;
+        self.map.clear();
+        if self.map.capacity() > 1024 {
+            self.map.shrink_to(64);
+        }
+        self.last_key = None;
+        self.last_value.clear();
+        if self.last_value.capacity() > 4096 {
+            self.last_value.shrink_to(256);
+        }
+    }
+
     fn finish(&mut self) -> Result<DictionaryArray<Int32Type>, ColdTapError> {
         let keys = if let Some(mut b) = self.nullable.take() {
             b.finish()
@@ -377,6 +450,7 @@ impl FastBinaryDictBuilder {
             Int32Array::from(std::mem::take(&mut self.keys))
         };
         let values = Arc::new(self.values.finish());
+        self.values_bytes = 0;
         self.map.clear();
         self.last_key = None;
         self.last_value.clear();
@@ -2015,6 +2089,166 @@ fn build_search_index(batch: &RecordBatch) -> (WordIndexBuilder, Option<BodyToke
     (words, filter)
 }
 
+/// Pre-extracted word hashes per dictionary value of `raw_resource`, or raw per-row binary.
+enum ResourceWords<'a> {
+    Dict(&'a DictionaryArray<Int32Type>, Vec<Vec<u64>>),
+    Plain(&'a BinaryArray),
+}
+
+impl<'a> ResourceWords<'a> {
+    fn of(batch: &'a RecordBatch, version: WordIndexVersion) -> Option<Self> {
+        let col = batch.column_by_name("raw_resource")?;
+        if let Some(dict) = col.as_dictionary_opt::<Int32Type>() {
+            let values = dict.values().as_binary_opt::<i32>()?;
+            let per_entry = (0..values.len())
+                .map(|i| {
+                    let mut keys = Vec::new();
+                    if !values.is_null(i) {
+                        extract_resource_word_keys(values.value(i), version, &mut keys);
+                    }
+                    keys
+                })
+                .collect();
+            return Some(Self::Dict(dict, per_entry));
+        }
+        col.as_binary_opt::<i32>().map(Self::Plain)
+    }
+
+    fn add_row(&self, row: usize, words: &mut WordIndexBuilder) {
+        match self {
+            Self::Dict(dict, per_entry) => {
+                if !dict.is_null(row)
+                    && let Ok(key) = usize::try_from(dict.keys().value(row))
+                    && let Some(hashes) = per_entry.get(key)
+                {
+                    for &h in hashes {
+                        words.add_key(h);
+                    }
+                }
+            }
+            Self::Plain(arr) => {
+                if !arr.is_null(row) {
+                    for_each_attribute(arr.value(row), 1, |_name, val| {
+                        for_each_any_value_index_text(val, |text| words.add_text(text));
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Depth limit matching search-side OTLP `KeyValueList` traversal.
+const MAX_INDEX_ATTR_DEPTH: usize = 32;
+
+/// Emit all text slices to word-index for an OTLP `AnyValue`, including raw string leaves inside
+/// nested `KeyValueList` / `ArrayValue` containers so words after JSON-escaped control characters
+/// are indexed individually.
+fn for_each_any_value_index_text(val: &[u8], mut f: impl FnMut(&[u8])) {
+    let text = value_text(val);
+    f(&text);
+    if text.starts_with(b"{") || text.starts_with(b"[") {
+        for_each_nested_any_value_leaf(val, 0, &mut f);
+    }
+}
+
+fn for_each_nested_any_value_leaf(av: &[u8], depth: usize, f: &mut dyn FnMut(&[u8])) {
+    if depth >= MAX_INDEX_ATTR_DEPTH {
+        return;
+    }
+    let mut pos = 0usize;
+    while let Ok((fnum, wt)) = read_tag(av, &mut pos) {
+        match (fnum, wt) {
+            (1, WIRE_LEN) if depth > 0 => {
+                if let Ok(bytes) = read_len_delimited(av, &mut pos) {
+                    f(bytes);
+                }
+                return;
+            }
+            (5, WIRE_LEN) => {
+                if depth >= 16 {
+                    f(&value_text(av));
+                }
+                if let Ok(inner) = read_len_delimited(av, &mut pos) {
+                    let mut ap = 0usize;
+                    while let Ok((af, awt)) = read_tag(inner, &mut ap) {
+                        if af == 1 && awt == WIRE_LEN {
+                            let Ok(elem) = read_len_delimited(inner, &mut ap) else {
+                                return;
+                            };
+                            for_each_nested_any_value_leaf(elem, depth + 1, f);
+                        } else if skip_field(inner, &mut ap, awt).is_err() {
+                            return;
+                        }
+                    }
+                }
+                return;
+            }
+            (6, WIRE_LEN) => {
+                if depth >= 16 {
+                    f(&value_text(av));
+                }
+                if let Ok(inner) = read_len_delimited(av, &mut pos) {
+                    for_each_attribute(inner, 1, |_name, child| {
+                        for_each_nested_any_value_leaf(child, depth + 1, f);
+                    });
+                }
+                return;
+            }
+            (2 | 3, WIRE_VARINT) | (4, WIRE_I64) | (7, WIRE_LEN) if depth >= 16 => {
+                f(&value_text(av));
+                return;
+            }
+            _ if skip_field(av, &mut pos, wt).is_ok() => {}
+            _ => return,
+        }
+    }
+}
+
+fn extract_resource_word_keys(raw_resource: &[u8], version: WordIndexVersion, out: &mut Vec<u64>) {
+    out.clear();
+    for_each_attribute(raw_resource, 1, |_name, val| {
+        for_each_any_value_index_text(val, |text| match version {
+            WordIndexVersion::V1 => for_each_word(text, |k| out.push(k)),
+            WordIndexVersion::V2 => for_each_word_v2(text, |k| out.push(k)),
+        });
+    });
+    out.sort_unstable();
+    out.dedup();
+}
+
+/// Also index unescaped words inside JSON string literals when escapes are present.
+#[inline]
+fn add_json_escaped_words(raw: &[u8], words: &mut WordIndexBuilder) {
+    if !raw.trim_ascii_start().starts_with(b"{") || memchr::memchr(b'\\', raw).is_none() {
+        return;
+    }
+    let mut i = 0usize;
+    while let Some(rel) = memchr::memchr(b'"', &raw[i..]) {
+        let start = i + rel;
+        i = start + 1;
+        let mut has_escape = false;
+        let mut closed = false;
+        while let Some(step) = memchr::memchr2(b'"', b'\\', &raw[i..]) {
+            i += step;
+            if raw[i] == b'\\' {
+                has_escape = true;
+                i = (i + 2).min(raw.len());
+            } else {
+                i += 1;
+                closed = true;
+                if has_escape {
+                    let unescaped = crate::sources::mini_json::value_as_string(&raw[start..i]);
+                    words.add_text(unescaped.as_bytes());
+                }
+                break;
+            }
+        }
+        if !closed {
+            break;
+        }
+    }
+}
+
 /// Build the word index and, for logs, the trigram filter directly from Arrow columns.
 #[allow(clippy::too_many_lines)]
 fn build_search_index_into(
@@ -2040,6 +2274,17 @@ fn build_search_index_into(
     let span_name_dict = span_name_col
         .and_then(|c| c.as_dictionary_opt::<Int32Type>())
         .and_then(|d| Some((d, d.values().as_string_opt::<i32>()?)));
+
+    let raw_log_col = batch
+        .column_by_name("raw_otlp_log")
+        .and_then(|c| c.as_binary_opt::<i32>());
+    let raw_span_col = batch
+        .column_by_name("raw_otlp_span")
+        .and_then(|c| c.as_binary_opt::<i32>());
+    let labels_col = batch
+        .column_by_name("labels_json")
+        .and_then(|c| c.as_string_opt::<i32>());
+    let resources = ResourceWords::of(batch, words.version());
 
     let trace_col = batch
         .column_by_name("trace_id")
@@ -2100,6 +2345,7 @@ fn build_search_index_into(
                 let bytes = col.value(row).as_bytes();
                 total_body_bytes += bytes.len();
                 words.add_text_with_trigrams(bytes, Some(&mut *trigrams));
+                add_json_escaped_words(bytes, words);
             }
         } else if let Some(col) = span_name_plain {
             if !col.is_null(row) {
@@ -2110,6 +2356,31 @@ fn build_search_index_into(
             && let Ok(idx) = usize::try_from(dict.keys().value(row))
         {
             words.add_text(vals.value(idx).as_bytes());
+        }
+
+        if let Some(col) = raw_log_col
+            && !col.is_null(row)
+        {
+            for_each_attribute(col.value(row), 6, |_name, val| {
+                for_each_any_value_index_text(val, |text| words.add_text(text));
+            });
+        }
+        if let Some(col) = raw_span_col
+            && !col.is_null(row)
+        {
+            for_each_attribute(col.value(row), 9, |_name, val| {
+                for_each_any_value_index_text(val, |text| words.add_text(text));
+            });
+        }
+        if let Some(col) = labels_col
+            && !col.is_null(row)
+        {
+            let bytes = col.value(row).as_bytes();
+            words.add_text(bytes);
+            add_json_escaped_words(bytes, words);
+        }
+        if let Some(ref res) = resources {
+            res.add_row(row, words);
         }
     }
 
@@ -2274,11 +2545,1639 @@ fn encode_parquet_zstd_into(
             scratch.words.version().meta_key().to_owned(),
             layout.to_meta(),
         ));
+        writer.append_key_value_metadata(KeyValue::new(
+            WORD_INDEX_ATTRS_META_KEY.to_owned(),
+            "1".to_owned(),
+        ));
     }
     writer
         .close()
         .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
     Ok(())
+}
+
+// ============================================================================
+// Direct Log Parquet Encoder (OTLP wire -> Parquet pages -> reused Zstd CCtx)
+// ============================================================================
+
+const LOG_PAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const STAT_TRUNCATE_LEN: usize = 64;
+const MAX_KEPT_ROW_CAP: usize = 131_072;
+const MAX_KEPT_PAGE_BUF: usize = 5 * 1024 * 1024;
+const MAX_KEPT_ZSTD_SCRATCH: usize = 6 * 1024 * 1024;
+const MAX_KEPT_BODY_COL: usize = 8 * 1024 * 1024;
+const MAX_KEPT_RAW_COL: usize = 4 * 1024 * 1024;
+const MAX_PREV_ATTR_BYTES: usize = 4096;
+
+/// Zero-copy [`ChunkReader`] over a reusable `&[u8]` column chunk buffer.
+struct SliceChunkReader<'a>(&'a [u8]);
+
+impl Length for SliceChunkReader<'_> {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+}
+
+impl<'a> ChunkReader for SliceChunkReader<'a> {
+    type T = std::io::Cursor<&'a [u8]>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        let start = usize::try_from(start).map_err(|_| {
+            parquet::errors::ParquetError::EOF(format!("offset overflow at {start}"))
+        })?;
+        let slice = self.0.get(start..).ok_or_else(|| {
+            parquet::errors::ParquetError::EOF(format!(
+                "offset {start} exceeds length {}",
+                self.0.len()
+            ))
+        })?;
+        Ok(std::io::Cursor::new(slice))
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        let start = usize::try_from(start).map_err(|_| {
+            parquet::errors::ParquetError::EOF(format!("offset overflow at {start}"))
+        })?;
+        let end = start.checked_add(length).ok_or_else(|| {
+            parquet::errors::ParquetError::EOF(format!("length overflow at {start}+{length}"))
+        })?;
+        let slice = self.0.get(start..end).ok_or_else(|| {
+            parquet::errors::ParquetError::EOF(format!(
+                "range {start}..{end} exceeds length {}",
+                self.0.len()
+            ))
+        })?;
+        Ok(Bytes::copy_from_slice(slice))
+    }
+}
+
+fn truncate_min_bytes(data: &[u8], is_utf8: bool, limit: usize) -> (Vec<u8>, bool) {
+    if data.len() <= limit {
+        return (data.to_vec(), false);
+    }
+    if is_utf8 && let Ok(s) = std::str::from_utf8(data) {
+        if let Some(split) = (1..=limit).rfind(|&x| s.is_char_boundary(x)) {
+            return (data[..split].to_vec(), true);
+        }
+        return (data.to_vec(), false);
+    }
+    (data[..limit].to_vec(), true)
+}
+
+fn truncate_max_bytes(data: &[u8], is_utf8: bool, limit: usize) -> (Vec<u8>, bool) {
+    if data.len() <= limit {
+        return (data.to_vec(), false);
+    }
+    if is_utf8 && let Ok(s) = std::str::from_utf8(data) {
+        let lo = limit.saturating_sub(3);
+        if let Some(split) = (lo..=limit).rfind(|&x| s.is_char_boundary(x))
+            && let Some(prefix) = s.get(..split)
+            && let Some(inc) = increment_utf8_bytes(prefix)
+        {
+            return (inc, true);
+        }
+        return (data.to_vec(), false);
+    }
+    match increment_bytes(data[..limit].to_vec()) {
+        Some(inc) => (inc, true),
+        None => (data.to_vec(), false),
+    }
+}
+
+fn increment_utf8_bytes(data: &str) -> Option<Vec<u8>> {
+    for (idx, ch) in data.char_indices().rev() {
+        let orig_len = ch.len_utf8();
+        if let Some(next_ch) = char::from_u32(ch as u32 + 1)
+            && next_ch.len_utf8() == orig_len
+        {
+            let mut out = data.as_bytes()[..idx + orig_len].to_vec();
+            next_ch.encode_utf8(&mut out[idx..]);
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn increment_bytes(mut data: Vec<u8>) -> Option<Vec<u8>> {
+    for b in data.iter_mut().rev() {
+        let (inc, overflow) = b.overflowing_add(1);
+        *b = inc;
+        if !overflow {
+            return Some(data);
+        }
+    }
+    None
+}
+
+/// Reusable direct writer for a required `PLAIN` + `ZSTD` `BYTE_ARRAY` Parquet column (`body` or
+/// `raw_otlp_log`), bypassing Arrow builders and compressing pages straight with one kept context.
+#[allow(clippy::struct_excessive_bools)]
+struct DirectByteArrayColumn {
+    is_utf8: bool,
+    max_kept_col: usize,
+    page_buf: Vec<u8>,
+    page_rows: u32,
+    page_unencoded_bytes: i64,
+    page_min_range: (usize, usize),
+    page_max_range: (usize, usize),
+    page_has_stats: bool,
+
+    col_buf: Vec<u8>,
+    page_offsets: Vec<i64>,
+    page_compressed_sizes: Vec<i32>,
+    page_row_counts: Vec<i64>,
+    page_unencoded_sizes: Vec<i64>,
+    page_min_trunc: Vec<Vec<u8>>,
+    page_max_trunc: Vec<Vec<u8>>,
+
+    col_min: Vec<u8>,
+    col_max: Vec<u8>,
+    col_has_stats: bool,
+    boundary_asc: bool,
+    boundary_desc: bool,
+    total_rows: u64,
+    total_uncompressed: u64,
+    total_compressed: u64,
+    total_bytes_written: u64,
+    total_unencoded_bytes: i64,
+    first_data_page_offset: Option<u64>,
+}
+
+impl DirectByteArrayColumn {
+    const fn new(is_utf8: bool, max_kept_col: usize) -> Self {
+        Self {
+            is_utf8,
+            max_kept_col,
+            page_buf: Vec::new(),
+            page_rows: 0,
+            page_unencoded_bytes: 0,
+            page_min_range: (0, 0),
+            page_max_range: (0, 0),
+            page_has_stats: false,
+            col_buf: Vec::new(),
+            page_offsets: Vec::new(),
+            page_compressed_sizes: Vec::new(),
+            page_row_counts: Vec::new(),
+            page_unencoded_sizes: Vec::new(),
+            page_min_trunc: Vec::new(),
+            page_max_trunc: Vec::new(),
+            col_min: Vec::new(),
+            col_max: Vec::new(),
+            col_has_stats: false,
+            boundary_asc: true,
+            boundary_desc: true,
+            total_rows: 0,
+            total_uncompressed: 0,
+            total_compressed: 0,
+            total_bytes_written: 0,
+            total_unencoded_bytes: 0,
+            first_data_page_offset: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.page_buf.clear();
+        if self.page_buf.capacity() > MAX_KEPT_PAGE_BUF {
+            self.page_buf.shrink_to(LOG_PAGE_MAX_BYTES);
+        }
+        self.page_rows = 0;
+        self.page_unencoded_bytes = 0;
+        self.page_min_range = (0, 0);
+        self.page_max_range = (0, 0);
+        self.page_has_stats = false;
+
+        self.col_buf.clear();
+        if self.col_buf.capacity() > self.max_kept_col {
+            self.col_buf.shrink_to(self.max_kept_col / 2);
+        }
+        self.page_offsets.clear();
+        self.page_compressed_sizes.clear();
+        self.page_row_counts.clear();
+        self.page_unencoded_sizes.clear();
+        self.page_min_trunc.clear();
+        self.page_max_trunc.clear();
+
+        for b in [&mut self.col_min, &mut self.col_max] {
+            b.clear();
+            if b.capacity() > 4096 {
+                b.shrink_to(1024);
+            }
+        }
+        self.col_has_stats = false;
+        self.boundary_asc = true;
+        self.boundary_desc = true;
+        self.total_rows = 0;
+        self.total_uncompressed = 0;
+        self.total_compressed = 0;
+        self.total_bytes_written = 0;
+        self.total_unencoded_bytes = 0;
+        self.first_data_page_offset = None;
+    }
+
+    #[inline]
+    fn update_page_min_max_range(&mut self, start: usize, end: usize) {
+        if self.page_has_stats {
+            let val = &self.page_buf[start..end];
+            if val < &self.page_buf[self.page_min_range.0..self.page_min_range.1] {
+                self.page_min_range = (start, end);
+            } else if val > &self.page_buf[self.page_max_range.0..self.page_max_range.1] {
+                self.page_max_range = (start, end);
+            }
+        } else {
+            self.page_min_range = (start, end);
+            self.page_max_range = (start, end);
+            self.page_has_stats = true;
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, bytes: &[u8]) {
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        self.page_buf.reserve(4 + bytes.len());
+        self.page_buf.extend_from_slice(&len.to_le_bytes());
+        let val_start = self.page_buf.len();
+        self.page_buf.extend_from_slice(bytes);
+        let val_end = self.page_buf.len();
+        self.page_rows += 1;
+        self.page_unencoded_bytes += i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+        self.update_page_min_max_range(val_start, val_end);
+    }
+
+    #[inline]
+    fn push_elided(&mut self, raw: &[u8], elide_range: Option<(usize, usize)>) {
+        let Some((start, end)) = elide_range else {
+            self.push(raw);
+            return;
+        };
+        let elided_len = raw.len() - (end - start) + ELIDED_BODY_FIELD.len();
+        let len_u32 = u32::try_from(elided_len).unwrap_or(u32::MAX);
+        self.page_buf.reserve(4 + elided_len);
+        self.page_buf.extend_from_slice(&len_u32.to_le_bytes());
+        let val_start = self.page_buf.len();
+        self.page_buf.extend_from_slice(&raw[..start]);
+        self.page_buf.extend_from_slice(&ELIDED_BODY_FIELD);
+        self.page_buf.extend_from_slice(&raw[end..]);
+        let val_end = self.page_buf.len();
+        self.page_rows += 1;
+        self.page_unencoded_bytes += i64::try_from(elided_len).unwrap_or(i64::MAX);
+        self.update_page_min_max_range(val_start, val_end);
+    }
+
+    #[inline]
+    const fn should_flush(&self) -> bool {
+        (self.page_rows as usize) >= CHUNK_ROWS || self.page_buf.len() >= LOG_PAGE_MAX_BYTES
+    }
+
+    fn record_page_stats(&mut self) {
+        let page_min = &self.page_buf[self.page_min_range.0..self.page_min_range.1];
+        let page_max = &self.page_buf[self.page_max_range.0..self.page_max_range.1];
+
+        if !self.col_has_stats || page_min < self.col_min.as_slice() {
+            self.col_min.clear();
+            self.col_min.extend_from_slice(page_min);
+        }
+        if !self.col_has_stats || page_max > self.col_max.as_slice() {
+            self.col_max.clear();
+            self.col_max.extend_from_slice(page_max);
+        }
+        self.col_has_stats = true;
+
+        let (min_t, _) = truncate_min_bytes(page_min, self.is_utf8, STAT_TRUNCATE_LEN);
+        let (max_t, _) = truncate_max_bytes(page_max, self.is_utf8, STAT_TRUNCATE_LEN);
+        // Track order against the truncated bounds actually written to ColumnIndex.
+        if let (Some(prev_min), Some(prev_max)) =
+            (self.page_min_trunc.last(), self.page_max_trunc.last())
+        {
+            if self.boundary_asc
+                && (prev_min.as_slice() > min_t.as_slice()
+                    || prev_max.as_slice() > max_t.as_slice())
+            {
+                self.boundary_asc = false;
+            }
+            if self.boundary_desc
+                && (prev_min.as_slice() < min_t.as_slice()
+                    || prev_max.as_slice() < max_t.as_slice())
+            {
+                self.boundary_desc = false;
+            }
+        }
+        self.page_min_trunc.push(min_t);
+        self.page_max_trunc.push(max_t);
+    }
+
+    fn flush_page(
+        &mut self,
+        compressor: &mut zstd::bulk::Compressor<'static>,
+        zstd_scratch: &mut Vec<u8>,
+    ) -> Result<(), ColdTapError> {
+        if self.page_rows == 0 {
+            return Ok(());
+        }
+        self.record_page_stats();
+
+        let uncompressed_size = self.page_buf.len();
+        zstd_scratch.clear();
+        let bound = zstd::zstd_safe::compress_bound(uncompressed_size);
+        if zstd_scratch.capacity() < bound {
+            zstd_scratch.reserve(bound);
+        }
+        let written = {
+            let mut cursor = std::io::Cursor::new(&mut *zstd_scratch);
+            compressor
+                .compress_to_buffer(&self.page_buf, &mut cursor)
+                .map_err(|e| ColdTapError::Parquet(e.to_string()))?
+        };
+
+        let page_offset = self.col_buf.len() as u64;
+        let data_page = Page::DataPage {
+            buf: Bytes::copy_from_slice(&zstd_scratch[..written]),
+            num_values: self.page_rows,
+            encoding: Encoding::PLAIN,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        };
+        let compressed_page = CompressedPage::new(data_page, uncompressed_size);
+        let page_spec = {
+            let mut tracked = TrackedWrite::new(&mut self.col_buf);
+            let mut pw = SerializedPageWriter::new(&mut tracked);
+            let spec = pw
+                .write_page(compressed_page)
+                .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+            pw.close()
+                .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+            spec
+        };
+
+        if self.first_data_page_offset.is_none() {
+            self.first_data_page_offset = Some(page_offset);
+        }
+        self.total_rows += u64::from(self.page_rows);
+        self.total_uncompressed += page_spec.uncompressed_size as u64;
+        self.total_compressed += page_spec.compressed_size as u64;
+        self.total_bytes_written += page_spec.bytes_written;
+        self.total_unencoded_bytes += self.page_unencoded_bytes;
+        self.page_offsets
+            .push(i64::try_from(page_offset).unwrap_or(i64::MAX));
+        self.page_compressed_sizes
+            .push(i32::try_from(page_spec.compressed_size).unwrap_or(i32::MAX));
+        self.page_row_counts.push(i64::from(self.page_rows));
+        self.page_unencoded_sizes.push(self.page_unencoded_bytes);
+
+        self.page_buf.clear();
+        self.page_rows = 0;
+        self.page_unencoded_bytes = 0;
+        self.page_has_stats = false;
+        Ok(())
+    }
+
+    fn build_close_result(
+        &mut self,
+        descr: ColumnDescPtr,
+        compression: Compression,
+    ) -> Result<ColumnCloseResult, ColdTapError> {
+        let page_count = i32::try_from(self.page_offsets.len()).unwrap_or(i32::MAX);
+        let mut meta_builder = ColumnChunkMetaData::builder(descr)
+            .set_compression(compression)
+            .set_encodings_mask(EncodingMask::new_from_encodings([Encoding::PLAIN].iter()))
+            .set_page_encoding_stats(vec![PageEncodingStats {
+                page_type: PageType::DATA_PAGE,
+                encoding: Encoding::PLAIN,
+                count: page_count,
+            }])
+            .set_total_compressed_size(i64::try_from(self.total_compressed).unwrap_or(i64::MAX))
+            .set_total_uncompressed_size(i64::try_from(self.total_uncompressed).unwrap_or(i64::MAX))
+            .set_num_values(i64::try_from(self.total_rows).unwrap_or(i64::MAX))
+            .set_data_page_offset(
+                i64::try_from(self.first_data_page_offset.unwrap_or(0)).unwrap_or(0),
+            );
+
+        if self.col_has_stats {
+            let (min_bytes, did_trunc_min) =
+                truncate_min_bytes(&self.col_min, self.is_utf8, STAT_TRUNCATE_LEN);
+            let (max_bytes, did_trunc_max) =
+                truncate_max_bytes(&self.col_max, self.is_utf8, STAT_TRUNCATE_LEN);
+            let stats = Statistics::ByteArray(
+                ValueStatistics::new(
+                    Some(ByteArray::from(min_bytes)),
+                    Some(ByteArray::from(max_bytes)),
+                    None,
+                    Some(0),
+                    false,
+                )
+                .with_min_is_exact(!did_trunc_min)
+                .with_max_is_exact(!did_trunc_max),
+            );
+            meta_builder = meta_builder
+                .set_statistics(stats)
+                .set_unencoded_byte_array_data_bytes(Some(self.total_unencoded_bytes));
+        }
+        let metadata = meta_builder
+            .build()
+            .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+
+        let mut col_idx = ColumnIndexBuilder::new(PhysicalType::BYTE_ARRAY);
+        for (min_v, max_v) in self
+            .page_min_trunc
+            .drain(..)
+            .zip(self.page_max_trunc.drain(..))
+        {
+            col_idx.append(false, min_v, max_v, 0, None);
+        }
+        let boundary_order = match (self.boundary_asc, self.boundary_desc) {
+            (true, _) => BoundaryOrder::ASCENDING,
+            (false, true) => BoundaryOrder::DESCENDING,
+            (false, false) => BoundaryOrder::UNORDERED,
+        };
+        col_idx.set_boundary_order(boundary_order);
+        let column_index = if col_idx.valid() {
+            Some(
+                col_idx
+                    .build()
+                    .map_err(|e| ColdTapError::Parquet(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        let mut off_idx = OffsetIndexBuilder::new();
+        for ((&row_count, (&offset, &size)), &unenc) in self
+            .page_row_counts
+            .iter()
+            .zip(self.page_offsets.iter().zip(&self.page_compressed_sizes))
+            .zip(&self.page_unencoded_sizes)
+        {
+            off_idx.append_row_count(row_count);
+            off_idx.append_offset_and_size(offset, size);
+            off_idx.append_unencoded_byte_array_data_bytes(Some(unenc));
+        }
+
+        Ok(ColumnCloseResult {
+            bytes_written: self.total_bytes_written,
+            rows_written: self.total_rows,
+            metadata,
+            bloom_filter: None,
+            column_index,
+            offset_index: Some(off_idx.build()),
+        })
+    }
+}
+
+/// Reusable nullable binary column collector (`trace_id`, `span_id`) with zero-alloc all-null fast path.
+struct ReusableNullableBinary {
+    null_prefix: usize,
+    defs: Vec<i16>,
+    data: Vec<u8>,
+    lens: Vec<u32>,
+    non_null: usize,
+}
+
+impl ReusableNullableBinary {
+    const fn new() -> Self {
+        Self {
+            null_prefix: 0,
+            defs: Vec::new(),
+            data: Vec::new(),
+            lens: Vec::new(),
+            non_null: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            if self.non_null == 0 && self.defs.is_empty() {
+                self.null_prefix += 1;
+            } else {
+                self.defs.push(0);
+            }
+            return;
+        }
+        if self.null_prefix > 0 {
+            self.defs.resize(self.null_prefix, 0);
+            self.null_prefix = 0;
+        }
+        self.defs.push(1);
+        self.data.extend_from_slice(bytes);
+        self.lens
+            .push(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
+        self.non_null += 1;
+    }
+
+    #[inline]
+    const fn is_all_null(&self) -> bool {
+        self.non_null == 0
+    }
+
+    fn reset(&mut self) {
+        self.null_prefix = 0;
+        self.defs.clear();
+        self.data.clear();
+        self.lens.clear();
+        self.non_null = 0;
+        if self.defs.capacity() > MAX_KEPT_ROW_CAP {
+            self.defs.shrink_to(65_536);
+        }
+        if self.lens.capacity() > MAX_KEPT_ROW_CAP {
+            self.lens.shrink_to(65_536);
+        }
+        if self.data.capacity() > 2 * 1024 * 1024 {
+            self.data.shrink_to(512 * 1024);
+        }
+    }
+
+    fn write_to_column<W: std::io::Write + Send>(
+        &self,
+        rows: usize,
+        rg_writer: &mut SerializedRowGroupWriter<'_, W>,
+        zero_defs: &mut Vec<i16>,
+        ba_scratch: &mut Vec<ByteArray>,
+    ) -> Result<(), ColdTapError> {
+        let mut col = rg_writer
+            .next_column()
+            .map_err(|e| ColdTapError::Parquet(e.to_string()))?
+            .ok_or_else(|| ColdTapError::Parquet("missing nullable binary column".to_owned()))?;
+        if self.non_null == 0 {
+            if zero_defs.len() < rows {
+                zero_defs.resize(rows, 0);
+            }
+            col.typed::<ParquetByteArrayType>()
+                .write_batch(&[], Some(&zero_defs[..rows]), None)
+                .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+        } else {
+            let shared = Bytes::copy_from_slice(&self.data);
+            ba_scratch.clear();
+            ba_scratch.reserve(self.lens.len());
+            let mut off = 0usize;
+            for &len in &self.lens {
+                let len = len as usize;
+                ba_scratch.push(ByteArray::from(shared.slice(off..off + len)));
+                off += len;
+            }
+            col.typed::<ParquetByteArrayType>()
+                .write_batch(ba_scratch, Some(&self.defs), None)
+                .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+        }
+        col.close()
+            .map_err(|e| ColdTapError::Parquet(e.to_string()))
+    }
+}
+
+#[inline]
+fn fast_read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, WireError> {
+    let b0 = *buf.get(*pos).ok_or(WireError::UnexpectedEof)?;
+    if b0 < 0x80 {
+        *pos += 1;
+        return Ok(u64::from(b0));
+    }
+    let b1 = *buf.get(*pos + 1).ok_or(WireError::UnexpectedEof)?;
+    if b1 < 0x80 {
+        *pos += 2;
+        return Ok(u64::from(b0 & 0x7F) | (u64::from(b1) << 7));
+    }
+    read_varint(buf, pos)
+}
+
+#[inline]
+fn fast_read_tag(buf: &[u8], pos: &mut usize) -> Result<(u32, u8), WireError> {
+    let b0 = *buf.get(*pos).ok_or(WireError::UnexpectedEof)?;
+    if b0 < 0x80 {
+        *pos += 1;
+        let fnum = u32::from(b0 >> 3);
+        if fnum == 0 {
+            return Err(WireError::InvalidFieldNumber);
+        }
+        return Ok((fnum, b0 & 0x07));
+    }
+    read_tag(buf, pos)
+}
+
+#[inline]
+fn fast_read_len<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8], WireError> {
+    let len =
+        usize::try_from(fast_read_varint(buf, pos)?).map_err(|_| WireError::LengthOverflow)?;
+    let end = pos.checked_add(len).ok_or(WireError::LengthOverflow)?;
+    let slice = buf.get(*pos..end).ok_or(WireError::UnexpectedEof)?;
+    *pos = end;
+    Ok(slice)
+}
+
+struct ParsedLogRecord<'a> {
+    time_unix_nano: u64,
+    observed_time_unix_nano: u64,
+    severity_number: u8,
+    severity_text: &'a [u8],
+    body: &'a [u8],
+    trace_id: &'a [u8],
+    span_id: &'a [u8],
+    elide_range: Option<(usize, usize)>,
+    attr_slice: &'a [u8],
+}
+
+#[inline]
+fn parse_log_record_wire(raw: &[u8]) -> Result<ParsedLogRecord<'_>, WireError> {
+    let mut time_unix_nano = 0u64;
+    let mut observed_time_unix_nano = 0u64;
+    let mut severity_number = 0u8;
+    let mut severity_text: &[u8] = &[];
+    let mut body: &[u8] = &[];
+    let mut trace_id: &[u8] = &[];
+    let mut span_id: &[u8] = &[];
+    let mut field5_count = 0usize;
+    let mut elide_range: Option<(usize, usize)> = None;
+    let mut attr_start = usize::MAX;
+    let mut attr_end = 0usize;
+
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let start = pos;
+        let (fnum, wt) = fast_read_tag(raw, &mut pos)?;
+        match (fnum, wt) {
+            (1, WIRE_I64) => time_unix_nano = read_fixed64(raw, &mut pos)?,
+            (2, WIRE_VARINT) => {
+                let v = fast_read_varint(raw, &mut pos)?;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    severity_number = (v & 0xFF) as u8;
+                }
+            }
+            (3, WIRE_LEN) => severity_text = fast_read_len(raw, &mut pos)?,
+            (5, WIRE_LEN) => {
+                field5_count += 1;
+                let any_bytes = fast_read_len(raw, &mut pos)?;
+                let (extracted, canonical_str) = if any_bytes.first() == Some(&0x0a) {
+                    let mut apos = 1usize;
+                    if let Ok(len_u64) = fast_read_varint(any_bytes, &mut apos)
+                        && let Ok(len) = usize::try_from(len_u64)
+                        && apos.checked_add(len) == Some(any_bytes.len())
+                    {
+                        (Some(&any_bytes[apos..]), apos == 1 + varint_len(len))
+                    } else {
+                        extract_any_value_string(any_bytes, 4)?
+                    }
+                } else {
+                    extract_any_value_string(any_bytes, 4)?
+                };
+                body = extracted.unwrap_or(any_bytes);
+                if field5_count == 1
+                    && canonical_str
+                    && !body.is_empty()
+                    && pos - start == 1 + varint_len(any_bytes.len()) + any_bytes.len()
+                {
+                    elide_range = Some((start, pos));
+                } else {
+                    elide_range = None;
+                }
+            }
+            (5, other) => {
+                field5_count += 1;
+                elide_range = None;
+                skip_field(raw, &mut pos, other)?;
+            }
+            (6, WIRE_LEN) => {
+                let _ = fast_read_len(raw, &mut pos)?;
+                if attr_start == usize::MAX {
+                    attr_start = start;
+                }
+                attr_end = pos;
+            }
+            (9, WIRE_LEN) => trace_id = fast_read_len(raw, &mut pos)?,
+            (10, WIRE_LEN) => span_id = fast_read_len(raw, &mut pos)?,
+            (11, WIRE_I64) => observed_time_unix_nano = read_fixed64(raw, &mut pos)?,
+            _ => skip_field(raw, &mut pos, wt)?,
+        }
+    }
+    let attr_slice = if attr_start < attr_end {
+        &raw[attr_start..attr_end]
+    } else {
+        &[]
+    };
+    Ok(ParsedLogRecord {
+        time_unix_nano,
+        observed_time_unix_nano,
+        severity_number,
+        severity_text,
+        body,
+        trace_id,
+        span_id,
+        elide_range,
+        attr_slice,
+    })
+}
+
+fn index_log_attributes_slice(attr_slice: &[u8], words: &mut WordIndexBuilder) {
+    let mut pos = 0usize;
+    while pos < attr_slice.len() {
+        let Ok((fnum, wt)) = fast_read_tag(attr_slice, &mut pos) else {
+            return;
+        };
+        if fnum != 6 || wt != WIRE_LEN {
+            if skip_field(attr_slice, &mut pos, wt).is_err() {
+                return;
+            }
+            continue;
+        }
+        let Ok(pair) = fast_read_len(attr_slice, &mut pos) else {
+            return;
+        };
+        let (mut name, mut val) = (&[][..], &[][..]);
+        let mut p = 0usize;
+        while p < pair.len() {
+            let Ok((pf, pwt)) = fast_read_tag(pair, &mut p) else {
+                break;
+            };
+            match (pf, pwt) {
+                (1, WIRE_LEN) => match fast_read_len(pair, &mut p) {
+                    Ok(bytes) => name = bytes,
+                    Err(_) => break,
+                },
+                (2, WIRE_LEN) => match fast_read_len(pair, &mut p) {
+                    Ok(bytes) => val = bytes,
+                    Err(_) => break,
+                },
+                _ => {
+                    if skip_field(pair, &mut p, pwt).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        if !name.is_empty() && !val.is_empty() {
+            if val.first() == Some(&0x0a) {
+                let mut vp = 1usize;
+                if let Ok(text) = fast_read_len(val, &mut vp)
+                    && vp == val.len()
+                {
+                    words.add_text(text);
+                    continue;
+                }
+            }
+            for_each_any_value_index_text(val, |text| words.add_text(text));
+        }
+    }
+}
+
+fn write_arrow_leaf_col<W: std::io::Write + Send>(
+    mut writer: ArrowColumnWriter,
+    field: &Field,
+    array: &ArrayRef,
+    rg_writer: &mut SerializedRowGroupWriter<'_, W>,
+) -> Result<(), ColdTapError> {
+    let leaves = compute_leaves(field, array).map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+    for leaf in leaves {
+        writer
+            .write(&leaf)
+            .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+    }
+    let chunk = writer
+        .close()
+        .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+    chunk
+        .append_to_row_group(rg_writer)
+        .map_err(|e| ColdTapError::Parquet(e.to_string()))
+}
+
+enum LogWireOutcome {
+    Ok,
+    WireErr,
+    MultiHour,
+    ParquetErr(ColdTapError),
+}
+
+enum SingleHourOutcome {
+    Empty,
+    MultiHour,
+    Encoded(EncodedFile),
+}
+
+/// Persistent single-pass OTLP-to-Parquet encoder for logs, reusing all column/page buffers and
+/// one Zstd compression context across files.
+struct LogParquetEncoder {
+    schema: SchemaRef,
+    compressor: Option<(i32, zstd::bulk::Compressor<'static>)>,
+    zstd_scratch: Vec<u8>,
+    time_unix_nano: Vec<i64>,
+    observed_time_unix_nano: Vec<i64>,
+    severity_number: Vec<i32>,
+    severity_text: FastStringDictBuilder,
+    service_name: FastStringDictBuilder,
+    trace_id: ReusableNullableBinary,
+    span_id: ReusableNullableBinary,
+    body_col: DirectByteArrayColumn,
+    raw_col: DirectByteArrayColumn,
+    raw_resource: FastBinaryDictBuilder,
+    raw_scope: FastBinaryDictBuilder,
+    resource_words: Vec<Vec<u64>>,
+    zero_defs: Vec<i16>,
+    ba_scratch: Vec<ByteArray>,
+    prev_attr_bytes: Vec<u8>,
+    prev_attr_chunk: usize,
+    sev_last_raw: Vec<u8>,
+    sev_last_key: Option<i32>,
+    sev_last_fallback_num: u8,
+    row_count: usize,
+    raw_wire_bytes: u64,
+    min_ts_unix_ns: u64,
+    first_hour: i64,
+    total_body_bytes: usize,
+}
+
+impl LogParquetEncoder {
+    fn new() -> Self {
+        Self {
+            schema: log_arrow_schema(),
+            compressor: None,
+            zstd_scratch: Vec::new(),
+            time_unix_nano: Vec::new(),
+            observed_time_unix_nano: Vec::new(),
+            severity_number: Vec::new(),
+            severity_text: FastStringDictBuilder::with_capacity(0, 32, 256),
+            service_name: FastStringDictBuilder::with_capacity(0, 64, 1024),
+            trace_id: ReusableNullableBinary::new(),
+            span_id: ReusableNullableBinary::new(),
+            body_col: DirectByteArrayColumn::new(true, MAX_KEPT_BODY_COL),
+            raw_col: DirectByteArrayColumn::new(false, MAX_KEPT_RAW_COL),
+            raw_resource: FastBinaryDictBuilder::with_capacity(64, 4096),
+            raw_scope: FastBinaryDictBuilder::with_capacity(16, 256),
+            resource_words: Vec::new(),
+            zero_defs: Vec::new(),
+            ba_scratch: Vec::new(),
+            prev_attr_bytes: Vec::new(),
+            prev_attr_chunk: usize::MAX,
+            sev_last_raw: Vec::new(),
+            sev_last_key: None,
+            sev_last_fallback_num: 0,
+            row_count: 0,
+            raw_wire_bytes: 0,
+            min_ts_unix_ns: 0,
+            first_hour: 0,
+            total_body_bytes: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.time_unix_nano.clear();
+        self.observed_time_unix_nano.clear();
+        self.severity_number.clear();
+        if self.time_unix_nano.capacity() > MAX_KEPT_ROW_CAP {
+            self.time_unix_nano.shrink_to(65_536);
+        }
+        if self.observed_time_unix_nano.capacity() > MAX_KEPT_ROW_CAP {
+            self.observed_time_unix_nano.shrink_to(65_536);
+        }
+        if self.severity_number.capacity() > MAX_KEPT_ROW_CAP {
+            self.severity_number.shrink_to(65_536);
+        }
+        self.severity_text.clear();
+        self.service_name.clear();
+        self.trace_id.reset();
+        self.span_id.reset();
+        self.body_col.reset();
+        self.raw_col.reset();
+        self.raw_resource.clear();
+        self.raw_scope.clear();
+        self.resource_words.clear();
+        if self.zero_defs.capacity() > MAX_KEPT_ROW_CAP {
+            self.zero_defs.clear();
+            self.zero_defs.shrink_to(65_536);
+        }
+        self.ba_scratch.clear();
+        if self.ba_scratch.capacity() > MAX_KEPT_ROW_CAP {
+            self.ba_scratch.shrink_to(65_536);
+        }
+        self.prev_attr_bytes.clear();
+        self.prev_attr_chunk = usize::MAX;
+        self.sev_last_raw.clear();
+        self.sev_last_key = None;
+        self.sev_last_fallback_num = 0;
+        self.row_count = 0;
+        self.raw_wire_bytes = 0;
+        self.min_ts_unix_ns = 0;
+        self.first_hour = 0;
+        self.total_body_bytes = 0;
+        if self.zstd_scratch.capacity() > MAX_KEPT_ZSTD_SCRATCH {
+            self.zstd_scratch.clear();
+            self.zstd_scratch.shrink_to(4 * 1024 * 1024 + 256 * 1024);
+        }
+    }
+
+    fn ensure_compressor(
+        &mut self,
+        zstd_level: i32,
+    ) -> Result<(ZstdLevel, zstd::bulk::Compressor<'static>), ColdTapError> {
+        let level =
+            ZstdLevel::try_new(zstd_level).map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+        if let Some((cur, comp)) = self.compressor.take()
+            && cur == zstd_level
+        {
+            return Ok((level, comp));
+        }
+        let comp = zstd::bulk::Compressor::new(zstd_level)
+            .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+        Ok((level, comp))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn encode_single_hour(
+        &mut self,
+        parts: &mut [(Bytes, bool)],
+        expected_rows: usize,
+        pii: &mut ColdPiiState,
+        zstd_level: i32,
+        meta: Option<KeyValue>,
+        index: &mut IndexScratch,
+        now_ns: u64,
+        last_parquet_len: usize,
+    ) -> Result<SingleHourOutcome, ColdTapError> {
+        self.reset();
+        let (level, mut comp) = self.ensure_compressor(zstd_level)?;
+        index.words.reset();
+        index.trigrams.clear();
+
+        let cap = expected_rows.clamp(1, 65_536);
+        self.time_unix_nano.reserve(cap);
+        self.observed_time_unix_nano.reserve(cap);
+        self.severity_number.reserve(cap);
+        self.severity_text.keys.reserve(cap);
+        self.service_name.keys.reserve(cap);
+        let page_rows_est = expected_rows.min(CHUNK_ROWS);
+        if self.body_col.page_buf.capacity() == 0 {
+            self.body_col.page_buf.reserve(
+                page_rows_est
+                    .saturating_mul(768)
+                    .clamp(4096, LOG_PAGE_MAX_BYTES),
+            );
+        }
+        if self.raw_col.page_buf.capacity() == 0 {
+            self.raw_col.page_buf.reserve(
+                page_rows_est
+                    .saturating_mul(160)
+                    .clamp(4096, LOG_PAGE_MAX_BYTES),
+            );
+        }
+        if self.body_col.col_buf.capacity() == 0 && expected_rows >= 256 {
+            self.body_col.col_buf.reserve(
+                expected_rows
+                    .saturating_mul(64)
+                    .clamp(65_536, 4 * 1024 * 1024),
+            );
+        }
+        if self.raw_col.col_buf.capacity() == 0 && expected_rows >= 256 {
+            self.raw_col.col_buf.reserve(
+                expected_rows
+                    .saturating_mul(32)
+                    .clamp(32_768, 2 * 1024 * 1024),
+            );
+        }
+
+        let now_ns_i64 = i64::try_from(now_ns).unwrap_or(i64::MAX);
+        let mut multi_hour = false;
+        let mut parquet_err: Option<ColdTapError> = None;
+
+        for (wire, is_masked) in parts {
+            if !*is_masked {
+                let masked = match pii.mask_wire(ColdSignalKind::Logs, wire) {
+                    std::borrow::Cow::Owned(buf) => Some(Bytes::from(buf)),
+                    std::borrow::Cow::Borrowed(_) => None,
+                };
+                if let Some(buf) = masked {
+                    *wire = buf;
+                }
+                *is_masked = true;
+            }
+            let outcome = self.push_otlp_logs_wire(wire, now_ns_i64, index, &mut comp);
+            match outcome {
+                LogWireOutcome::Ok | LogWireOutcome::WireErr => {}
+                LogWireOutcome::MultiHour => {
+                    multi_hour = true;
+                    break;
+                }
+                LogWireOutcome::ParquetErr(e) => {
+                    parquet_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(e) = parquet_err {
+            self.compressor = Some((zstd_level, comp));
+            self.reset();
+            return Err(e);
+        }
+        if multi_hour {
+            self.compressor = Some((zstd_level, comp));
+            self.reset();
+            return Ok(SingleHourOutcome::MultiHour);
+        }
+        if self.row_count == 0 {
+            self.compressor = Some((zstd_level, comp));
+            self.reset();
+            return Ok(SingleHourOutcome::Empty);
+        }
+
+        // Flush final partial pages for `body` and `raw_otlp_log`.
+        let flush_res = self
+            .body_col
+            .flush_page(&mut comp, &mut self.zstd_scratch)
+            .and_then(|()| self.raw_col.flush_page(&mut comp, &mut self.zstd_scratch));
+        self.compressor = Some((zstd_level, comp));
+        if let Err(e) = flush_res {
+            self.reset();
+            return Err(e);
+        }
+
+        let rows = self.row_count;
+        let raw_bytes = self.raw_wire_bytes;
+        let partition_unix_ns = if self.min_ts_unix_ns > 0 {
+            self.min_ts_unix_ns
+        } else {
+            now_ns
+        };
+        let props = self.build_props(level, rows);
+
+        let sev_arr: ArrayRef = Arc::new(self.severity_text.finish()?);
+        let svc_arr: ArrayRef = Arc::new(self.service_name.finish()?);
+        let res_arr: ArrayRef = Arc::new(self.raw_resource.finish()?);
+        let scope_arr: ArrayRef = Arc::new(self.raw_scope.finish()?);
+
+        let est_out = last_parquet_len
+            .max(self.body_col.col_buf.len() + self.raw_col.col_buf.len() + rows * 8 + 8192)
+            .clamp(4096, 32 * 1024 * 1024);
+        let mut out = Vec::with_capacity(est_out);
+
+        let zstd_comp = Compression::ZSTD(level);
+        let arrow_writer = ArrowWriter::try_new(&mut out, Arc::clone(&self.schema), Some(props))
+            .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+        let (mut file_writer, rg_factory) = arrow_writer
+            .into_serialized_writer()
+            .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+        let body_descr = file_writer
+            .schema_descr()
+            .columns()
+            .get(7)
+            .cloned()
+            .ok_or_else(|| ColdTapError::Parquet("missing body column descriptor".to_owned()))?;
+        let raw_descr = file_writer
+            .schema_descr()
+            .columns()
+            .get(8)
+            .cloned()
+            .ok_or_else(|| {
+                ColdTapError::Parquet("missing raw_otlp_log column descriptor".to_owned())
+            })?;
+        let mut col_writers = rg_factory
+            .create_column_writers(0)
+            .map_err(|e| ColdTapError::Parquet(e.to_string()))?
+            .into_iter();
+        let next_cw = |iter: &mut std::vec::IntoIter<ArrowColumnWriter>| {
+            iter.next()
+                .ok_or_else(|| ColdTapError::Parquet("missing arrow column writer".to_owned()))
+        };
+
+        {
+            let mut rg_writer = file_writer
+                .next_row_group()
+                .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+
+            // 0: time_unix_nano
+            let _ = next_cw(&mut col_writers)?;
+            {
+                let mut col = rg_writer
+                    .next_column()
+                    .map_err(|e| ColdTapError::Parquet(e.to_string()))?
+                    .ok_or_else(|| ColdTapError::Parquet("missing time_unix_nano".to_owned()))?;
+                col.typed::<ParquetInt64Type>()
+                    .write_batch(&self.time_unix_nano, None, None)
+                    .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+                col.close()
+                    .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+            }
+
+            // 1: observed_time_unix_nano
+            let _ = next_cw(&mut col_writers)?;
+            {
+                let mut col = rg_writer
+                    .next_column()
+                    .map_err(|e| ColdTapError::Parquet(e.to_string()))?
+                    .ok_or_else(|| {
+                        ColdTapError::Parquet("missing observed_time_unix_nano".to_owned())
+                    })?;
+                col.typed::<ParquetInt64Type>()
+                    .write_batch(&self.observed_time_unix_nano, None, None)
+                    .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+                col.close()
+                    .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+            }
+
+            // 2: severity_number
+            let _ = next_cw(&mut col_writers)?;
+            {
+                let mut col = rg_writer
+                    .next_column()
+                    .map_err(|e| ColdTapError::Parquet(e.to_string()))?
+                    .ok_or_else(|| ColdTapError::Parquet("missing severity_number".to_owned()))?;
+                col.typed::<ParquetInt32Type>()
+                    .write_batch(&self.severity_number, None, None)
+                    .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+                col.close()
+                    .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+            }
+
+            // 3: severity_text
+            write_arrow_leaf_col(
+                next_cw(&mut col_writers)?,
+                self.schema.field(3),
+                &sev_arr,
+                &mut rg_writer,
+            )?;
+
+            // 4: service_name
+            write_arrow_leaf_col(
+                next_cw(&mut col_writers)?,
+                self.schema.field(4),
+                &svc_arr,
+                &mut rg_writer,
+            )?;
+
+            // 5: trace_id
+            let _ = next_cw(&mut col_writers)?;
+            self.trace_id.write_to_column(
+                rows,
+                &mut rg_writer,
+                &mut self.zero_defs,
+                &mut self.ba_scratch,
+            )?;
+
+            // 6: span_id
+            let _ = next_cw(&mut col_writers)?;
+            self.span_id.write_to_column(
+                rows,
+                &mut rg_writer,
+                &mut self.zero_defs,
+                &mut self.ba_scratch,
+            )?;
+
+            // 7: body (direct compressed pages)
+            let _ = next_cw(&mut col_writers)?;
+            let body_close = self.body_col.build_close_result(body_descr, zstd_comp)?;
+            rg_writer
+                .append_column(&SliceChunkReader(&self.body_col.col_buf), body_close)
+                .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+
+            // 8: raw_otlp_log (direct compressed pages)
+            let _ = next_cw(&mut col_writers)?;
+            let raw_close = self.raw_col.build_close_result(raw_descr, zstd_comp)?;
+            rg_writer
+                .append_column(&SliceChunkReader(&self.raw_col.col_buf), raw_close)
+                .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+
+            // 9: raw_resource
+            write_arrow_leaf_col(
+                next_cw(&mut col_writers)?,
+                self.schema.field(9),
+                &res_arr,
+                &mut rg_writer,
+            )?;
+
+            // 10: raw_scope
+            write_arrow_leaf_col(
+                next_cw(&mut col_writers)?,
+                self.schema.field(10),
+                &scope_arr,
+                &mut rg_writer,
+            )?;
+
+            rg_writer
+                .close()
+                .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+        }
+
+        file_writer.append_key_value_metadata(KeyValue::new(
+            LOG_BODY_ELIDED_META_KEY.to_owned(),
+            "1".to_owned(),
+        ));
+        if let Some(meta) = meta {
+            file_writer.append_key_value_metadata(meta);
+        }
+        let mut filter = BodyTokenFilter::with_body_bytes_hint(self.total_body_bytes);
+        filter.insert_trigrams(&index.trigrams);
+        file_writer.append_key_value_metadata(KeyValue::new(
+            BODY_TOKEN_FILTER_META_KEY.to_owned(),
+            filter.encode_metadata_value(),
+        ));
+        if let Some(mut layout) = index.words.finish_into(&mut index.index_bytes) {
+            layout.offset = file_writer.bytes_written() as u64;
+            file_writer
+                .write_all(&index.index_bytes)
+                .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+            file_writer.append_key_value_metadata(KeyValue::new(
+                index.words.version().meta_key().to_owned(),
+                layout.to_meta(),
+            ));
+            file_writer.append_key_value_metadata(KeyValue::new(
+                WORD_INDEX_ATTRS_META_KEY.to_owned(),
+                "1".to_owned(),
+            ));
+        }
+        file_writer
+            .close()
+            .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+
+        self.reset();
+        Ok(SingleHourOutcome::Encoded(EncodedFile {
+            parquet: Bytes::from(out),
+            rows,
+            raw_bytes,
+            partition_unix_ns,
+        }))
+    }
+
+    fn build_props(&self, level: ZstdLevel, rows: usize) -> WriterProperties {
+        let mut b = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(level))
+            .set_dictionary_enabled(true)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_write_batch_size(CHUNK_ROWS)
+            .set_data_page_row_count_limit(CHUNK_ROWS)
+            .set_data_page_size_limit(LOG_PAGE_MAX_BYTES)
+            .set_max_row_group_row_count(Some(rows.max(1)));
+
+        for name in [
+            "time_unix_nano",
+            "observed_time_unix_nano",
+            "trace_id",
+            "span_id",
+            "body",
+            "raw_otlp_log",
+        ] {
+            b = b.set_column_dictionary_enabled(ColumnPath::from(name), false);
+        }
+        for name in ["time_unix_nano", "observed_time_unix_nano"] {
+            b = b
+                .set_column_encoding(ColumnPath::from(name), Encoding::DELTA_BINARY_PACKED)
+                .set_column_compression(ColumnPath::from(name), Compression::UNCOMPRESSED);
+        }
+        b = b.set_column_compression(
+            ColumnPath::from("severity_number"),
+            Compression::UNCOMPRESSED,
+        );
+        if self.severity_text.is_small() {
+            b = b.set_column_compression(
+                ColumnPath::from("severity_text"),
+                Compression::UNCOMPRESSED,
+            );
+        }
+        if self.service_name.is_small() {
+            b = b.set_column_compression(
+                ColumnPath::from("service_name"),
+                Compression::UNCOMPRESSED,
+            );
+        }
+        if self.raw_resource.is_small() {
+            b = b.set_column_compression(
+                ColumnPath::from("raw_resource"),
+                Compression::UNCOMPRESSED,
+            );
+        }
+        if self.raw_scope.is_small() {
+            b = b.set_column_compression(ColumnPath::from("raw_scope"), Compression::UNCOMPRESSED);
+        }
+        if self.trace_id.is_all_null() {
+            b = b.set_column_compression(ColumnPath::from("trace_id"), Compression::UNCOMPRESSED);
+        }
+        if self.span_id.is_all_null() {
+            b = b.set_column_compression(ColumnPath::from("span_id"), Compression::UNCOMPRESSED);
+        }
+        b.build()
+    }
+
+    fn push_otlp_logs_wire(
+        &mut self,
+        buf: &[u8],
+        now_ns_i64: i64,
+        index: &mut IndexScratch,
+        compressor: &mut zstd::bulk::Compressor<'static>,
+    ) -> LogWireOutcome {
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let Ok((fnum, wt)) = fast_read_tag(buf, &mut pos) else {
+                return LogWireOutcome::WireErr;
+            };
+            if fnum == 1 && wt == WIRE_LEN {
+                let Ok(rl) = fast_read_len(buf, &mut pos) else {
+                    return LogWireOutcome::WireErr;
+                };
+                let outcome = self.push_resource_logs_wire(rl, now_ns_i64, index, compressor);
+                if !matches!(outcome, LogWireOutcome::Ok) {
+                    return outcome;
+                }
+            } else if skip_field(buf, &mut pos, wt).is_err() {
+                return LogWireOutcome::WireErr;
+            }
+        }
+        LogWireOutcome::Ok
+    }
+
+    fn push_resource_logs_wire(
+        &mut self,
+        rl: &[u8],
+        now_ns_i64: i64,
+        index: &mut IndexScratch,
+        compressor: &mut zstd::bulk::Compressor<'static>,
+    ) -> LogWireOutcome {
+        let mut raw_resource: &[u8] = &[];
+        let mut service_name: &[u8] = &[];
+        let mut pos = 0usize;
+        while pos < rl.len() {
+            let Ok((fnum, wt)) = fast_read_tag(rl, &mut pos) else {
+                return LogWireOutcome::WireErr;
+            };
+            if fnum == 1 && wt == WIRE_LEN {
+                let Ok(res) = fast_read_len(rl, &mut pos) else {
+                    return LogWireOutcome::WireErr;
+                };
+                raw_resource = res;
+                let Ok(svc) = extract_resource_service_name(res) else {
+                    return LogWireOutcome::WireErr;
+                };
+                if !svc.is_empty() {
+                    service_name = svc;
+                }
+            } else if skip_field(rl, &mut pos, wt).is_err() {
+                return LogWireOutcome::WireErr;
+            }
+        }
+        let svc = std::str::from_utf8(service_name)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let svc_key = self.service_name.intern(svc);
+        let svc_word_key = service_key(svc.as_bytes());
+        let res_key = self
+            .raw_resource
+            .intern_option(Some(raw_resource).filter(|b| !b.is_empty()));
+        let res_word_idx = res_key.and_then(|k| usize::try_from(k).ok());
+        if let Some(idx) = res_word_idx
+            && idx >= self.resource_words.len()
+        {
+            self.resource_words.resize_with(idx + 1, Vec::new);
+            extract_resource_word_keys(
+                raw_resource,
+                index.words.version(),
+                &mut self.resource_words[idx],
+            );
+        }
+
+        let mut last_env_chunk = usize::MAX;
+        pos = 0;
+        while pos < rl.len() {
+            let Ok((fnum, wt)) = fast_read_tag(rl, &mut pos) else {
+                return LogWireOutcome::WireErr;
+            };
+            if fnum == 2 && wt == WIRE_LEN {
+                let Ok(sl) = fast_read_len(rl, &mut pos) else {
+                    return LogWireOutcome::WireErr;
+                };
+                let outcome = self.push_scope_logs_wire(
+                    sl,
+                    svc_key,
+                    svc_word_key,
+                    res_key,
+                    res_word_idx,
+                    &mut last_env_chunk,
+                    now_ns_i64,
+                    index,
+                    compressor,
+                );
+                if !matches!(outcome, LogWireOutcome::Ok) {
+                    return outcome;
+                }
+            } else if skip_field(rl, &mut pos, wt).is_err() {
+                return LogWireOutcome::WireErr;
+            }
+        }
+        LogWireOutcome::Ok
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_scope_logs_wire(
+        &mut self,
+        sl: &[u8],
+        svc_key: i32,
+        svc_word_key: u64,
+        res_key: Option<i32>,
+        res_word_idx: Option<usize>,
+        last_env_chunk: &mut usize,
+        now_ns_i64: i64,
+        index: &mut IndexScratch,
+        compressor: &mut zstd::bulk::Compressor<'static>,
+    ) -> LogWireOutcome {
+        let mut raw_scope: &[u8] = &[];
+        let mut pos = 0usize;
+        while pos < sl.len() {
+            let Ok((fnum, wt)) = fast_read_tag(sl, &mut pos) else {
+                return LogWireOutcome::WireErr;
+            };
+            if fnum == 1 && wt == WIRE_LEN {
+                let Ok(scope) = fast_read_len(sl, &mut pos) else {
+                    return LogWireOutcome::WireErr;
+                };
+                raw_scope = scope;
+            } else if skip_field(sl, &mut pos, wt).is_err() {
+                return LogWireOutcome::WireErr;
+            }
+        }
+        let scope_key = self
+            .raw_scope
+            .intern_option(Some(raw_scope).filter(|b| !b.is_empty()));
+
+        let mut pushed = 0usize;
+        let mut outcome = LogWireOutcome::Ok;
+        pos = 0;
+        while pos < sl.len() {
+            match fast_read_tag(sl, &mut pos) {
+                Ok((2, WIRE_LEN)) => {
+                    let Ok(raw_lr) = fast_read_len(sl, &mut pos) else {
+                        outcome = LogWireOutcome::WireErr;
+                        break;
+                    };
+                    outcome = self.push_log_record_wire(
+                        raw_lr,
+                        svc_word_key,
+                        res_word_idx,
+                        last_env_chunk,
+                        now_ns_i64,
+                        index,
+                        compressor,
+                    );
+                    if matches!(outcome, LogWireOutcome::Ok) {
+                        pushed += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Ok((_, wt)) => {
+                    if skip_field(sl, &mut pos, wt).is_err() {
+                        outcome = LogWireOutcome::WireErr;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    outcome = LogWireOutcome::WireErr;
+                    break;
+                }
+            }
+        }
+        // Keep all column lengths synchronized even if a later record in the scope was truncated.
+        if pushed > 0 {
+            self.service_name.append_key_n(svc_key, pushed);
+            self.raw_resource.append_key_option_n(res_key, pushed);
+            self.raw_scope.append_key_option_n(scope_key, pushed);
+        }
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn push_log_record_wire(
+        &mut self,
+        raw: &[u8],
+        svc_word_key: u64,
+        res_word_idx: Option<usize>,
+        last_env_chunk: &mut usize,
+        now_ns_i64: i64,
+        index: &mut IndexScratch,
+        compressor: &mut zstd::bulk::Compressor<'static>,
+    ) -> LogWireOutcome {
+        let Ok(rec) = parse_log_record_wire(raw) else {
+            return LogWireOutcome::WireErr;
+        };
+
+        let ts_i64 = i64::try_from(rec.time_unix_nano).unwrap_or(i64::MAX);
+        let obs_i64 = i64::try_from(rec.observed_time_unix_nano).unwrap_or(i64::MAX);
+        let row_hour = if ts_i64 > 0 {
+            ts_i64
+        } else if obs_i64 > 0 {
+            obs_i64
+        } else {
+            now_ns_i64
+        } / HOUR_NS;
+        if self.row_count == 0 {
+            self.first_hour = row_hour;
+        } else if row_hour != self.first_hour {
+            return LogWireOutcome::MultiHour;
+        }
+
+        let ts = if rec.time_unix_nano > 0 {
+            rec.time_unix_nano
+        } else {
+            rec.observed_time_unix_nano
+        };
+        let is_first = self.row_count == 0 || self.min_ts_unix_ns == 0;
+        if is_first || (ts > 0 && ts < self.min_ts_unix_ns) {
+            self.min_ts_unix_ns = ts;
+        }
+
+        // Cache severity_text raw bytes -> dict key + fallback severity number to avoid per-log UTF-8 checks.
+        let mut severity_number = rec.severity_number;
+        let sev_key = if let Some(key) = self.sev_last_key
+            && self.sev_last_raw.as_slice() == rec.severity_text
+        {
+            if severity_number == 0 {
+                severity_number = self.sev_last_fallback_num;
+            }
+            key
+        } else {
+            let sev_str = std::str::from_utf8(rec.severity_text).unwrap_or("");
+            let fallback_num = if sev_str.is_empty() {
+                0
+            } else {
+                severity_named(sev_str).unwrap_or(0)
+            };
+            let key = self.severity_text.intern(sev_str);
+            self.sev_last_raw.clear();
+            self.sev_last_raw.extend_from_slice(rec.severity_text);
+            self.sev_last_key = Some(key);
+            self.sev_last_fallback_num = fallback_num;
+            if severity_number == 0 {
+                severity_number = fallback_num;
+            }
+            key
+        };
+
+        // Word index + trigrams + ASCII check in one pass.
+        index.words.next_row();
+        let chunk = self.row_count / CHUNK_ROWS;
+        if *last_env_chunk != chunk {
+            *last_env_chunk = chunk;
+            index.words.add_key(svc_word_key);
+            if let Some(idx) = res_word_idx
+                && let Some(keys) = self.resource_words.get(idx)
+            {
+                for &k in keys {
+                    index.words.add_key(k);
+                }
+            }
+        }
+        if !rec.trace_id.is_empty()
+            && let Some(key) = trace_id_key(rec.trace_id)
+        {
+            index.words.add_key(key);
+        }
+
+        let body_is_ascii = index
+            .words
+            .add_body_with_trigrams(rec.body, &mut index.trigrams);
+        self.total_body_bytes += rec.body.len();
+        add_json_escaped_words(rec.body, &mut index.words);
+
+        if !rec.attr_slice.is_empty()
+            && (self.prev_attr_chunk != chunk || self.prev_attr_bytes.as_slice() != rec.attr_slice)
+        {
+            index_log_attributes_slice(rec.attr_slice, &mut index.words);
+            if rec.attr_slice.len() <= MAX_PREV_ATTR_BYTES {
+                self.prev_attr_bytes.clear();
+                self.prev_attr_bytes.extend_from_slice(rec.attr_slice);
+                self.prev_attr_chunk = chunk;
+            } else {
+                self.prev_attr_chunk = usize::MAX;
+            }
+        }
+
+        // Write `body` and `raw_otlp_log` straight into uncompressed PLAIN page buffers.
+        if body_is_ascii || std::str::from_utf8(rec.body).is_ok() {
+            self.body_col.push(rec.body);
+            self.raw_col.push_elided(raw, rec.elide_range);
+        } else {
+            // Invalid UTF-8: store lossy UTF-8 in `body` and keep exact unelided bytes in `raw_otlp_log`.
+            let lossy = String::from_utf8_lossy(rec.body);
+            self.body_col.push(lossy.as_bytes());
+            self.raw_col.push(raw);
+        }
+
+        if self.body_col.should_flush()
+            && let Err(e) = self.body_col.flush_page(compressor, &mut self.zstd_scratch)
+        {
+            return LogWireOutcome::ParquetErr(e);
+        }
+        if self.raw_col.should_flush()
+            && let Err(e) = self.raw_col.flush_page(compressor, &mut self.zstd_scratch)
+        {
+            return LogWireOutcome::ParquetErr(e);
+        }
+
+        self.time_unix_nano.push(ts_i64);
+        self.observed_time_unix_nano.push(obs_i64);
+        self.severity_number.push(i32::from(severity_number));
+        self.severity_text.keys.push(sev_key);
+        self.trace_id.push(rec.trace_id);
+        self.span_id.push(rec.span_id);
+
+        self.row_count += 1;
+        self.raw_wire_bytes = self
+            .raw_wire_bytes
+            .saturating_add((48 + rec.body.len() + raw.len()) as u64);
+        LogWireOutcome::Ok
+    }
 }
 
 /// Format Hive/Athena UTC time-partitioned Parquet object key for traces:
@@ -2369,7 +4268,7 @@ pub(crate) fn open_object_store(
     account: Option<(&str, &str)>,
 ) -> Result<(Arc<dyn ObjectStore>, String), ColdTapError> {
     let dest = cfg.destination.trim();
-    if let Some(raw_path) = dest.strip_prefix("file://") {
+    if let Some(raw_path) = crate::config::local_path(dest) {
         let dir = PathBuf::from(raw_path);
         std::fs::create_dir_all(&dir)
             .map_err(|e| ColdTapError::Store(format!("create_dir_all({}): {e}", dir.display())))?;
@@ -3121,6 +5020,7 @@ struct Encoder {
     pii: ColdPiiState,
     zstd_level: i32,
     index: IndexScratch,
+    log_files: LogParquetEncoder,
     last_parquet_len: usize,
 }
 
@@ -3157,6 +5057,29 @@ impl Encoder {
     ) -> Result<Vec<EncodedFile>, ColdTapError> {
         let arrived = collected.arrived.take();
         let meta = arrived.and_then(|arrived| arrived.to_meta());
+        if kind == ColdSignalKind::Logs {
+            match self.log_files.encode_single_hour(
+                &mut collected.parts,
+                collected.rows,
+                &mut self.pii,
+                self.zstd_level,
+                meta.clone(),
+                &mut self.index,
+                unix_now_ns(),
+                self.last_parquet_len,
+            )? {
+                SingleHourOutcome::Empty => return Ok(Vec::new()),
+                SingleHourOutcome::Encoded(file) => {
+                    self.last_parquet_len =
+                        file.parquet.len().saturating_add(file.parquet.len() / 8);
+                    if self.index.index_bytes.capacity() > 8 * 1024 * 1024 {
+                        self.index.index_bytes.shrink_to(2 * 1024 * 1024);
+                    }
+                    return Ok(vec![file]);
+                }
+                SingleHourOutcome::MultiHour => {}
+            }
+        }
         let Some(flushed) = self.build(kind, collected)? else {
             return Ok(Vec::new());
         };
@@ -3675,6 +5598,7 @@ pub fn spawn_cold_tap_with_store_and_pii(
                 pii: ColdPiiState::new(cfg.archive_raw, pii_rx.clone()),
                 zstd_level: cfg.zstd_level,
                 index: IndexScratch::new_v2(),
+                log_files: LogParquetEncoder::new(),
                 last_parquet_len: 0,
             });
         let encoders: Vec<_> = encoders.collect();
@@ -5254,5 +7178,1600 @@ mod tests {
             filter.insert_trigrams(&trigrams);
             assert!(filter.might_contain_literal(std::str::from_utf8(word).unwrap()));
         }
+    }
+
+    fn test_log_files(zstd_level: i32) -> Encoder {
+        Encoder {
+            pii: ColdPiiState::new(true, None),
+            zstd_level,
+            index: IndexScratch::new_v2(),
+            log_files: LogParquetEncoder::new(),
+            last_parquet_len: 0,
+        }
+    }
+
+    fn make_kv_str_wire(k: &[u8], v: &[u8]) -> Vec<u8> {
+        let mut any = Vec::new();
+        append_len_field(1, v, &mut any);
+        let mut kv = Vec::new();
+        append_len_field(1, k, &mut kv);
+        append_len_field(2, &any, &mut kv);
+        kv
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_log_record_wire(
+        ts_ns: u64,
+        obs_ns: u64,
+        sev_num: u8,
+        sev_text: &[u8],
+        body: &[u8],
+        trace_id: &[u8],
+        span_id: &[u8],
+        attrs: &[(&[u8], &[u8])],
+    ) -> Vec<u8> {
+        let mut lr = Vec::new();
+        if ts_ns != 0 {
+            lr.push((1 << 3) | WIRE_I64);
+            lr.extend_from_slice(&ts_ns.to_le_bytes());
+        }
+        if obs_ns != 0 {
+            lr.push((11 << 3) | WIRE_I64);
+            lr.extend_from_slice(&obs_ns.to_le_bytes());
+        }
+        if sev_num != 0 {
+            lr.push(2 << 3);
+            encode_varint(u64::from(sev_num), &mut lr);
+        }
+        if !sev_text.is_empty() {
+            append_len_field(3, sev_text, &mut lr);
+        }
+        let mut any = Vec::new();
+        append_len_field(1, body, &mut any);
+        append_len_field(5, &any, &mut lr);
+        for &(k, v) in attrs {
+            append_len_field(6, &make_kv_str_wire(k, v), &mut lr);
+        }
+        if !trace_id.is_empty() {
+            append_len_field(9, trace_id, &mut lr);
+        }
+        if !span_id.is_empty() {
+            append_len_field(10, span_id, &mut lr);
+        }
+        lr
+    }
+
+    fn wrap_resource_logs_wire(
+        service: &[u8],
+        res_attrs: &[(&[u8], &[u8])],
+        scope: &[u8],
+        records: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut res = Vec::new();
+        if !service.is_empty() {
+            append_len_field(1, &make_kv_str_wire(b"service.name", service), &mut res);
+        }
+        for &(k, v) in res_attrs {
+            append_len_field(1, &make_kv_str_wire(k, v), &mut res);
+        }
+        let mut sl = Vec::new();
+        if !scope.is_empty() {
+            append_len_field(1, scope, &mut sl);
+        }
+        for lr in records {
+            append_len_field(2, lr, &mut sl);
+        }
+        let mut rl = Vec::new();
+        if !res.is_empty() {
+            append_len_field(1, &res, &mut rl);
+        }
+        append_len_field(2, &sl, &mut rl);
+        let mut req = Vec::new();
+        append_len_field(1, &rl, &mut req);
+        req
+    }
+
+    fn read_all_parquet_batches(pq: Bytes, batch_size: usize) -> RecordBatch {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(pq)
+            .unwrap()
+            .with_batch_size(batch_size.max(1))
+            .build()
+            .unwrap();
+        let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+        assert_eq!(batches.len(), 1);
+        batches.into_iter().next().unwrap()
+    }
+
+    fn kv_meta_map(
+        meta: &parquet::file::metadata::ParquetMetaData,
+    ) -> HashMap<String, Option<String>> {
+        meta.file_metadata()
+            .key_value_metadata()
+            .map(|kvs| {
+                kvs.iter()
+                    .map(|kv| (kv.key.clone(), kv.value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn word_index_includes_attribute_and_escaped_json_words() {
+        let ts = 1_736_935_200_000_000_000u64;
+        let body = br#"{"country":"\u0044\u0045","msg":"hello\nphoenix_token"}"#;
+        let lr = make_log_record_wire(
+            ts,
+            ts,
+            9,
+            b"INFO",
+            body,
+            b"",
+            b"",
+            &[(b"region", b"canary_region_west")],
+        );
+        let wire =
+            wrap_resource_logs_wire(b"api", &[(b"k8s.cluster", b"cluster_aurora")], b"", &[lr]);
+
+        let mut batcher = LogArrowBatcher::new(8, 65_536, Duration::ZERO);
+        batcher.push_otlp_logs_wire(&wire, Instant::now()).unwrap();
+        let flushed = batcher.finish_batch(ts).unwrap().unwrap();
+        let old_pq = encode_parquet_zstd(&flushed.batch, 1).unwrap();
+
+        let mut enc = test_log_files(1);
+        let files = enc
+            .encode(
+                ColdSignalKind::Logs,
+                Collected {
+                    parts: vec![(Bytes::from(wire), true)],
+                    rows: 1,
+                    ..Collected::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let new_pq = files[0].parquet.clone();
+
+        for (label, pq) in [("arrow_writer", old_pq), ("direct_encoder", new_pq)] {
+            let reader = ParquetRecordBatchReaderBuilder::try_new(pq.clone()).unwrap();
+            let kvs = kv_meta_map(reader.metadata());
+            assert_eq!(
+                kvs.get(WORD_INDEX_ATTRS_META_KEY)
+                    .and_then(Option::as_deref),
+                Some("1"),
+                "{label}"
+            );
+            let layout = crate::word_index::WordIndexLayout::from_meta(
+                kvs.get(crate::word_index::WORD_INDEX_META_KEY_V2)
+                    .and_then(Option::as_deref)
+                    .unwrap(),
+                1,
+                pq.len() as u64,
+            )
+            .unwrap();
+            for present in [
+                b"canary_region_west".as_slice(),
+                b"cluster_aurora",
+                b"de",
+                b"phoenix_token",
+            ] {
+                let mut key = None;
+                for_each_word_v2(present, |k| key = Some(k));
+                let key = key.unwrap();
+                let r = layout.range(key);
+                let mut keep = vec![true];
+                layout.keep_chunks_with(
+                    key,
+                    &pq[usize::try_from(r.start).unwrap()..usize::try_from(r.end).unwrap()],
+                    &mut keep,
+                );
+                assert!(keep[0], "{label}: expected word index hit for {present:?}");
+            }
+            let mut absent_key = None;
+            for_each_word_v2(b"definitely_missing_xyz_9981", |k| absent_key = Some(k));
+            let absent_key = absent_key.unwrap();
+            let r = layout.range(absent_key);
+            let mut keep = vec![true];
+            layout.keep_chunks_with(
+                absent_key,
+                &pq[usize::try_from(r.start).unwrap()..usize::try_from(r.end).unwrap()],
+                &mut keep,
+            );
+            assert!(!keep[0], "{label}: unexpected hit for absent word");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn direct_log_files_matches_arrow_writer_rows_stats_and_search() {
+        let base_ts: u64 = 1_736_935_200_000_000_000;
+        let total_rows = CHUNK_ROWS + 120; // > 1 page (2,168 rows)
+        let mut records_a = Vec::new();
+        let mut records_b = Vec::new();
+        for i in 0..total_rows {
+            let ts = base_ts + (i as u64) * 10_000;
+            let obs = ts + 500;
+            let is_err = i.is_multiple_of(17);
+            let (sev_num, sev_text): (u8, &[u8]) = if is_err {
+                (17, b"ERROR")
+            } else if i.is_multiple_of(5) {
+                (0, b"WARN")
+            } else {
+                (9, b"INFO")
+            };
+            let tid = if i.is_multiple_of(3) {
+                let mut t = [0u8; 16];
+                t[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                t.to_vec()
+            } else {
+                Vec::new()
+            };
+            let sid = if i.is_multiple_of(3) {
+                (i as u64 + 1).to_be_bytes().to_vec()
+            } else {
+                Vec::new()
+            };
+            let body = if i == 42 {
+                format!(
+                    r#"{{"action":"block","user":"alice","msg":"caf\u00e9 line\nneedle_unique_42","pad":"{}"}}"#,
+                    "z".repeat(80)
+                )
+            } else if i == CHUNK_ROWS + 15 {
+                format!(
+                    "firewall deny src=10.1.2.3 dst=10.9.9.9 port=443 page_two_marker {}",
+                    "w".repeat(90)
+                )
+            } else {
+                format!(
+                    r#"{{"action":"{}","latency_ms":{},"host":"fw-{:02}","pad":"{}"}}"#,
+                    if is_err { "deny" } else { "allow" },
+                    (i % 250) + 10,
+                    i % 7,
+                    "a".repeat(72)
+                )
+            };
+            let country: &[u8] = if i.is_multiple_of(11) { b"DE" } else { b"US" };
+            let lr = make_log_record_wire(
+                ts,
+                obs,
+                sev_num,
+                sev_text,
+                body.as_bytes(),
+                &tid,
+                &sid,
+                &[(b"country", country), (b"rule", b"fw-edge")],
+            );
+            if i < CHUNK_ROWS / 2 {
+                records_a.push(lr);
+            } else {
+                records_b.push(lr);
+            }
+        }
+        let wire_a = wrap_resource_logs_wire(
+            b"edge-fw",
+            &[(b"region", b"eu-central")],
+            b"\x0a\x07fw-core",
+            &records_a,
+        );
+        let wire_b = wrap_resource_logs_wire(
+            b"payments-gw",
+            &[(b"region", b"us-east")],
+            b"\x0a\x07gw-core",
+            &records_b,
+        );
+
+        // Old path: LogArrowBatcher + ArrowWriter (`encode_parquet_zstd`).
+        let mut batcher = LogArrowBatcher::new(total_rows + 16, 64 * 1024 * 1024, Duration::ZERO);
+        let now = Instant::now();
+        batcher.push_otlp_logs_wire(&wire_a, now).unwrap();
+        batcher.push_otlp_logs_wire(&wire_b, now).unwrap();
+        let flushed = batcher.finish_batch(base_ts).unwrap().unwrap();
+        let old_pq = encode_parquet_zstd(&flushed.batch, 3).unwrap();
+
+        // New path: direct `Encoder::encode` (`LogParquetEncoder`).
+        let mut enc = test_log_files(3);
+        let files = enc
+            .encode(
+                ColdSignalKind::Logs,
+                Collected {
+                    parts: vec![(Bytes::from(wire_a), true), (Bytes::from(wire_b), true)],
+                    rows: total_rows,
+                    ..Collected::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rows, total_rows);
+        assert_eq!(files[0].partition_unix_ns, base_ts);
+        let new_pq = files[0].parquet.clone();
+
+        // 1. Compare decoded Arrow schema and every row & column value.
+        let old_rb = read_all_parquet_batches(old_pq.clone(), total_rows + 16);
+        let new_rb = read_all_parquet_batches(new_pq.clone(), total_rows + 16);
+        assert_eq!(new_rb.schema(), old_rb.schema());
+        assert_eq!(new_rb.num_rows(), total_rows);
+        assert_eq!(new_rb, old_rb);
+
+        // 2. Compare Parquet metadata, statistics, page index, and KV flags.
+        let old_meta = parquet::file::metadata::ParquetMetaDataReader::new()
+            .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Required)
+            .parse_and_finish(&old_pq)
+            .unwrap();
+        let new_meta = parquet::file::metadata::ParquetMetaDataReader::new()
+            .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Required)
+            .parse_and_finish(&new_pq)
+            .unwrap();
+        assert_eq!(new_meta.num_row_groups(), 1);
+        assert_eq!(old_meta.num_row_groups(), 1);
+        let old_group = old_meta.row_group(0);
+        let new_group = new_meta.row_group(0);
+        assert_eq!(new_group.num_rows(), old_group.num_rows());
+        assert_eq!(new_group.num_columns(), old_group.num_columns());
+        for col_idx in 0..old_group.num_columns() {
+            let oc = old_group.column(col_idx);
+            let nc = new_group.column(col_idx);
+            assert_eq!(nc.num_values(), oc.num_values(), "col {col_idx}");
+            assert_eq!(nc.compression(), oc.compression(), "col {col_idx}");
+            assert_eq!(nc.statistics(), oc.statistics(), "col {col_idx}");
+            assert_eq!(
+                nc.unencoded_byte_array_data_bytes(),
+                oc.unencoded_byte_array_data_bytes(),
+                "col {col_idx}"
+            );
+        }
+
+        let old_pages = old_meta.page_index().unwrap();
+        let new_pages = new_meta.page_index().unwrap();
+        for col_idx in [7usize, 8usize] {
+            assert_eq!(
+                new_pages.column_index(0, col_idx),
+                old_pages.column_index(0, col_idx),
+                "column_index col {col_idx}"
+            );
+            let old_off = old_pages.offset_index(0, col_idx).unwrap();
+            let new_off = new_pages.offset_index(0, col_idx).unwrap();
+            let old_rows: Vec<i64> = old_off
+                .page_locations
+                .iter()
+                .map(|p| p.first_row_index)
+                .collect();
+            let new_rows: Vec<i64> = new_off
+                .page_locations
+                .iter()
+                .map(|p| p.first_row_index)
+                .collect();
+            assert_eq!(
+                new_rows, old_rows,
+                "offset_index first_row_index col {col_idx}"
+            );
+            assert_eq!(
+                new_off.unencoded_byte_array_data_bytes, old_off.unencoded_byte_array_data_bytes,
+                "offset_index unencoded_bytes col {col_idx}"
+            );
+        }
+
+        let old_kvs = kv_meta_map(&old_meta);
+        let new_kvs = kv_meta_map(&new_meta);
+        for key in [
+            LOG_BODY_ELIDED_META_KEY,
+            WORD_INDEX_ATTRS_META_KEY,
+            BODY_TOKEN_FILTER_META_KEY,
+        ] {
+            assert_eq!(new_kvs.get(key), old_kvs.get(key), "kv {key}");
+        }
+        assert!(new_kvs.contains_key(crate::word_index::WORD_INDEX_META_KEY_V2));
+
+        // 3. Compare live search results on both files across exact word, regex, dynamic field,
+        //    stats/group-by, and sort queries.
+        let dir_old = fresh_cold_temp_dir("diff-search-old");
+        let dir_new = fresh_cold_temp_dir("diff-search-new");
+        let rel = format_signal_partition_key("", "logs", "cmp", base_ts, 1, 1);
+        for (root, bytes) in [(&dir_old, &old_pq), (&dir_new, &new_pq)] {
+            let path = root.join(&rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+        }
+        let src_old = format!("file://{}", dir_old.display());
+        let src_new = format!("file://{}", dir_new.display());
+        let queries = [
+            ("", "needle_unique_42", ""),
+            ("", "page_two_marker", ""),
+            ("country=DE action=block", "", ""),
+            ("service=payments-gw severity>=ERROR", "", ""),
+            (
+                "region=eu-central | stats count(), avg(latency_ms) by country | sort -count",
+                "",
+                "",
+            ),
+            (
+                "country=DE | fields time, service, host, latency_ms | sort -latency_ms | limit 10",
+                "",
+                "",
+            ),
+            ("", "", "page_two_marker"),
+        ];
+        for (q, word, regex) in queries {
+            let r_old = crate::search::execute_search(&crate::search::SearchRequest {
+                source: src_old.clone(),
+                query: q.to_owned(),
+                word: word.to_owned(),
+                body_regex: regex.to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let r_new = crate::search::execute_search(&crate::search::SearchRequest {
+                source: src_new.clone(),
+                query: q.to_owned(),
+                word: word.to_owned(),
+                body_regex: regex.to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            assert_eq!(r_new.rows_matched, r_old.rows_matched, "q={q} word={word}");
+            assert_eq!(r_new.hits, r_old.hits, "q={q} word={word}");
+            assert_eq!(r_new.stats_rows, r_old.stats_rows, "q={q} word={word}");
+        }
+
+        let _ = fs::remove_dir_all(&dir_old);
+        let _ = fs::remove_dir_all(&dir_new);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn direct_log_files_handles_edge_cases() {
+        let base_ts: u64 = 1_736_935_200_000_000_000;
+        let mut enc = test_log_files(1);
+
+        // 1. Empty batch returns empty Vec.
+        let empty = enc
+            .encode(ColdSignalKind::Logs, Collected::default())
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // 2. Invalid UTF-8 & empty logs: lossy body, unelided raw_otlp_log, lossless restore.
+        let bad_lr = make_log_record_wire(
+            base_ts,
+            base_ts,
+            9,
+            b"INFO",
+            b"bad \xff\xfe\xc3\x28 bytes",
+            b"",
+            b"",
+            &[],
+        );
+        let empty_lr = make_log_record_wire(base_ts + 1, 0, 0, b"", b"", b"", b"", &[]);
+        let wire_utf8 =
+            wrap_resource_logs_wire(b"utf8-svc", &[], b"", &[bad_lr.clone(), empty_lr.clone()]);
+        let files = enc
+            .encode(
+                ColdSignalKind::Logs,
+                Collected {
+                    parts: vec![(Bytes::from(wire_utf8), true)],
+                    rows: 2,
+                    ..Collected::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let rb = read_all_parquet_batches(files[0].parquet.clone(), 8);
+        assert_eq!(rb.num_rows(), 2);
+        let bodies = rb.column_by_name("body").unwrap().as_string::<i32>();
+        let raws = rb
+            .column_by_name("raw_otlp_log")
+            .unwrap()
+            .as_binary::<i32>();
+        assert!(bodies.value(0).contains('\u{FFFD}'));
+        assert_eq!(raws.value(0), bad_lr.as_slice());
+        assert_eq!(bodies.value(1), "");
+        let mut scratch = Vec::new();
+        assert_eq!(
+            restore_log_body(raws.value(0), bodies.value(0).as_bytes(), &mut scratch),
+            bad_lr.as_slice()
+        );
+        assert_eq!(
+            restore_log_body(raws.value(1), bodies.value(1).as_bytes(), &mut scratch),
+            empty_lr.as_slice()
+        );
+
+        // 3. Logs of 1 MiB each (5 logs > 4 MiB page limit) split cleanly across multiple pages
+        //    and buffers remain bounded after reset.
+        let big_body = "M".repeat(1024 * 1024);
+        let big_records: Vec<Vec<u8>> = (0..5u64)
+            .map(|i| {
+                make_log_record_wire(
+                    base_ts + i * 1_000,
+                    base_ts + i * 1_000,
+                    9,
+                    b"INFO",
+                    big_body.as_bytes(),
+                    b"",
+                    b"",
+                    &[],
+                )
+            })
+            .collect();
+        let big_wire = wrap_resource_logs_wire(b"big-svc", &[], b"", &big_records);
+        let big_files = enc
+            .encode(
+                ColdSignalKind::Logs,
+                Collected {
+                    parts: vec![(Bytes::from(big_wire), true)],
+                    rows: 5,
+                    ..Collected::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(big_files.len(), 1);
+        let big_meta = parquet::file::metadata::ParquetMetaDataReader::new()
+            .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Required)
+            .parse_and_finish(&big_files[0].parquet)
+            .unwrap();
+        let body_off = big_meta.page_index().unwrap().offset_index(0, 7).unwrap();
+        assert!(body_off.page_locations.len() >= 2);
+        let big_rb = read_all_parquet_batches(big_files[0].parquet.clone(), 16);
+        assert_eq!(big_rb.num_rows(), 5);
+        for r in 0..5 {
+            assert_eq!(
+                big_rb
+                    .column_by_name("body")
+                    .unwrap()
+                    .as_string::<i32>()
+                    .value(r)
+                    .len(),
+                1024 * 1024
+            );
+        }
+        assert!(enc.log_files.body_col.page_buf.capacity() <= MAX_KEPT_PAGE_BUF);
+
+        // 4. One log per file across multiple sequential files reusing the same encoder.
+        for i in 0..4u64 {
+            let lr = make_log_record_wire(
+                base_ts + i * 1_000_000,
+                base_ts + i * 1_000_000,
+                9,
+                b"INFO",
+                format!("single-log-{i}").as_bytes(),
+                b"",
+                b"",
+                &[],
+            );
+            let wire = wrap_resource_logs_wire(b"one-svc", &[], b"", &[lr]);
+            let one_files = enc
+                .encode(
+                    ColdSignalKind::Logs,
+                    Collected {
+                        parts: vec![(Bytes::from(wire), true)],
+                        rows: 1,
+                        ..Collected::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(one_files.len(), 1);
+            let rb = read_all_parquet_batches(one_files[0].parquet.clone(), 4);
+            assert_eq!(rb.num_rows(), 1);
+            assert_eq!(
+                rb.column_by_name("body")
+                    .unwrap()
+                    .as_string::<i32>()
+                    .value(0),
+                format!("single-log-{i}")
+            );
+        }
+
+        // 5. Many services (> 64 switches `service_name` from UNCOMPRESSED to ZSTD).
+        let mut many_parts = Vec::new();
+        for i in 0..70usize {
+            let svc = format!("svc-{i:03}");
+            let lr = make_log_record_wire(
+                base_ts + i as u64,
+                base_ts + i as u64,
+                9,
+                b"INFO",
+                format!("hello from {svc}").as_bytes(),
+                b"",
+                b"",
+                &[],
+            );
+            many_parts.push((
+                Bytes::from(wrap_resource_logs_wire(svc.as_bytes(), &[], b"", &[lr])),
+                true,
+            ));
+        }
+        let many_files = enc
+            .encode(
+                ColdSignalKind::Logs,
+                Collected {
+                    parts: many_parts,
+                    rows: 70,
+                    ..Collected::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(many_files.len(), 1);
+        let many_meta = parquet::file::metadata::ParquetMetaDataReader::new()
+            .parse_and_finish(&many_files[0].parquet)
+            .unwrap();
+        assert!(matches!(
+            many_meta.row_group(0).column(4).compression(),
+            Compression::ZSTD(_)
+        ));
+        let many_rb = read_all_parquet_batches(many_files[0].parquet.clone(), 100);
+        assert_eq!(many_rb.num_rows(), 70);
+        assert_eq!(dict_str_at(&many_rb, "service_name", 69), "svc-069");
+
+        // 6. Records with unknown protobuf fields (varint, i64, len, i32) at every nesting level.
+        let mut unk = Vec::new();
+        encode_varint((99u64 << 3) | u64::from(WIRE_VARINT), &mut unk);
+        encode_varint(12345, &mut unk);
+        encode_varint((98u64 << 3) | u64::from(WIRE_I64), &mut unk);
+        unk.extend_from_slice(&0xDEAD_BEEF_u64.to_le_bytes());
+        append_len_field(97, b"unknown-bytes", &mut unk);
+        encode_varint((96u64 << 3) | 5, &mut unk);
+        unk.extend_from_slice(&42u32.to_le_bytes());
+
+        let mut lr_unk = unk.clone();
+        lr_unk.extend_from_slice(&make_log_record_wire(
+            base_ts,
+            base_ts,
+            13,
+            b"WARN",
+            b"kept-with-unknown-fields",
+            b"",
+            b"",
+            &[(b"k", b"v")],
+        ));
+        let mut sl_unk = unk.clone();
+        append_len_field(2, &lr_unk, &mut sl_unk);
+        let mut rl_unk = unk.clone();
+        let mut res_unk = unk.clone();
+        append_len_field(
+            1,
+            &make_kv_str_wire(b"service.name", b"unk-svc"),
+            &mut res_unk,
+        );
+        append_len_field(1, &res_unk, &mut rl_unk);
+        append_len_field(2, &sl_unk, &mut rl_unk);
+        let mut unknown_request = unk;
+        append_len_field(1, &rl_unk, &mut unknown_request);
+        let unk_files = enc
+            .encode(
+                ColdSignalKind::Logs,
+                Collected {
+                    parts: vec![(Bytes::from(unknown_request), true)],
+                    rows: 1,
+                    ..Collected::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(unk_files.len(), 1);
+        let unk_rb = read_all_parquet_batches(unk_files[0].parquet.clone(), 4);
+        assert_eq!(unk_rb.num_rows(), 1);
+        assert_eq!(dict_str_at(&unk_rb, "service_name", 0), "unk-svc");
+        assert_eq!(
+            unk_rb
+                .column_by_name("body")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "kept-with-unknown-fields"
+        );
+
+        // 7. Broken/truncated protobuf message in the middle: valid rows before and after survive.
+        let good1 =
+            make_log_record_wire(base_ts, base_ts, 9, b"INFO", b"before-break", b"", b"", &[]);
+        let broken_lr = vec![(5u8 << 3) | WIRE_LEN, 100, b'x', b'y']; // declared len 100, only 2 bytes
+        let good2 = make_log_record_wire(
+            base_ts + 2,
+            base_ts + 2,
+            9,
+            b"INFO",
+            b"after-break",
+            b"",
+            b"",
+            &[],
+        );
+        let broken_wire = wrap_resource_logs_wire(b"mix-svc", &[], b"", &[good1, broken_lr]);
+        let after_wire = wrap_resource_logs_wire(b"mix-svc", &[], b"", &[good2]);
+        let broken_files = enc
+            .encode(
+                ColdSignalKind::Logs,
+                Collected {
+                    parts: vec![
+                        (Bytes::from(broken_wire), true),
+                        (Bytes::from_static(b"\xff\xff\xff"), true),
+                        (Bytes::from(after_wire), true),
+                    ],
+                    rows: 3,
+                    ..Collected::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(broken_files.len(), 1);
+        let broken_rb = read_all_parquet_batches(broken_files[0].parquet.clone(), 8);
+        assert_eq!(broken_rb.num_rows(), 2);
+        let bcol = broken_rb.column_by_name("body").unwrap().as_string::<i32>();
+        assert_eq!(bcol.value(0), "before-break");
+        assert_eq!(bcol.value(1), "after-break");
+
+        // 8. Multi-hour batch falls back seamlessly to per-hour Parquet files with zero dropped rows.
+        let hour_ns = HOUR_NS.unsigned_abs();
+        let h1 = make_log_record_wire(base_ts, base_ts, 9, b"INFO", b"hour-one", b"", b"", &[]);
+        let h2 = make_log_record_wire(
+            base_ts + hour_ns,
+            base_ts + hour_ns,
+            9,
+            b"INFO",
+            b"hour-two",
+            b"",
+            b"",
+            &[],
+        );
+        let multi_wire = wrap_resource_logs_wire(b"mh-svc", &[], b"", &[h1, h2]);
+        let mh_files = enc
+            .encode(
+                ColdSignalKind::Logs,
+                Collected {
+                    parts: vec![(Bytes::from(multi_wire), true)],
+                    rows: 2,
+                    ..Collected::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(mh_files.len(), 2);
+        let total_mh_rows: usize = mh_files.iter().map(|f| f.rows).sum();
+        assert_eq!(total_mh_rows, 2);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn direct_log_column_index_boundary_order_matches_truncated_bounds() {
+        let base_ts: u64 = 1_736_935_200_000_000_000;
+        let total_rows = CHUNK_ROWS + 2;
+
+        // Untruncated min/max are strictly ascending or descending across the 2 pages,
+        // but 64-byte UTF-8 truncation inverts the page bounds -> must be UNORDERED.
+        let asc_first_min = format!("{}0", "a".repeat(60));
+        let asc_first_max = format!("{}\x7f\x7fx", "a".repeat(62));
+        let asc_second_min = format!("{}1", "a".repeat(60));
+        let asc_second_max = format!("{}\u{0080}", "a".repeat(62));
+
+        let desc_first_min = format!("{}\u{00e9}", "a".repeat(63));
+        let desc_first_max = "b".repeat(10);
+        let desc_second_min = "a".repeat(64);
+        let desc_second_max = "b".repeat(9);
+
+        let cases = [
+            (
+                "broken_asc",
+                asc_first_min.as_bytes(),
+                asc_first_max.as_bytes(),
+                asc_second_min.as_bytes(),
+                asc_second_max.as_bytes(),
+            ),
+            (
+                "broken_desc",
+                desc_first_min.as_bytes(),
+                desc_first_max.as_bytes(),
+                desc_second_min.as_bytes(),
+                desc_second_max.as_bytes(),
+            ),
+        ];
+
+        let mut enc = test_log_files(1);
+        for (label, first_min, first_max, second_min, second_max) in cases {
+            let mut records = Vec::with_capacity(total_rows);
+            for i in 0..total_rows {
+                let ts = base_ts + (i as u64) * 100;
+                let body = if i == 0 {
+                    first_min
+                } else if i < CHUNK_ROWS {
+                    first_max
+                } else if i == CHUNK_ROWS {
+                    second_min
+                } else {
+                    second_max
+                };
+                records.push(make_log_record_wire(
+                    ts,
+                    ts,
+                    9,
+                    b"INFO",
+                    body,
+                    b"",
+                    b"",
+                    &[],
+                ));
+            }
+            let wire = wrap_resource_logs_wire(b"bounds-svc", &[], b"", &records);
+
+            let files = enc
+                .encode(
+                    ColdSignalKind::Logs,
+                    Collected {
+                        parts: vec![(Bytes::from(wire), true)],
+                        rows: total_rows,
+                        ..Collected::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(files.len(), 1, "{label}");
+            let new_pq = files[0].parquet.clone();
+
+            let new_meta = parquet::file::metadata::ParquetMetaDataReader::new()
+                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Required)
+                .parse_and_finish(&new_pq)
+                .unwrap();
+            let new_pages = new_meta.page_index().unwrap();
+            assert_eq!(
+                new_pages.offset_index(0, 7).unwrap().page_locations.len(),
+                2,
+                "{label}"
+            );
+            // (the writer of the parquet crate says ASCENDING here, so there is nothing to compare with)
+            assert!(
+                format!("{:?}", new_pages.column_index(0, 7)).contains("UNORDERED"),
+                "{label}: {:?}",
+                new_pages.column_index(0, 7)
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn word_index_indexes_escaped_strings_in_otlp_kvlist_attributes() {
+        let ts: u64 = 1_736_935_200_000_000_000;
+        let make_kvlist_attr = |outer_key: &[u8], inner: &[(&[u8], &[u8])]| {
+            let mut kvl = Vec::new();
+            for &(ik, iv) in inner {
+                append_len_field(1, &make_kv_str_wire(ik, iv), &mut kvl);
+            }
+            let mut any = Vec::new();
+            append_len_field(6, &kvl, &mut any);
+            let mut kv = Vec::new();
+            append_len_field(1, outer_key, &mut kv);
+            append_len_field(2, &any, &mut kv);
+            kv
+        };
+        let make_array_attr = |outer_key: &[u8], items: &[&[u8]]| {
+            let mut arr = Vec::new();
+            for &item in items {
+                let mut elem = Vec::new();
+                append_len_field(1, item, &mut elem);
+                append_len_field(1, &elem, &mut arr);
+            }
+            let mut any = Vec::new();
+            append_len_field(5, &arr, &mut any);
+            let mut kv = Vec::new();
+            append_len_field(1, outer_key, &mut kv);
+            append_len_field(2, &any, &mut kv);
+            kv
+        };
+
+        let mut lr = make_log_record_wire(ts, ts, 17, b"ERROR", b"plain body", b"", b"", &[]);
+        append_len_field(
+            6,
+            &make_kvlist_attr(
+                b"error",
+                &[
+                    (b"trace", b"line1\npanic_token"),
+                    (b"raw", b"head\x01ctrl_token"),
+                ],
+            ),
+            &mut lr,
+        );
+        append_len_field(
+            6,
+            &make_array_attr(b"notes", &[b"first\tarr_tab_token"]),
+            &mut lr,
+        );
+
+        let mut res = Vec::new();
+        append_len_field(1, &make_kv_str_wire(b"service.name", b"kv-svc"), &mut res);
+        append_len_field(
+            1,
+            &make_kvlist_attr(b"res_err", &[(b"detail", b"top\rres_cr_token")]),
+            &mut res,
+        );
+        let mut sl = Vec::new();
+        append_len_field(2, &lr, &mut sl);
+        let mut rl = Vec::new();
+        append_len_field(1, &res, &mut rl);
+        append_len_field(2, &sl, &mut rl);
+        let mut wire = Vec::new();
+        append_len_field(1, &rl, &mut wire);
+
+        let mut batcher = LogArrowBatcher::new(8, 65_536, Duration::ZERO);
+        batcher.push_otlp_logs_wire(&wire, Instant::now()).unwrap();
+        let flushed = batcher.finish_batch(ts).unwrap().unwrap();
+        let old_pq = encode_parquet_zstd(&flushed.batch, 1).unwrap();
+
+        let mut enc = test_log_files(1);
+        let files = enc
+            .encode(
+                ColdSignalKind::Logs,
+                Collected {
+                    parts: vec![(Bytes::from(wire), true)],
+                    rows: 1,
+                    ..Collected::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let new_pq = files[0].parquet.clone();
+
+        let assert_words = |label: &str, pq: &Bytes, words: &[&[u8]]| {
+            let reader = ParquetRecordBatchReaderBuilder::try_new(pq.clone()).unwrap();
+            let kvs = kv_meta_map(reader.metadata());
+            let layout = crate::word_index::WordIndexLayout::from_meta(
+                kvs.get(crate::word_index::WORD_INDEX_META_KEY_V2)
+                    .and_then(Option::as_deref)
+                    .unwrap(),
+                1,
+                pq.len() as u64,
+            )
+            .unwrap();
+            for &word in words {
+                let mut key = None;
+                for_each_word_v2(word, |k| key = Some(k));
+                let key = key.unwrap();
+                let r = layout.range(key);
+                let mut keep = vec![true];
+                layout.keep_chunks_with(
+                    key,
+                    &pq[usize::try_from(r.start).unwrap()..usize::try_from(r.end).unwrap()],
+                    &mut keep,
+                );
+                assert!(keep[0], "{label}: expected word index hit for {word:?}");
+            }
+        };
+
+        let log_words: &[&[u8]] = &[
+            b"panic_token",
+            b"ctrl_token",
+            b"arr_tab_token",
+            b"res_cr_token",
+        ];
+        assert_words("arrow_writer_logs", &old_pq, log_words);
+        assert_words("direct_encoder_logs", &new_pq, log_words);
+
+        // Also cover spans with KeyValueList attributes on both span and resource.
+        let mut raw_span = Vec::new();
+        append_len_field(
+            9,
+            &make_kvlist_attr(b"error", &[(b"trace", b"line1\nspan_panic_token")]),
+            &mut raw_span,
+        );
+        let mut span_batcher = SpanArrowBatcher::new(8, 65_536, Duration::ZERO);
+        span_batcher
+            .push_span(
+                &SpanView {
+                    trace_id: [0x11; 16],
+                    span_id: [0x22; 8],
+                    parent_span_id: b"",
+                    service_name: b"kv-svc",
+                    span_name: b"GET /kv",
+                    start_time_unix_nano: ts,
+                    end_time_unix_nano: ts + 1_000_000,
+                    status_code: 2,
+                    kind: 2,
+                    http_status_code: Some(500),
+                    raw_resource: &res,
+                    raw_scope: b"",
+                    raw_span: &raw_span,
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        let flushed_span = span_batcher.finish_batch(ts).unwrap().unwrap();
+        let span_pq = encode_parquet_zstd(&flushed_span.batch, 1).unwrap();
+        assert_words(
+            "arrow_writer_spans",
+            &span_pq,
+            &[b"span_panic_token", b"res_cr_token"],
+        );
+
+        // End-to-end search over the indexed log Parquet file finds the escaped KVList fields.
+        let dir = fresh_cold_temp_dir("kvlist-escaped-search");
+        let rel = format_signal_partition_key("", "logs", "kv", ts, 1, 1);
+        let path = dir.join(&rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &new_pq).unwrap();
+        let src = format!("file://{}", dir.display());
+        for query in [
+            r#"error.trace="line1\npanic_token""#,
+            r#"error.trace="*\npanic_token""#,
+            r#"res_err.detail="*\rres_cr_token""#,
+        ] {
+            let rep = crate::search::execute_search(&crate::search::SearchRequest {
+                source: src.clone(),
+                signal: "logs".to_owned(),
+                query: query.to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            assert_eq!(rep.rows_matched, 1, "query={query}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn multi_hour_log_batch_masks_and_counts_pii_once() {
+        let base_ts: u64 = 1_736_935_200_000_000_000;
+        let hour_ns = HOUR_NS.unsigned_abs();
+        let fw = Arc::new(
+            PiiFirewall::compile(&crate::pii::PiiConfig {
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let (_tx, rx) = watch::channel(Arc::clone(&fw));
+        let mut enc = Encoder {
+            pii: ColdPiiState::new(false, Some(rx)),
+            zstd_level: 1,
+            index: IndexScratch::new_v2(),
+            log_files: LogParquetEncoder::new(),
+            last_parquet_len: 0,
+        };
+
+        let parts = vec![
+            (
+                Bytes::from(wrap_resource_logs_wire(
+                    b"pii-svc",
+                    &[],
+                    b"",
+                    &[make_log_record_wire(
+                        base_ts,
+                        base_ts,
+                        9,
+                        b"INFO",
+                        b"clean log without pii",
+                        b"",
+                        b"",
+                        &[],
+                    )],
+                )),
+                false,
+            ),
+            (
+                Bytes::from(wrap_resource_logs_wire(
+                    b"pii-svc",
+                    &[],
+                    b"",
+                    &[make_log_record_wire(
+                        base_ts + 1_000,
+                        base_ts + 1_000,
+                        9,
+                        b"INFO",
+                        b"login alice@example.com",
+                        b"",
+                        b"",
+                        &[],
+                    )],
+                )),
+                false,
+            ),
+            (
+                Bytes::from(wrap_resource_logs_wire(
+                    b"pii-svc",
+                    &[],
+                    b"",
+                    &[make_log_record_wire(
+                        base_ts + hour_ns,
+                        base_ts + hour_ns,
+                        9,
+                        b"INFO",
+                        b"login bob@example.com",
+                        b"",
+                        b"",
+                        &[],
+                    )],
+                )),
+                false,
+            ),
+            (
+                Bytes::from(wrap_resource_logs_wire(
+                    b"pii-svc",
+                    &[],
+                    b"",
+                    &[make_log_record_wire(
+                        base_ts + hour_ns + 1_000,
+                        base_ts + hour_ns + 1_000,
+                        9,
+                        b"INFO",
+                        b"login carol@example.com",
+                        b"",
+                        b"",
+                        &[],
+                    )],
+                )),
+                false,
+            ),
+        ];
+
+        let files = enc
+            .encode(
+                ColdSignalKind::Logs,
+                Collected {
+                    parts,
+                    rows: 4,
+                    ..Collected::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(files.len(), 2);
+
+        let mut bodies = Vec::new();
+        for file in &files {
+            let rb = read_all_parquet_batches(file.parquet.clone(), 8);
+            let col = rb.column_by_name("body").unwrap().as_string::<i32>();
+            for i in 0..col.len() {
+                bodies.push(col.value(i).to_owned());
+            }
+        }
+        assert_eq!(bodies.len(), 4);
+        for leaked in ["alice@example.com", "bob@example.com", "carol@example.com"] {
+            assert!(
+                bodies.iter().all(|b| !b.contains(leaked)),
+                "PII leaked: {leaked} in {bodies:?}"
+            );
+        }
+        assert_eq!(
+            bodies.iter().filter(|b| b.contains("[REDACTED")).count(),
+            3,
+            "expected 3 redacted bodies, got {bodies:?}"
+        );
+        assert_eq!(fw.metrics().events_scanned.load(Ordering::Relaxed), 4);
+        assert_eq!(fw.metrics().redactions_total.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cold_archive_elision_truncation_deep_attrs_store_errors_and_event_counts() {
+        // 1. Body elision & restore edge cases never corrupt non-canonical or malformed wire bytes.
+        let mut scratch = Vec::new();
+        assert_eq!(
+            restore_log_body(b"\x2a\x00", b"", &mut scratch),
+            b"\x2a\x00"
+        );
+        assert_eq!(restore_log_body(b"\x2a", b"hi", &mut scratch), b"\x2a");
+        // Duplicate empty field 5 is left untouched rather than ambiguously rewritten.
+        let dup_elided = b"\x2a\x00\x2a\x00";
+        assert_eq!(
+            restore_log_body(dup_elided, b"hi", &mut scratch),
+            dup_elided
+        );
+        // Non-empty field 5 is already present and left untouched.
+        let non_empty_f5 = b"\x2a\x04\x0a\x02hi";
+        assert_eq!(
+            restore_log_body(non_empty_f5, b"hi", &mut scratch),
+            non_empty_f5
+        );
+        assert_eq!(elide_log_body_range(non_empty_f5, b""), None);
+        // Duplicate field 5 cannot be elided.
+        let dup_f5 = b"\x2a\x04\x0a\x02hi\x2a\x04\x0a\x02hi";
+        assert_eq!(elide_log_body_range(dup_f5, b"hi"), None);
+        // Non-LEN wire type on field 5 is left unelided.
+        assert_eq!(elide_log_body_range(b"\x28\x01\x08\x00", b"x"), None);
+
+        // 2. Min/max statistics truncation handles UTF-8 boundaries, binary bounds, and overflow.
+        let accents = "\u{00e9}".repeat(40); // 80 bytes UTF-8, 2 bytes per char
+        let (min_utf8, min_trunc) = truncate_min_bytes(accents.as_bytes(), true, 63);
+        assert!(min_trunc);
+        assert_eq!(min_utf8.len(), 62);
+        assert!(std::str::from_utf8(&min_utf8).is_ok());
+
+        let (max_utf8, max_trunc) = truncate_max_bytes(accents.as_bytes(), true, 63);
+        assert!(max_trunc);
+        assert!(std::str::from_utf8(&max_utf8).is_ok());
+        assert!(max_utf8.as_slice() > accents.as_bytes());
+
+        // Max Unicode scalar cannot increment within the same UTF-8 length -> kept untruncated.
+        let max_scalars = "\u{10FFFF}".repeat(20);
+        let (untrunc_max, was_trunc) = truncate_max_bytes(max_scalars.as_bytes(), true, 16);
+        assert!(!was_trunc);
+        assert_eq!(untrunc_max, max_scalars.as_bytes());
+
+        // Raw binary truncation & all-0xFF overflow guard.
+        let raw_ones = vec![0x01u8; 80];
+        let (bin_min, bin_min_trunc) = truncate_min_bytes(&raw_ones, false, 64);
+        assert!(bin_min_trunc);
+        assert_eq!(bin_min.len(), 64);
+        let (bin_max, bin_max_trunc) = truncate_max_bytes(&raw_ones, false, 64);
+        assert!(bin_max_trunc);
+        assert_eq!(bin_max.last(), Some(&0x02));
+        let all_ff = vec![0xFFu8; 80];
+        let (ff_max, ff_trunc) = truncate_max_bytes(&all_ff, false, 64);
+        assert!(!ff_trunc);
+        assert_eq!(ff_max, all_ff);
+
+        // SliceChunkReader rejects out-of-bounds offsets cleanly.
+        let reader = SliceChunkReader(b"abcd");
+        assert_eq!(reader.len(), 4);
+        assert!(reader.get_read(10).is_err());
+        assert!(reader.get_bytes(2, 5).is_err());
+        assert!(reader.get_bytes(u64::MAX, 1).is_err());
+
+        // Non-UTF-8 log body in direct LogParquetEncoder preserves raw bytes & writes valid UTF-8 body.
+        let ts: u64 = 1_736_935_200_000_000_000;
+        let bad_utf8_body = b"prefix \xff\xfe suffix";
+        let raw_lr = make_log_record_wire(ts, ts, 9, b"INFO", bad_utf8_body, b"", b"", &[]);
+        let bad_utf8_wire =
+            wrap_resource_logs_wire(b"bin-svc", &[], b"", std::slice::from_ref(&raw_lr));
+        let mut enc = test_log_files(1);
+        let encoded = enc
+            .encode(
+                ColdSignalKind::Logs,
+                Collected {
+                    parts: vec![(Bytes::from(bad_utf8_wire), true)],
+                    rows: 1,
+                    ..Collected::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(encoded.len(), 1);
+        let decoded_rb = read_all_parquet_batches(encoded[0].parquet.clone(), 8);
+        let body_str = decoded_rb
+            .column_by_name("body")
+            .unwrap()
+            .as_string::<i32>()
+            .value(0);
+        assert!(body_str.contains('\u{FFFD}'));
+        let stored_raw = decoded_rb
+            .column_by_name("raw_otlp_log")
+            .unwrap()
+            .as_binary::<i32>()
+            .value(0);
+        assert_eq!(stored_raw, raw_lr.as_slice());
+
+        // 3. Plain BinaryArray raw_resource, deep nested KVList/ArrayValue (depth >= 16 and >= 32),
+        //    and unclosed escaped JSON quotes index cleanly without panicking.
+        let mut leaf_int = Vec::new();
+        leaf_int.push(3 << 3);
+        encode_varint(98_765, &mut leaf_int);
+        let mut leaf_str = Vec::new();
+        append_len_field(1, b"deep_leaf_marker", &mut leaf_str);
+        // Nest inside 18 levels of ArrayValue + KeyValueList so depth >= 16 branch runs.
+        let mut nested_val = {
+            let mut kvl = Vec::new();
+            let mut kv_str_entry = Vec::new();
+            append_len_field(1, b"s", &mut kv_str_entry);
+            append_len_field(2, &leaf_str, &mut kv_str_entry);
+            append_len_field(1, &kv_str_entry, &mut kvl);
+            let mut kv_int_entry = Vec::new();
+            append_len_field(1, b"n", &mut kv_int_entry);
+            append_len_field(2, &leaf_int, &mut kv_int_entry);
+            append_len_field(1, &kv_int_entry, &mut kvl);
+            let mut av = Vec::new();
+            append_len_field(6, &kvl, &mut av);
+            av
+        };
+        for lvl in 0..18usize {
+            let mut outer = Vec::new();
+            if lvl.is_multiple_of(2) {
+                let mut arr = Vec::new();
+                append_len_field(1, &nested_val, &mut arr);
+                append_len_field(5, &arr, &mut outer);
+            } else {
+                let mut kvl = Vec::new();
+                let mut kv = Vec::new();
+                append_len_field(1, b"k", &mut kv);
+                append_len_field(2, &nested_val, &mut kv);
+                append_len_field(1, &kv, &mut kvl);
+                append_len_field(6, &kvl, &mut outer);
+            }
+            nested_val = outer;
+        }
+        let mut plain_res = Vec::new();
+        let mut outer_kv = Vec::new();
+        append_len_field(1, b"deep", &mut outer_kv);
+        append_len_field(2, &nested_val, &mut outer_kv);
+        append_len_field(1, &outer_kv, &mut plain_res);
+
+        let bodies_col: ArrayRef = Arc::new(StringArray::from(vec![
+            r#"{"unclosed":"escape\nstill_no_end"#,
+        ]));
+        let res_col: ArrayRef = Arc::new(BinaryArray::from_vec(vec![plain_res.as_slice()]));
+        let plain_batch =
+            RecordBatch::try_from_iter([("body", bodies_col), ("raw_resource", res_col)]).unwrap();
+        let mut scratch_idx = IndexScratch::new_v2();
+        let _ = build_search_index_into(
+            &plain_batch,
+            &mut scratch_idx.words,
+            &mut scratch_idx.trigrams,
+        );
+        let layout = scratch_idx
+            .words
+            .finish_into(&mut scratch_idx.index_bytes)
+            .unwrap();
+        let mut deep_key = None;
+        for_each_word_v2(b"deep_leaf_marker", |k| deep_key = Some(k));
+        let deep_range = layout.range(deep_key.unwrap());
+        let mut keep = vec![true];
+        layout.keep_chunks_with(
+            deep_key.unwrap(),
+            &scratch_idx.index_bytes[usize::try_from(deep_range.start).unwrap()
+                ..usize::try_from(deep_range.end).unwrap()],
+            &mut keep,
+        );
+        assert!(keep[0]);
+
+        // 4. build_object_store / open_object_store validation errors and explicit cloud account wiring.
+        for (uri, want) in [
+            ("s3://ab/pref", "S3 bucket"),
+            ("gs://ab/pref", "GCS bucket"),
+            ("az://ab/pref", "Azure container"),
+            ("ftp://bucket/pref", "unsupported scheme"),
+        ] {
+            let cfg = ColdTapConfig {
+                destination: uri.to_owned(),
+                ..Default::default()
+            };
+            let err = build_object_store(&cfg).unwrap_err().to_string();
+            assert!(err.contains(want), "uri={uri}: {err}");
+        }
+        let s3_cfg = ColdTapConfig {
+            destination: "s3://my-cold-bucket/logs".to_owned(),
+            region: "us-west-2".to_owned(),
+            endpoint: "http://127.0.0.1:9000".to_owned(),
+            allow_http: true,
+            ..Default::default()
+        };
+        let (_, s3_prefix) =
+            open_object_store(&s3_cfg, Some(("AKIAEXAMPLE", "secret-example"))).unwrap();
+        assert_eq!(s3_prefix, "logs");
+
+        let az_cfg = ColdTapConfig {
+            destination: "az://my-container/archive".to_owned(),
+            endpoint: "http://127.0.0.1:10000".to_owned(),
+            allow_http: true,
+            ..Default::default()
+        };
+        let (_, az_prefix) =
+            open_object_store(&az_cfg, Some(("devstoreaccount1", "dGVzdGtleQ=="))).unwrap();
+        assert_eq!(az_prefix, "archive");
+
+        // 5. Event counting across signals + >512-byte metric head deduplication after first point.
+        assert_eq!(count_cold_wire_events(ColdSignalKind::Logs, b""), 0);
+        let full_metrics = build_full_metrics_request("count-svc", ts);
+        assert_eq!(
+            count_cold_wire_events(ColdSignalKind::Metrics, &full_metrics),
+            10
+        );
+
+        let long_desc = "d".repeat(MAX_REPEATED_METRIC_HEAD + 64);
+        let big_head_req = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![kv_str("service.name", "head-svc")],
+                    dropped_attributes_count: 0,
+                    entity_refs: vec![],
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: None,
+                    metrics: vec![Metric {
+                        name: "big_head_metric".to_owned(),
+                        description: long_desc,
+                        unit: "ms".to_owned(),
+                        metadata: vec![],
+                        data: Some(metric::Data::Gauge(Gauge {
+                            data_points: vec![
+                                NumberDataPoint {
+                                    attributes: vec![],
+                                    start_time_unix_nano: ts,
+                                    time_unix_nano: ts + 1,
+                                    exemplars: vec![],
+                                    flags: 0,
+                                    value: Some(number_data_point::Value::AsDouble(1.0)),
+                                },
+                                NumberDataPoint {
+                                    attributes: vec![],
+                                    start_time_unix_nano: ts,
+                                    time_unix_nano: ts + 2,
+                                    exemplars: vec![],
+                                    flags: 0,
+                                    value: Some(number_data_point::Value::AsDouble(2.0)),
+                                },
+                            ],
+                        })),
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+        let mut mbatch = MetricArrowBatcher::new(16, 65_536, Duration::from_secs(5));
+        assert_eq!(
+            mbatch.push_otlp_metrics_wire(&big_head_req.encode_to_vec()),
+            2
+        );
+        let (mb, _) = mbatch.finish().unwrap().unwrap();
+        let raw_m = mb
+            .column_by_name("raw_otlp_metric")
+            .unwrap()
+            .as_binary::<i32>();
+        assert!(
+            raw_m.value(0).len() > raw_m.value(1).len() + 400,
+            "row 0 ({}) should carry long head while row 1 ({}) strips it",
+            raw_m.value(0).len(),
+            raw_m.value(1).len()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cold_upload_spool_recovery_unreadable_file_and_log_archive_paths() {
+        let spool_dir = fresh_cold_temp_dir("spool-recovery");
+        let dest_dir = fresh_cold_temp_dir("spool-dest");
+
+        // Seed spool with one valid entry plus corrupt/orphan/non-matching entries.
+        let mut initial = ColdUploadSpool::open(spool_dir.clone(), 64 * 1024).unwrap();
+        let payload_good = vec![b'P'; 1024];
+        let payload_broken = vec![b'B'; 512];
+        assert!(
+            initial
+                .save(
+                    "logs/broken.parquet",
+                    ColdSignalKind::Logs,
+                    3,
+                    120,
+                    &payload_broken,
+                    false
+                )
+                .is_ok()
+        );
+        assert!(
+            initial
+                .save(
+                    "logs/healthy.parquet",
+                    ColdSignalKind::Logs,
+                    5,
+                    200,
+                    &payload_good,
+                    false
+                )
+                .is_ok()
+        );
+        // Exceeding max_bytes fails when !allow_overflow and succeeds when allow_overflow=true.
+        let oversized = vec![b'X'; 65 * 1024];
+        assert!(
+            initial
+                .save(
+                    "logs/too_big.parquet",
+                    ColdSignalKind::Logs,
+                    1,
+                    10,
+                    &oversized,
+                    false
+                )
+                .is_err()
+        );
+        assert!(
+            initial
+                .save(
+                    "logs/overflow_ok.parquet",
+                    ColdSignalKind::Logs,
+                    2,
+                    20,
+                    &oversized,
+                    true
+                )
+                .is_ok()
+        );
+        assert!(initial.is_full());
+        drop(initial);
+
+        // Add orphan .meta (no parquet), non-numeric .meta, empty .meta, unknown signal kind, and noise.
+        fs::write(
+            spool_dir.join("cold-0000000000000099.meta"),
+            "k\nlogs\n1\n1\n",
+        )
+        .unwrap();
+        fs::write(spool_dir.join("cold-notanumber.meta"), "k\nlogs\n1\n1\n").unwrap();
+        fs::write(spool_dir.join("cold-0000000000000098.meta"), "").unwrap();
+        fs::write(spool_dir.join("cold-0000000000000098.parquet"), b"x").unwrap();
+        fs::write(
+            spool_dir.join("cold-0000000000000097.meta"),
+            "k\nunknown_sig\n1\n1\n",
+        )
+        .unwrap();
+        fs::write(spool_dir.join("cold-0000000000000097.parquet"), b"x").unwrap();
+        fs::write(spool_dir.join("README.txt"), b"ignore").unwrap();
+
+        let reopened = ColdUploadSpool::open(spool_dir.clone(), 64 * 1024).unwrap();
+        assert!(!spool_dir.join("cold-0000000000000099.meta").exists());
+        assert_eq!(reopened.entries.len(), 3);
+
+        // Remove the first spooled parquet file from disk so drain_spool_once hits the unreadable path,
+        // records spool_read_errors + dropped_events, and still replays the remaining healthy files.
+        fs::remove_file(spool_dir.join("cold-0000000000000001.parquet")).unwrap();
+
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(&dest_dir).unwrap());
+        let spool_mu = Arc::new(Mutex::new(reopened));
+        let metrics = Arc::new(ColdTapMetrics::default());
+        let spool_full = Arc::new(AtomicBool::new(true));
+        let proof = ArchiveProof::new(Duration::from_secs(1));
+
+        drain_spool_once(&spool_mu, &store, &metrics, &spool_full, &proof).await;
+        assert_eq!(metrics.spool_read_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.dropped_events.load(Ordering::Relaxed), 3);
+        assert_eq!(metrics.spool_replayed_files.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.logs_written.load(Ordering::Relaxed), 7);
+        assert!(!spool_full.load(Ordering::Acquire));
+        assert!(dest_dir.join("logs/healthy.parquet").exists());
+        assert!(dest_dir.join("logs/overflow_ok.parquet").exists());
+
+        // Exercise LogArchive::store_now (immediate flush), would_refuse, and Drop-mode backpressure.
+        let arch_dir = fresh_cold_temp_dir("log-archive-now");
+        let cfg_block = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", arch_dir.display()),
+            max_rows: 1000,
+            flush_interval: HumanDuration::from_duration(Duration::from_mins(1)),
+            on_backpressure: "block".to_owned(),
+            node_id: "now-node".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(cfg_block).unwrap();
+        let archive = handle.logs();
+        assert!(!archive.is_raw());
+        assert!(!archive.would_refuse(64));
+        archive.spool_full.store(true, Ordering::Release);
+        assert!(archive.would_refuse(64));
+        archive.spool_full.store(false, Ordering::Release);
+
+        let ts: u64 = 1_736_935_200_000_000_000;
+        let wire = Bytes::from(wrap_resource_logs_wire(
+            b"direct-svc",
+            &[],
+            b"",
+            &[make_log_record_wire(
+                ts,
+                ts,
+                9,
+                b"INFO",
+                b"flushed by store_now",
+                b"",
+                b"",
+                &[],
+            )],
+        ));
+        archive.send(wire.clone(), 1).await;
+        assert!(archive.store_now(Duration::from_secs(5)).await);
+        assert_eq!(handle.metrics().logs_written.load(Ordering::Relaxed), 1);
+
+        // Shut down worker; send_now after shutdown counts dropped events cleanly.
+        drop(handle);
+        worker.await.unwrap();
+        archive.send_now(wire.clone(), 2);
+        assert_eq!(archive.metrics.dropped_events.load(Ordering::Relaxed), 2);
+
+        // In drop mode with spool_full=true, send drops immediately without waiting.
+        let drop_dir = fresh_cold_temp_dir("log-archive-drop");
+        let cfg_drop = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", drop_dir.display()),
+            on_backpressure: "drop".to_owned(),
+            ..Default::default()
+        };
+        let (drop_handle, drop_worker) = spawn_cold_tap(cfg_drop).unwrap();
+        let drop_archive = drop_handle.logs();
+        drop_archive.spool_full.store(true, Ordering::Release);
+        drop_archive.send(wire, 4).await;
+        assert_eq!(
+            drop_handle.metrics().dropped_events.load(Ordering::Relaxed),
+            4
+        );
+        drop(drop_handle);
+        drop_worker.await.unwrap();
+
+        let _ = fs::remove_dir_all(&spool_dir);
+        let _ = fs::remove_dir_all(&dest_dir);
+        let _ = fs::remove_dir_all(&arch_dir);
+        let _ = fs::remove_dir_all(&drop_dir);
     }
 }

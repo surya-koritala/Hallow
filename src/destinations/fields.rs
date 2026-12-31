@@ -3,9 +3,9 @@
 
 use super::shape::{LOKI_METADATA, SPLUNK_SOURCE};
 use super::{DestinationConfig, DestinationKind, utf8_lossy};
-use crate::direct_path::{append_attribute, push_json_bytes_lossy};
+use crate::direct_path::{append_attribute, push_json_bytes_lossy, push_json_text};
 use crate::stateful::encode_ch_string;
-use crate::tape::{EventTape, FieldValue};
+use crate::tape::{EventTape, FieldValue, PLAIN_KEY, PLAIN_VAL, TapeField, fmt_i64_buf};
 use crate::wire::{
     LogRecordView, encode_varint, read_fixed64, read_len_delimited, read_tag, read_varint,
     skip_field,
@@ -142,7 +142,51 @@ pub(crate) struct SyslogHeader<'a> {
     pub has_data: bool,
 }
 
+/// The 8 fixed field names a [`SyslogHeader`] can emit, in `for_each` order.
+pub(crate) const SYSLOG_FIELD_NAMES: [&[u8]; 8] = [
+    b"host",
+    b"app_name",
+    b"proc_id",
+    b"msg_id",
+    b"syslog.priority",
+    b"syslog.facility",
+    b"syslog.severity",
+    b"syslog.version",
+];
+
 impl SyslogHeader<'_> {
+    /// 8-bit mask of which [`SYSLOG_FIELD_NAMES`] are present in this header.
+    #[inline]
+    pub(crate) const fn name_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        if self.host.is_some() {
+            mask |= 1;
+        }
+        if self.app.is_some() {
+            mask |= 1 << 1;
+        }
+        if self.process.is_some() {
+            mask |= 1 << 2;
+        }
+        if self.message.is_some() {
+            mask |= 1 << 3;
+        }
+        if let Some(n) = self.numbers {
+            mask |= (1 << 4) | (1 << 5) | (1 << 6);
+            if n.version.is_some() {
+                mask |= 1 << 7;
+            }
+        }
+        mask
+    }
+
+    /// Number of fields present in this header.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) const fn field_count(&self) -> u8 {
+        self.name_mask().count_ones() as u8
+    }
+
     /// The names of all fields that a header can have.
     pub(crate) fn names() -> Vec<&'static [u8]> {
         let mut names = Vec::new();
@@ -357,10 +401,14 @@ impl<'a> LogFields<'a> {
 
     /// Whether a field on the tape may have the name of another field.
     pub(crate) fn tape_may_repeat(&self) -> bool {
+        let has_ids = is_id(self.trace_id) || is_id(self.span_id);
+        if !has_ids && !self.tape_replaces && self.resource.is_empty() {
+            return false;
+        }
         self.tape.is_some_and(|(tape, event)| {
             tape.iter_fields(event).any(|(name, _)| {
-                let mut repeats = matches!(name, b"trace_id" | b"span_id")
-                    || (self.tape_replaces && self.source_has(name));
+                let mut repeats =
+                    self.has_id(name) || (self.tape_replaces && self.source_has(name));
                 for_each_resource_attribute(self.resource, |other, _| repeats |= other == name);
                 repeats
             })
@@ -593,7 +641,7 @@ impl FieldsForm {
     pub fn of(cfg: &DestinationConfig) -> Self {
         let name = cfg.fields_name();
         match cfg.kind {
-            DestinationKind::OtlpHttp => Self::Otlp,
+            DestinationKind::OtlpHttp | DestinationKind::Databricks => Self::Otlp,
             DestinationKind::SplunkHec if cfg.sends_json() || name.is_empty() => Self::SplunkHost,
             DestinationKind::SplunkHec => Self::Splunk {
                 skip: cfg.kept_of_splunk(),
@@ -627,6 +675,7 @@ impl FieldsForm {
                     is_typed: !matches!(
                         cfg.kind,
                         DestinationKind::Webhook
+                            | DestinationKind::SumoLogic
                             | DestinationKind::Clickhouse
                             | DestinationKind::Kinesis
                             | DestinationKind::Pubsub
@@ -648,18 +697,209 @@ impl FieldsForm {
     /// Encode one more field.
     #[inline]
     pub(crate) fn add(&self, to: &mut FieldsText, name: &[u8], text: &[u8]) {
+        self.add_plain(to, name, text, false, false);
+    }
+
+    /// Encode all active non-null fields of `event` on `tape`, skipping JSON escape and UTF-8
+    /// checks where the tape already knows a key or value is plain JSON ASCII.
+    pub(crate) fn add_tape_fields(&self, to: &mut FieldsText, tape: &EventTape, event: usize) {
+        if matches!(self, Self::None) {
+            return;
+        }
+        let raw = tape.raw_fields(event);
+        let plain = tape.raw_plain(event);
+        let bytes = tape.bytes();
+        let (count, est) = estimate_tape_fields(raw);
+        if count == 0 {
+            return;
+        }
+        match self {
+            Self::None => {}
+            Self::Json(form) => {
+                to.members.reserve(est);
+                write_json_tape_members(form, raw, plain, bytes, &mut to.members);
+            }
+            Self::Splunk { skip } => {
+                to.members.reserve(est);
+                let host_idx = write_splunk_tape_members(
+                    skip,
+                    raw,
+                    plain,
+                    bytes,
+                    to.host.is_empty(),
+                    &mut to.members,
+                );
+                if let Some(hi) = host_idx {
+                    write_splunk_tape_host(
+                        &raw[hi],
+                        plain.get(hi).copied().unwrap_or(0),
+                        bytes,
+                        &mut to.host,
+                    );
+                }
+            }
+            Self::SplunkHost => {
+                if to.host.is_empty()
+                    && let Some(hi) = find_splunk_tape_host(raw, bytes)
+                {
+                    write_splunk_tape_host(
+                        &raw[hi],
+                        plain.get(hi).copied().unwrap_or(0),
+                        bytes,
+                        &mut to.host,
+                    );
+                }
+            }
+            Self::Binary => {
+                to.members.reserve(est);
+                to.count += count as u64;
+                write_binary_tape_members(raw, plain, bytes, &mut to.members);
+            }
+            Self::Otlp => {
+                to.members.reserve(est + count * 6);
+                write_otlp_tape_members(raw, plain, bytes, &mut to.members);
+            }
+        }
+    }
+
+    /// Encode all active non-null fields of `event` on `tape` straight into `out` (skipping the
+    /// intermediate [`FieldsText`] copy) with a single reserve for the whole log.
+    pub(crate) fn write_tape_fields_direct(
+        &self,
+        tape: &EventTape,
+        event: usize,
+        out: &mut Vec<u8>,
+    ) {
+        if matches!(self, Self::None) {
+            return;
+        }
+        let raw = tape.raw_fields(event);
+        let plain = tape.raw_plain(event);
+        let bytes = tape.bytes();
+        let (count, est) = estimate_tape_fields(raw);
+        match self {
+            Self::None => {}
+            Self::Json(form) => {
+                if count == 0 {
+                    return;
+                }
+                if form.before.is_empty() {
+                    out.reserve(est);
+                    write_json_tape_members(form, raw, plain, bytes, out);
+                } else {
+                    out.reserve(form.before.len() + est + 2);
+                    out.extend_from_slice(&form.before);
+                    let first = out.len();
+                    write_json_tape_members(form, raw, plain, bytes, out);
+                    close(out, first, *b"{}");
+                    if form.is_text {
+                        let object = out.split_off(first);
+                        push_json_bytes_lossy(out, &object);
+                    }
+                }
+            }
+            Self::Splunk { skip } => {
+                out.reserve(est + 1);
+                let host_idx = if count > 0 {
+                    write_splunk_tape_members(skip, raw, plain, bytes, true, out)
+                } else {
+                    None
+                };
+                out.push(b'}');
+                if let Some(hi) = host_idx {
+                    out.extend_from_slice(b",\"host\":");
+                    write_splunk_tape_host(
+                        &raw[hi],
+                        plain.get(hi).copied().unwrap_or(0),
+                        bytes,
+                        out,
+                    );
+                }
+            }
+            Self::SplunkHost => {
+                out.push(b'}');
+                if count > 0
+                    && let Some(hi) = find_splunk_tape_host(raw, bytes)
+                {
+                    out.extend_from_slice(b",\"host\":");
+                    write_splunk_tape_host(
+                        &raw[hi],
+                        plain.get(hi).copied().unwrap_or(0),
+                        bytes,
+                        out,
+                    );
+                }
+            }
+            Self::Binary => {
+                out.reserve(est + 10);
+                encode_varint(count as u64, out);
+                if count > 0 {
+                    write_binary_tape_members(raw, plain, bytes, out);
+                }
+            }
+            Self::Otlp => {
+                if count == 0 {
+                    return;
+                }
+                out.reserve(est + count * 6);
+                write_otlp_tape_members(raw, plain, bytes, out);
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_lines)]
+    fn add_plain(
+        &self,
+        to: &mut FieldsText,
+        name: &[u8],
+        text: &[u8],
+        plain_key: bool,
+        plain_val: bool,
+    ) {
         match self {
             Self::None => return,
             Self::Json(form) => {
-                form.begin(to, name);
-                push_json_bytes_lossy(&mut to.members, text);
+                if plain_key && plain_val && (form.taken.is_empty() || !form.taken.contains(&name))
+                {
+                    let out = &mut to.members;
+                    out.reserve(name.len() + text.len() + 6);
+                    out.push(b',');
+                    out.push(b'"');
+                    out.extend_from_slice(name);
+                    out.extend_from_slice(b"\":\"");
+                    out.extend_from_slice(text);
+                    out.push(b'"');
+                    return;
+                }
+                if plain_key && (form.taken.is_empty() || !form.taken.contains(&name)) {
+                    to.members.push(b',');
+                    to.members.push(b'"');
+                    to.members.extend_from_slice(name);
+                    to.members.extend_from_slice(b"\":");
+                } else {
+                    form.begin(to, name);
+                }
+                if plain_val {
+                    to.members.push(b'"');
+                    to.members.extend_from_slice(text);
+                    to.members.push(b'"');
+                } else {
+                    push_json_bytes_lossy(&mut to.members, text);
+                }
                 return;
             }
             Self::Splunk { skip } if skip.iter().any(|skip| skip.as_bytes() == name) => return,
             Self::Splunk { .. } | Self::SplunkHost => {
                 let is_host = matches!(name, b"host" | b"host.name");
                 if is_host && to.host.is_empty() && !text.is_empty() {
-                    push_json_bytes_lossy(&mut to.host, text);
+                    if plain_val {
+                        to.host.push(b'"');
+                        to.host.extend_from_slice(text);
+                        to.host.push(b'"');
+                    } else {
+                        push_json_bytes_lossy(&mut to.host, text);
+                    }
                 }
                 // (these two have a place of their own in the event)
                 if matches!(self, Self::SplunkHost) || matches!(name, b"host" | b"hallow_event_id")
@@ -669,25 +909,31 @@ impl FieldsForm {
             }
             Self::Binary => {
                 to.count += 1;
-                encode_ch_string(&utf8_lossy(name), &mut to.members);
-                encode_ch_string(&utf8_lossy(text), &mut to.members);
+                push_ch_bytes(name, plain_key, &mut to.members);
+                push_ch_bytes(text, plain_val, &mut to.members);
                 return;
             }
             Self::Otlp => {
-                let (name, text) = (utf8_lossy(name), utf8_lossy(text));
-                append_attribute(
-                    RECORD_ATTRIBUTES,
-                    name.as_bytes(),
-                    text.as_bytes(),
-                    &mut to.members,
-                );
+                push_otlp_attr(name, text, plain_key, plain_val, &mut to.members);
                 return;
             }
         }
         to.members.push(b',');
-        push_json_bytes_lossy(&mut to.members, name);
-        to.members.push(b':');
-        push_json_bytes_lossy(&mut to.members, text);
+        if plain_key {
+            to.members.push(b'"');
+            to.members.extend_from_slice(name);
+            to.members.extend_from_slice(b"\":");
+        } else {
+            push_json_bytes_lossy(&mut to.members, name);
+            to.members.push(b':');
+        }
+        if plain_val {
+            to.members.push(b'"');
+            to.members.extend_from_slice(text);
+            to.members.push(b'"');
+        } else {
+            push_json_bytes_lossy(&mut to.members, text);
+        }
     }
 
     /// [`Self::add`] for a value that needs no masking.
@@ -753,16 +999,361 @@ impl FieldsForm {
 }
 
 impl JsonFields {
+    #[inline]
+    pub(crate) fn before(&self) -> &[u8] {
+        &self.before
+    }
+
+    #[inline]
+    pub(crate) const fn is_typed(&self) -> bool {
+        self.is_typed
+    }
+
+    #[inline]
+    pub(crate) const fn is_text(&self) -> bool {
+        self.is_text
+    }
+
+    #[inline]
+    pub(crate) const fn taken(&self) -> &'static [&'static [u8]] {
+        self.taken
+    }
+
     /// Append what comes before the value of a field.
     #[inline]
     fn begin(&self, to: &mut FieldsText, name: &[u8]) {
         to.members.push(b',');
         if self.taken.contains(&name) {
-            push_json_bytes_lossy(&mut to.members, &[b"attributes.", name].concat());
+            to.members.extend_from_slice(b"\"attributes.");
+            push_json_text(&mut to.members, name);
+            to.members.push(b'"');
         } else {
             push_json_bytes_lossy(&mut to.members, name);
         }
         to.members.push(b':');
+    }
+}
+
+#[inline]
+fn estimate_tape_fields(raw: &[TapeField]) -> (usize, usize) {
+    let mut count = 0usize;
+    let mut est = 0usize;
+    for field in raw {
+        if !field.active {
+            continue;
+        }
+        let val_len = match field.value {
+            FieldValue::Null => continue,
+            FieldValue::Str(r) | FieldValue::Json(r) => r.len as usize,
+            FieldValue::Int(_) | FieldValue::Float(_) => 20,
+            FieldValue::Bool(_) => 5,
+        };
+        count += 1;
+        est += field.key.len as usize + val_len + 6;
+    }
+    (count, est)
+}
+
+#[inline]
+fn tape_field_value<'a>(
+    value: FieldValue,
+    flags: u8,
+    bytes: &'a [u8],
+    num_buf: &'a mut [u8; 32],
+    float_buf: &'a mut String,
+) -> Option<(&'a [u8], bool)> {
+    match value {
+        FieldValue::Null => None,
+        FieldValue::Str(r) => Some((r.as_slice(bytes), (flags & PLAIN_VAL) != 0)),
+        FieldValue::Json(r) => Some((r.as_slice(bytes), false)),
+        FieldValue::Int(n) => Some((fmt_i64_buf(n, num_buf), true)),
+        FieldValue::Float(f) => {
+            float_buf.clear();
+            let _ = std::fmt::Write::write_fmt(float_buf, format_args!("{f}"));
+            Some((float_buf.as_bytes(), true))
+        }
+        FieldValue::Bool(true) => Some((b"true", true)),
+        FieldValue::Bool(false) => Some((b"false", true)),
+    }
+}
+
+#[inline]
+fn push_plain_json_pair_buffered(
+    buf: &mut [u8; 512],
+    pos: &mut usize,
+    name: &[u8],
+    text: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    let need = name.len() + text.len() + 6;
+    if need > buf.len() {
+        return false;
+    }
+    if *pos + need > buf.len() {
+        out.extend_from_slice(&buf[..*pos]);
+        *pos = 0;
+    }
+    let dst = &mut buf[*pos..*pos + need];
+    dst[0] = b',';
+    dst[1] = b'"';
+    let key_end = 2 + name.len();
+    dst[2..key_end].copy_from_slice(name);
+    dst[key_end..key_end + 3].copy_from_slice(b"\":\"");
+    let val_start = key_end + 3;
+    dst[val_start..val_start + text.len()].copy_from_slice(text);
+    dst[need - 1] = b'"';
+    *pos += need;
+    true
+}
+
+fn write_json_tape_members(
+    form: &JsonFields,
+    raw: &[TapeField],
+    plain: &[u8],
+    bytes: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let has_taken = !form.taken.is_empty();
+    let mut buf = [0u8; 512];
+    let mut pos = 0usize;
+    let mut num_buf = [0u8; 32];
+    let mut float_buf = String::new();
+    for (idx, field) in raw.iter().enumerate() {
+        if !field.active {
+            continue;
+        }
+        let flags = plain.get(idx).copied().unwrap_or(0);
+        let Some((text, plain_val)) =
+            tape_field_value(field.value, flags, bytes, &mut num_buf, &mut float_buf)
+        else {
+            continue;
+        };
+        let name = field.key.as_slice(bytes);
+        let plain_key = (flags & PLAIN_KEY) != 0;
+        let taken = has_taken && form.taken.contains(&name);
+        if plain_key
+            && plain_val
+            && !taken
+            && push_plain_json_pair_buffered(&mut buf, &mut pos, name, text, out)
+        {
+            continue;
+        }
+        if pos > 0 {
+            out.extend_from_slice(&buf[..pos]);
+            pos = 0;
+        }
+        if taken {
+            out.extend_from_slice(b",\"attributes.");
+            if plain_key {
+                out.extend_from_slice(name);
+            } else {
+                push_json_text(out, name);
+            }
+            out.extend_from_slice(b"\":");
+        } else if plain_key {
+            out.push(b',');
+            out.push(b'"');
+            out.extend_from_slice(name);
+            out.extend_from_slice(b"\":");
+        } else {
+            out.push(b',');
+            push_json_bytes_lossy(out, name);
+            out.push(b':');
+        }
+        if plain_val {
+            out.push(b'"');
+            out.extend_from_slice(text);
+            out.push(b'"');
+        } else {
+            push_json_bytes_lossy(out, text);
+        }
+    }
+    if pos > 0 {
+        out.extend_from_slice(&buf[..pos]);
+    }
+}
+
+fn write_splunk_tape_members(
+    skip: &[&str],
+    raw: &[TapeField],
+    plain: &[u8],
+    bytes: &[u8],
+    want_host: bool,
+    out: &mut Vec<u8>,
+) -> Option<usize> {
+    let mut host_idx = None;
+    let mut buf = [0u8; 512];
+    let mut pos = 0usize;
+    let mut num_buf = [0u8; 32];
+    let mut float_buf = String::new();
+    for (idx, field) in raw.iter().enumerate() {
+        if !field.active {
+            continue;
+        }
+        let name = field.key.as_slice(bytes);
+        if skip.iter().any(|s| s.as_bytes() == name) {
+            continue;
+        }
+        let flags = plain.get(idx).copied().unwrap_or(0);
+        let Some((text, plain_val)) =
+            tape_field_value(field.value, flags, bytes, &mut num_buf, &mut float_buf)
+        else {
+            continue;
+        };
+        if want_host
+            && host_idx.is_none()
+            && matches!(name, b"host" | b"host.name")
+            && !text.is_empty()
+        {
+            host_idx = Some(idx);
+        }
+        // (these two have a place of their own in the event)
+        if matches!(name, b"host" | b"hallow_event_id") {
+            continue;
+        }
+        let plain_key = (flags & PLAIN_KEY) != 0;
+        if plain_key
+            && plain_val
+            && push_plain_json_pair_buffered(&mut buf, &mut pos, name, text, out)
+        {
+            continue;
+        }
+        if pos > 0 {
+            out.extend_from_slice(&buf[..pos]);
+            pos = 0;
+        }
+        out.push(b',');
+        if plain_key {
+            out.push(b'"');
+            out.extend_from_slice(name);
+            out.extend_from_slice(b"\":");
+        } else {
+            push_json_bytes_lossy(out, name);
+            out.push(b':');
+        }
+        if plain_val {
+            out.push(b'"');
+            out.extend_from_slice(text);
+            out.push(b'"');
+        } else {
+            push_json_bytes_lossy(out, text);
+        }
+    }
+    if pos > 0 {
+        out.extend_from_slice(&buf[..pos]);
+    }
+    host_idx
+}
+
+fn find_splunk_tape_host(raw: &[TapeField], bytes: &[u8]) -> Option<usize> {
+    for (idx, field) in raw.iter().enumerate() {
+        if !field.active {
+            continue;
+        }
+        let name = field.key.as_slice(bytes);
+        if !matches!(name, b"host" | b"host.name") {
+            continue;
+        }
+        let non_empty = match field.value {
+            FieldValue::Null => false,
+            FieldValue::Str(r) | FieldValue::Json(r) => !r.is_empty(),
+            FieldValue::Int(_) | FieldValue::Float(_) | FieldValue::Bool(_) => true,
+        };
+        if non_empty {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn write_splunk_tape_host(field: &TapeField, flags: u8, bytes: &[u8], out: &mut Vec<u8>) {
+    let mut num_buf = [0u8; 32];
+    let mut float_buf = String::new();
+    let Some((text, plain_val)) =
+        tape_field_value(field.value, flags, bytes, &mut num_buf, &mut float_buf)
+    else {
+        return;
+    };
+    if plain_val {
+        out.push(b'"');
+        out.extend_from_slice(text);
+        out.push(b'"');
+    } else {
+        push_json_bytes_lossy(out, text);
+    }
+}
+
+#[inline]
+fn push_ch_bytes(bytes: &[u8], plain: bool, out: &mut Vec<u8>) {
+    if plain {
+        encode_varint(bytes.len() as u64, out);
+        out.extend_from_slice(bytes);
+    } else {
+        encode_ch_string(&utf8_lossy(bytes), out);
+    }
+}
+
+fn write_binary_tape_members(raw: &[TapeField], plain: &[u8], bytes: &[u8], out: &mut Vec<u8>) {
+    let mut num_buf = [0u8; 32];
+    let mut float_buf = String::new();
+    for (idx, field) in raw.iter().enumerate() {
+        if !field.active {
+            continue;
+        }
+        let flags = plain.get(idx).copied().unwrap_or(0);
+        let Some((text, plain_val)) =
+            tape_field_value(field.value, flags, bytes, &mut num_buf, &mut float_buf)
+        else {
+            continue;
+        };
+        let name = field.key.as_slice(bytes);
+        let plain_key = (flags & PLAIN_KEY) != 0;
+        push_ch_bytes(name, plain_key, out);
+        push_ch_bytes(text, plain_val, out);
+    }
+}
+
+#[inline]
+fn push_otlp_attr(name: &[u8], text: &[u8], plain_key: bool, plain_val: bool, out: &mut Vec<u8>) {
+    if plain_key && plain_val {
+        append_attribute(RECORD_ATTRIBUTES, name, text, out);
+    } else {
+        let name = if plain_key {
+            Cow::Borrowed(name)
+        } else {
+            match utf8_lossy(name) {
+                Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+                Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+            }
+        };
+        let text = if plain_val {
+            Cow::Borrowed(text)
+        } else {
+            match utf8_lossy(text) {
+                Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+                Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+            }
+        };
+        append_attribute(RECORD_ATTRIBUTES, &name, &text, out);
+    }
+}
+
+fn write_otlp_tape_members(raw: &[TapeField], plain: &[u8], bytes: &[u8], out: &mut Vec<u8>) {
+    let mut num_buf = [0u8; 32];
+    let mut float_buf = String::new();
+    for (idx, field) in raw.iter().enumerate() {
+        if !field.active {
+            continue;
+        }
+        let flags = plain.get(idx).copied().unwrap_or(0);
+        let Some((text, plain_val)) =
+            tape_field_value(field.value, flags, bytes, &mut num_buf, &mut float_buf)
+        else {
+            continue;
+        };
+        let name = field.key.as_slice(bytes);
+        let plain_key = (flags & PLAIN_KEY) != 0;
+        push_otlp_attr(name, text, plain_key, plain_val, out);
     }
 }
 
@@ -784,6 +1375,12 @@ impl FieldsText {
     /// What is encoded so far.
     pub(crate) fn members(&self) -> &[u8] {
         &self.members
+    }
+
+    /// The encoded JSON `host` value for a Splunk HEC event, if any.
+    #[inline]
+    pub(crate) fn host(&self) -> &[u8] {
+        &self.host
     }
 
     pub(crate) const fn members_mut(&mut self) -> &mut Vec<u8> {

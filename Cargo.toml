@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/hnet"]
+members = ["crates/hgzip", "crates/hnet", "crates/winevents"]
 exclude = ["fuzz", "examples"]
 
 [package]
@@ -8,7 +8,7 @@ version = "0.30.0"
 edition = "2024"
 rust-version = "1.97"
 license-file = "LICENSING.md"
-description = "Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%."
+description = "Ultra-fast router and collector for logs, metrics, traces and security. Cuts log bills by up to 96.6%."
 repository = "https://github.com/surya-koritala/Hallow"
 homepage = "https://github.com/surya-koritala/Hallow"
 readme = "README.md"
@@ -25,9 +25,13 @@ fips = ["rustls/fips", "tokio-rustls/fips", "hyper-rustls/fips"]
 io-uring = ["dep:tokio-uring"]
 # Our own TCP straight from the network card instead of the one of Linux (crates/hnet).
 own-net = ["dep:hnet"]
+# Gzip with Intel ISA-L (crates/hgzip) on Linux x86-64; it is not faster on ARM. Building it takes nasm,
+# autoconf, automake, libtool and a static libc.
+fast-gzip = ["dep:hgzip"]
 
 [dependencies]
 hnet = { package = "hallow-net", version = "0.1.0", path = "crates/hnet", optional = true }
+winevents = { package = "hallow-winevents", version = "0.1.0", path = "crates/winevents" }
 ahash = { version = "0.8", default-features = false }
 aes = "0.9"
 aho-corasick = "1"
@@ -91,6 +95,9 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 tokio-uring = { version = "0.5", optional = true }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+hgzip = { package = "hallow-gzip", version = "0.1.0", path = "crates/hgzip", optional = true }
 
 [dev-dependencies]
 async-trait = "0.1"

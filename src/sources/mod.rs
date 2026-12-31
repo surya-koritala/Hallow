@@ -21,6 +21,7 @@ pub(crate) mod records;
 pub mod streaming;
 pub mod syslog;
 pub mod tail;
+pub mod windows_events;
 pub mod wire_protocols;
 
 use crate::control::handover;
@@ -86,6 +87,9 @@ pub use tail::{
     FileTailConfig, FileTailHandle, FileTailTurn, spawn_file_tail_source,
     spawn_file_tail_source_with_direct,
 };
+pub use windows_events::{
+    WindowsEventsSourceConfig, WindowsEventsSourceHandle, spawn_windows_events_source,
+};
 pub use wire_protocols::{
     FluentSourceConfig, FluentSourceHandle, NetflowSourceConfig, NetflowSourceHandle,
     SplunkS2sSourceConfig, SplunkS2sSourceHandle, StatsdSourceConfig, StatsdSourceHandle,
@@ -120,6 +124,7 @@ pub struct SourcesConfig {
     pub s3_sqs: S3SqsSourceConfig,
     pub files: FileTailConfig,
     pub evtx: EvtxSourceConfig,
+    pub windows_events: WindowsEventsSourceConfig,
     pub prometheus_scrape: PrometheusScrapeConfig,
     pub host_metrics: HostMetricsConfig,
     pub journald: JournaldSourceConfig,
@@ -231,6 +236,7 @@ struct SupervisorInner {
     s3_sqs: SourceSlot<S3SqsSourceConfig, S3SqsSourceHandle>,
     files: SourceSlot<FileTailConfig, FileTailHandle>,
     evtx: SourceSlot<EvtxSourceConfig, EvtxSourceHandle>,
+    windows_events: SourceSlot<WindowsEventsSourceConfig, WindowsEventsSourceHandle>,
     prometheus_scrape: SourceSlot<PrometheusScrapeConfig, tokio::task::JoinHandle<()>>,
     host_metrics: SourceSlot<HostMetricsConfig, HostMetricsHandle>,
     journald: SourceSlot<JournaldSourceConfig, JournaldSourceHandle>,
@@ -454,6 +460,14 @@ impl SourceSupervisor {
             })?,
             evtx: SourceSlot::spawn(&cfg.evtx, |c, rx| {
                 spawn_evtx_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            windows_events: SourceSlot::spawn(&cfg.windows_events, |c, rx| {
+                spawn_windows_events_source(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                )
             })?,
             prometheus_scrape: SourceSlot::spawn(&cfg.prometheus_scrape, |c, rx| {
                 Ok(spawn_prometheus_scrape_source(
@@ -689,6 +703,18 @@ impl SourceSupervisor {
             |c, rx| spawn_evtx_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
             EvtxSourceHandle::join,
         )?;
+        g.windows_events.reload(
+            &next.windows_events,
+            |c, rx| {
+                spawn_windows_events_source(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                )
+            },
+            WindowsEventsSourceHandle::join,
+        )?;
         g.prometheus_scrape.reload(
             &next.prometheus_scrape,
             |c, rx| {
@@ -800,6 +826,7 @@ impl SourceSupervisor {
                 g.s3_sqs.take_stop(),
                 g.files.take_stop(),
                 g.evtx.take_stop(),
+                g.windows_events.take_stop(),
                 g.prometheus_scrape.take_stop(),
                 g.host_metrics.take_stop(),
                 g.journald.take_stop(),
@@ -864,10 +891,10 @@ impl SourceSupervisor {
             h.join().await;
         }
         if let Some(h) = handles.18 {
-            let _ = h.await;
+            h.join().await;
         }
         if let Some(h) = handles.19 {
-            h.join().await;
+            let _ = h.await;
         }
         if let Some(h) = handles.20 {
             h.join().await;
@@ -882,6 +909,9 @@ impl SourceSupervisor {
             h.join().await;
         }
         if let Some(h) = handles.24 {
+            h.join().await;
+        }
+        if let Some(h) = handles.25 {
             h.join().await;
         }
     }
@@ -920,6 +950,7 @@ pub struct SourceMetrics {
     pub gelf_events: AtomicU64,
     pub snmp_traps: AtomicU64,
     pub wef_events: AtomicU64,
+    pub windows_events: AtomicU64,
     pub s3_sqs_events: AtomicU64,
     pub file_lines: AtomicU64,
     pub collector_events: AtomicU64,
@@ -1117,7 +1148,7 @@ impl SourceMetrics {
     /// Append Prometheus exposition lines for all source connectors.
     #[allow(clippy::too_many_lines)]
     pub fn render_prometheus(&self, out: &mut String) {
-        let items: [(&str, &AtomicU64); 29] = [
+        let items: [(&str, &AtomicU64); 30] = [
             (
                 "hallow_source_events_total{source=\"syslog\"}",
                 &self.syslog_events,
@@ -1205,6 +1236,10 @@ impl SourceMetrics {
             (
                 "hallow_source_events_total{source=\"wef\"}",
                 &self.wef_events,
+            ),
+            (
+                "hallow_source_events_total{source=\"windows_events\"}",
+                &self.windows_events,
             ),
             (
                 "hallow_source_events_total{source=\"s3_sqs\"}",
@@ -2315,6 +2350,8 @@ mod tests {
         next.nats.default_service = "n2".to_owned();
         next.s3_sqs.default_service = "s32".to_owned();
         next.files.default_service = "f2".to_owned();
+        next.evtx.default_service = "ev2".to_owned();
+        next.windows_events.service_name = "we2".to_owned();
         next.collectors.push(RestCollectorConfig::default());
 
         let addrs = sup.reload(&next).unwrap();

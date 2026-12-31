@@ -90,6 +90,7 @@ jobs:
             --set autoscaling.enabled=true \
             --set serviceMonitor.enabled=true \
             --set serviceMonitor.scrapeLeader=true >/dev/null
+          helm template hallow deploy/helm/hallow/ --set sidecar.enabled=true >/dev/null
           helm template hallow deploy/helm/hallow/ \
             --set worker.mode=daemonset \
             --set worker.mountHostFs=true \
@@ -177,6 +178,23 @@ jobs:
           cargo clippy --lib --bins --features own-net -- -D warnings
           cargo test --lib --features own-net
 
+  fast-gzip-check:
+    name: Fast Gzip (Intel ISA-L)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy
+      - name: Lint and test it alone and in Hallow
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nasm autoconf automake libtool
+          cargo clippy -p hallow-gzip --all-targets -- -D warnings
+          cargo test -p hallow-gzip
+          cargo clippy --lib --bins --features fast-gzip -- -D warnings
+          cargo test --lib --features fast-gzip destinations::
+
   fips-check:
     name: Optional FIPS 140-3 Crypto Profile
     runs-on: ubuntu-latest
@@ -200,6 +218,8 @@ jobs:
         run: |
           cargo check --all-targets
           cargo test --lib sources::evtx
+          cargo test --lib sources::windows_events
+          cargo test -p hallow-winevents
           cargo test --test windows_live_e2e -- --nocapture
 
   macos-check:

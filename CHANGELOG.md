@@ -4,6 +4,37 @@ All notable changes to **Hallow** are documented in this file.
 
 ## [Unreleased]
 
+### Added (Savings)
+- **A test of what `only_new` saves, which anyone can repeat (`benchmarks/savings`):** It sends public logs of real systems through Hallow and counts what a log tool still gets.
+- **A new word can make a log news:** Where words are seldom new, a log with a word that none before it had is sent. Before, rare problems could stay in the full copy only, when many logs of the same form came before them.
+
+### Added (Ways to Run)
+- **Hallow next to an app on Kubernetes (`sidecar.enabled` in the Helm chart):** Every new pod with the label `hallow.to/sidecar: "true"` gets it. It needs Kubernetes 1.36 or later and no extra service.
+- **Settings from the variable `HALLOW_CONFIG`:** For places where a file is hard to give, such as Amazon ECS and Google Cloud Run.
+
+### Added (Search)
+- **Search, group and sort stored logs by any field:** For example `event_type=dns | stats count() by dest_ip | sort -count`. It works for the fields of a log and for those in a log that is JSON. Nothing has to be set up first.
+
+### Added (Sources)
+- **Live Windows events (`[sources.windows_events]`):** Reads Security, System, Application and any other channel as events arrive, with their full text. After a restart it goes on where it stopped. It reads more than 20,000 events a second. Until now, Hallow only read `.evtx` files.
+
+### Added (Destinations)
+- **12 more services are ready in the console:** Dash0, Logz.io, Observe, Chronosphere, Uptrace, Last9, Middleware, Hydrolix, Kloudfuse, OpenObserve, Parseable and VictoriaLogs. Choose one, enter your key, and logs go there with OpenTelemetry.
+- **Sumo Logic (`kind = "sumo_logic"`):** Paste the address of your HTTP source. The console and all messages hide the secret in it.
+- **SentinelOne:** Choose it in the console and enter your write key.
+- **Databricks (`kind = "databricks"`):** Logs, traces and metrics go straight into your Delta tables with Zerobus Ingest, without files or jobs in between.
+
+### Performance
+- **Log types are found and read four times faster:** With `[log_types]` on, two cores now take 0.72 million real firewall and network logs a second (0.18 before; Vector does 0.09 with the same work). Hallow learns how the logs of a type are built, and then writes their fields straight into the output. The output is the same as before, byte for byte.
+- **The full copy is written up to 50% faster and needs 120 MB less memory:** With it on, two cores now take 0.71 million real firewall and network logs a second (0.47 before), and 0.41 million of 1 KB (0.32). Its files have the same format.
+- **Compressed logs are sent up to 54% faster on Intel and AMD, and are about 20% smaller:** The Linux downloads and the Docker image now compress with ISA-L, the open source library of Intel. On two cores with gzip on, 1 KB logs go from 0.70 to 1.08 million a second, and real firewall and network logs from 1.29 to 1.70 million. Building from source uses zlib as before, unless you add `--features fast-gzip`.
+
+### Fixed
+- **A stop right after the start loses nothing:** What waited for a destination that had not begun yet was dropped without a word.
+- **`trace_id=abc*` finds the traces that start with `abc`:** It found nothing before, only `trace_id=abc` did.
+- **Folders work on Windows:** The full copy and files as a destination failed with an address such as `file:///C:/logs`.
+- **Kafka with OAuth:** When a broker refuses a token, Hallow now gets a new one at once. Before, it could take an hour. Getting a token for one cluster no longer holds up the others.
+
 ## [0.30.0] - 2026-12-30
 > **Action required if you keep a full copy (`[cold_tap]`) and replay it with an older version:** Older versions can search the new files, but when they replay them, the logs arrive without their text. Replay with this version. It reads the old files too.
 

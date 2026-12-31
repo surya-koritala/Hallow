@@ -88,9 +88,9 @@ use crate::cold::LogArchive;
 use crate::config::HallowConfig;
 use crate::control::live::{LiveCaptureHub, Watchers, log_event};
 use crate::destinations::fields::{
-    FieldsText, LogFields, RECORD_ATTRIBUTES, RESOURCE_ATTRIBUTES, SyslogHeader, SyslogNumbers,
-    Value, for_each_attribute, for_each_resource_attribute, for_each_resource_field, is_number,
-    value_text,
+    FieldsText, LogFields, RECORD_ATTRIBUTES, RESOURCE_ATTRIBUTES, SYSLOG_FIELD_NAMES,
+    SyslogHeader, SyslogNumbers, Value, for_each_attribute, for_each_resource_attribute,
+    for_each_resource_field, is_number, value_text,
 };
 use crate::destinations::http_sinks::{
     EncodedHttpBatch, append_path_if_missing, civil_from_days, clickhouse_insert_uri,
@@ -108,10 +108,15 @@ use crate::destinations::{
 };
 use crate::exporter::LogExporter;
 use crate::expr::interpolate_template;
+use crate::log_types::{
+    DirectEval, DirectFormMode, DirectLogMeta, DirectMatched, DirectPii, epoch_to_unix_ns,
+};
 use crate::logs::{EmittedLog, LogBatchFramer};
 use crate::lookup::LookupRegistry;
 use crate::patterns::{LogOf, Patterns, Seen, Session};
-use crate::pii::{MaskOut, PiiCache, PiiFirewall, RedactOutcome, match_email_at};
+use crate::pii::{
+    DirectBodyMask, DirectFieldMask, MaskOut, PiiCache, PiiFirewall, RedactOutcome, match_email_at,
+};
 use crate::pipeline::{PipelineEngine, PipelineVmState, Uses};
 use crate::server::{RuntimeMetrics, append_otlp_attr_kv, load_otlp_log_attrs_into_tape};
 use crate::sources::elastic::service_of_index;
@@ -142,13 +147,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Waker};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use wide::u8x64;
 
 const WIRE_I64: u8 = 1;
 const WIRE_LEN: u8 = 2;
 const MAX_DIRECT_BATCH_BYTES: usize = 256 * 1024;
 const COMPRESSION_HEADROOM_BYTES: usize = 4096;
-const DEFAULT_OUT_POOL_BUF_BYTES: usize = 256 * 1024;
+/// Pooled output buffers leave headroom above [`MAX_DIRECT_BATCH_BYTES`] so 256 KiB archive
+/// batches (plus OTLP envelope prefix and the final record) fit without reallocating.
+const DEFAULT_OUT_POOL_BUF_BYTES: usize = MAX_DIRECT_BATCH_BYTES + 16 * 1024;
 const DEFAULT_OUT_POOL_MAX_BUFS: usize = 32;
+/// Enough retained buffers to recycle a full 32 MiB `cold_tap` Parquet flush alongside active
+/// destination batches when memory is not tightly capped.
+const ARCHIVE_OUT_POOL_MAX_BUFS: usize = 160;
 /// Batches up to this size are written to a buffer of their own.
 const MAX_OWN_BUF_BYTES: usize = 128 * 1024;
 const MIN_OWN_BUF_BYTES: usize = 4096;
@@ -237,7 +248,7 @@ impl BufferPool {
                 |mut reused_buf| {
                     self.reused.fetch_add(1, Ordering::Relaxed);
                     if reused_buf.capacity() < min_cap {
-                        reused_buf.reserve(min_cap - reused_buf.capacity());
+                        reused_buf.reserve(min_cap - reused_buf.len());
                     }
                     if ready && reused_buf.len() < reused_buf.capacity() {
                         reused_buf.resize(reused_buf.capacity(), 0);
@@ -292,7 +303,8 @@ impl BufferPool {
 /// `Bytes` handle is dropped after HTTP delivery completes.
 struct PooledOutputBytes {
     buf: Vec<u8>,
-    len: usize,
+    start: usize,
+    end: usize,
     tracked_cap: usize,
     pool: Arc<BufferPool>,
 }
@@ -300,7 +312,7 @@ struct PooledOutputBytes {
 impl AsRef<[u8]> for PooledOutputBytes {
     #[inline]
     fn as_ref(&self) -> &[u8] {
-        &self.buf[..self.len]
+        &self.buf[self.start..self.end]
     }
 }
 
@@ -319,9 +331,14 @@ pub struct DirectBufferPools {
 
 impl Default for DirectBufferPools {
     fn default() -> Self {
+        let max_bufs = if crate::doctor::memory_limit().is_some_and(|m| m < 512 * 1024 * 1024) {
+            DEFAULT_OUT_POOL_MAX_BUFS
+        } else {
+            ARCHIVE_OUT_POOL_MAX_BUFS
+        };
         Self {
             output_pool: Arc::new(BufferPool::new(
-                DEFAULT_OUT_POOL_MAX_BUFS,
+                max_bufs,
                 DEFAULT_OUT_POOL_BUF_BYTES,
                 DEFAULT_OUT_POOL_MAX_RETAIN,
             )),
@@ -355,9 +372,9 @@ impl DirectPathDecision {
     }
 }
 
-/// Whether the direct path can write logs in the form that `d` gets (Webhook JSON, `ClickHouse`
-/// `JSONEachRow` or `RowBinary`, Splunk HEC, OTLP, Datadog Logs, Elasticsearch bulk, `OpenSearch`,
-/// or Grafana Loki).
+/// Whether the direct path can write logs in the form that `d` gets (Webhook JSON, Sumo Logic
+/// NDJSON, `ClickHouse` `JSONEachRow` or `RowBinary`, Splunk HEC, OTLP, Datadog Logs,
+/// Elasticsearch bulk, `OpenSearch`, or Grafana Loki).
 pub fn is_supported_direct_destination(d: &DestinationConfig) -> bool {
     d.failover_to.trim().is_empty() && direct_format(d).is_some()
 }
@@ -453,6 +470,7 @@ pub fn evaluate_direct_path_eligibility(cfg: &HallowConfig) -> DirectPathDecisio
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectDestFormat {
     WebhookJson,
+    SumoLogic,
     ClickhouseJsonEachRow,
     ClickhouseRowBinary,
     SplunkHec,
@@ -541,6 +559,7 @@ fn direct_format(cfg: &DestinationConfig) -> Option<DirectDestFormat> {
     let is_simple = |template: &str| !needs_more_than_service(template);
     let format = match cfg.kind {
         DestinationKind::Webhook if !cfg.has_own_rows() => DirectDestFormat::WebhookJson,
+        DestinationKind::SumoLogic if !cfg.has_own_rows() => DirectDestFormat::SumoLogic,
         DestinationKind::SplunkHec
             if !cfg.has_own_rows()
                 && is_simple(&cfg.index)
@@ -549,7 +568,7 @@ fn direct_format(cfg: &DestinationConfig) -> Option<DirectDestFormat> {
         {
             DirectDestFormat::SplunkHec
         }
-        DestinationKind::OtlpHttp => DirectDestFormat::OtlpHttp,
+        DestinationKind::OtlpHttp | DestinationKind::Databricks => DirectDestFormat::OtlpHttp,
         DestinationKind::Clickhouse if !cfg.has_own_rows() && is_simple(&cfg.table) => {
             let format = cfg.format.trim();
             if format.is_empty() || format.eq_ignore_ascii_case("json_each_row") {
@@ -574,7 +593,7 @@ impl DirectDestTarget {
     fn from_config(dest_idx: usize, cfg: &DestinationConfig) -> Option<Self> {
         let format = direct_format(cfg)?;
         let limits = cfg.effective_batch_limits();
-        let compression = cfg.compression.trim().to_owned();
+        let compression = cfg.effective_compression().to_owned();
         let compressed =
             compression.eq_ignore_ascii_case("gzip") || compression.eq_ignore_ascii_case("zstd");
         let vendor_cap = cfg.kind.vendor_payload_cap();
@@ -617,7 +636,7 @@ impl DirectDestTarget {
             && !endpoint_has_query
             && crate::expr::has_template_vars(&raw_table);
         let static_uri = match format {
-            DirectDestFormat::WebhookJson => cfg.endpoint.clone(),
+            DirectDestFormat::WebhookJson | DirectDestFormat::SumoLogic => cfg.endpoint.clone(),
             DirectDestFormat::OtlpHttp => append_path_if_missing(&cfg.endpoint, "/v1/logs"),
             DirectDestFormat::SplunkHec => {
                 append_path_if_missing(&cfg.endpoint, "/services/collector/event")
@@ -814,6 +833,19 @@ impl DirectDestTarget {
         self.fields.is_on()
             || self.doc.is_some()
             || self.loki.as_ref().is_some_and(|l| l.labels_need_fields)
+    }
+
+    #[inline]
+    fn direct_form_mode(&self) -> DirectFormMode {
+        match &self.fields {
+            FieldsForm::None | FieldsForm::Binary | FieldsForm::Otlp => DirectFormMode::None,
+            FieldsForm::Json(_) => DirectFormMode::Json,
+            FieldsForm::Splunk { skip } => DirectFormMode::Splunk {
+                skip_source: skip.contains(&SPLUNK_SOURCE),
+                skip_sourcetype: skip.contains(&SPLUNK_SOURCETYPE),
+            },
+            FieldsForm::SplunkHost => DirectFormMode::SplunkHost,
+        }
     }
 
     fn resolve_clickhouse_uri(&self, service: &str, severity_text: &str) -> String {
@@ -1094,6 +1126,10 @@ pub struct DirectLogState {
     pub plan: Option<DirectRoutingPlan>,
     taps: LogTaps,
     pipelines: Option<LogPipelines>,
+    /// Decided once per state: engine has only log types (no other rules, no `replace_body`,
+    /// no `only_new`, no hot exporter) and every active target writes JSON, NDJSON or Splunk HEC
+    /// with directly writable fields.
+    direct_types_eligible: bool,
     patterns: Arc<Patterns>,
     /// Logs with at least this severity are always new. 0 = none are.
     always_new_from: u8,
@@ -1260,20 +1296,24 @@ impl DirectLogState {
         } else {
             decision
         };
+        let pipelines = pipelines.is_enabled().then(|| LogPipelines {
+            leaves_syslog: SyslogHeader::names()
+                .iter()
+                .all(|name| pipelines.uses(false).leaves_alone(name)),
+            engine: pipelines,
+            lookups,
+            idle: Mutex::default(),
+        });
+        let direct_types_eligible =
+            compute_direct_types_eligible(plan.as_ref(), pipelines.as_ref());
         Self {
             decision: effective_decision,
             pii,
             destinations,
             plan,
             taps,
-            pipelines: pipelines.is_enabled().then(|| LogPipelines {
-                leaves_syslog: SyslogHeader::names()
-                    .iter()
-                    .all(|name| pipelines.uses(false).leaves_alone(name)),
-                engine: pipelines,
-                lookups,
-                idle: Mutex::default(),
-            }),
+            pipelines,
+            direct_types_eligible,
             patterns: Arc::clone(patterns),
             always_new_from: cfg.logs.always_send_severity,
             sessions: Mutex::default(),
@@ -1301,6 +1341,9 @@ impl DirectLogState {
 
     /// Return a session to the idle pool for the next request or connection.
     pub(crate) fn return_session(&self, mut session: Box<DirectBatchSession>) {
+        if let (Some(run), Some(pipelines)) = (session.run.take(), &self.pipelines) {
+            pipelines.finish(run, &self.pii);
+        }
         session.reset_for_reuse();
         let mut idle = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         if idle.len() < Self::MAX_IDLE_SESSIONS {
@@ -2279,6 +2322,11 @@ fn find_json_escape(raw: &[u8]) -> Option<usize> {
 /// ASCII without anything JSON has to escape, so it can be copied as it is.
 #[inline]
 pub(crate) fn is_plain_json_text(raw: &[u8]) -> bool {
+    if raw.len() < 32 {
+        return raw
+            .iter()
+            .all(|&b| b.wrapping_sub(0x20) < 0x60 && b != b'"' && b != b'\\');
+    }
     let plain = |chunk: &[u8; 32]| {
         chunk.iter().fold(0u8, |hits, &b| {
             hits | u8::from(b.wrapping_sub(0x20) >= 0x60)
@@ -2287,13 +2335,15 @@ pub(crate) fn is_plain_json_text(raw: &[u8]) -> bool {
         }) == 0
     };
     let (chunks, rest) = raw.as_chunks::<32>();
-    let mut last = [b' '; 32];
-    last[..rest.len()].copy_from_slice(rest);
-    chunks.iter().all(plain) && plain(&last)
+    chunks.iter().all(plain)
+        && rest
+            .iter()
+            .all(|&b| b.wrapping_sub(0x20) < 0x60 && b != b'"' && b != b'\\')
 }
 
 /// Append one quote, backslash or control character as JSON writes it.
-#[inline]
+#[inline(always)]
+#[allow(clippy::inline_always)]
 fn push_json_escape(out: &mut Vec<u8>, b: u8) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     match b {
@@ -2325,18 +2375,118 @@ fn push_json_escaped_valid_utf8(out: &mut Vec<u8>, mut rest: &[u8]) {
     out.extend_from_slice(rest);
 }
 
-/// Append `raw` to an open JSON string in `out`, replacing invalid UTF-8.
-#[inline]
-fn push_json_text(out: &mut Vec<u8>, raw: &[u8]) {
-    if is_plain_json_text(raw) {
-        out.extend_from_slice(raw);
-        return;
+struct PushJsonAscii<'a> {
+    raw: &'a [u8],
+    out: &'a mut Vec<u8>,
+}
+
+impl crate::byte_marks::Work for PushJsonAscii<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn run(self) -> usize {
+        let Self { raw, out } = self;
+        let (chunks, rest) = raw.as_chunks::<64>();
+        let mut flushed = 0usize;
+        for (ci, chunk) in chunks.iter().enumerate() {
+            let v = u8x64::from(*chunk);
+            let non_ascii = v.to_bitmask();
+            let esc = (v.simd_lt(u8x64::splat(0x20))
+                | v.simd_eq(u8x64::splat(b'"'))
+                | v.simd_eq(u8x64::splat(b'\\')))
+            .to_bitmask();
+            if (non_ascii | esc) == 0 {
+                continue;
+            }
+            let base = ci * 64;
+            let stop = if non_ascii == 0 {
+                64
+            } else {
+                non_ascii.trailing_zeros() as usize
+            };
+            let mut bits = if stop < 64 {
+                esc & ((1u64 << stop) - 1)
+            } else {
+                esc
+            };
+            while bits != 0 {
+                let hit = base + bits.trailing_zeros() as usize;
+                out.extend_from_slice(&raw[flushed..hit]);
+                push_json_escape(out, raw[hit]);
+                flushed = hit + 1;
+                bits &= bits - 1;
+            }
+            if non_ascii != 0 {
+                let stop_at = base + stop;
+                out.extend_from_slice(&raw[flushed..stop_at]);
+                return stop_at;
+            }
+        }
+        let tail_base = chunks.len() * 64;
+        for (i, &b) in rest.iter().enumerate() {
+            if !b.is_ascii() {
+                let stop_at = tail_base + i;
+                out.extend_from_slice(&raw[flushed..stop_at]);
+                return stop_at;
+            }
+            if b < 0x20 || b == b'"' || b == b'\\' {
+                let hit = tail_base + i;
+                out.extend_from_slice(&raw[flushed..hit]);
+                push_json_escape(out, b);
+                flushed = hit + 1;
+            }
+        }
+        out.extend_from_slice(&raw[flushed..]);
+        raw.len()
     }
+}
+
+#[inline]
+fn push_json_ascii_short(out: &mut Vec<u8>, raw: &[u8]) -> usize {
+    let mut flushed = 0usize;
+    for (i, &b) in raw.iter().enumerate() {
+        if !b.is_ascii() {
+            out.extend_from_slice(&raw[flushed..i]);
+            return i;
+        }
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            out.extend_from_slice(&raw[flushed..i]);
+            push_json_escape(out, b);
+            flushed = i + 1;
+        }
+    }
+    out.extend_from_slice(&raw[flushed..]);
+    raw.len()
+}
+
+#[cold]
+#[inline(never)]
+fn push_json_utf8_slow(out: &mut Vec<u8>, raw: &[u8]) {
     for chunk in raw.utf8_chunks() {
         push_json_escaped_valid_utf8(out, chunk.valid().as_bytes());
         if !chunk.invalid().is_empty() {
             out.extend_from_slice("\u{FFFD}".as_bytes());
         }
+    }
+}
+
+/// Append `raw` to an open JSON string in `out`, replacing invalid UTF-8.
+#[inline]
+pub(crate) fn push_json_text(out: &mut Vec<u8>, raw: &[u8]) {
+    let extra = if raw.len() >= 64 {
+        (raw.len() >> 3).max(32)
+    } else {
+        0
+    };
+    out.reserve(raw.len() + extra);
+    let done = if raw.len() >= 64 {
+        crate::byte_marks::with_newest(PushJsonAscii { raw, out })
+    } else {
+        push_json_ascii_short(out, raw)
+    };
+    if done < raw.len() {
+        push_json_utf8_slow(out, &raw[done..]);
     }
 }
 
@@ -2349,6 +2499,460 @@ pub fn push_json_bytes_lossy(out: &mut Vec<u8>, raw: &[u8]) {
     out.push(b'"');
 }
 
+/// Copy `len` bytes from `src[off..]` into `dst[*pos..]` with fixed vector moves for short pieces.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn copy_slice_32(dst: &mut [u8], pos: &mut usize, src: &[u8], off: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if len <= 32 {
+        if let (Some(d), Some(s)) = (dst.get_mut(*pos..*pos + 32), src.get(off..off + 32)) {
+            d.copy_from_slice(s);
+            *pos += len;
+            return;
+        }
+        if len <= 16
+            && let (Some(d), Some(s)) = (dst.get_mut(*pos..*pos + 16), src.get(off..off + 16))
+        {
+            d.copy_from_slice(s);
+            *pos += len;
+            return;
+        }
+        if len <= 8
+            && let (Some(d), Some(s)) = (dst.get_mut(*pos..*pos + 8), src.get(off..off + 8))
+        {
+            d.copy_from_slice(s);
+            *pos += len;
+            return;
+        }
+    } else if len <= 64
+        && let (Some(d), Some(s)) = (dst.get_mut(*pos..*pos + 64), src.get(off..off + 64))
+    {
+        d.copy_from_slice(s);
+        *pos += len;
+        return;
+    }
+    let end = *pos + len;
+    dst[*pos..end].copy_from_slice(&src[off..off + len]);
+    *pos = end;
+}
+
+/// Copy `len` bytes from a padded slab `src_padded[off..]` into `dst[*pos..]` using fixed 32/64-byte moves.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn copy_padded_32(dst: &mut [u8], pos: &mut usize, src_padded: &[u8], off: usize, len: usize) {
+    if len <= 32
+        && let (Some(d), Some(s)) = (dst.get_mut(*pos..*pos + 32), src_padded.get(off..off + 32))
+    {
+        d.copy_from_slice(s);
+        *pos += len;
+        return;
+    }
+    if len <= 64
+        && let (Some(d), Some(s)) = (dst.get_mut(*pos..*pos + 64), src_padded.get(off..off + 64))
+    {
+        d.copy_from_slice(s);
+        *pos += len;
+        return;
+    }
+    let end = *pos + len;
+    dst[*pos..end].copy_from_slice(&src_padded[off..off + len]);
+    *pos = end;
+}
+
+struct WriteJsonAsciiSlice<'a> {
+    raw: &'a [u8],
+    dst: &'a mut [u8],
+    pos: usize,
+}
+
+impl crate::byte_marks::Work for WriteJsonAsciiSlice<'_> {
+    type Output = (usize, usize);
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn run(self) -> (usize, usize) {
+        let Self { raw, dst, mut pos } = self;
+        let (chunks, rest) = raw.as_chunks::<64>();
+        let mut flushed = 0usize;
+        for (ci, chunk) in chunks.iter().enumerate() {
+            let v = u8x64::from(*chunk);
+            let non_ascii = v.to_bitmask();
+            let esc = (v.simd_lt(u8x64::splat(0x20))
+                | v.simd_eq(u8x64::splat(b'"'))
+                | v.simd_eq(u8x64::splat(b'\\')))
+            .to_bitmask();
+            if (non_ascii | esc) == 0 {
+                continue;
+            }
+            let base = ci * 64;
+            let stop = if non_ascii == 0 {
+                64
+            } else {
+                non_ascii.trailing_zeros() as usize
+            };
+            let mut bits = if stop < 64 {
+                esc & ((1u64 << stop) - 1)
+            } else {
+                esc
+            };
+            while bits != 0 {
+                let hit = base + bits.trailing_zeros() as usize;
+                let esc_second = match raw[hit] {
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    b'\n' => b'n',
+                    b'\r' => b'r',
+                    b'\t' => b't',
+                    _ => {
+                        copy_slice_32(dst, &mut pos, raw, flushed, hit - flushed);
+                        return (hit, pos);
+                    }
+                };
+                copy_slice_32(dst, &mut pos, raw, flushed, hit - flushed);
+                dst[pos] = b'\\';
+                dst[pos + 1] = esc_second;
+                pos += 2;
+                flushed = hit + 1;
+                bits &= bits - 1;
+            }
+            if non_ascii != 0 {
+                let stop_at = base + stop;
+                copy_slice_32(dst, &mut pos, raw, flushed, stop_at - flushed);
+                return (stop_at, pos);
+            }
+        }
+        let tail_base = chunks.len() * 64;
+        for (i, &b) in rest.iter().enumerate() {
+            if !b.is_ascii() {
+                let stop_at = tail_base + i;
+                copy_slice_32(dst, &mut pos, raw, flushed, stop_at - flushed);
+                return (stop_at, pos);
+            }
+            if b < 0x20 || b == b'"' || b == b'\\' {
+                let hit = tail_base + i;
+                let esc_second = match b {
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    b'\n' => b'n',
+                    b'\r' => b'r',
+                    b'\t' => b't',
+                    _ => {
+                        copy_slice_32(dst, &mut pos, raw, flushed, hit - flushed);
+                        return (hit, pos);
+                    }
+                };
+                copy_slice_32(dst, &mut pos, raw, flushed, hit - flushed);
+                dst[pos] = b'\\';
+                dst[pos + 1] = esc_second;
+                pos += 2;
+                flushed = hit + 1;
+            }
+        }
+        copy_slice_32(dst, &mut pos, raw, flushed, raw.len() - flushed);
+        (raw.len(), pos)
+    }
+}
+
+#[inline]
+fn write_json_ascii_short_slice(raw: &[u8], dst: &mut [u8], mut pos: usize) -> (usize, usize) {
+    let mut flushed = 0usize;
+    for (i, &b) in raw.iter().enumerate() {
+        if !b.is_ascii() {
+            copy_slice_32(dst, &mut pos, raw, flushed, i - flushed);
+            return (i, pos);
+        }
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            let esc_second = match b {
+                b'"' => b'"',
+                b'\\' => b'\\',
+                b'\n' => b'n',
+                b'\r' => b'r',
+                b'\t' => b't',
+                _ => {
+                    copy_slice_32(dst, &mut pos, raw, flushed, i - flushed);
+                    return (i, pos);
+                }
+            };
+            copy_slice_32(dst, &mut pos, raw, flushed, i - flushed);
+            dst[pos] = b'\\';
+            dst[pos + 1] = esc_second;
+            pos += 2;
+            flushed = i + 1;
+        }
+    }
+    copy_slice_32(dst, &mut pos, raw, flushed, raw.len() - flushed);
+    (raw.len(), pos)
+}
+
+/// Safe slice-based writer into a pre-sized `Vec<u8>` using fixed 32-byte copies for short pieces.
+pub(crate) struct FastOut<'a> {
+    buf: &'a mut Vec<u8>,
+    pos: usize,
+}
+
+impl<'a> FastOut<'a> {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn new(buf: &'a mut Vec<u8>, pos: usize) -> Self {
+        Self { buf, pos }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) const fn pos(&self) -> usize {
+        self.pos
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn rewind(&mut self, pos: usize) {
+        self.pos = pos;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn set_byte(&mut self, at: usize, b: u8) {
+        if let Some(slot) = self.buf.get_mut(at) {
+            *slot = b;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, extra: usize) {
+        let want = self.pos.saturating_add(extra).saturating_add(64);
+        if want > self.buf.len() {
+            let next = self.buf.len().saturating_mul(2).max(want);
+            self.buf.resize(next, 0);
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn ensure(&mut self, extra: usize) {
+        if self.pos.saturating_add(extra).saturating_add(64) > self.buf.len() {
+            self.grow(extra);
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn push(&mut self, b: u8) {
+        if self.pos >= self.buf.len() {
+            self.grow(1);
+        }
+        self.buf[self.pos] = b;
+        self.pos += 1;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn write_bytes(&mut self, src: &[u8]) {
+        let len = src.len();
+        if len == 0 {
+            return;
+        }
+        if self.pos.saturating_add(len).saturating_add(64) > self.buf.len() {
+            self.grow(len);
+        }
+        copy_slice_32(self.buf.as_mut_slice(), &mut self.pos, src, 0, len);
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn write_padded_32(&mut self, src_padded: &[u8], off: usize, len: usize) {
+        if self.pos.saturating_add(len).saturating_add(64) > self.buf.len() {
+            self.grow(len);
+        }
+        copy_padded_32(self.buf.as_mut_slice(), &mut self.pos, src_padded, off, len);
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn write_plain_kv(
+        &mut self,
+        slab: &[u8],
+        slab_off: usize,
+        slab_len: usize,
+        val_src: &[u8],
+        val_off: usize,
+        val_len: usize,
+    ) {
+        let total = slab_len.saturating_add(val_len).saturating_add(1);
+        if self.pos.saturating_add(total).saturating_add(64) > self.buf.len() {
+            self.grow(total);
+        }
+        let dst = self.buf.as_mut_slice();
+        copy_padded_32(dst, &mut self.pos, slab, slab_off, slab_len);
+        copy_slice_32(dst, &mut self.pos, val_src, val_off, val_len);
+        dst[self.pos] = b'"';
+        self.pos += 1;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn write_plain_kv_bytes(
+        &mut self,
+        slab: &[u8],
+        slab_off: usize,
+        slab_len: usize,
+        val: &[u8],
+    ) {
+        self.write_plain_kv(slab, slab_off, slab_len, val, 0, val.len());
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_json_text_slow(&mut self, raw: &[u8]) {
+        let mut tmp = Vec::with_capacity(raw.len() + 16);
+        push_json_utf8_slow(&mut tmp, raw);
+        self.write_bytes(&tmp);
+    }
+
+    #[inline]
+    pub(crate) fn write_json_text(&mut self, raw: &[u8]) {
+        if raw.is_empty() {
+            return;
+        }
+        self.ensure(raw.len().saturating_mul(2));
+        let (done, new_pos) = if raw.len() >= 64 {
+            crate::byte_marks::with_newest(WriteJsonAsciiSlice {
+                raw,
+                dst: self.buf.as_mut_slice(),
+                pos: self.pos,
+            })
+        } else {
+            write_json_ascii_short_slice(raw, self.buf.as_mut_slice(), self.pos)
+        };
+        self.pos = new_pos;
+        if done < raw.len() {
+            self.write_json_text_slow(&raw[done..]);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_json_kv_escaped(
+        &mut self,
+        slab: &[u8],
+        slab_off: usize,
+        slab_len: usize,
+        raw: &[u8],
+    ) {
+        self.write_padded_32(slab, slab_off, slab_len);
+        self.write_json_text(raw);
+        self.push(b'"');
+    }
+
+    #[inline]
+    pub(crate) fn write_json_quoted(&mut self, raw: &[u8]) {
+        self.push(b'"');
+        self.write_json_text(raw);
+        self.push(b'"');
+    }
+
+    #[inline]
+    pub(crate) fn write_raw_kv(
+        &mut self,
+        name: &[u8],
+        plain_key: bool,
+        val: &[u8],
+        plain_val: bool,
+    ) {
+        if plain_key && plain_val {
+            let total = name.len().saturating_add(val.len()).saturating_add(6);
+            if self.pos.saturating_add(total).saturating_add(64) > self.buf.len() {
+                self.grow(total);
+            }
+            let dst = self.buf.as_mut_slice();
+            dst[self.pos] = b',';
+            dst[self.pos + 1] = b'"';
+            self.pos += 2;
+            copy_slice_32(dst, &mut self.pos, name, 0, name.len());
+            dst[self.pos] = b'"';
+            dst[self.pos + 1] = b':';
+            dst[self.pos + 2] = b'"';
+            self.pos += 3;
+            copy_slice_32(dst, &mut self.pos, val, 0, val.len());
+            dst[self.pos] = b'"';
+            self.pos += 1;
+            return;
+        }
+        self.push(b',');
+        if plain_key {
+            self.push(b'"');
+            self.write_bytes(name);
+            self.write_bytes(b"\":");
+        } else {
+            self.write_json_quoted(name);
+            self.push(b':');
+        }
+        if plain_val {
+            self.push(b'"');
+            self.write_bytes(val);
+            self.push(b'"');
+        } else {
+            self.write_json_quoted(val);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_row_start(&mut self, lead: Option<u8>, ts_ns: u64) {
+        const E8: u64 = 100_000_000;
+        let mut start = *b",{\"timestamp_ns\":0000000000000000000";
+        if (1_000_000_000_000_000_000..10_000_000_000_000_000_000).contains(&ts_ns) {
+            start[17..20].copy_from_slice(&eight_digits(ts_ns / E8 / E8)[5..]);
+            start[20..28].copy_from_slice(&eight_digits(ts_ns / E8 % E8));
+            start[28..].copy_from_slice(&eight_digits(ts_ns % E8));
+            if let Some(lead) = lead {
+                start[0] = lead;
+                self.write_bytes(&start);
+            } else {
+                self.write_bytes(&start[1..]);
+            }
+        } else {
+            if let Some(lead) = lead {
+                self.push(lead);
+            }
+            self.write_bytes(&start[1..17]);
+            let mut tmp = Vec::with_capacity(24);
+            push_u64_ascii(&mut tmp, ts_ns);
+            self.write_bytes(&tmp);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_seconds(&mut self, ts_ns: u64) {
+        #[allow(clippy::cast_precision_loss)]
+        let secs = (ts_ns as f64) / 1_000_000_000.0;
+        if (1e9..9e9).contains(&secs) {
+            let bits = secs.to_bits();
+            let mantissa = (bits & (u64::MAX >> 12)) | (1 << 52);
+            let shift = 1075 - (bits >> 52);
+            let (thousandths, rest) = (
+                (mantissa * 1000) >> shift,
+                (mantissa * 1000) & !(u64::MAX << shift),
+            );
+            let half = 1 << (shift - 1);
+            if rest != half {
+                let rounded = thousandths + u64::from(rest > half);
+                let end = eight_digits(rounded % 100_000);
+                let mut text = [0u8; 14];
+                text[..8].copy_from_slice(&eight_digits(rounded / 100_000));
+                text[8..10].copy_from_slice(&end[3..5]);
+                text[10] = b'.';
+                text[11..].copy_from_slice(&end[5..]);
+                self.write_bytes(&text);
+                return;
+            }
+        }
+        let mut tmp = Vec::with_capacity(32);
+        let _ = write!(tmp, "{secs:.3}");
+        self.write_bytes(&tmp);
+    }
+}
+
 /// Same as [`push_json_text`] for `body.text[part]`, going from mark to mark.
 #[inline]
 fn push_json_part(out: &mut Vec<u8>, body: LogText<'_>, part: Range<usize>) {
@@ -2356,12 +2960,14 @@ fn push_json_part(out: &mut Vec<u8>, body: LogText<'_>, part: Range<usize>) {
         push_json_text(out, &body.text[part]);
         return;
     };
+    out.reserve(part.len() + (part.len() >> 3).max(16));
     let mut from = part.start;
     while let Some(hit) = marks.next::<SPECIAL>(at + from, at + part.end) {
         let hit = hit - at;
         let b = body.text[hit];
         if !b.is_ascii() {
-            push_json_text(out, &body.text[from..part.end]);
+            out.extend_from_slice(&body.text[from..hit]);
+            push_json_utf8_slow(out, &body.text[hit..part.end]);
             return;
         }
         out.extend_from_slice(&body.text[from..hit]);
@@ -2383,7 +2989,12 @@ fn push_part<const JSON: bool>(out: &mut Vec<u8>, body: LogText<'_>, part: Range
     {
         out.extend_from_slice(&body.text[part]);
     } else {
-        out.extend_from_slice(utf8_lossy(&body.text[part]).as_bytes());
+        let slice = &body.text[part];
+        if slice.is_ascii() {
+            out.extend_from_slice(slice);
+        } else {
+            out.extend_from_slice(utf8_lossy(slice).as_bytes());
+        }
     }
 }
 
@@ -3226,6 +3837,8 @@ struct KeptHeader {
     raw: Vec<u8>,
     numbers: Option<SyslogNumbers>,
     masked: bool,
+    /// Non-empty header fields not in `pii.skip_fields` (for `tally.fields` on cache hits).
+    pii_fields: u8,
     text: FieldsText,
     /// What a row gets when it has no other fields.
     alone: Vec<u8>,
@@ -3276,6 +3889,17 @@ impl KeptHeaders {
         header: &SyslogHeader<'_>,
         masking: &mut Masking<'_>,
     ) -> usize {
+        self.find_styled(HeaderStyle::Form(form), header, masking).0
+    }
+
+    /// Same as [`Self::find`], also returning whether the entry came from cache.
+    #[inline]
+    fn find_with_hit(
+        &mut self,
+        form: &FieldsForm,
+        header: &SyslogHeader<'_>,
+        masking: &mut Masking<'_>,
+    ) -> (usize, bool) {
         self.find_styled(HeaderStyle::Form(form), header, masking)
     }
 
@@ -3288,6 +3912,7 @@ impl KeptHeaders {
         masking: &mut Masking<'_>,
     ) -> usize {
         self.find_styled(HeaderStyle::Datadog(fields_name), header, masking)
+            .0
     }
 
     #[inline]
@@ -3296,13 +3921,13 @@ impl KeptHeaders {
         style: HeaderStyle<'_>,
         header: &SyslogHeader<'_>,
         masking: &mut Masking<'_>,
-    ) -> usize {
+    ) -> (usize, bool) {
         if let Some(kept) = self.places.get(self.last)
             && same_name(&kept.raw, header.words)
             && kept.numbers == header.numbers
             && kept.masked == masking.fields
         {
-            return self.last;
+            return (self.last, true);
         }
         let hash = Self::hash(header.words);
         let first = hash & self.places.len().wrapping_sub(1);
@@ -3313,9 +3938,12 @@ impl KeptHeaders {
                     && kept.masked == masking.fields
             })
         });
-        let at = found.unwrap_or_else(|| self.add_styled(hash, style, header, masking));
+        let (at, hit) = match found {
+            Some(at) => (at, true),
+            None => (self.add_styled(hash, style, header, masking), false),
+        };
         self.last = at;
-        at
+        (at, hit)
     }
 
     #[cold]
@@ -3362,10 +3990,20 @@ impl KeptHeaders {
     ) {
         kept.text.clear();
         kept.alone.clear();
+        kept.pii_fields = 0;
         let mut keep = true;
         match style {
             HeaderStyle::Form(form) => {
+                let mut pii_fields = 0u8;
                 header.for_each(|name, value| {
+                    if !value.text().is_empty()
+                        && masking
+                            .with
+                            .as_ref()
+                            .is_some_and(|(pii, _)| !pii.is_skipped_key(name))
+                    {
+                        pii_fields = pii_fields.saturating_add(1);
+                    }
                     let text = masking.field(name, value);
                     // (what was masked is masked and counted again for the next log)
                     keep &= matches!(text, Some(Cow::Borrowed(_)));
@@ -3373,6 +4011,7 @@ impl KeptHeaders {
                         form.add(&mut kept.text, name, &text);
                     }
                 });
+                kept.pii_fields = pii_fields;
                 form.write(&[&kept.text], &mut kept.alone);
             }
             HeaderStyle::Datadog(fields_name) => {
@@ -3430,6 +4069,9 @@ struct RowFields {
     /// Those that only this row has.
     own: FieldsText,
     headers: KeptHeaders,
+    /// Separate syslog header cache for direct typed rows so cached headers do not mask
+    /// first-seen scans on unmatched rows that use `RowFields::write`.
+    typed_headers: KeptHeaders,
     record: KeptFields,
     /// Those that pipelines made.
     made: FieldsText,
@@ -3466,6 +4108,19 @@ impl RowFields {
             out.extend_from_slice(&self.headers.places[at].alone);
             return;
         }
+        // Tape-only rows (e.g. log_types / pipelines) write straight to `out` with one reserve.
+        if let Some((tape, event)) = fields.tape
+            && fields.trace_id.is_empty()
+            && fields.span_id.is_empty()
+            && fields.list.is_empty()
+            && fields.own.is_empty()
+            && fields.syslog.is_none()
+            && fields.record.is_empty()
+            && fields.resource.is_empty()
+        {
+            form.write_tape_fields_direct(tape, event, out);
+            return;
+        }
         self.write_all(form, fields, masking, out);
     }
 
@@ -3499,8 +4154,8 @@ impl RowFields {
         }
 
         fields.for_each_id(|name, id| form.add(&mut self.own, name, id));
-        for (name, value) in fields.of_tape() {
-            form.add(&mut self.made, name, &value.text());
+        if let Some((tape, event)) = fields.tape {
+            form.add_tape_fields(&mut self.made, tape, event);
         }
         let header = self.add_own(form, fields, masking);
         let header = header.map(|at| &self.headers.places[at]);
@@ -4126,6 +4781,10 @@ struct OtlpGroups {
     around: usize,
     /// Those of its first resource.
     first_resource: usize,
+    /// Byte offset in `buf` where run 0 starts (non-zero when prefix headroom is reserved).
+    base: usize,
+    /// Incremented whenever `groups`/`resources` are cleared so cached group indices re-resolve.
+    generation: u64,
 }
 
 /// A resource, and the service that a pipeline may have given to its logs.
@@ -4206,7 +4865,24 @@ impl OtlpGroups {
 
     /// Clear cached resources, groups, and any unfinished batch state before session reuse.
     fn reset(&mut self) {
+        let next_gen = self.generation.wrapping_add(1);
         *self = Self::default();
+        self.generation = next_gen;
+    }
+
+    /// Upper bound on the `ResourceLogs` + `ScopeLogs` prefix bytes for a single-group batch,
+    /// or `0` if the prefix is too large to reserve inline.
+    #[inline]
+    fn headroom(&self, group_idx: usize) -> usize {
+        const MAX_INLINE_HEADROOM: usize = 4096;
+        let Some(group) = self.groups.get(group_idx) else {
+            return 0;
+        };
+        let Some(resource) = self.resources.get(group.resource) else {
+            return 0;
+        };
+        let need = resource.start.len() + group.start.len() + 2 * MAX_LEN_BYTES;
+        if need <= MAX_INLINE_HEADROOM { need } else { 0 }
     }
 
     #[cold]
@@ -4311,6 +4987,44 @@ impl OtlpGroups {
         self.around - self.first_resource
     }
 
+    /// Write the `ResourceLogs` + `ScopeLogs` envelope directly into reserved headroom before
+    /// `self.base` when all records in this batch belong to one group, avoiding a full-batch copy.
+    fn finish_in_place(&mut self, buf: &mut [u8], end: usize) -> Option<usize> {
+        if self.runs.len() != 1 || self.base == 0 || self.runs[0].end != end || end > buf.len() {
+            return None;
+        }
+        let group_idx = self.last;
+        let group = self.groups.get(group_idx)?;
+        let resource_idx = group.resource;
+        let resource = self.resources.get(resource_idx)?;
+        let scope_len = group.len();
+        let res_len = resource.start.len() + 1 + varint_len(scope_len) + scope_len;
+        let prefix_len = 1
+            + varint_len(res_len)
+            + resource.start.len()
+            + 1
+            + varint_len(scope_len)
+            + group.start.len();
+        if prefix_len > self.base {
+            return None;
+        }
+        let start = self.base - prefix_len;
+        let mut p = start;
+        buf[p] = 1 << 3 | WIRE_LEN;
+        p += 1;
+        write_varint_slice(res_len as u64, buf, &mut p);
+        buf[p..p + resource.start.len()].copy_from_slice(&resource.start);
+        p += resource.start.len();
+        buf[p] = 2 << 3 | WIRE_LEN;
+        p += 1;
+        write_varint_slice(scope_len as u64, buf, &mut p);
+        buf[p..p + group.start.len()].copy_from_slice(&group.start);
+        self.resources[resource_idx].first_group = Self::NONE;
+        self.resources[resource_idx].last_group = Self::NONE;
+        self.clear_batch();
+        Some(start)
+    }
+
     /// Append the batch that the `logs` in the buffer make, and start a new one.
     fn finish(&mut self, logs: &[u8], out: &mut Vec<u8>) {
         for resource in &mut self.resources {
@@ -4332,14 +5046,20 @@ impl OtlpGroups {
                 out.extend_from_slice(&group.start);
                 let mut at = group.first_run;
                 while let Some(run) = self.runs.get(at) {
-                    let start = at.checked_sub(1).map_or(0, |before| self.runs[before].end);
+                    let start = at
+                        .checked_sub(1)
+                        .map_or(self.base, |before| self.runs[before].end);
                     out.extend_from_slice(&logs[start..run.end]);
                     at = run.next;
                 }
             }
         }
+        self.clear_batch();
+    }
+
+    fn clear_batch(&mut self) {
         self.runs.clear();
-        (self.around, self.first_resource) = (0, 0);
+        (self.around, self.first_resource, self.base) = (0, 0, 0);
         let is_long = |text: &[&Vec<u8>]| {
             text.iter().map(|part| part.len()).sum::<usize>() > KeptFields::MAX_BYTES
         };
@@ -4352,6 +5072,7 @@ impl OtlpGroups {
         {
             self.groups.clear();
             self.resources.clear();
+            self.generation = self.generation.wrapping_add(1);
         }
         for group in &mut self.groups {
             group.bytes = 0;
@@ -4393,6 +5114,30 @@ pub(crate) const fn varint_len(len: usize) -> usize {
     ((len | 1).ilog2() / 7 + 1) as usize
 }
 
+#[inline]
+const fn varint_len_u64(v: u64) -> usize {
+    ((v | 1).ilog2() / 7 + 1) as usize
+}
+
+/// Write a base-128 protobuf varint into `dst[*pos..]` and advance `*pos`.
+#[inline]
+fn write_varint_slice(mut value: u64, dst: &mut [u8], pos: &mut usize) {
+    let mut i = *pos;
+    while value >= 0x80 {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            dst[i] = ((value as u8) & 0x7F) | 0x80;
+        }
+        i += 1;
+        value >>= 7;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        dst[i] = value as u8;
+    }
+    *pos = i + 1;
+}
+
 impl DirectDestBuffer {
     fn new(cap: usize, output_pool: Option<Arc<BufferPool>>) -> Self {
         let buf = if output_pool.is_some() {
@@ -4422,11 +5167,30 @@ impl DirectDestBuffer {
     #[inline]
     fn exit_fast(&mut self) {
         if let Some(len) = self.fast_len.take() {
-            self.buf.truncate(len);
+            if self.rows == 0 {
+                self.buf.clear();
+                self.otlp.base = 0;
+            } else {
+                self.buf.truncate(len);
+            }
         }
         if self.loki.is_fast_active() {
             self.loki.demote_fast_to_slow();
         }
+    }
+
+    /// Initial buffer capacity for a fresh batch: reserve the last batch's size at once so
+    /// steady-state batches do not grow step by step, while staying bounded.
+    #[inline]
+    fn batch_cap_hint(&self, target: &DirectDestTarget) -> usize {
+        let cap = target
+            .max_bytes
+            .saturating_add(64 * 1024)
+            .min(DEFAULT_OUT_POOL_MAX_RETAIN);
+        self.expected
+            .saturating_add((self.expected / 8).min(8 * 1024))
+            .max(MIN_OWN_BUF_BYTES)
+            .min(cap)
     }
 
     /// Prepare `self.buf` for slice writes at `self.fast_len`, returning the write offset.
@@ -4436,27 +5200,53 @@ impl DirectDestBuffer {
             return len;
         }
         let len = if self.rows == 0 { 0 } else { self.buf.len() };
-        if self.rows == 0 && self.buf.capacity() == 0 {
-            let want = (self.expected + self.expected / 4)
-                .max(MIN_OWN_BUF_BYTES)
-                .min(target.max_bytes)
-                .min(DEFAULT_OUT_POOL_BUF_BYTES);
-            if want > MAX_OWN_BUF_BYTES
-                && let Some(ref pool) = self.output_pool
-            {
-                (self.buf, self.tracked_cap) = pool.checkout_ready(want);
-            } else {
-                self.buf = vec![0u8; want];
+        if self.rows == 0 {
+            let want = self.batch_cap_hint(target);
+            if self.buf.capacity() < want {
+                if self.tracked_cap > 0
+                    && let Some(pool) = &self.output_pool
+                {
+                    let old = std::mem::take(&mut self.buf);
+                    let tracked = std::mem::take(&mut self.tracked_cap);
+                    pool.recycle(old, tracked);
+                }
+                if want > MAX_OWN_BUF_BYTES
+                    && let Some(pool) = &self.output_pool
+                {
+                    (self.buf, self.tracked_cap) = pool.checkout_ready(want);
+                } else {
+                    self.buf = vec![0u8; want];
+                }
             }
-        }
-        if self.rows == 0 && self.batch_uid == 0 {
-            self.batch_uid = next_batch_uid();
+            if self.batch_uid == 0 {
+                self.batch_uid = next_batch_uid();
+            }
         }
         if self.buf.len() < self.buf.capacity() {
             self.buf.resize(self.buf.capacity(), 0);
         }
         self.fast_len = Some(len);
         len
+    }
+
+    /// Same as [`Self::enter_fast`] for an OTLP buffer, reserving prefix headroom on a fresh batch
+    /// so single-group batches finish in place without copying.
+    #[inline]
+    fn enter_fast_otlp(&mut self, target: &DirectDestTarget, group: usize) -> usize {
+        if let Some(len) = self.fast_len {
+            return len;
+        }
+        let start = self.enter_fast(target);
+        if self.rows == 0 {
+            let headroom = self.otlp.headroom(group);
+            if headroom > 0 {
+                self.ensure_fast_room(0, headroom);
+                self.otlp.base = headroom;
+                self.fast_len = Some(headroom);
+                return headroom;
+            }
+        }
+        start
     }
 
     #[inline]
@@ -4470,41 +5260,61 @@ impl DirectDestBuffer {
     /// Room for `expected` bytes. Only a large batch gets a buffer from the pool: with thousands of
     /// connections that send little, one for each would take gigabytes.
     fn ensure_buf(&mut self, expected: usize) {
-        if self.buf.capacity() > 0 {
+        if self.buf.capacity() >= expected {
             return;
         }
+        if self.tracked_cap > 0
+            && let Some(pool) = &self.output_pool
+        {
+            let old = std::mem::take(&mut self.buf);
+            let tracked = std::mem::take(&mut self.tracked_cap);
+            pool.recycle(old, tracked);
+        }
         if expected > MAX_OWN_BUF_BYTES
-            && let Some(ref pool) = self.output_pool
+            && let Some(pool) = &self.output_pool
         {
             (self.buf, self.tracked_cap) = pool.checkout(expected);
         } else {
+            self.buf.clear();
             self.buf.reserve_exact(expected);
         }
     }
 
-    /// The encoded batch. Its buffer goes back to the pool when it is delivered, or now if the
-    /// batch is small, because it may wait for others.
-    fn take_body(&mut self, len: usize) -> Bytes {
+    /// The encoded batch in `range`. Its buffer goes back to the pool when it is delivered, or now
+    /// if the batch is small, because it may wait for others.
+    fn take_body_range(&mut self, range: Range<usize>) -> Bytes {
         let mut buf = std::mem::take(&mut self.buf);
         let tracked_cap = std::mem::take(&mut self.tracked_cap);
+        let len = range.len();
         self.expected = len;
         if let Some(pool) = self.output_pool.as_ref().filter(|_| tracked_cap > 0) {
             if len >= SMALL_BATCH_BYTES {
                 return Bytes::from_owner(PooledOutputBytes {
                     buf,
-                    len,
+                    start: range.start,
+                    end: range.end,
                     tracked_cap,
                     pool: Arc::clone(pool),
                 });
             }
-            let body = Bytes::copy_from_slice(&buf[..len]);
+            let body = Bytes::copy_from_slice(&buf[range]);
             pool.recycle(buf, tracked_cap);
             body
         } else if buf.capacity() > 2 * len {
-            Bytes::copy_from_slice(&buf[..len])
+            let body = Bytes::copy_from_slice(&buf[range]);
+            if buf.capacity() <= MAX_OWN_BUF_BYTES {
+                buf.clear();
+                self.buf = buf;
+            }
+            body
         } else {
-            buf.truncate(len);
-            Bytes::from(buf)
+            buf.truncate(range.end);
+            let bytes = Bytes::from(buf);
+            if range.start > 0 {
+                bytes.slice(range)
+            } else {
+                bytes
+            }
         }
     }
 
@@ -4601,7 +5411,7 @@ impl DirectDestBuffer {
         m.severity_number = sev_num;
         let out = &mut m.encoded;
         match target.format {
-            DirectDestFormat::WebhookJson => {
+            DirectDestFormat::WebhookJson | DirectDestFormat::SumoLogic => {
                 out.extend_from_slice(b",\"service\":");
                 push_json_bytes_lossy(out, svc);
                 out.extend_from_slice(b",\"severity\":");
@@ -4680,7 +5490,7 @@ impl DirectDestBuffer {
             DirectDestFormat::Loki => {}
         }
         m.len = out.len();
-        out.resize(m.len.max(64), 0);
+        out.resize(m.len + 64, 0);
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -4703,13 +5513,10 @@ impl DirectDestBuffer {
             text => text,
         };
         if self.rows == 0 {
-            let expected = (self.expected + self.expected / 4).max(MIN_OWN_BUF_BYTES);
-            self.ensure_buf(
-                expected
-                    .min(target.max_bytes)
-                    .min(DEFAULT_OUT_POOL_BUF_BYTES),
-            );
+            let expected = self.batch_cap_hint(target);
+            self.ensure_buf(expected);
             self.buf.clear();
+            self.otlp.base = 0;
             if self.batch_uid == 0 {
                 self.batch_uid = next_batch_uid();
             }
@@ -4742,7 +5549,9 @@ impl DirectDestBuffer {
             DirectDestFormat::WebhookJson => {
                 push_row_start(buf, Some(if row_id == 0 { b'[' } else { b',' }), ts_ns);
             }
-            DirectDestFormat::ClickhouseJsonEachRow => push_row_start(buf, None, ts_ns),
+            DirectDestFormat::SumoLogic | DirectDestFormat::ClickhouseJsonEachRow => {
+                push_row_start(buf, None, ts_ns);
+            }
             DirectDestFormat::ClickhouseRowBinary => buf.extend_from_slice(&ts_ns.to_le_bytes()),
             DirectDestFormat::SplunkHec => {
                 buf.extend_from_slice(b"{\"time\":");
@@ -4750,6 +5559,13 @@ impl DirectDestBuffer {
             }
             DirectDestFormat::OtlpHttp => {
                 let group = self.otlp.find(svc, fields, &mut masking);
+                if row_id == 0 {
+                    let headroom = self.otlp.headroom(group);
+                    if headroom > 0 {
+                        self.otlp.base = headroom;
+                        buf.resize(headroom, 0);
+                    }
+                }
                 let start = buf.len();
                 if fields.whole.is_empty() || fields.is_changed {
                     let attributes = self.fields.attributes(fields, &mut masking);
@@ -5046,7 +5862,12 @@ impl DirectDestBuffer {
     #[inline]
     fn encoded_bytes(&self, target: &DirectDestTarget) -> usize {
         match target.format {
-            DirectDestFormat::OtlpHttp => self.buf.len() + self.otlp.extra(),
+            DirectDestFormat::OtlpHttp => {
+                self.fast_len
+                    .unwrap_or(self.buf.len())
+                    .saturating_sub(self.otlp.base)
+                    + self.otlp.extra()
+            }
             DirectDestFormat::WebhookJson | DirectDestFormat::DatadogLogs => {
                 self.fast_len.unwrap_or(self.buf.len()) + usize::from(self.rows > 0)
             }
@@ -5087,9 +5908,12 @@ impl DirectDestBuffer {
     fn finish(&mut self, target: &DirectDestTarget) -> Option<ReadyDirectBatch> {
         if self.rows == 0 {
             self.fast_len = None;
+            self.otlp.base = 0;
             return None;
         }
         let mut fast_len = self.fast_len.take();
+        let mut body_start = 0usize;
+        let mut spare: Option<Vec<u8>> = None;
         if matches!(
             target.format,
             DirectDestFormat::WebhookJson | DirectDestFormat::DatadogLogs
@@ -5129,18 +5953,29 @@ impl DirectDestBuffer {
                     pool.recycle(logs, tracked);
                 }
             }
+        } else if target.format == DirectDestFormat::OtlpHttp {
+            let end = fast_len.unwrap_or(self.buf.len());
+            if let Some(start) = self.otlp.finish_in_place(&mut self.buf, end) {
+                body_start = start;
+                fast_len = Some(end);
+            } else {
+                fast_len = None;
+                let logs = std::mem::take(&mut self.buf);
+                let tracked = std::mem::take(&mut self.tracked_cap);
+                let log_bytes = end.saturating_sub(self.otlp.base);
+                self.ensure_buf(log_bytes + self.otlp.around);
+                self.buf.clear();
+                self.otlp.finish(&logs[..end], &mut self.buf);
+                if let Some(pool) = self.output_pool.as_ref().filter(|_| tracked > 0) {
+                    pool.recycle(logs, tracked);
+                } else if (self.output_pool.is_none() || logs.capacity() <= MAX_OWN_BUF_BYTES)
+                    && logs.capacity() <= DEFAULT_OUT_POOL_MAX_RETAIN
+                {
+                    spare = Some(logs);
+                }
+            }
         } else if let Some(len) = fast_len.take() {
             self.buf.truncate(len);
-        }
-        if target.format == DirectDestFormat::OtlpHttp {
-            let logs = std::mem::take(&mut self.buf);
-            let tracked = std::mem::take(&mut self.tracked_cap);
-            self.ensure_buf(logs.len() + self.otlp.around);
-            self.buf.clear();
-            self.otlp.finish(&logs, &mut self.buf);
-            if let Some(pool) = self.output_pool.as_ref().filter(|_| tracked > 0) {
-                pool.recycle(logs, tracked);
-            }
         }
         let rows = self.rows;
         let batch_uid = self.batch_uid;
@@ -5150,7 +5985,8 @@ impl DirectDestBuffer {
             .resolved_uri
             .take()
             .unwrap_or_else(|| target.static_uri.clone());
-        let raw_encoded_bytes = fast_len.unwrap_or(self.buf.len());
+        let body_end = fast_len.unwrap_or(self.buf.len());
+        let raw_encoded_bytes = body_end - body_start;
         let needs_compression = target.compression.eq_ignore_ascii_case("gzip")
             || target.compression.eq_ignore_ascii_case("zstd");
         let is_clickhouse = matches!(
@@ -5160,7 +5996,13 @@ impl DirectDestBuffer {
         let waits = !target.send_as_otlp
             && target.format != DirectDestFormat::Loki
             && (raw_encoded_bytes < SMALL_BATCH_BYTES || target.is_busy.load(Ordering::Relaxed));
-        let raw = self.take_body(raw_encoded_bytes);
+        let raw = self.take_body_range(body_start..body_end);
+        if let Some(mut buf) = spare
+            && self.buf.capacity() == 0
+        {
+            buf.clear();
+            self.buf = buf;
+        }
         let (body, content_encoding) = if waits && !(needs_compression && is_clickhouse) {
             // It is compressed together with the others that it is sent with.
             (raw, None)
@@ -5172,7 +6014,8 @@ impl DirectDestBuffer {
             | DirectDestFormat::SplunkHec
             | DirectDestFormat::DatadogLogs
             | DirectDestFormat::Loki => "application/json",
-            DirectDestFormat::ClickhouseJsonEachRow
+            DirectDestFormat::SumoLogic
+            | DirectDestFormat::ClickhouseJsonEachRow
             | DirectDestFormat::ElasticBulk
             | DirectDestFormat::Opensearch => "application/x-ndjson",
             DirectDestFormat::ClickhouseRowBinary => BINARY,
@@ -5294,17 +6137,60 @@ fn append_tape_attributes(fields: &LogFields<'_>, out: &mut Vec<u8>) {
     let Some((tape, event)) = fields.tape else {
         return;
     };
+    let raw = tape.raw_fields(event);
+    let bytes = tape.bytes();
+    let mut est = 0usize;
+    for field in raw {
+        if !field.active {
+            continue;
+        }
+        let val_len = match field.value {
+            FieldValue::Null => continue,
+            FieldValue::Str(r) | FieldValue::Json(r) => r.len as usize,
+            FieldValue::Int(_) | FieldValue::Float(_) | FieldValue::Bool(_) => 12,
+        };
+        est += field.key.len as usize + val_len + 12;
+    }
+    out.reserve(est);
     let (mut any, mut pair) = (Vec::new(), Vec::new());
-    for (name, value) in tape.iter_fields(event) {
-        append_otlp_attr_kv(
-            RECORD_ATTRIBUTES,
-            name,
-            value,
-            tape,
-            &mut any,
-            &mut pair,
-            out,
-        );
+    for field in raw {
+        if !field.active {
+            continue;
+        }
+        let name = field.key.as_slice(bytes);
+        match field.value {
+            FieldValue::Null => {}
+            FieldValue::Str(r) => {
+                append_attribute(RECORD_ATTRIBUTES, name, r.as_slice(bytes), out);
+            }
+            FieldValue::Bool(b) => {
+                start_attribute(RECORD_ATTRIBUTES, name, 2, out);
+                out.push(2 << 3);
+                out.push(u8::from(b));
+            }
+            FieldValue::Int(i) => {
+                let u = i.cast_unsigned();
+                start_attribute(RECORD_ATTRIBUTES, name, 1 + varint_len_u64(u), out);
+                out.push(3 << 3);
+                encode_varint(u, out);
+            }
+            FieldValue::Float(f) => {
+                start_attribute(RECORD_ATTRIBUTES, name, 9, out);
+                out.push((4 << 3) | WIRE_I64);
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            FieldValue::Json(_) => {
+                append_otlp_attr_kv(
+                    RECORD_ATTRIBUTES,
+                    name,
+                    field.value,
+                    tape,
+                    &mut any,
+                    &mut pair,
+                    out,
+                );
+            }
+        }
     }
 }
 
@@ -5754,6 +6640,59 @@ impl Drop for DirectDestBuffer {
     }
 }
 
+/// Cached OTLP archive framing for the active [`FastSyslogHeader`].
+#[derive(Debug, Default)]
+struct FastArchiveHeader {
+    archive_idx: Option<usize>,
+    /// Encoded `severity_number` and `severity_text` fields (fields 2 and 3 of `LogRecord`).
+    middle: Vec<u8>,
+    /// Encoded `LogRecord.attributes` for the syslog header (field 6).
+    attrs: Vec<u8>,
+    /// Masked `service.name` used to group records in `OtlpGroups`.
+    service: Vec<u8>,
+    group: usize,
+    otlp_gen: u64,
+}
+
+impl FastArchiveHeader {
+    /// Return the active `OtlpGroups` group index, re-resolving if `abuf.otlp` cleared its table.
+    #[inline]
+    fn group(
+        &mut self,
+        abuf: &mut DirectDestBuffer,
+        pii: &PiiFirewall,
+        pii_cache: &mut PiiCache,
+    ) -> usize {
+        if abuf.otlp.generation != self.otlp_gen || self.group >= abuf.otlp.groups.len() {
+            self.resolve_group(abuf, pii, pii_cache);
+        }
+        self.group
+    }
+
+    #[cold]
+    fn resolve_group(
+        &mut self,
+        abuf: &mut DirectDestBuffer,
+        pii: &PiiFirewall,
+        pii_cache: &mut PiiCache,
+    ) {
+        let fields = LogFields {
+            scope: SYSLOG_SCOPE,
+            ..Default::default()
+        };
+        let group = pii_cache.uncounted(|cache| {
+            let mut masking = Masking {
+                with: Some((pii, cache)).filter(|(p, _)| p.is_enabled()),
+                body: false,
+                fields: true,
+            };
+            abuf.otlp.find(&self.service, &fields, &mut masking)
+        });
+        self.group = group;
+        self.otlp_gen = abuf.otlp.generation;
+    }
+}
+
 /// Cached RFC 5424 header and pre-encoded framing reused across matching logs.
 #[derive(Debug, Default)]
 struct FastSyslogHeader {
@@ -5776,6 +6715,7 @@ struct FastSyslogHeader {
     loki_prefix: Vec<u8>,
     loki_stream_json: Vec<u8>,
     loki_labels: Vec<(String, String)>,
+    archive: FastArchiveHeader,
 }
 
 impl FastSyslogHeader {
@@ -5817,25 +6757,38 @@ enum FastEmail<'a> {
     SlowOnHit,
 }
 
+#[derive(Clone, Copy)]
+struct FastPlan<'a> {
+    dest_idx: usize,
+    target: &'a DirectDestTarget,
+    archive: Option<(usize, &'a DirectDestTarget)>,
+    email: FastEmail<'a>,
+}
+
 #[inline]
-fn fast_plan(state: &DirectLogState) -> Option<(usize, &DirectDestTarget, FastEmail<'_>)> {
+fn fast_plan(state: &DirectLogState) -> Option<FastPlan<'_>> {
     let plan = state.plan.as_ref()?;
     let &[dest_idx] = plan.static_places.all.as_slice() else {
         return None;
     };
     if state.pipelines.is_some()
-        || plan.archive.is_some()
         || plan.exporter.is_some()
+        || (state.archives_raw() && state.pii.is_enabled())
         || state.taps.live.as_ref().is_some_and(|l| l.is_active())
         || !plan.is_per_batch_static
         || plan.static_places.ask_for_new()
     {
         return None;
     }
+    let archive = match plan.archive {
+        Some(idx) => Some((idx, plan.target(idx)?)),
+        None => None,
+    };
     let target = plan.target(dest_idx).filter(|t| {
         !t.send_as_otlp
             && match t.format {
                 DirectDestFormat::WebhookJson => t.vendor_cap_bytes.is_none(),
+                DirectDestFormat::SumoLogic => true,
                 DirectDestFormat::DatadogLogs => t.doc.as_ref().is_some_and(|d| d.fast_ok),
                 DirectDestFormat::ElasticBulk | DirectDestFormat::Opensearch => {
                     t.doc.as_ref().is_some_and(|d| {
@@ -5859,7 +6812,12 @@ fn fast_plan(state: &DirectLogState) -> Option<(usize, &DirectDestTarget, FastEm
     } else {
         return None;
     };
-    Some((dest_idx, target, email))
+    Some(FastPlan {
+        dest_idx,
+        target,
+        archive,
+        email,
+    })
 }
 
 enum FastStep {
@@ -5930,6 +6888,7 @@ fn copy_body_fast(
 fn encode_fast_webhook(
     dbuf: &mut DirectDestBuffer,
     h: &mut FastSyslogHeader,
+    target: &DirectDestTarget,
     start: usize,
     ts_ns: u64,
     src: &[u8],
@@ -5942,7 +6901,9 @@ fn encode_fast_webhook(
     if !(1_000_000_000_000_000_000..10_000_000_000_000_000_000).contains(&ts_ns) {
         return FastStep::SlowPath;
     }
-    let Some(slot) = h.head.get_mut(17..36) else {
+    let is_list = target.format == DirectDestFormat::WebhookJson;
+    let ts_off = usize::from(is_list) + 16;
+    let Some(slot) = h.head.get_mut(ts_off..ts_off + 19) else {
         return FastStep::SlowPath;
     };
     if ts_ns != h.last_ns {
@@ -5959,7 +6920,9 @@ fn encode_fast_webhook(
         }
         h.last_ns = ts_ns;
     }
-    h.head[0] = if dbuf.rows == 0 { b'[' } else { b',' };
+    if is_list {
+        h.head[0] = if dbuf.rows == 0 { b'[' } else { b',' };
+    }
     let (head, suf) = (&h.head[..], &h.suffix[..]);
     dbuf.ensure_fast_room(start, head.len() + suf.len() + 4096);
     let (body_dst, lim) = (start + head.len(), dbuf.buf.len().saturating_sub(suf.len()));
@@ -5970,6 +6933,12 @@ fn encode_fast_webhook(
     match copy_body_fast(src, max_body, at_end, &mut dbuf.buf[body_dst..lim], email) {
         FastStep::Done(w, blen, next, hits) => {
             let end = body_dst + w + suf.len();
+            if dbuf.rows > 0
+                && let Some(vcap) = target.vendor_cap_bytes
+                && end + usize::from(is_list) > vcap
+            {
+                return FastStep::SlowPath;
+            }
             dbuf.buf[body_dst + w..end].copy_from_slice(suf);
             FastStep::Done(end, blen, next, hits)
         }
@@ -6122,8 +7091,8 @@ fn encode_fast_row(
     email: FastEmail<'_>,
 ) -> FastStep {
     match target.format {
-        DirectDestFormat::WebhookJson => {
-            encode_fast_webhook(dbuf, h, start, ts_ns, src, max_body, at_end, email)
+        DirectDestFormat::WebhookJson | DirectDestFormat::SumoLogic => {
+            encode_fast_webhook(dbuf, h, target, start, ts_ns, src, max_body, at_end, email)
         }
         DirectDestFormat::DatadogLogs
         | DirectDestFormat::ElasticBulk
@@ -6135,6 +7104,54 @@ fn encode_fast_row(
         }
         _ => FastStep::SlowPath,
     }
+}
+
+/// Append one OTLP `ScopeLogs.log_records` entry directly into `abuf` in slice mode.
+#[inline]
+fn encode_fast_archive(
+    abuf: &mut DirectDestBuffer,
+    ah: &FastArchiveHeader,
+    target: &DirectDestTarget,
+    group: usize,
+    ts_ns: u64,
+    body: &[u8],
+) -> usize {
+    let start = abuf.enter_fast_otlp(target, group);
+    let body_len = body.len();
+    let any_len = 1 + varint_len(body_len) + body_len;
+    let record_len = 9 + ah.middle.len() + 1 + varint_len(any_len) + any_len + ah.attrs.len() + 9;
+    let total_len = 1 + varint_len(record_len) + record_len;
+    abuf.ensure_fast_room(start, total_len);
+    let end = start + total_len;
+    let dst = &mut abuf.buf[start..end];
+    let mut p = 0;
+    dst[p] = 2 << 3 | WIRE_LEN;
+    p += 1;
+    write_varint_slice(record_len as u64, dst, &mut p);
+    let ts_le = ts_ns.to_le_bytes();
+    dst[p] = 1 << 3 | WIRE_I64;
+    p += 1;
+    dst[p..p + 8].copy_from_slice(&ts_le);
+    p += 8;
+    dst[p..p + ah.middle.len()].copy_from_slice(&ah.middle);
+    p += ah.middle.len();
+    dst[p] = 5 << 3 | WIRE_LEN;
+    p += 1;
+    write_varint_slice(any_len as u64, dst, &mut p);
+    dst[p] = 1 << 3 | WIRE_LEN;
+    p += 1;
+    write_varint_slice(body_len as u64, dst, &mut p);
+    dst[p..p + body_len].copy_from_slice(body);
+    p += body_len;
+    dst[p..p + ah.attrs.len()].copy_from_slice(&ah.attrs);
+    p += ah.attrs.len();
+    dst[p] = 11 << 3 | WIRE_I64;
+    p += 1;
+    dst[p..p + 8].copy_from_slice(&ts_le);
+    abuf.otlp.add(group, start..end);
+    abuf.rows += 1;
+    abuf.fast_len = Some(end);
+    end
 }
 
 /// Reusable per-connection / per-request direct-path batch encoder session.
@@ -6169,6 +7186,11 @@ pub struct DirectBatchSession {
     is_export_skipped: bool,
     watchers: Watchers,
     fast_header: FastSyslogHeader,
+    /// Reusable buffer for Splunk HEC `"host"` value on the direct type-output path.
+    splunk_host: Vec<u8>,
+    /// Private switch for tests to compare direct type output against the tape path.
+    #[cfg(test)]
+    disable_direct_type_output: bool,
 }
 
 /// Logs since the counts were taken last.
@@ -6222,13 +7244,22 @@ impl DirectBatchSession {
             is_export_skipped: false,
             watchers: Watchers::default(),
             fast_header: FastSyslogHeader::default(),
+            splunk_host: Vec::new(),
+            #[cfg(test)]
+            disable_direct_type_output: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_direct_type_output_disabled(&mut self, disabled: bool) {
+        self.disable_direct_type_output = disabled;
     }
 
     /// About how many bytes the first batch of each destination will take.
     fn expect(&mut self, bytes: usize) {
+        let hint = bytes.min(MAX_DIRECT_BATCH_BYTES);
         for buffer in &mut self.buffers {
-            buffer.expected = bytes;
+            buffer.expected = hint;
         }
     }
 
@@ -6268,6 +7299,10 @@ impl DirectBatchSession {
         if self.archived.capacity() > 64 * 1024 {
             self.archived = Vec::new();
         }
+        self.splunk_host.clear();
+        if self.splunk_host.capacity() > 4096 {
+            self.splunk_host = Vec::new();
+        }
         if let Some(tape) = &mut self.tape {
             if tape.capacity_bytes() > 64 * 1024 {
                 self.tape = None;
@@ -6304,6 +7339,7 @@ impl DirectBatchSession {
         }
         self.pii_cache = state.pii.new_cache();
         self.fast_header.pri_len = 0;
+        self.fast_header.archive.archive_idx = None;
         self.counts = LogCounts::default();
         self.run = None;
         self.news = None;
@@ -6313,11 +7349,15 @@ impl DirectBatchSession {
     /// Whether `state` is eligible for [`Self::push_syslog_chunk_fast`].
     #[inline]
     pub(crate) fn can_fast_syslog(&self, state: &DirectLogState) -> bool {
-        fast_plan(state).is_some_and(|(idx, ..)| idx < self.buffers.len())
+        fast_plan(state).is_some_and(|p| {
+            p.dest_idx < self.buffers.len()
+                && p.archive
+                    .is_none_or(|(idx, _)| idx < self.buffers.len() && idx != p.dest_idx)
+        })
     }
 
-    /// Single-pass batch encoder for newline-delimited TCP syslog to a single static Webhook JSON
-    /// destination (no pipelines, archive, or watchers; PII off or email-only).
+    /// Single-pass batch encoder for newline-delimited TCP syslog to a single static fast-path
+    /// destination, optionally writing an OTLP copy to the `[cold_tap]` archive in the same pass.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn push_syslog_chunk_fast(
         &mut self,
@@ -6328,27 +7368,38 @@ impl DirectBatchSession {
         source_max_rows: usize,
         ready: &mut Vec<ReadyDirectBatch>,
     ) -> usize {
-        let Some((dest_idx, target, email)) = fast_plan(state) else {
+        let Some(fast) = fast_plan(state) else {
             return 0;
         };
-        if dest_idx >= self.buffers.len() {
+        let (dest_idx, target, email) = (fast.dest_idx, fast.target, fast.email);
+        if dest_idx >= self.buffers.len()
+            || fast
+                .archive
+                .is_some_and(|(idx, _)| idx >= self.buffers.len() || idx == dest_idx)
+        {
             return 0;
         }
+        let archive_idx = fast.archive.map(|(idx, _)| idx);
         let live_data_stream = target
             .doc
             .as_ref()
             .is_some_and(|d| d.is_data_stream.is_so());
         if self.fast_header.pri_len > 0
             && (self.fast_header.dest_idx != dest_idx
+                || self.fast_header.archive.archive_idx != archive_idx
                 || self.fast_header.is_data_stream != live_data_stream
                 || self.fast_header.default_service.as_slice() != default_service)
         {
             self.fast_header.pri_len = 0;
         }
+        let stream_max = crate::sources::stream_batch_bytes();
         let (max_rows, max_bytes) = (
             target.max_rows.min(source_max_rows.max(1)),
-            target.max_bytes.min(crate::sources::stream_batch_bytes()),
+            target.max_bytes.min(stream_max),
         );
+        let archive_max_bytes = fast
+            .archive
+            .map_or(usize::MAX, |(_, t)| t.max_bytes.min(stream_max));
         let pii_on = !matches!(email, FastEmail::Off);
         let (mut pos, mut now_ns, mut last_retried) = (0usize, 0u64, usize::MAX);
         let (mut received, mut p_ev, mut p_fld, mut p_red) = (0u64, 0u64, 0u64, 0u64);
@@ -6389,13 +7440,13 @@ impl DirectBatchSession {
                         email,
                     ) {
                         FastStep::Done(new_written, body_len, next_src, hits) => {
-                            let dbuf = &mut self.buffers[dest_idx];
-                            (dbuf.rows, dbuf.fast_len, received, pos) = (
-                                dbuf.rows + 1,
-                                Some(new_written),
-                                received + 1,
-                                body_start + next_src,
-                            );
+                            {
+                                let dbuf = &mut self.buffers[dest_idx];
+                                dbuf.rows += 1;
+                                dbuf.fast_len = Some(new_written);
+                            }
+                            received += 1;
+                            pos = body_start + next_src;
                             if pii_on {
                                 (p_ev, p_fld, p_red) = (
                                     p_ev + 1,
@@ -6403,6 +7454,46 @@ impl DirectBatchSession {
                                     p_red + hits as u64,
                                 );
                             }
+                            if let Some((archive_idx, archive_target)) = fast.archive {
+                                let raw_body = &data[body_start..body_start + body_len];
+                                let archive_body = if hits == 0 {
+                                    raw_body
+                                } else {
+                                    let archived = &mut self.archived;
+                                    let outcome = self.pii_cache.uncounted(|cache| {
+                                        archived.clear();
+                                        state.pii.mask_body(raw_body, cache, archived)
+                                    });
+                                    match outcome {
+                                        RedactOutcome::Clean(_) => raw_body,
+                                        RedactOutcome::Redacted { .. } => self.archived.as_slice(),
+                                        RedactOutcome::DropField => b"",
+                                    }
+                                };
+                                let abuf = &mut self.buffers[archive_idx];
+                                let group = self.fast_header.archive.group(
+                                    abuf,
+                                    &state.pii,
+                                    &mut self.pii_cache,
+                                );
+                                let a_end = encode_fast_archive(
+                                    abuf,
+                                    &self.fast_header.archive,
+                                    archive_target,
+                                    group,
+                                    ts_ns,
+                                    archive_body,
+                                );
+                                if a_end.saturating_sub(abuf.otlp.base) + abuf.otlp.extra()
+                                    >= archive_max_bytes
+                                {
+                                    ready.extend(abuf.finish(archive_target));
+                                }
+                                if hits > 0 && self.archived.capacity() > 64 * 1024 {
+                                    self.archived = Vec::new();
+                                }
+                            }
+                            let dbuf = &mut self.buffers[dest_idx];
                             let batch_bytes = match target.format {
                                 DirectDestFormat::WebhookJson | DirectDestFormat::DatadogLogs => {
                                     new_written + 1
@@ -6443,13 +7534,7 @@ impl DirectBatchSession {
             if b == b'<'
                 && !matched
                 && last_retried != pos
-                && self.populate_fast_header(
-                    &data[pos..end],
-                    default_service,
-                    target,
-                    dest_idx,
-                    &state.pii,
-                )
+                && self.populate_fast_header(&data[pos..end], default_service, fast, &state.pii)
             {
                 last_retried = pos;
                 continue;
@@ -6478,8 +7563,7 @@ impl DirectBatchSession {
         &mut self,
         frame: &[u8],
         default_service: &[u8],
-        target: &DirectDestTarget,
-        dest_idx: usize,
+        fast: FastPlan<'_>,
         pii: &PiiFirewall,
     ) -> bool {
         let line = trim_crlf(frame);
@@ -6541,16 +7625,9 @@ impl DirectBatchSession {
         {
             return false;
         }
-        let (svc, dbuf, fh) = (
-            service_of(&rec),
-            &mut self.buffers[dest_idx],
-            &mut self.fast_header,
-        );
-        let mut masking = Masking {
-            with: Some((pii, &mut self.pii_cache)).filter(|(p, _)| p.is_enabled()),
-            body: false,
-            fields: true,
-        };
+        let (dest_idx, target) = (fast.dest_idx, fast.target);
+        let (svc, fh) = (service_of(&rec), &mut self.fast_header);
+        fh.pri_len = 0;
         fh.head.clear();
         fh.suffix.clear();
         fh.after_iso = b"";
@@ -6558,127 +7635,198 @@ impl DirectBatchSession {
         fh.loki_prefix.clear();
         fh.loki_stream_json.clear();
         fh.loki_labels.clear();
-        match target.format {
-            DirectDestFormat::WebhookJson => {
-                let mid_idx = dbuf.middle(
-                    target,
-                    rec.severity_number,
-                    rec.severity_text,
-                    svc,
-                    &[Vec::new(), Vec::new()],
-                );
-                let mid = &dbuf.middles[mid_idx];
-                fh.head
-                    .extend_from_slice(b",{\"timestamp_ns\":0000000000000000000");
-                fh.head.extend_from_slice(&mid.encoded[..mid.len]);
-                fh.suffix.push(b'"');
-                if target.fields.is_on() {
-                    let at = dbuf
-                        .fields
-                        .headers
-                        .find(&target.fields, &header, &mut masking);
+        {
+            let dbuf = &mut self.buffers[dest_idx];
+            let mut masking = Masking {
+                with: Some((pii, &mut self.pii_cache)).filter(|(p, _)| p.is_enabled()),
+                body: false,
+                fields: true,
+            };
+            match target.format {
+                DirectDestFormat::WebhookJson | DirectDestFormat::SumoLogic => {
+                    let mid_idx = dbuf.middle(
+                        target,
+                        rec.severity_number,
+                        rec.severity_text,
+                        svc,
+                        &[Vec::new(), Vec::new()],
+                    );
+                    let mid = &dbuf.middles[mid_idx];
+                    if target.format == DirectDestFormat::WebhookJson {
+                        fh.head.push(b',');
+                    }
+                    fh.head
+                        .extend_from_slice(b"{\"timestamp_ns\":0000000000000000000");
+                    fh.head.extend_from_slice(&mid.encoded[..mid.len]);
+                    fh.suffix.push(b'"');
+                    if target.fields.is_on() {
+                        let at = dbuf
+                            .fields
+                            .headers
+                            .find(&target.fields, &header, &mut masking);
+                        fh.suffix
+                            .extend_from_slice(&dbuf.fields.headers.places[at].alone);
+                    }
+                    fh.suffix.push(b'}');
+                    if target.format == DirectDestFormat::SumoLogic {
+                        fh.suffix.push(b'\n');
+                    }
+                }
+                DirectDestFormat::DatadogLogs => {
+                    let Some(doc) = &target.doc else {
+                        return false;
+                    };
+                    let mid_idx = dbuf.middle(
+                        target,
+                        rec.severity_number,
+                        rec.severity_text,
+                        svc,
+                        &[Vec::new(), Vec::new()],
+                    );
+                    let mid = &dbuf.middles[mid_idx];
+                    fh.head.extend_from_slice(b",{\"timestamp\":\"");
+                    fh.after_iso = b"\",\"message\":\"";
+                    fh.suffix.push(b'"');
+                    fh.suffix.extend_from_slice(&mid.encoded[..mid.len]);
+                    let at =
+                        dbuf.fields
+                            .headers
+                            .find_datadog(&doc.fields_name, &header, &mut masking);
                     fh.suffix
                         .extend_from_slice(&dbuf.fields.headers.places[at].alone);
+                    fh.suffix.push(b'}');
                 }
-                fh.suffix.push(b'}');
+                DirectDestFormat::ElasticBulk | DirectDestFormat::Opensearch => {
+                    let Some(doc) = &target.doc else {
+                        return false;
+                    };
+                    fh.is_data_stream = doc.is_data_stream.is_so();
+                    write_bulk_action(
+                        doc,
+                        rec.timestamp_ns,
+                        svc,
+                        rec.severity_text,
+                        &[],
+                        &mut fh.iso,
+                        &mut fh.head,
+                    );
+                    fh.head.extend_from_slice(b"{\"@timestamp\":\"");
+                    fh.after_iso = if target.format == DirectDestFormat::ElasticBulk {
+                        b"\",\"message\":\""
+                    } else {
+                        b"\",\"body\":\""
+                    };
+                    let mid_idx = dbuf.middle(
+                        target,
+                        rec.severity_number,
+                        rec.severity_text,
+                        svc,
+                        &[Vec::new(), Vec::new()],
+                    );
+                    fh.suffix.push(b'"');
+                    if target.fields.is_on() {
+                        let at = dbuf
+                            .fields
+                            .headers
+                            .find(&target.fields, &header, &mut masking);
+                        fh.suffix
+                            .extend_from_slice(&dbuf.fields.headers.places[at].alone);
+                    }
+                    let mid = &dbuf.middles[mid_idx];
+                    fh.suffix.extend_from_slice(&mid.encoded[..mid.len]);
+                }
+                DirectDestFormat::Loki => {
+                    let Some(loki) = &target.loki else {
+                        return false;
+                    };
+                    let svc_str = utf8_lossy(svc);
+                    let sev_str = utf8_lossy(rec.severity_text);
+                    let labels = resolve_loki_labels(
+                        loki,
+                        rec.timestamp_ns,
+                        &svc_str,
+                        &sev_str,
+                        &[],
+                        &mut fh.iso,
+                    );
+                    let stream_json = encode_loki_stream_json(&labels);
+                    fh.loki_prefix
+                        .extend_from_slice(b"{\"streams\":[{\"stream\":");
+                    fh.loki_prefix.extend_from_slice(&stream_json);
+                    fh.loki_prefix.extend_from_slice(b",\"values\":[");
+                    fh.loki_stream_json = stream_json;
+                    fh.loki_labels = labels;
+                    fh.head.extend_from_slice(b",[\"0000000000000000000\",\"");
+                    fh.suffix.push(b'"');
+                    if target.fields.is_on() {
+                        let at = dbuf
+                            .fields
+                            .headers
+                            .find(&target.fields, &header, &mut masking);
+                        fh.suffix
+                            .extend_from_slice(&dbuf.fields.headers.places[at].alone);
+                    }
+                    fh.suffix.push(b']');
+                }
+                _ => return false,
             }
-            DirectDestFormat::DatadogLogs => {
-                let Some(doc) = &target.doc else {
-                    return false;
+        }
+        let ah = &mut fh.archive;
+        ah.archive_idx = fast.archive.map(|(idx, _)| idx);
+        ah.middle.clear();
+        ah.attrs.clear();
+        ah.service.clear();
+        if let Some((archive_idx, archive_target)) = fast.archive {
+            let abuf = &mut self.buffers[archive_idx];
+            let archive_fields = LogFields {
+                syslog: Some(&header),
+                scope: SYSLOG_SCOPE,
+                ..Default::default()
+            };
+            let active_pii = Some(pii).filter(|p| p.is_enabled());
+            let (group, otlp_gen) = self.pii_cache.uncounted(|cache| {
+                let (service, severity_text) = match active_pii {
+                    Some(pii) => (
+                        pii.mask_field(b"service.name", rec.service_name, cache)
+                            .unwrap_or_default(),
+                        pii.mask_severity(rec.severity_text, cache),
+                    ),
+                    None => (
+                        Cow::Borrowed(rec.service_name),
+                        Cow::Borrowed(rec.severity_text),
+                    ),
                 };
-                let mid_idx = dbuf.middle(
-                    target,
+                let mut archive_masking = Masking {
+                    with: active_pii.map(|p| (p, cache)),
+                    body: false,
+                    fields: true,
+                };
+                let mid_idx = abuf.middle(
+                    archive_target,
                     rec.severity_number,
-                    rec.severity_text,
-                    svc,
+                    &severity_text,
+                    &service,
                     &[Vec::new(), Vec::new()],
                 );
-                let mid = &dbuf.middles[mid_idx];
-                fh.head.extend_from_slice(b",{\"timestamp\":\"");
-                fh.after_iso = b"\",\"message\":\"";
-                fh.suffix.push(b'"');
-                fh.suffix.extend_from_slice(&mid.encoded[..mid.len]);
-                let at = dbuf
+                let mid = &abuf.middles[mid_idx];
+                ah.middle.extend_from_slice(&mid.encoded[..mid.len]);
+                if mid_idx == ROW_MIDDLES {
+                    abuf.middles[mid_idx] = RowMiddle::default();
+                }
+                let at = abuf
                     .fields
                     .headers
-                    .find_datadog(&doc.fields_name, &header, &mut masking);
-                fh.suffix
-                    .extend_from_slice(&dbuf.fields.headers.places[at].alone);
-                fh.suffix.push(b'}');
-            }
-            DirectDestFormat::ElasticBulk | DirectDestFormat::Opensearch => {
-                let Some(doc) = &target.doc else {
-                    return false;
-                };
-                fh.is_data_stream = doc.is_data_stream.is_so();
-                write_bulk_action(
-                    doc,
-                    rec.timestamp_ns,
-                    svc,
-                    rec.severity_text,
-                    &[],
-                    &mut fh.iso,
-                    &mut fh.head,
-                );
-                fh.head.extend_from_slice(b"{\"@timestamp\":\"");
-                fh.after_iso = if target.format == DirectDestFormat::ElasticBulk {
-                    b"\",\"message\":\""
-                } else {
-                    b"\",\"body\":\""
-                };
-                let mid_idx = dbuf.middle(
-                    target,
-                    rec.severity_number,
-                    rec.severity_text,
-                    svc,
-                    &[Vec::new(), Vec::new()],
-                );
-                fh.suffix.push(b'"');
-                if target.fields.is_on() {
-                    let at = dbuf
-                        .fields
-                        .headers
-                        .find(&target.fields, &header, &mut masking);
-                    fh.suffix
-                        .extend_from_slice(&dbuf.fields.headers.places[at].alone);
-                }
-                let mid = &dbuf.middles[mid_idx];
-                fh.suffix.extend_from_slice(&mid.encoded[..mid.len]);
-            }
-            DirectDestFormat::Loki => {
-                let Some(loki) = &target.loki else {
-                    return false;
-                };
-                let svc_str = utf8_lossy(svc);
-                let sev_str = utf8_lossy(rec.severity_text);
-                let labels = resolve_loki_labels(
-                    loki,
-                    rec.timestamp_ns,
-                    &svc_str,
-                    &sev_str,
-                    &[],
-                    &mut fh.iso,
-                );
-                let stream_json = encode_loki_stream_json(&labels);
-                fh.loki_prefix
-                    .extend_from_slice(b"{\"streams\":[{\"stream\":");
-                fh.loki_prefix.extend_from_slice(&stream_json);
-                fh.loki_prefix.extend_from_slice(b",\"values\":[");
-                fh.loki_stream_json = stream_json;
-                fh.loki_labels = labels;
-                fh.head.extend_from_slice(b",[\"0000000000000000000\",\"");
-                fh.suffix.push(b'"');
-                if target.fields.is_on() {
-                    let at = dbuf
-                        .fields
-                        .headers
-                        .find(&target.fields, &header, &mut masking);
-                    fh.suffix
-                        .extend_from_slice(&dbuf.fields.headers.places[at].alone);
-                }
-                fh.suffix.push(b']');
-            }
-            _ => return false,
+                    .find(&FieldsForm::Otlp, &header, &mut archive_masking);
+                ah.attrs
+                    .extend_from_slice(abuf.fields.headers.places[at].text.members());
+                ah.service.extend_from_slice(&service);
+                let group = abuf
+                    .otlp
+                    .find(&service, &archive_fields, &mut archive_masking);
+                (group, abuf.otlp.generation)
+            });
+            ah.group = group;
+            ah.otlp_gen = otlp_gen;
         }
         (fh.last_ns, fh.last_sec, fh.dest_idx, fh.ts_len) = (0, 0, dest_idx, ts_len);
         fh.pri[..pri_len].copy_from_slice(&line[..pri_len]);
@@ -6957,7 +8105,7 @@ impl DirectBatchSession {
 
     /// Run the pipelines on a log and encode what comes out.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn push_through(
         &mut self,
         pipelines: &LogPipelines,
@@ -6972,9 +8120,35 @@ impl DirectBatchSession {
     ) {
         let pii = &*state.pii;
         let mut run = match self.run.take() {
-            Some(run) => run,
+            Some(mut run) => {
+                if run.clock_ms == 0 {
+                    run.clock_ms = unix_now_ns() / 1_000_000;
+                }
+                run
+            }
             None => pipelines.start(pii),
         };
+        #[cfg(test)]
+        let allow_direct_types = state.direct_types_eligible && !self.disable_direct_type_output;
+        #[cfg(not(test))]
+        let allow_direct_types = state.direct_types_eligible;
+        if allow_direct_types
+            && self.push_direct_typed(
+                pipelines,
+                &mut run,
+                rec,
+                body,
+                fields,
+                unmasked,
+                state,
+                plan,
+                source_max_rows,
+                ready,
+            )
+        {
+            self.run = Some(run);
+            return;
+        }
         let (engine, lookups) = (&pipelines.engine, Some(&*pipelines.lookups));
         let typed = engine.may_know_type(rec.service_name, fields, body.text, &mut run.vm);
         if !typed && engine.has_only_types() {
@@ -7070,6 +8244,367 @@ impl DirectBatchSession {
             );
         }
         self.run = Some(run);
+    }
+
+    /// Zero-tape log-types path: evaluate the compiled plan directly on the record body and emit
+    /// pre-encoded fields straight into the destination row buffer. Returns `false` to fall back
+    /// to the tape path (with no side effects on counters).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn push_direct_typed(
+        &mut self,
+        pipelines: &LogPipelines,
+        run: &mut PipelineRun,
+        rec: &DirectLogRecord<'_>,
+        body: LogText<'_>,
+        fields: &LogFields<'_>,
+        unmasked: Unmasked,
+        state: &DirectLogState,
+        plan: &DirectRoutingPlan,
+        source_max_rows: usize,
+        ready: &mut Vec<ReadyDirectBatch>,
+    ) -> bool {
+        if !can_direct_incoming(fields) {
+            return false;
+        }
+        let Some(types) = pipelines.engine.log_types() else {
+            return false;
+        };
+        let received_ms = i64::try_from(run.clock_ms).unwrap_or(i64::MAX);
+        let log_shapes = run.vm.log_shapes_mut();
+        let matched = match types.eval_direct(
+            rec.service_name,
+            body.text,
+            fields.syslog,
+            fields.list,
+            received_ms,
+            log_shapes,
+        ) {
+            DirectEval::Matched(m) => m,
+            DirectEval::NotMatched => {
+                run.vm.pass();
+                self.encode_log(
+                    rec,
+                    body,
+                    fields,
+                    unmasked,
+                    state,
+                    plan,
+                    source_max_rows,
+                    ready,
+                );
+                return true;
+            }
+            DirectEval::Fallback => return false,
+        };
+
+        let incoming_count =
+            fields.list.len() + fields.syslog.map_or(0, |h| usize::from(h.field_count()));
+        let Some(meta) =
+            log_shapes.prepare_direct(&matched.plan, body.text, rec.service_name, incoming_count)
+        else {
+            return false;
+        };
+
+        let eff_service_bytes = match &meta.service_override {
+            Some(s) if rec.service_name.is_empty() => s.as_slice(),
+            _ => rec.service_name,
+        };
+        let eff_svc = if eff_service_bytes.is_empty() {
+            b"unknown".as_slice()
+        } else {
+            eff_service_bytes
+        };
+
+        let mut found = Places::default();
+        let places = if plan.is_per_batch_static {
+            &plan.static_places
+        } else {
+            found = std::mem::take(&mut self.places);
+            plan.find_places(&utf8_lossy(eff_svc), 0, &mut found);
+            &found
+        };
+        let dests = places.all.as_slice();
+        let has_splunk_dest = dests.iter().any(|&idx| {
+            plan.target(idx)
+                .is_some_and(|t| t.format == DirectDestFormat::SplunkHec)
+        });
+        let must_fallback = (dests.is_empty() && state.pii.is_enabled())
+            || (has_splunk_dest
+                && (meta.has_splunk_special || list_has_splunk_special(fields.list)));
+        if must_fallback {
+            if !plan.is_per_batch_static {
+                self.places = found;
+            }
+            return false;
+        }
+
+        // Accepted: commit plan caches, log_type counters, and pipeline events_in.
+        types.commit_direct(&matched, rec.service_name, body.text, log_shapes);
+        run.vm.pass();
+        let log_shapes = run.vm.log_shapes_mut();
+        self.counts.sent += 1;
+        if plan.has_routes {
+            self.counts.unrouted += u64::from(dests.is_empty());
+        }
+        if dests.is_empty() {
+            if !plan.is_per_batch_static {
+                self.places = found;
+            }
+            return true;
+        }
+
+        let observed_ns = fields.observed_ns_of(rec.timestamp_ns);
+        let eff_ts_ns = match meta.timestamp_ms.filter(|&t| t > 0) {
+            Some(ms) => epoch_to_unix_ns(ms),
+            None => rec.timestamp_ns,
+        };
+        let ts_ns = match eff_ts_ns {
+            0 => observed_ns,
+            time => time,
+        };
+        let eff_sev_num = match meta.status {
+            Some((_, sev)) => sev,
+            None => rec.severity_number,
+        };
+        let eff_sev_text = if eff_sev_num == rec.severity_number {
+            if rec.severity_text.is_empty() {
+                severity_num_to_text(eff_sev_num).as_bytes()
+            } else {
+                rec.severity_text
+            }
+        } else {
+            severity_num_to_text(eff_sev_num).as_bytes()
+        };
+
+        let pii = &*state.pii;
+        let pii_on = pii.is_enabled();
+        let pii_opt = pii_on.then_some(pii);
+        let mut masked_buf = std::mem::take(&mut self.masked);
+        let mut splunk_host = std::mem::take(&mut self.splunk_host);
+
+        if dests.len() == 1 && !has_splunk_dest {
+            let dest_idx = dests[0];
+            if let Some(target) = plan.target(dest_idx)
+                && let Some(dbuf) = self.buffers.get_mut(dest_idx)
+            {
+                let prev_len =
+                    dbuf.fast_len
+                        .unwrap_or(if dbuf.rows == 0 { 0 } else { dbuf.buf.len() });
+                let had_rows = dbuf.rows > 0;
+                let body_plain_no_pii = !pii_on
+                    && (body.plain_ascii
+                        || body
+                            .marks
+                            .is_some_and(|(m, at)| !m.any::<SPECIAL>(at, at + body.text.len())));
+                let body_in = if pii_on {
+                    DirectBodyInput::MaskInline {
+                        body,
+                        pii,
+                        tmp: &mut masked_buf,
+                    }
+                } else {
+                    DirectBodyInput::Ready {
+                        raw: body.text,
+                        plain_ascii: body_plain_no_pii,
+                    }
+                };
+                write_direct_typed_row(
+                    dbuf,
+                    target,
+                    ts_ns,
+                    eff_sev_num,
+                    eff_sev_text,
+                    eff_svc,
+                    body.text,
+                    rec.service_name,
+                    body_in,
+                    fields,
+                    &matched,
+                    &meta,
+                    log_shapes,
+                    pii_opt,
+                    &mut self.pii_cache,
+                    false,
+                    &mut splunk_host,
+                );
+                if had_rows
+                    && let Some(vcap) = target.vendor_cap_bytes
+                    && dbuf.encoded_bytes(target) > vcap
+                {
+                    dbuf.fast_len = Some(prev_len);
+                    dbuf.rows -= 1;
+                    if let Some(batch) = dbuf.finish(target) {
+                        ready.push(batch);
+                    }
+                    self.pii_cache.uncounted(|cache| {
+                        let retry_body = if pii_on {
+                            DirectBodyInput::MaskInline {
+                                body,
+                                pii,
+                                tmp: &mut masked_buf,
+                            }
+                        } else {
+                            DirectBodyInput::Ready {
+                                raw: body.text,
+                                plain_ascii: body_plain_no_pii,
+                            }
+                        };
+                        write_direct_typed_row(
+                            dbuf,
+                            target,
+                            ts_ns,
+                            eff_sev_num,
+                            eff_sev_text,
+                            eff_svc,
+                            body.text,
+                            rec.service_name,
+                            retry_body,
+                            fields,
+                            &matched,
+                            &meta,
+                            log_shapes,
+                            pii_opt,
+                            cache,
+                            false,
+                            &mut splunk_host,
+                        );
+                    });
+                }
+                ready.extend(dbuf.finish_if_full(target, source_max_rows));
+            }
+        } else {
+            let (body_plain_orig, no_email_marks) = if let Some((m, at)) = body.marks {
+                let end = at + body.text.len();
+                if body.plain_ascii {
+                    (true, !m.any::<EMAIL_MARK>(at, end))
+                } else {
+                    let (has_special, has_email) = m.any_two::<SPECIAL, EMAIL_MARK>(at, end);
+                    (!has_special, !has_email)
+                }
+            } else {
+                (body.plain_ascii, false)
+            };
+            let (masked_body, body_plain, body_windows_ready) = if pii_on {
+                masked_buf.clear();
+                let mut sink = MarkedVecOut {
+                    out: &mut masked_buf,
+                    body,
+                };
+                let (outcome, win_ready) =
+                    pii.mask_body_direct(body.text, no_email_marks, &mut self.pii_cache, &mut sink);
+                match outcome {
+                    DirectBodyMask::Clean => (body.text, body_plain_orig, win_ready),
+                    DirectBodyMask::Redacted => (masked_buf.as_slice(), false, win_ready),
+                    DirectBodyMask::DropField => (b"".as_slice(), true, win_ready),
+                }
+            } else {
+                (body.text, body_plain_orig, false)
+            };
+
+            for (dest_pos, &dest_idx) in dests.iter().enumerate() {
+                let Some(target) = plan.target(dest_idx) else {
+                    continue;
+                };
+                let Some(dbuf) = self.buffers.get_mut(dest_idx) else {
+                    continue;
+                };
+                let prev_len =
+                    dbuf.fast_len
+                        .unwrap_or(if dbuf.rows == 0 { 0 } else { dbuf.buf.len() });
+                let had_rows = dbuf.rows > 0;
+                if dest_pos == 0 {
+                    write_direct_typed_row(
+                        dbuf,
+                        target,
+                        ts_ns,
+                        eff_sev_num,
+                        eff_sev_text,
+                        eff_svc,
+                        body.text,
+                        rec.service_name,
+                        DirectBodyInput::Ready {
+                            raw: masked_body,
+                            plain_ascii: body_plain,
+                        },
+                        fields,
+                        &matched,
+                        &meta,
+                        log_shapes,
+                        pii_opt,
+                        &mut self.pii_cache,
+                        body_windows_ready,
+                        &mut splunk_host,
+                    );
+                } else {
+                    self.pii_cache.uncounted(|cache| {
+                        write_direct_typed_row(
+                            dbuf,
+                            target,
+                            ts_ns,
+                            eff_sev_num,
+                            eff_sev_text,
+                            eff_svc,
+                            body.text,
+                            rec.service_name,
+                            DirectBodyInput::Ready {
+                                raw: masked_body,
+                                plain_ascii: body_plain,
+                            },
+                            fields,
+                            &matched,
+                            &meta,
+                            log_shapes,
+                            pii_opt,
+                            cache,
+                            body_windows_ready,
+                            &mut splunk_host,
+                        );
+                    });
+                }
+                if had_rows
+                    && let Some(vcap) = target.vendor_cap_bytes
+                    && dbuf.encoded_bytes(target) > vcap
+                {
+                    dbuf.fast_len = Some(prev_len);
+                    dbuf.rows -= 1;
+                    if let Some(batch) = dbuf.finish(target) {
+                        ready.push(batch);
+                    }
+                    self.pii_cache.uncounted(|cache| {
+                        write_direct_typed_row(
+                            dbuf,
+                            target,
+                            ts_ns,
+                            eff_sev_num,
+                            eff_sev_text,
+                            eff_svc,
+                            body.text,
+                            rec.service_name,
+                            DirectBodyInput::Ready {
+                                raw: masked_body,
+                                plain_ascii: body_plain,
+                            },
+                            fields,
+                            &matched,
+                            &meta,
+                            log_shapes,
+                            pii_opt,
+                            cache,
+                            body_windows_ready,
+                            &mut splunk_host,
+                        );
+                    });
+                }
+                ready.extend(dbuf.finish_if_full(target, source_max_rows));
+            }
+        }
+
+        self.masked = masked_buf;
+        self.splunk_host = splunk_host;
+        if !plan.is_per_batch_static {
+            self.places = found;
+        }
+        true
     }
 
     /// Encode a log for each of its destinations, and mask what is `unmasked`.
@@ -7332,8 +8867,9 @@ impl DirectBatchSession {
     /// Take the counts of the logs so far, and publish those of masking and of the pipelines.
     pub fn take_counts(&mut self, state: &DirectLogState) -> LogCounts {
         state.pii.flush_tally(&mut self.pii_cache);
-        if let (Some(run), Some(pipelines)) = (self.run.take(), &state.pipelines) {
-            pipelines.finish(run, &state.pii);
+        if let (Some(run), Some(pipelines)) = (self.run.as_mut(), &state.pipelines) {
+            pipelines.engine.flush_tally(&mut run.vm, Some(&state.pii));
+            run.clock_ms = 0;
         }
         self.news = None;
         for (idx, held_back) in self.held_back.iter_mut().enumerate() {
@@ -7353,6 +8889,619 @@ impl DirectBatchSession {
     pub fn has_buffered(&self) -> bool {
         self.counts.received > 0 || self.buffers.iter().any(|b| !b.is_empty())
     }
+}
+
+/// Decide once per state whether log-types-only batches can bypass `EventTape` and emit directly
+/// into destination buffers.
+fn compute_direct_types_eligible(
+    plan: Option<&DirectRoutingPlan>,
+    pipelines: Option<&LogPipelines>,
+) -> bool {
+    let (Some(plan), Some(pipelines)) = (plan, pipelines) else {
+        return false;
+    };
+    let engine = &pipelines.engine;
+    if !engine.has_only_types() {
+        return false;
+    }
+    let Some(types) = engine.log_types() else {
+        return false;
+    };
+    if !types.is_enabled() || types.replace_body() {
+        return false;
+    }
+    if plan.exporter.is_some() {
+        return false;
+    }
+    if plan.routes.iter().any(|r| r.only_new) {
+        return false;
+    }
+    let target_ok = |t: &DirectDestTarget| {
+        if t.send_as_otlp {
+            return false;
+        }
+        let fmt_ok = matches!(
+            t.format,
+            DirectDestFormat::WebhookJson
+                | DirectDestFormat::SumoLogic
+                | DirectDestFormat::ClickhouseJsonEachRow
+                | DirectDestFormat::SplunkHec
+        );
+        if !fmt_ok {
+            return false;
+        }
+        match &t.fields {
+            FieldsForm::None | FieldsForm::Splunk { .. } | FieldsForm::SplunkHost => true,
+            FieldsForm::Json(f) => !f.is_typed() && !f.is_text() && f.taken().is_empty(),
+            FieldsForm::Binary | FieldsForm::Otlp => false,
+        }
+    };
+    if plan.is_per_batch_static {
+        plan.static_places
+            .all
+            .iter()
+            .all(|&idx| plan.target(idx).is_some_and(target_ok))
+    } else {
+        plan.targets
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| plan.archive != Some(idx))
+            .filter_map(|(_, slot)| slot.as_ref())
+            .all(target_ok)
+    }
+}
+
+#[inline]
+fn can_direct_incoming(fields: &LogFields<'_>) -> bool {
+    if !fields.record.is_empty()
+        || !fields.resource.is_empty()
+        || !fields.trace_id.is_empty()
+        || !fields.span_id.is_empty()
+        || !fields.own.is_empty()
+        || fields.tape.is_some()
+    {
+        return false;
+    }
+    if let Some(h) = fields.syslog
+        && (h.host == Some(b"")
+            || h.app == Some(b"")
+            || h.process == Some(b"")
+            || h.message == Some(b""))
+    {
+        return false;
+    }
+    if fields.list.is_empty() {
+        return true;
+    }
+    let smask = fields.syslog.map_or(0, SyslogHeader::name_mask);
+    for (i, &(k, _)) in fields.list.iter().enumerate() {
+        if k.is_empty() || k.len() > MAX_KEY_BYTES || k == b"hallow.log_type" {
+            return false;
+        }
+        if fields.list[..i].iter().any(|&(prev, _)| prev == k) {
+            return false;
+        }
+        if smask != 0
+            && SYSLOG_FIELD_NAMES
+                .iter()
+                .enumerate()
+                .any(|(bit, &sname)| (smask & (1u8 << bit)) != 0 && sname == k)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn list_has_splunk_special(list: &[(&[u8], &[u8])]) -> bool {
+    list.iter().any(|&(k, _)| {
+        matches!(
+            k,
+            b"splunk.source" | b"splunk.sourcetype" | b"hallow_event_id" | b"event.id"
+        )
+    })
+}
+
+/// `MaskOut` writing raw masked body bytes into a `Vec<u8>` while using `ByteMarks` email marks.
+struct MarkedVecOut<'a, 'b> {
+    out: &'a mut Vec<u8>,
+    body: LogText<'b>,
+}
+
+impl MaskOut for MarkedVecOut<'_, '_> {
+    fn begin(&mut self) {
+        self.out.clear();
+    }
+    fn rewind(&mut self) {
+        self.out.clear();
+    }
+    fn keep(&mut self, input: &[u8], part: Range<usize>) {
+        self.out.extend_from_slice(&input[part]);
+    }
+    fn mask(&mut self, _plain: bool, write: impl FnOnce(&mut Vec<u8>)) {
+        write(self.out);
+    }
+    #[inline]
+    fn find_email_mark(&self, input: &[u8], from: usize) -> Option<usize> {
+        match self.body.marks {
+            Some((marks, at)) => marks
+                .next::<EMAIL_MARK>(at + from, at + input.len())
+                .map(|hit| hit - at),
+            None => memchr2(b'@', b'%', &input[from..]).map(|hit| from + hit),
+        }
+    }
+    #[inline]
+    fn has_web_email(&self, input: &[u8]) -> bool {
+        let Some((marks, at)) = self.body.marks else {
+            return crate::pii::has_web_email(input);
+        };
+        let end = at + input.len();
+        let mut from = 0;
+        while let Some(hit) = marks.next::<EMAIL_MARK>(at + from, end) {
+            let pos = hit - at;
+            if input[pos] == b'%' && input[pos + 1..].starts_with(b"40") {
+                return true;
+            }
+            from = pos + 1;
+        }
+        false
+    }
+}
+
+/// `MaskOut` masking and JSON-escaping body bytes directly into [`FastOut`] in one pass.
+struct FastJsonBodyOut<'buf, 'body, 'out> {
+    out: &'out mut FastOut<'buf>,
+    start: usize,
+    body: LogText<'body>,
+    tmp: &'out mut Vec<u8>,
+}
+
+impl MaskOut for FastJsonBodyOut<'_, '_, '_> {
+    fn begin(&mut self) {
+        self.start = self.out.pos();
+    }
+    fn rewind(&mut self) {
+        self.out.rewind(self.start);
+    }
+    fn keep(&mut self, input: &[u8], part: Range<usize>) {
+        if self.body.plain_ascii {
+            self.out.write_bytes(&input[part]);
+        } else {
+            self.out.write_json_text(&input[part]);
+        }
+    }
+    fn mask(&mut self, plain: bool, write: impl FnOnce(&mut Vec<u8>)) {
+        self.tmp.clear();
+        write(self.tmp);
+        if plain {
+            self.out.write_bytes(self.tmp);
+        } else {
+            self.out.write_json_text(self.tmp);
+        }
+    }
+    #[inline]
+    fn find_email_mark(&self, input: &[u8], from: usize) -> Option<usize> {
+        match self.body.marks {
+            Some((marks, at)) => marks
+                .next::<EMAIL_MARK>(at + from, at + input.len())
+                .map(|hit| hit - at),
+            None => memchr2(b'@', b'%', &input[from..]).map(|hit| from + hit),
+        }
+    }
+    #[inline]
+    fn has_web_email(&self, input: &[u8]) -> bool {
+        let Some((marks, at)) = self.body.marks else {
+            return crate::pii::has_web_email(input);
+        };
+        let end = at + input.len();
+        let mut from = 0;
+        while let Some(hit) = marks.next::<EMAIL_MARK>(at + from, end) {
+            let pos = hit - at;
+            if input[pos] == b'%' && input[pos + 1..].starts_with(b"40") {
+                return true;
+            }
+            from = pos + 1;
+        }
+        false
+    }
+}
+
+enum DirectBodyInput<'body, 'pii, 'tmp> {
+    MaskInline {
+        body: LogText<'body>,
+        pii: &'pii PiiFirewall,
+        tmp: &'tmp mut Vec<u8>,
+    },
+    Ready {
+        raw: &'body [u8],
+        plain_ascii: bool,
+    },
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn emit_incoming_kv(
+    name: &[u8],
+    raw_val: &[u8],
+    form_mode: DirectFormMode,
+    pii_for_fields: Option<&PiiFirewall>,
+    pii_cache: &mut PiiCache,
+    out: &mut FastOut<'_>,
+    splunk_host: &mut Vec<u8>,
+) {
+    let write_one = |val: &[u8], out: &mut FastOut<'_>, splunk_host: &mut Vec<u8>| match form_mode {
+        DirectFormMode::None => {}
+        DirectFormMode::Json => {
+            out.write_raw_kv(name, is_plain_json_text(name), val, is_plain_json_text(val));
+        }
+        DirectFormMode::Splunk {
+            skip_source,
+            skip_sourcetype,
+        } => {
+            if (skip_source && name == SPLUNK_SOURCE.as_bytes())
+                || (skip_sourcetype && name == SPLUNK_SOURCETYPE.as_bytes())
+            {
+                return;
+            }
+            if splunk_host.is_empty() && matches!(name, b"host" | b"host.name") && !val.is_empty() {
+                push_json_bytes_lossy(splunk_host, val);
+            }
+            if matches!(name, b"host" | b"hallow_event_id") {
+                return;
+            }
+            out.write_raw_kv(name, is_plain_json_text(name), val, is_plain_json_text(val));
+        }
+        DirectFormMode::SplunkHost => {
+            if splunk_host.is_empty() && matches!(name, b"host" | b"host.name") && !val.is_empty() {
+                push_json_bytes_lossy(splunk_host, val);
+            }
+        }
+    };
+    if let Some(fw) = pii_for_fields
+        && !raw_val.is_empty()
+        && !fw.is_skipped_key(name)
+    {
+        pii_cache.add_scanned_fields(1);
+        match fw.redact_value_into_scratch(raw_val, pii_cache) {
+            DirectFieldMask::Clean => write_one(raw_val, out, splunk_host),
+            DirectFieldMask::Redacted => write_one(&pii_cache.scratch, out, splunk_host),
+            DirectFieldMask::DropField => {}
+        }
+    } else {
+        write_one(raw_val, out, splunk_host);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_incoming_direct(
+    form: &FieldsForm,
+    form_mode: DirectFormMode,
+    fields: &LogFields<'_>,
+    headers: &mut KeptHeaders,
+    pii_for_fields: Option<&PiiFirewall>,
+    pii_cache: &mut PiiCache,
+    out: &mut FastOut<'_>,
+    splunk_host: &mut Vec<u8>,
+) {
+    if form_mode == DirectFormMode::None && pii_for_fields.is_none() {
+        return;
+    }
+
+    if form_mode != DirectFormMode::None && fields.list.is_empty() {
+        let Some(syslog) = fields.syslog else {
+            return;
+        };
+        if (1..=MAX_KEPT_NAME_BYTES).contains(&syslog.words.len()) {
+            let mut masking = Masking {
+                with: pii_for_fields.map(|fw| (fw, &mut *pii_cache)),
+                body: false,
+                fields: true,
+            };
+            let (at, was_hit) = headers.find_with_hit(form, syslog, &mut masking);
+            let kept = &headers.places[at];
+            if was_hit && let Some((_, cache)) = &mut masking.with {
+                cache.add_scanned_fields(u64::from(kept.pii_fields));
+            }
+            if matches!(
+                form_mode,
+                DirectFormMode::Json | DirectFormMode::Splunk { .. }
+            ) {
+                out.write_bytes(kept.text.members());
+            }
+            if matches!(
+                form_mode,
+                DirectFormMode::Splunk { .. } | DirectFormMode::SplunkHost
+            ) && splunk_host.is_empty()
+                && !kept.text.host().is_empty()
+            {
+                splunk_host.extend_from_slice(kept.text.host());
+            }
+        } else {
+            syslog.for_each(|name, value| {
+                emit_incoming_kv(
+                    name,
+                    &value.text(),
+                    form_mode,
+                    pii_for_fields,
+                    pii_cache,
+                    out,
+                    splunk_host,
+                );
+            });
+        }
+        return;
+    }
+
+    for &(name, val) in fields.list {
+        emit_incoming_kv(
+            name,
+            val,
+            form_mode,
+            pii_for_fields,
+            pii_cache,
+            out,
+            splunk_host,
+        );
+    }
+    if let Some(syslog) = fields.syslog {
+        syslog.for_each(|name, value| {
+            emit_incoming_kv(
+                name,
+                &value.text(),
+                form_mode,
+                pii_for_fields,
+                pii_cache,
+                out,
+                splunk_host,
+            );
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn write_direct_typed_row(
+    dbuf: &mut DirectDestBuffer,
+    target: &DirectDestTarget,
+    ts_ns: u64,
+    sev_num: u8,
+    sev_text: &[u8],
+    svc: &[u8],
+    orig_body: &[u8],
+    orig_service: &[u8],
+    body_in: DirectBodyInput<'_, '_, '_>,
+    fields: &LogFields<'_>,
+    matched: &DirectMatched,
+    meta: &DirectLogMeta,
+    log_shapes: &mut crate::log_types::LogShapeCache,
+    pii_for_fields: Option<&PiiFirewall>,
+    pii_cache: &mut PiiCache,
+    mut body_windows_ready: bool,
+    splunk_host: &mut Vec<u8>,
+) {
+    let start = dbuf.enter_fast(target);
+    if dbuf.rows == 0 && target.table_has_template {
+        let svc_s = utf8_lossy(svc);
+        let sev_s = utf8_lossy(sev_text);
+        dbuf.resolved_uri = Some(target.resolve_clickhouse_uri(&svc_s, &sev_s));
+    }
+    let middle = dbuf.middle(target, sev_num, sev_text, svc, &[Vec::new(), Vec::new()]);
+    let row_id = dbuf.rows;
+    let batch_uid = dbuf.batch_uid;
+
+    let DirectDestBuffer {
+        buf,
+        middles,
+        fields: row_fields,
+        ..
+    } = dbuf;
+    let mut out = FastOut::new(buf, start);
+    out.ensure(
+        128 + middles[middle].len + orig_body.len().saturating_mul(2) + meta.est_fields_bytes,
+    );
+
+    if target.format == DirectDestFormat::SplunkHec {
+        let DirectBodyInput::Ready {
+            raw: masked_body,
+            plain_ascii,
+        } = body_in
+        else {
+            return;
+        };
+        out.write_bytes(b"{\"time\":");
+        out.write_seconds(ts_ns);
+        out.write_padded_32(&middles[middle].encoded, 0, middles[middle].len);
+        out.push(b'"');
+        let eid = splunk_event_id(batch_uid, row_id, ts_ns, sev_num, svc, masked_body);
+        out.write_bytes(&eid);
+        out.push(b'"');
+        splunk_host.clear();
+        let form_mode = target.direct_form_mode();
+        write_incoming_direct(
+            &target.fields,
+            form_mode,
+            fields,
+            &mut row_fields.typed_headers,
+            pii_for_fields,
+            pii_cache,
+            &mut out,
+            splunk_host,
+        );
+        let mut direct_pii = pii_for_fields.map(|fw| DirectPii {
+            fw,
+            cache: pii_cache,
+            body_windows_ready,
+            only_builtin: fw.has_only_builtin(),
+            skip_mode: fw.skip_mode(),
+        });
+        log_shapes.write_direct_fields(
+            &matched.plan,
+            form_mode,
+            orig_body,
+            orig_service,
+            fields.syslog,
+            fields.list,
+            direct_pii.as_mut(),
+            &mut out,
+            splunk_host,
+        );
+        out.push(b'}');
+        if !splunk_host.is_empty() {
+            out.write_bytes(b",\"host\":");
+            out.write_bytes(splunk_host);
+        }
+        out.write_bytes(b",\"event\":\"");
+        if plain_ascii {
+            out.write_bytes(masked_body);
+        } else {
+            out.write_json_text(masked_body);
+        }
+        out.write_bytes(b"\"}\n");
+    } else {
+        let lead = (target.format == DirectDestFormat::WebhookJson).then_some(if row_id == 0 {
+            b'['
+        } else {
+            b','
+        });
+        out.write_row_start(lead, ts_ns);
+        out.write_padded_32(&middles[middle].encoded, 0, middles[middle].len);
+        match body_in {
+            DirectBodyInput::MaskInline { mut body, pii, tmp } => {
+                let body_pos = out.pos();
+                let no_email_marks = if let Some((m, at)) = body.marks {
+                    let end = at + body.text.len();
+                    if body.plain_ascii {
+                        !m.any::<EMAIL_MARK>(at, end)
+                    } else {
+                        let (has_special, has_email) = m.any_two::<SPECIAL, EMAIL_MARK>(at, end);
+                        if !has_special {
+                            body.plain_ascii = true;
+                        }
+                        !has_email
+                    }
+                } else {
+                    false
+                };
+                let (outcome, win_ready) = {
+                    let mut sink = FastJsonBodyOut {
+                        out: &mut out,
+                        start: body_pos,
+                        body,
+                        tmp,
+                    };
+                    pii.mask_body_direct(body.text, no_email_marks, pii_cache, &mut sink)
+                };
+                body_windows_ready = win_ready;
+                match outcome {
+                    DirectBodyMask::Clean => {
+                        if body.plain_ascii {
+                            out.write_bytes(body.text);
+                        } else {
+                            out.write_json_text(body.text);
+                        }
+                    }
+                    DirectBodyMask::Redacted => {}
+                    DirectBodyMask::DropField => out.rewind(body_pos),
+                }
+            }
+            DirectBodyInput::Ready { raw, plain_ascii } => {
+                if plain_ascii {
+                    out.write_bytes(raw);
+                } else {
+                    out.write_json_text(raw);
+                }
+            }
+        }
+        out.push(b'"');
+        let form_mode = target.direct_form_mode();
+        match &target.fields {
+            FieldsForm::Json(jform) => {
+                let before = jform.before();
+                let before_start = out.pos();
+                if !before.is_empty() {
+                    out.write_bytes(before);
+                }
+                let members_start = out.pos();
+                write_incoming_direct(
+                    &target.fields,
+                    form_mode,
+                    fields,
+                    &mut row_fields.typed_headers,
+                    pii_for_fields,
+                    pii_cache,
+                    &mut out,
+                    splunk_host,
+                );
+                let mut direct_pii = pii_for_fields.map(|fw| DirectPii {
+                    fw,
+                    cache: pii_cache,
+                    body_windows_ready,
+                    only_builtin: fw.has_only_builtin(),
+                    skip_mode: fw.skip_mode(),
+                });
+                log_shapes.write_direct_fields(
+                    &matched.plan,
+                    form_mode,
+                    orig_body,
+                    orig_service,
+                    fields.syslog,
+                    fields.list,
+                    direct_pii.as_mut(),
+                    &mut out,
+                    splunk_host,
+                );
+                if out.pos() == members_start {
+                    out.rewind(before_start);
+                } else if !before.is_empty() {
+                    out.set_byte(members_start, b'{');
+                    out.push(b'}');
+                }
+            }
+            FieldsForm::None if pii_for_fields.is_some() => {
+                write_incoming_direct(
+                    &target.fields,
+                    form_mode,
+                    fields,
+                    &mut row_fields.typed_headers,
+                    pii_for_fields,
+                    pii_cache,
+                    &mut out,
+                    splunk_host,
+                );
+                let mut direct_pii = pii_for_fields.map(|fw| DirectPii {
+                    fw,
+                    cache: pii_cache,
+                    body_windows_ready,
+                    only_builtin: fw.has_only_builtin(),
+                    skip_mode: fw.skip_mode(),
+                });
+                log_shapes.write_direct_fields(
+                    &matched.plan,
+                    form_mode,
+                    orig_body,
+                    orig_service,
+                    fields.syslog,
+                    fields.list,
+                    direct_pii.as_mut(),
+                    &mut out,
+                    splunk_host,
+                );
+            }
+            _ => {}
+        }
+        if target.format == DirectDestFormat::WebhookJson {
+            out.push(b'}');
+        } else {
+            out.write_bytes(b"}\n");
+        }
+    }
+
+    let end_pos = out.pos();
+    if middle == ROW_MIDDLES {
+        middles[middle] = RowMiddle::default();
+    }
+    dbuf.rows += 1;
+    dbuf.fast_len = Some(end_pos);
 }
 
 /// Scan an OTLP `ExportLogsServiceRequest` wire payload, mask PII, encode directly into pooled
@@ -8314,6 +10463,113 @@ mod tests {
         )
     }
 
+    fn state_with_taps(
+        cfg: &HallowConfig,
+        pii: Arc<PiiFirewall>,
+        router: Arc<DestinationRouter>,
+        taps: LogTaps,
+    ) -> DirectLogState {
+        let pipelines = Arc::new(PipelineEngine::for_config(cfg, None).unwrap());
+        let lookups = Arc::new(LookupRegistry::load(&cfg.lookups).unwrap());
+        DirectLogState::build(
+            cfg,
+            pii,
+            pipelines,
+            lookups,
+            router,
+            taps,
+            &patterns_for(cfg),
+        )
+    }
+
+    fn spawn_test_archive(
+        tag: &str,
+        archive_raw: bool,
+    ) -> (
+        crate::cold::ColdTapHandle,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "hallow-direct-archive-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cold_cfg = crate::config::ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            archive_raw,
+            flush_interval: crate::config::HumanDuration::from_duration(Duration::from_mins(1)),
+            ..Default::default()
+        };
+        let (handle, worker) = crate::cold::spawn_cold_tap(cold_cfg).unwrap();
+        (handle, worker, dir)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_fast_matches_slow(
+        label: &str,
+        state_fast: &DirectLogState,
+        counts_fast: LogCounts,
+        counts_slow: LogCounts,
+        ready_fast: &[ReadyDirectBatch],
+        ready_slow: &[ReadyDirectBatch],
+        pii_fast: &PiiFirewall,
+        pii_slow: &PiiFirewall,
+    ) {
+        assert_eq!(counts_fast, counts_slow, "{label}: counts");
+        assert_eq!(ready_fast.len(), ready_slow.len(), "{label}: batch count");
+        for (idx, (f, s)) in ready_fast.iter().zip(ready_slow).enumerate() {
+            assert_eq!(f.dest_idx, s.dest_idx, "{label} batch {idx}: dest_idx");
+            assert_eq!(f.batch.uri, s.batch.uri, "{label} batch {idx}: uri");
+            assert_eq!(
+                f.batch.content_type, s.batch.content_type,
+                "{label} batch {idx}: content_type"
+            );
+            assert_eq!(
+                f.batch.event_count, s.batch.event_count,
+                "{label} batch {idx}: event_count"
+            );
+            assert_eq!(
+                f.batch.raw_encoded_bytes, s.batch.raw_encoded_bytes,
+                "{label} batch {idx}: raw_encoded_bytes"
+            );
+            assert_eq!(
+                f.batch.body, s.batch.body,
+                "{label} batch {idx} (dest_idx={}): body",
+                f.dest_idx
+            );
+            if state_fast.archive_for(f).is_some() {
+                let stats = scan_export_logs_request(&f.batch.body, |_| {}).unwrap();
+                assert_eq!(
+                    stats.logs_scanned, f.batch.event_count as u64,
+                    "{label} batch {idx}: scanned archive rows"
+                );
+            }
+        }
+        assert_eq!(
+            pii_fast.metrics().events_scanned.load(Ordering::Relaxed),
+            pii_slow.metrics().events_scanned.load(Ordering::Relaxed),
+            "{label}: events_scanned"
+        );
+        assert_eq!(
+            pii_fast.metrics().fields_scanned.load(Ordering::Relaxed),
+            pii_slow.metrics().fields_scanned.load(Ordering::Relaxed),
+            "{label}: fields_scanned"
+        );
+        assert_eq!(
+            pii_fast.metrics().redactions_total.load(Ordering::Relaxed),
+            pii_slow.metrics().redactions_total.load(Ordering::Relaxed),
+            "{label}: redactions_total"
+        );
+        assert_eq!(
+            pii_fast.metrics().fields_dropped.load(Ordering::Relaxed),
+            pii_slow.metrics().fields_dropped.load(Ordering::Relaxed),
+            "{label}: fields_dropped"
+        );
+    }
+
     /// For an archive that works.
     fn patterns_for(cfg: &HallowConfig) -> Arc<Patterns> {
         let proof = ArchiveProof::new(Duration::from_mins(1));
@@ -8578,6 +10834,7 @@ mod tests {
         );
 
         for kind in [
+            DestinationKind::SumoLogic,
             DestinationKind::DatadogLogs,
             DestinationKind::ElasticBulk,
             DestinationKind::Opensearch,
@@ -8746,7 +11003,7 @@ final_route = true
             },
         ];
 
-        let dest_cfgs = [
+        let dest_cfgs = vec![
             DestinationConfig {
                 name: "wh".to_owned(),
                 kind: DestinationKind::Webhook,
@@ -8785,6 +11042,27 @@ final_route = true
                 kind: DestinationKind::Webhook,
                 endpoint: "http://127.0.0.1:19080/gz".to_owned(),
                 compression: "gzip".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "sumo".to_owned(),
+                kind: DestinationKind::SumoLogic,
+                endpoint: "http://127.0.0.1:19080/receiver/v1/http/code".to_owned(),
+                compression: "none".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "sumo_gz".to_owned(),
+                kind: DestinationKind::SumoLogic,
+                endpoint: "http://127.0.0.1:19080/receiver/v1/http/code".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "sentinelone".to_owned(),
+                kind: DestinationKind::SplunkHec,
+                endpoint: "https://ingest.us1.sentinelone.net/services/collector/event".to_owned(),
+                auth_mode: "bearer".to_owned(),
+                compression: "none".to_owned(),
                 ..Default::default()
             },
             DestinationConfig {
@@ -8841,7 +11119,7 @@ final_route = true
                 if dir_batch.content_encoding.is_none() {
                     // A small batch is compressed when it is sent.
                     (dir_batch.body, dir_batch.content_encoding) =
-                        compress_outbound(&dest_cfg.compression, dir_batch.body);
+                        compress_outbound(dest_cfg.effective_compression(), dir_batch.body);
                 }
                 assert_eq!(
                     dir_batch.uri, std_batch.uri,
@@ -10503,7 +12781,8 @@ final_route = true
         // Zero-copy Bytes::from_owner automatically recycles on Drop
         let owner = PooledOutputBytes {
             buf: r1,
-            len: 0,
+            start: 0,
+            end: 0,
             tracked_cap: tr1,
             pool: Arc::clone(&pool),
         };
@@ -11670,6 +13949,8 @@ final_route = true
         let (wire, _) = enc.finish().unwrap();
 
         for (kind, compression) in [
+            (DestinationKind::SumoLogic, "none"),
+            (DestinationKind::SumoLogic, "gzip"),
             (DestinationKind::DatadogLogs, "none"),
             (DestinationKind::ElasticBulk, "none"),
             (DestinationKind::Opensearch, "gzip"),
@@ -11698,6 +13979,13 @@ final_route = true
                 )
                 .unwrap();
                 match kind {
+                    DestinationKind::SumoLogic => {
+                        let lines: Vec<&str> = std::str::from_utf8(&raw).unwrap().lines().collect();
+                        assert_eq!(lines.len(), half.event_count);
+                        for line in lines {
+                            let _: serde_json::Value = serde_json::from_str(line).unwrap();
+                        }
+                    }
                     DestinationKind::DatadogLogs => {
                         let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
                         assert_eq!(v.as_array().unwrap().len(), half.event_count);
@@ -11795,6 +14083,8 @@ final_route = true
         };
 
         for (kind, attrs, index) in [
+            (DestinationKind::SumoLogic, None, "hallow-logs"),
+            (DestinationKind::SumoLogic, Some(""), "hallow-logs"),
             (DestinationKind::DatadogLogs, None, "hallow-logs"),
             (DestinationKind::DatadogLogs, Some(""), "hallow-logs"),
             (DestinationKind::ElasticBulk, None, "logs-${service}"),
@@ -11940,5 +14230,2319 @@ final_route = true
         assert_eq!(ready[1].batch.content_type, PROTOBUF);
         assert_eq!(ready[1].batch.event_count, 4);
         router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sumo_logic_direct_path_enforces_1mb_cap_and_matches_standard_otlp() {
+        let ep = "https://collectors.us2.sumologic.com/receiver/v1/http/ZaVnC4_secret_code";
+        let pii = Arc::new(
+            PiiFirewall::compile(&PiiConfig {
+                enabled: true,
+                detect_email: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let mut enc = OtlpLogBatchEncoder::new("sumo-direct");
+        for i in 0..4u64 {
+            let msg = format!("order {i} for alice{i}@example.com \"ok\"\\n");
+            enc.push_record(
+                b"checkout",
+                1_776_000_000_000_000_000 + i,
+                17,
+                b"ERROR",
+                msg.as_bytes(),
+                &[(b"host.name", b"web-01"), (b"env", b"prod")],
+            );
+        }
+        let wire = enc.finish().unwrap().0;
+
+        for (name, compression, attrs) in [
+            ("sumo_plain", "none", None),
+            ("sumo_default_gz", "", None),
+            ("sumo_no_attrs", "none", Some("")),
+        ] {
+            let dcfg = DestinationConfig {
+                name: name.to_owned(),
+                kind: DestinationKind::SumoLogic,
+                endpoint: ep.to_owned(),
+                compression: compression.to_owned(),
+                attributes_field: attrs.map(str::to_owned),
+                ..Default::default()
+            };
+            let std_batch = encode_standard_path(&wire, &[], 0, &pii, &dcfg, 5).unwrap();
+            let mut dir_batch = encode_otlp_logs_direct_for_dest(&wire, &pii, &dcfg, 5).unwrap();
+            if dir_batch.content_encoding.is_none() {
+                (dir_batch.body, dir_batch.content_encoding) =
+                    compress_outbound(dcfg.effective_compression(), dir_batch.body);
+            }
+            assert_eq!(dir_batch.uri, std_batch.uri, "{name}");
+            assert_eq!(dir_batch.content_type, "application/x-ndjson", "{name}");
+            assert_eq!(dir_batch.content_type, std_batch.content_type, "{name}");
+            assert_eq!(
+                dir_batch.content_encoding, std_batch.content_encoding,
+                "{name}"
+            );
+            assert_eq!(dir_batch.event_count, std_batch.event_count, "{name}");
+            assert_eq!(dir_batch.body, std_batch.body, "{name}");
+        }
+
+        // Direct path 1,000,000-byte uncompressed cap rolls back cleanly and splits oversized runs.
+        let mut cfg = minimal_eligible_config();
+        cfg.destinations.destinations[0] = DestinationConfig {
+            name: "sumo_cap".to_owned(),
+            kind: DestinationKind::SumoLogic,
+            endpoint: ep.to_owned(),
+            signals: vec!["logs".to_owned()],
+            compression: "none".to_owned(),
+            batch_max_bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        };
+        let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+        let state = state_for(&cfg, Arc::clone(&pii), Arc::clone(&router), None);
+        let mut sess = DirectBatchSession::new(&state);
+        let mut ready = Vec::new();
+        let small = "s".repeat(150_000);
+        let big = "a".repeat(900_000);
+        for (i, payload) in [(0u64, &small), (1, &big), (2, &small)] {
+            let rec = DirectLogRecord {
+                timestamp_ns: 1_776_000_000_000_000_000 + i,
+                severity_number: 9,
+                severity_text: b"INFO",
+                service_name: b"svc",
+                body: payload.as_bytes(),
+            };
+            sess.push_record(&rec, &LogFields::default(), &state, &mut ready);
+        }
+        sess.flush_all(&state, &mut ready);
+        assert_eq!(ready.len(), 3);
+        assert_eq!(ready.iter().map(|b| b.batch.event_count).sum::<usize>(), 3);
+        for b in &ready {
+            assert_eq!(b.batch.content_type, "application/x-ndjson");
+            assert_eq!(b.batch.event_count, 1);
+            assert!(b.batch.raw_encoded_bytes <= 1_000_000);
+            let text = std::str::from_utf8(&b.batch.body).unwrap();
+            assert_eq!(text.lines().count(), 1);
+            let _: serde_json::Value = serde_json::from_str(text.trim_end()).unwrap();
+        }
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn syslog_chunk_fast_with_archive_matches_general_path_all_cases() {
+        let (cold_masked, cold_masked_worker, cold_masked_dir) =
+            spawn_test_archive("fast-masked", false);
+        let (cold_raw, cold_raw_worker, cold_raw_dir) = spawn_test_archive("fast-raw", true);
+
+        let pii_off = PiiConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let pii_email = PiiConfig {
+            enabled: true,
+            detect_email: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            ..Default::default()
+        };
+        let pii_drop = PiiConfig {
+            default_action: PiiAction::DropField,
+            ..pii_email.clone()
+        };
+        let pii_keep4 = PiiConfig {
+            mask_keep_last: 4,
+            ..pii_email.clone()
+        };
+        let pii_email_ssn = PiiConfig {
+            detect_ssn: true,
+            ..pii_email.clone()
+        };
+
+        // 1. Verify fast_plan eligibility with archive: raw + masking on stays on general path;
+        //    raw + masking off and masked + email-only/off use fast path.
+        for (archive_raw, pii_cfg, want_fast) in [
+            (false, &pii_off, true),
+            (true, &pii_off, true),
+            (false, &pii_email, true),
+            (false, &pii_drop, true),
+            (false, &pii_keep4, true),
+            (true, &pii_email, false),
+            (false, &pii_email_ssn, false),
+        ] {
+            let mut cfg = minimal_eligible_config();
+            cfg.cold_tap.enabled = true;
+            cfg.cold_tap.archive_raw = archive_raw;
+            cfg.pii = pii_cfg.clone();
+            let pii = Arc::new(PiiFirewall::compile(pii_cfg).unwrap());
+            let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let archive = if archive_raw {
+                cold_raw.logs()
+            } else {
+                cold_masked.logs()
+            };
+            let state = state_with_taps(
+                &cfg,
+                pii,
+                Arc::clone(&router),
+                LogTaps {
+                    archive: Some(archive),
+                    ..Default::default()
+                },
+            );
+            let sess = DirectBatchSession::new(&state);
+            assert_eq!(
+                sess.can_fast_syslog(&state),
+                want_fast,
+                "archive_raw={archive_raw} pii={pii_cfg:?}"
+            );
+            router.shutdown().await;
+        }
+
+        // 2. Build a corpus exercising every fast-path and fallback header/body case.
+        let mut corpus = Vec::new();
+        let h1 = b"<134>1 2026-04-12T10:00:00Z web-01 checkout-api 4242 - - ";
+        let h1_frac1 = b"<134>1 2026-04-12T10:00:00.000001Z web-01 checkout-api 4242 - - ";
+        let h1_frac2 = b"<134>1 2026-04-12T10:00:00.999999999z web-01 checkout-api 4242 - - ";
+        let h1_next = b"<134>1 2026-04-12T10:00:01Z web-01 checkout-api 4242 - - ";
+        let h1_old = b"<134>1 1999-12-31T23:59:59Z web-01 checkout-api 4242 - - ";
+        let h1_off = b"<134>1 2026-04-12T10:00:01+02:00 web-01 checkout-api 4242 - - ";
+        let h2 = b"<131>1 2026-04-12T10:00:01.5Z web-02 billing-svc 99 msg7 - ";
+        let h_pri1 = b"<0>1 2026-04-12T10:00:02Z h0 emerg 1 - - ";
+        let h_pri2 = b"<14>1 2026-04-12T10:00:02Z h14 info-svc 2 - - ";
+        let h_pri3 = b"<191>1 2026-04-12T10:00:02Z h191 dbg-svc 3 - - ";
+        let h_dash = b"<134>1 2026-04-12T10:00:02Z - - - - - ";
+        let h_spaces = b"<134>1 2026-04-12T10:00:02Z  host-sp  svc-sp  10  m1  -  ";
+        let h_bad_host = b"<134>1 2026-04-12T10:00:02Z host\xff bad-host-svc 1 - - ";
+
+        corpus.extend_from_slice(b"\n\r\n");
+        corpus.extend_from_slice(h1);
+        corpus.extend_from_slice(b"plain first line\n");
+        corpus.extend_from_slice(h1);
+        corpus.extend_from_slice(b"same second crlf\r\n");
+        corpus.extend_from_slice(h1_frac1);
+        corpus.extend_from_slice(b"subsecond 1\n");
+        corpus.extend_from_slice(h1_frac2);
+        corpus.extend_from_slice(b"lowercase z subsecond 2\n");
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice(b"\n");
+        corpus.extend_from_slice(b"<134>1 2026-04-12T10:00:01Z web-01 checkout-api 4242 - -\n");
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice(b"double cr\r\r\n");
+        corpus.extend_from_slice(h1_old);
+        corpus.extend_from_slice(b"pre-2001 ts\n");
+        corpus.extend_from_slice(h1_off);
+        corpus.extend_from_slice(b"offset ts\n");
+        let hdr_variants: [&[u8]; 6] = [h_pri1, h_pri2, h_pri3, h_dash, h_spaces, h_bad_host];
+        for hdr in hdr_variants {
+            corpus.extend_from_slice(hdr);
+            corpus.extend_from_slice(b"hdr variant plain\n");
+            corpus.extend_from_slice(hdr);
+            corpus.extend_from_slice(b"hdr variant user=ann@example.com\n");
+        }
+        // Quotes, escapes, control chars, UTF-8, invalid UTF-8, BOM, SD, email in host, RFC 3164.
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice(b"quote=\"a\\b\" and email=\"foo\\nbob@example.com\" end\n");
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice(b"tab\tctrl\x00\x01\x1f end\n");
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice("utf8 caf\u{e9} \u{1f600} alice@example.com\n".as_bytes());
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice(b"bad utf8 \xff\xfe alice@example.com\n");
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice(b"\xef\xbb\xbfbom body\n");
+        corpus.extend_from_slice(
+            b"<134>1 2026-04-12T10:00:01Z web-01 checkout-api 4242 - [sd k=\"v\"] with sd\n",
+        );
+        corpus.extend_from_slice(
+            b"<134>1 2026-04-12T10:00:01Z u@e.co checkout-api 4242 - - email in host\n",
+        );
+        corpus.extend_from_slice(b"<+13>1 2026-04-12T10:00:01Z web-01 api 7 - - plus pri\n");
+        corpus.extend_from_slice(b"<134>May  1 12:00:00 h3 sshd[5]: bsd line a@b.co\n");
+
+        // Emails at block boundaries, %20, %40, non-email @, multiple emails.
+        for pad in [0usize, 1, 55, 62, 63, 64, 65, 126, 127, 128, 1000, 3050] {
+            corpus.extend_from_slice(h1_next);
+            corpus.extend(std::iter::repeat_n(b'x', pad));
+            corpus.extend_from_slice(b" a.b+c@example.com tail\n");
+        }
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice(b"user=a%20b@example.com non=a@b@example.com ok=a@b\n");
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice(b"web=bob%40example.org after=ann@example.com\n");
+        corpus.extend_from_slice(h1_next);
+        corpus.extend_from_slice(b"a@b.co c@d.co e@f.co g@h.co i@j.co\n");
+
+        // Return to h1, switch to h2, long body, and repeated medium lines.
+        corpus.extend_from_slice(h2);
+        corpus.extend(std::iter::repeat_n(b'm', 10_000));
+        corpus.extend_from_slice(b"\n");
+        for i in 0..24u32 {
+            corpus.extend_from_slice(h2);
+            corpus.extend(std::iter::repeat_n(b'p', 950));
+            corpus.extend_from_slice(format!(" req={i} user=u{i}@example.com\n").as_bytes());
+        }
+        let complete_len = corpus.len();
+        corpus.extend_from_slice(h2);
+        corpus.extend_from_slice(b"incomplete trailing line without newline");
+
+        // 3. Compare fast vs slow across PII configs, archive_raw (when pii off), default_service,
+        //    and all fast-path destination formats with small dest limits (different from archive).
+        let format_cases = [
+            (
+                DestinationKind::Webhook,
+                None,
+                "hallow-logs",
+                8 * 1024,
+                10_000,
+            ),
+            (
+                DestinationKind::Webhook,
+                Some(""),
+                "hallow-logs",
+                8 * 1024,
+                3,
+            ),
+            (
+                DestinationKind::SumoLogic,
+                None,
+                "hallow-logs",
+                12 * 1024,
+                10_000,
+            ),
+            (
+                DestinationKind::DatadogLogs,
+                None,
+                "hallow-logs",
+                12 * 1024,
+                10_000,
+            ),
+            (
+                DestinationKind::ElasticBulk,
+                None,
+                "logs-${service}",
+                12 * 1024,
+                10_000,
+            ),
+            (
+                DestinationKind::Opensearch,
+                None,
+                "os-logs",
+                12 * 1024,
+                10_000,
+            ),
+            (
+                DestinationKind::Loki,
+                None,
+                "hallow-logs",
+                12 * 1024,
+                10_000,
+            ),
+        ];
+        let pii_cases = [
+            ("off", &pii_off, false, b"syslog".as_slice()),
+            ("off_raw", &pii_off, true, b"syslog".as_slice()),
+            ("email", &pii_email, false, b"ops@example.com".as_slice()),
+            ("drop", &pii_drop, false, b"ops@example.com".as_slice()),
+            ("keep4", &pii_keep4, false, b"syslog".as_slice()),
+        ];
+        for (pii_name, pii_cfg, archive_raw, def_svc) in pii_cases {
+            for (kind, attrs, index, dest_max_bytes, source_max_rows) in format_cases {
+                if pii_name != "email" && kind != DestinationKind::Webhook {
+                    continue;
+                }
+                let mut cfg = minimal_eligible_config();
+                cfg.cold_tap.enabled = true;
+                cfg.cold_tap.archive_raw = archive_raw;
+                cfg.pii = pii_cfg.clone();
+                cfg.destinations.destinations[0] = DestinationConfig {
+                    name: "out".to_owned(),
+                    kind,
+                    endpoint: "http://127.0.0.1:19090".to_owned(),
+                    signals: vec!["logs".to_owned()],
+                    attributes_field: attrs.map(str::to_owned),
+                    index: index.to_owned(),
+                    batch_max_bytes: dest_max_bytes,
+                    ..Default::default()
+                };
+                let pii_fast = Arc::new(PiiFirewall::compile(pii_cfg).unwrap());
+                let pii_slow = Arc::new(PiiFirewall::compile(pii_cfg).unwrap());
+                let router_fast = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+                let router_slow = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+                let arch = if archive_raw {
+                    cold_raw.logs()
+                } else {
+                    cold_masked.logs()
+                };
+                let state_fast = state_with_taps(
+                    &cfg,
+                    Arc::clone(&pii_fast),
+                    Arc::clone(&router_fast),
+                    LogTaps {
+                        archive: Some(arch.clone()),
+                        ..Default::default()
+                    },
+                );
+                let state_slow = state_with_taps(
+                    &cfg,
+                    Arc::clone(&pii_slow),
+                    Arc::clone(&router_slow),
+                    LogTaps {
+                        archive: Some(arch),
+                        ..Default::default()
+                    },
+                );
+                let pool = Arc::new(BufferPool::new(8, 16 * 1024, 64 * 1024));
+                let mut sess_fast =
+                    DirectBatchSession::new_with_pool(&state_fast, Some(Arc::clone(&pool)));
+                let mut sess_slow = DirectBatchSession::new(&state_slow);
+                assert!(sess_fast.can_fast_syslog(&state_fast));
+
+                let mut ready_fast = Vec::new();
+                let used = sess_fast.push_syslog_chunk_fast(
+                    &corpus,
+                    1024 * 1024,
+                    def_svc,
+                    &state_fast,
+                    source_max_rows,
+                    &mut ready_fast,
+                );
+                assert_eq!(used, complete_len);
+                // When source_max_rows is tiny, destination flushed mid-chunk while archive stayed buffered.
+                if source_max_rows == 3 {
+                    assert!(sess_fast.has_buffered());
+                }
+                let counts_fast = sess_fast.flush_all(&state_fast, &mut ready_fast);
+
+                let mut ready_slow = Vec::new();
+                let mut now_ns = 0;
+                for raw_line in corpus[..complete_len].split(|&b| b == b'\n') {
+                    let frame = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                    if frame.is_empty() {
+                        continue;
+                    }
+                    sess_slow.push_syslog_text_at(
+                        LogText::unmarked(frame),
+                        def_svc,
+                        &state_slow,
+                        source_max_rows,
+                        &mut now_ns,
+                        &mut ready_slow,
+                    );
+                }
+                let counts_slow = sess_slow.flush_all(&state_slow, &mut ready_slow);
+
+                let label = format!("{pii_name} {kind:?} attrs={attrs:?} rows={source_max_rows}");
+                assert_fast_matches_slow(
+                    &label,
+                    &state_fast,
+                    counts_fast,
+                    counts_slow,
+                    &ready_fast,
+                    &ready_slow,
+                    &pii_fast,
+                    &pii_slow,
+                );
+                assert!(
+                    ready_fast
+                        .iter()
+                        .any(|b| state_fast.archive_for(b).is_some()),
+                    "{label}: expected archive batch"
+                );
+                // Verify sort_batches puts archive batches first without dropping any batch.
+                let mut sorted = ready_fast.clone();
+                state_fast.sort_batches(&mut sorted);
+                let first_dest = sorted
+                    .iter()
+                    .position(|b| state_fast.archive_for(b).is_none())
+                    .unwrap_or(sorted.len());
+                assert!(
+                    sorted[first_dest..]
+                        .iter()
+                        .all(|b| state_fast.archive_for(b).is_none()),
+                    "{label}: sort_batches ordering"
+                );
+
+                router_fast.shutdown().await;
+                router_slow.shutdown().await;
+            }
+        }
+
+        // 4. Multi-batch full 256 KiB archive & destination batches: exercise BOTH "archive fills
+        //    first" (Webhook without attrs) and "destination fills first" (Webhook with attrs),
+        //    pooled buffer reuse without growing past DEFAULT_OUT_POOL_BUF_BYTES, >64 services
+        //    OtlpGroups table clear + generation bump, and real ColdTapHandle delivery.
+        let mut delivered_logs = 0u64;
+        for attrs in [Some(String::new()), None] {
+            let mut cfg = minimal_eligible_config();
+            cfg.cold_tap.enabled = true;
+            cfg.pii = pii_email.clone();
+            cfg.destinations.destinations[0].attributes_field = attrs.clone();
+            cfg.destinations.destinations[0].batch_max_bytes = 256 * 1024;
+            let pii_fast = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let pii_slow = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let router_fast = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let router_slow = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let state_fast = state_with_taps(
+                &cfg,
+                Arc::clone(&pii_fast),
+                Arc::clone(&router_fast),
+                LogTaps {
+                    archive: Some(cold_masked.logs()),
+                    ..Default::default()
+                },
+            );
+            let state_slow = state_with_taps(
+                &cfg,
+                Arc::clone(&pii_slow),
+                Arc::clone(&router_slow),
+                LogTaps {
+                    archive: Some(cold_masked.logs()),
+                    ..Default::default()
+                },
+            );
+            let archive_idx = state_fast.plan.as_ref().unwrap().archive.unwrap();
+            let pool = Arc::new(BufferPool::new(
+                8,
+                DEFAULT_OUT_POOL_BUF_BYTES,
+                DEFAULT_OUT_POOL_MAX_RETAIN,
+            ));
+            let mut sess_fast =
+                DirectBatchSession::new_with_pool(&state_fast, Some(Arc::clone(&pool)));
+            let mut sess_slow = DirectBatchSession::new(&state_slow);
+
+            let mut chunk = Vec::new();
+            for i in 0..450u32 {
+                chunk.extend_from_slice(h1);
+                chunk.extend(std::iter::repeat_n(b'k', 550));
+                if i.is_multiple_of(10) {
+                    chunk.extend_from_slice(format!(" i={i} u=a{i}@example.com\n").as_bytes());
+                } else {
+                    chunk.extend_from_slice(format!(" i={i} ok\n").as_bytes());
+                }
+            }
+            // Add >64 distinct services in round 2 to trigger OtlpGroups eviction + generation bump,
+            // then return to h1 to verify cached header group re-resolution.
+            let mut many_services = Vec::new();
+            for svc_i in 0..70u32 {
+                many_services.extend_from_slice(
+                    format!("<134>1 2026-04-12T10:00:05Z h1 svc-{svc_i:02} 1 - - msg-{svc_i}\n")
+                        .as_bytes(),
+                );
+            }
+            many_services.extend_from_slice(&chunk);
+
+            let rounds: [&[u8]; 3] = [&chunk, &many_services, &chunk];
+            for (round, data) in rounds.iter().enumerate() {
+                let mut rf = Vec::new();
+                let used = sess_fast.push_syslog_chunk_fast(
+                    data,
+                    1024 * 1024,
+                    b"syslog",
+                    &state_fast,
+                    10_000,
+                    &mut rf,
+                );
+                assert_eq!(used, data.len());
+                let cf = sess_fast.take_counts(&state_fast);
+
+                let mut rs = Vec::new();
+                let mut now_ns = 0;
+                for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                    sess_slow.push_syslog_text_at(
+                        LogText::unmarked(line),
+                        b"syslog",
+                        &state_slow,
+                        10_000,
+                        &mut now_ns,
+                        &mut rs,
+                    );
+                }
+                let cs = sess_slow.take_counts(&state_slow);
+                assert_fast_matches_slow(
+                    &format!("full attrs={attrs:?} round={round}"),
+                    &state_fast,
+                    cf,
+                    cs,
+                    &rf,
+                    &rs,
+                    &pii_fast,
+                    &pii_slow,
+                );
+                // Steady-state archive buffer must fit within the pooled size without growing.
+                if round >= 1 && sess_fast.buffers[archive_idx].rows > 0 {
+                    assert_eq!(
+                        sess_fast.buffers[archive_idx].buf.capacity(),
+                        DEFAULT_OUT_POOL_BUF_BYTES
+                    );
+                }
+                for batch in rf {
+                    if state_fast.archive_for(&batch).is_some() {
+                        delivered_logs += batch.batch.event_count as u64;
+                        state_fast.deliver(batch).await;
+                    }
+                }
+            }
+            let mut rf = Vec::new();
+            let mut rs = Vec::new();
+            let cf = sess_fast.flush_all(&state_fast, &mut rf);
+            let cs = sess_slow.flush_all(&state_slow, &mut rs);
+            assert_fast_matches_slow(
+                &format!("full flush attrs={attrs:?}"),
+                &state_fast,
+                cf,
+                cs,
+                &rf,
+                &rs,
+                &pii_fast,
+                &pii_slow,
+            );
+            for batch in rf {
+                if state_fast.archive_for(&batch).is_some() {
+                    delivered_logs += batch.batch.event_count as u64;
+                    state_fast.deliver(batch).await;
+                }
+            }
+            sess_fast.reset_for_reuse();
+            assert_eq!(sess_fast.fast_header.archive.archive_idx, None);
+            assert!(pool.stats().reused > 0, "attrs={attrs:?} pool reuse");
+            router_fast.shutdown().await;
+            router_slow.shutdown().await;
+        }
+
+        // 5. Non-syslog and timestamp-less lines fall back cleanly for both destination and archive
+        //    while preserving arrival order, masking, fields, and PII counts.
+        {
+            let mut cfg = minimal_eligible_config();
+            cfg.cold_tap.enabled = true;
+            cfg.pii = pii_email.clone();
+            let pii_fast = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let pii_slow = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let router_fast = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let router_slow = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let state_fast = state_with_taps(
+                &cfg,
+                Arc::clone(&pii_fast),
+                Arc::clone(&router_fast),
+                LogTaps {
+                    archive: Some(cold_masked.logs()),
+                    ..Default::default()
+                },
+            );
+            let state_slow = state_with_taps(
+                &cfg,
+                Arc::clone(&pii_slow),
+                Arc::clone(&router_slow),
+                LogTaps {
+                    archive: Some(cold_masked.logs()),
+                    ..Default::default()
+                },
+            );
+            let mut mixed = Vec::new();
+            mixed.extend_from_slice(h1);
+            mixed.extend_from_slice(b"before plain ok\n");
+            mixed.extend_from_slice(b"plain non-syslog line with user=raw@example.com\n");
+            mixed.extend_from_slice(
+                b"<134>1 - web-01 checkout-api 4242 - - dash ts user=dash@example.com\n",
+            );
+            mixed.extend_from_slice(h1);
+            mixed.extend_from_slice(b"after plain user=end@example.com\n");
+
+            let mut sess_fast = DirectBatchSession::new(&state_fast);
+            let mut sess_slow = DirectBatchSession::new(&state_slow);
+            let mut rf = Vec::new();
+            let used = sess_fast.push_syslog_chunk_fast(
+                &mixed,
+                1024 * 1024,
+                b"syslog",
+                &state_fast,
+                1000,
+                &mut rf,
+            );
+            assert_eq!(used, mixed.len());
+            let cf = sess_fast.flush_all(&state_fast, &mut rf);
+
+            let mut rs = Vec::new();
+            let mut now_ns = 0;
+            for line in mixed.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                sess_slow.push_syslog_text_at(
+                    LogText::unmarked(line),
+                    b"syslog",
+                    &state_slow,
+                    1000,
+                    &mut now_ns,
+                    &mut rs,
+                );
+            }
+            let cs = sess_slow.flush_all(&state_slow, &mut rs);
+
+            assert_eq!(cf, cs);
+            assert_eq!(rf.len(), rs.len());
+            assert_eq!(rf.len(), 2);
+            assert_eq!(
+                pii_fast.metrics().events_scanned.load(Ordering::Relaxed),
+                pii_slow.metrics().events_scanned.load(Ordering::Relaxed)
+            );
+            assert_eq!(
+                pii_fast.metrics().fields_scanned.load(Ordering::Relaxed),
+                pii_slow.metrics().fields_scanned.load(Ordering::Relaxed)
+            );
+            assert_eq!(
+                pii_fast.metrics().redactions_total.load(Ordering::Relaxed),
+                pii_slow.metrics().redactions_total.load(Ordering::Relaxed)
+            );
+            for (f, s) in rf.iter().zip(&rs) {
+                assert_eq!(f.dest_idx, s.dest_idx);
+                assert_eq!(f.batch.event_count, s.batch.event_count);
+                if state_fast.archive_for(f).is_some() {
+                    let decode_otlp = |wire: &[u8]| {
+                        let mut rows = Vec::new();
+                        scan_export_logs_request(wire, |log| {
+                            assert!(log.time_unix_nano > 0);
+                            assert_eq!(log.time_unix_nano, log.observed_time_unix_nano);
+                            assert!(
+                                !String::from_utf8_lossy(log.body).contains("@example.com"),
+                                "unmasked archive body"
+                            );
+                            rows.push((
+                                log.service_name.to_vec(),
+                                log.severity_number,
+                                log.severity_text.to_vec(),
+                                log.body.to_vec(),
+                                log.raw_attributes.to_vec(),
+                                log.raw_resource.to_vec(),
+                                log.raw_scope.to_vec(),
+                            ));
+                        })
+                        .unwrap();
+                        rows
+                    };
+                    assert_eq!(decode_otlp(&f.batch.body), decode_otlp(&s.batch.body));
+                } else {
+                    let decode_json = |raw: &[u8]| {
+                        let mut arr: Vec<serde_json::Value> = serde_json::from_slice(raw).unwrap();
+                        for row in &mut arr {
+                            let obj = row.as_object_mut().unwrap();
+                            assert!(obj["timestamp_ns"].as_u64().unwrap() > 0);
+                            assert!(
+                                !obj["body"].as_str().unwrap().contains("@example.com"),
+                                "unmasked dest body"
+                            );
+                            obj.remove("timestamp_ns");
+                        }
+                        arr
+                    };
+                    assert_eq!(decode_json(&f.batch.body), decode_json(&s.batch.body));
+                }
+            }
+            router_fast.shutdown().await;
+            router_slow.shutdown().await;
+        }
+
+        let cold_metrics = Arc::clone(cold_masked.metrics());
+        drop(cold_masked);
+        cold_masked_worker.await.unwrap();
+        drop(cold_raw);
+        cold_raw_worker.await.unwrap();
+        assert_eq!(
+            cold_metrics.logs_written.load(Ordering::Relaxed),
+            delivered_logs
+        );
+        assert_eq!(cold_metrics.failed_flushes.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&cold_masked_dir);
+        let _ = std::fs::remove_dir_all(&cold_raw_dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn syslog_chunk_fast_with_archive_chunk_splits_and_size_limit() {
+        const MAX_LINE: usize = 256;
+        let (cold, cold_worker, cold_dir) = spawn_test_archive("fast-splits", false);
+        let mut cfg = minimal_eligible_config();
+        cfg.cold_tap.enabled = true;
+        cfg.pii = PiiConfig {
+            enabled: true,
+            detect_email: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            ..Default::default()
+        };
+        cfg.destinations.destinations[0].batch_max_bytes = 4 * 1024;
+
+        let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+
+        // Build a stream with lines right up to max_line_bytes = 256 (including exact 255 & 256
+        // with both LF and CRLF), emails, quotes, invalid UTF-8, control chars, empty body,
+        // header switch, RFC 3164, and header-email fallback.
+        let hdr = b"<134>1 2026-04-12T10:00:00Z h1 svc-a 1 - - ";
+        let exact_body_len = MAX_LINE - hdr.len();
+        let mut stream = Vec::new();
+        stream.extend_from_slice(hdr);
+        stream.extend(std::iter::repeat_n(b'a', exact_body_len - 1));
+        stream.push(b'\n');
+        stream.extend_from_slice(hdr);
+        stream.extend(std::iter::repeat_n(b'b', exact_body_len));
+        stream.push(b'\n');
+        stream.extend_from_slice(hdr);
+        stream.extend(std::iter::repeat_n(b'c', exact_body_len - 18));
+        stream.extend_from_slice(b" a@example.com ok!");
+        stream.extend_from_slice(b"\r\n");
+        stream.extend_from_slice(hdr);
+        stream.extend_from_slice(b"quote=\"x\" \\ bad=\xff\xfe ctrl=\x01\t alice@example.com\n");
+        stream.extend_from_slice(hdr);
+        stream.extend_from_slice(b"\n");
+        stream.extend_from_slice(b"<131>1 2026-04-12T10:00:01Z h2 svc-b 2 - - switched\n");
+        stream.extend_from_slice(b"<134>May  1 12:00:00 h3 sshd[5]: bsd bob@example.com\n");
+        stream.extend_from_slice(
+            b"<134>1 2026-04-12T10:00:01Z u@e.co svc-a 1 - - email in host fallback\n",
+        );
+        stream.extend_from_slice(hdr);
+        stream.extend_from_slice(b"back to svc-a final\n");
+
+        // Reference output from the general path.
+        let pii_ref = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+        let state_ref = state_with_taps(
+            &cfg,
+            Arc::clone(&pii_ref),
+            Arc::clone(&router),
+            LogTaps {
+                archive: Some(cold.logs()),
+                ..Default::default()
+            },
+        );
+        let mut sess_ref = DirectBatchSession::new(&state_ref);
+        let mut ready_ref = Vec::new();
+        let mut now_ns = 0;
+        for line in stream.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let frame = line.strip_suffix(b"\r").unwrap_or(line);
+            sess_ref.push_syslog_text_at(
+                LogText::unmarked(frame),
+                b"syslog",
+                &state_ref,
+                1000,
+                &mut now_ns,
+                &mut ready_ref,
+            );
+        }
+        let counts_ref = sess_ref.flush_all(&state_ref, &mut ready_ref);
+
+        // 1. Fixed chunk sizes down to 1 byte.
+        for step in [1usize, 2, 7, 13, 31, 64, 127, 256, stream.len()] {
+            let pii_fast = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let state_fast = state_with_taps(
+                &cfg,
+                Arc::clone(&pii_fast),
+                Arc::clone(&router),
+                LogTaps {
+                    archive: Some(cold.logs()),
+                    ..Default::default()
+                },
+            );
+            let mut sess_fast = DirectBatchSession::new(&state_fast);
+            let mut ready_fast = Vec::new();
+            let mut carry = Vec::new();
+            for chunk in stream.chunks(step) {
+                carry.extend_from_slice(chunk);
+                let used = sess_fast.push_syslog_chunk_fast(
+                    &carry,
+                    MAX_LINE,
+                    b"syslog",
+                    &state_fast,
+                    1000,
+                    &mut ready_fast,
+                );
+                carry.drain(..used);
+            }
+            assert!(carry.is_empty(), "step={step} left unconsumed bytes");
+            let counts_fast = sess_fast.flush_all(&state_fast, &mut ready_fast);
+            assert_fast_matches_slow(
+                &format!("chunk step={step}"),
+                &state_fast,
+                counts_fast,
+                counts_ref,
+                &ready_fast,
+                &ready_ref,
+                &pii_fast,
+                &pii_ref,
+            );
+        }
+
+        // 2. Two-part split at EVERY byte boundary across a multi-header/mixed slice.
+        let mut short_stream = Vec::new();
+        short_stream.extend_from_slice(hdr);
+        short_stream.extend_from_slice(b"first plain\n");
+        short_stream.extend_from_slice(hdr);
+        short_stream.extend_from_slice(b"mail a@example.com \"q\"\r\n");
+        short_stream.extend_from_slice(hdr);
+        short_stream.extend_from_slice(b"bad\xff\x01\n");
+        short_stream.extend_from_slice(b"<131>1 2026-04-12T10:00:01Z h2 svc-b 2 - - other\n");
+
+        let pii_short_ref = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+        let state_short_ref = state_with_taps(
+            &cfg,
+            Arc::clone(&pii_short_ref),
+            Arc::clone(&router),
+            LogTaps {
+                archive: Some(cold.logs()),
+                ..Default::default()
+            },
+        );
+        let mut sess_short_ref = DirectBatchSession::new(&state_short_ref);
+        let mut ready_short_ref = Vec::new();
+        let mut now_ns = 0;
+        for line in short_stream
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+        {
+            let frame = line.strip_suffix(b"\r").unwrap_or(line);
+            sess_short_ref.push_syslog_text_at(
+                LogText::unmarked(frame),
+                b"syslog",
+                &state_short_ref,
+                1000,
+                &mut now_ns,
+                &mut ready_short_ref,
+            );
+        }
+        let counts_short_ref = sess_short_ref.flush_all(&state_short_ref, &mut ready_short_ref);
+
+        for split in 1..short_stream.len() {
+            let pii_fast = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let state_fast = state_with_taps(
+                &cfg,
+                Arc::clone(&pii_fast),
+                Arc::clone(&router),
+                LogTaps {
+                    archive: Some(cold.logs()),
+                    ..Default::default()
+                },
+            );
+            let mut sess_fast = DirectBatchSession::new(&state_fast);
+            let mut ready_fast = Vec::new();
+            let mut carry = Vec::new();
+            for part in [&short_stream[..split], &short_stream[split..]] {
+                carry.extend_from_slice(part);
+                let used = sess_fast.push_syslog_chunk_fast(
+                    &carry,
+                    MAX_LINE,
+                    b"syslog",
+                    &state_fast,
+                    1000,
+                    &mut ready_fast,
+                );
+                carry.drain(..used);
+            }
+            assert!(carry.is_empty(), "split={split} left unconsumed bytes");
+            let counts_fast = sess_fast.flush_all(&state_fast, &mut ready_fast);
+            assert_fast_matches_slow(
+                &format!("split={split}"),
+                &state_fast,
+                counts_fast,
+                counts_short_ref,
+                &ready_fast,
+                &ready_short_ref,
+                &pii_fast,
+                &pii_short_ref,
+            );
+        }
+
+        // 3. A line 1 byte over max_line_bytes stops the fast path cleanly right before it
+        //    without losing or doubling the preceding lines in destination or archive.
+        let mut over = Vec::new();
+        over.extend_from_slice(hdr);
+        over.extend_from_slice(b"before oversized\n");
+        let over_at = over.len();
+        over.extend_from_slice(hdr);
+        over.extend(std::iter::repeat_n(b'z', exact_body_len + 1));
+        over.push(b'\n');
+        let pii_over = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+        let state_over = state_with_taps(
+            &cfg,
+            Arc::clone(&pii_over),
+            Arc::clone(&router),
+            LogTaps {
+                archive: Some(cold.logs()),
+                ..Default::default()
+            },
+        );
+        let mut sess_over = DirectBatchSession::new(&state_over);
+        let mut ready_over = Vec::new();
+        let used = sess_over.push_syslog_chunk_fast(
+            &over,
+            MAX_LINE,
+            b"syslog",
+            &state_over,
+            1000,
+            &mut ready_over,
+        );
+        assert_eq!(used, over_at);
+        let counts_over = sess_over.flush_all(&state_over, &mut ready_over);
+        assert_eq!([counts_over.received, counts_over.sent], [1, 1]);
+        assert_eq!(ready_over.len(), 2);
+        assert_eq!(ready_over[0].batch.event_count, 1);
+        assert_eq!(ready_over[1].batch.event_count, 1);
+
+        // 4. An octet-counted frame stops the fast path cleanly at its leading digit without
+        //    losing or doubling preceding records in destination or archive.
+        let mut octet = Vec::new();
+        octet.extend_from_slice(hdr);
+        octet.extend_from_slice(b"before octet\n");
+        let octet_at = octet.len();
+        let counted_msg = b"<134>1 2026-04-12T10:00:02Z h1 svc-a 1 - - counted";
+        octet.extend_from_slice(format!("{} ", counted_msg.len()).as_bytes());
+        octet.extend_from_slice(counted_msg);
+        let pii_oct = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+        let state_oct = state_with_taps(
+            &cfg,
+            Arc::clone(&pii_oct),
+            Arc::clone(&router),
+            LogTaps {
+                archive: Some(cold.logs()),
+                ..Default::default()
+            },
+        );
+        let mut sess_oct = DirectBatchSession::new(&state_oct);
+        let mut ready_oct = Vec::new();
+        let used_oct = sess_oct.push_syslog_chunk_fast(
+            &octet,
+            MAX_LINE,
+            b"syslog",
+            &state_oct,
+            1000,
+            &mut ready_oct,
+        );
+        assert_eq!(used_oct, octet_at);
+        assert!(sess_oct.has_buffered());
+        let counts_oct = sess_oct.flush_all(&state_oct, &mut ready_oct);
+        assert_eq!([counts_oct.received, counts_oct.sent], [1, 1]);
+        assert_eq!(ready_oct.len(), 2);
+        let archive_batch = ready_oct
+            .iter()
+            .find(|b| state_oct.archive_for(b).is_some())
+            .unwrap();
+        assert_eq!(archive_batch.batch.event_count, 1);
+        assert!(
+            !state_oct
+                .archive_for(archive_batch)
+                .unwrap()
+                .would_refuse(1)
+        );
+
+        router.shutdown().await;
+        drop(cold);
+        cold_worker.await.unwrap();
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct DirectFixtureFile {
+        id: String,
+        tests: Vec<DirectFixtureCase>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct DirectFixtureCase {
+        sample: String,
+    }
+
+    struct DirectTestRng(u64);
+
+    impl DirectTestRng {
+        const fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % (n as u64)).unwrap_or(0)
+        }
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.below(items.len())]
+        }
+    }
+
+    fn pin_empty_batch_uids(
+        sess_a: &mut DirectBatchSession,
+        sess_b: &mut DirectBatchSession,
+        next_uid: &mut u64,
+    ) {
+        for (a, b) in sess_a.buffers.iter_mut().zip(sess_b.buffers.iter_mut()) {
+            if a.rows == 0 && b.rows == 0 {
+                *next_uid += 1;
+                a.batch_uid = *next_uid;
+                b.batch_uid = *next_uid;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_direct_types_batches_equal(
+        label: &str,
+        counts_direct: LogCounts,
+        counts_tape: LogCounts,
+        ready_direct: &[ReadyDirectBatch],
+        ready_tape: &[ReadyDirectBatch],
+        pii_direct: &PiiFirewall,
+        pii_tape: &PiiFirewall,
+        state_direct: &DirectLogState,
+        state_tape: &DirectLogState,
+    ) {
+        assert_eq!(counts_direct, counts_tape, "{label}: counts");
+        assert_eq!(ready_direct.len(), ready_tape.len(), "{label}: batch count");
+        for (idx, (f, s)) in ready_direct.iter().zip(ready_tape).enumerate() {
+            assert_eq!(f.dest_idx, s.dest_idx, "{label} batch {idx}: dest_idx");
+            assert_eq!(f.batch.uri, s.batch.uri, "{label} batch {idx}: uri");
+            assert_eq!(
+                f.batch.content_type, s.batch.content_type,
+                "{label} batch {idx}: content_type"
+            );
+            assert_eq!(
+                f.batch.event_count, s.batch.event_count,
+                "{label} batch {idx}: event_count"
+            );
+            assert_eq!(
+                f.batch.raw_encoded_bytes, s.batch.raw_encoded_bytes,
+                "{label} batch {idx}: raw_encoded_bytes"
+            );
+            if f.batch.body != s.batch.body {
+                let diff_at = f
+                    .batch
+                    .body
+                    .iter()
+                    .zip(s.batch.body.iter())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or_else(|| f.batch.body.len().min(s.batch.body.len()));
+                let lo = diff_at.saturating_sub(60);
+                let hi_f = (diff_at + 120).min(f.batch.body.len());
+                let hi_s = (diff_at + 120).min(s.batch.body.len());
+                assert_eq!(
+                    f.batch.body,
+                    s.batch.body,
+                    "{label} batch {idx} (dest_idx={}) differs at byte {diff_at} (len direct={} tape={}):\n  direct: {:?}\n  tape:   {:?}",
+                    f.dest_idx,
+                    f.batch.body.len(),
+                    s.batch.body.len(),
+                    String::from_utf8_lossy(&f.batch.body[lo..hi_f]),
+                    String::from_utf8_lossy(&s.batch.body[lo..hi_s]),
+                );
+            }
+        }
+        assert_eq!(
+            pii_direct.metrics().events_scanned.load(Ordering::Relaxed),
+            pii_tape.metrics().events_scanned.load(Ordering::Relaxed),
+            "{label}: pii events_scanned"
+        );
+        assert_eq!(
+            pii_direct.metrics().fields_scanned.load(Ordering::Relaxed),
+            pii_tape.metrics().fields_scanned.load(Ordering::Relaxed),
+            "{label}: pii fields_scanned"
+        );
+        assert_eq!(
+            pii_direct
+                .metrics()
+                .redactions_total
+                .load(Ordering::Relaxed),
+            pii_tape.metrics().redactions_total.load(Ordering::Relaxed),
+            "{label}: pii redactions_total"
+        );
+        assert_eq!(
+            pii_direct.metrics().fields_dropped.load(Ordering::Relaxed),
+            pii_tape.metrics().fields_dropped.load(Ordering::Relaxed),
+            "{label}: pii fields_dropped"
+        );
+        let st_d = state_direct
+            .pipelines
+            .as_ref()
+            .and_then(|p| p.engine.log_types())
+            .map(crate::log_types::LogTypeRegistry::stats_snapshot);
+        let st_t = state_tape
+            .pipelines
+            .as_ref()
+            .and_then(|p| p.engine.log_types())
+            .map(crate::log_types::LogTypeRegistry::stats_snapshot);
+        assert_eq!(st_d, st_t, "{label}: log_types stats");
+    }
+
+    fn load_all_log_type_fixtures() -> (Vec<String>, Vec<(String, String)>) {
+        let dir = std::path::Path::new("tests/fixtures/log_types");
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.ok()?.path();
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("_tests.json"))
+                    .then_some(p)
+            })
+            .collect();
+        paths.sort();
+        let mut ids = Vec::new();
+        let mut samples = Vec::new();
+        for path in paths {
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let fixture: DirectFixtureFile = serde_json::from_str(&raw).unwrap();
+            ids.push(fixture.id.clone());
+            for case in fixture.tests {
+                samples.push((fixture.id.clone(), case.sample));
+            }
+        }
+        (ids, samples)
+    }
+
+    fn make_direct_type_cfg(
+        dests: Vec<DestinationConfig>,
+        allow: Vec<String>,
+        pii: PiiConfig,
+    ) -> HallowConfig {
+        let mut cfg = HallowConfig::default();
+        cfg.hot_export.enabled = false;
+        cfg.cold_tap.enabled = false;
+        cfg.logs.direct_path = true;
+        cfg.destinations.enabled = true;
+        cfg.destinations.destinations = dests;
+        cfg.log_types = crate::log_types::LogTypesConfig {
+            enabled: true,
+            allow,
+            replace_body: false,
+            ..Default::default()
+        };
+        cfg.pii = pii;
+        cfg
+    }
+
+    fn test_dest(name: &str, kind: DestinationKind, endpoint: &str) -> DestinationConfig {
+        DestinationConfig {
+            name: name.to_owned(),
+            kind,
+            endpoint: endpoint.to_owned(),
+            signals: vec!["logs".to_owned()],
+            compression: "none".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn direct_type_output_all_fixtures_all_dest_forms_match_tape() {
+        let (all_ids, all_samples) = load_all_log_type_fixtures();
+        assert!(!all_ids.is_empty());
+        assert!(!all_samples.is_empty());
+
+        // 1. Verify batch-level eligibility gate for supported vs excluded configurations.
+        {
+            let mut excluded_cases: Vec<(&str, HallowConfig)> = Vec::new();
+            let mut c_rep = make_direct_type_cfg(
+                vec![test_dest(
+                    "w",
+                    DestinationKind::Webhook,
+                    "http://127.0.0.1:1/w",
+                )],
+                vec!["suricata".to_owned()],
+                PiiConfig::default(),
+            );
+            c_rep.log_types.replace_body = true;
+            excluded_cases.push(("replace_body", c_rep));
+
+            let mut c_only_new = make_direct_type_cfg(
+                vec![test_dest(
+                    "w",
+                    DestinationKind::Webhook,
+                    "http://127.0.0.1:1/w",
+                )],
+                vec!["suricata".to_owned()],
+                PiiConfig::default(),
+            );
+            c_only_new.destinations.routes.push(DestinationRouteConfig {
+                targets: vec!["w".to_owned()],
+                only_new: true,
+                ..Default::default()
+            });
+            excluded_cases.push(("only_new", c_only_new));
+
+            let mut c_rule = make_direct_type_cfg(
+                vec![test_dest(
+                    "w",
+                    DestinationKind::Webhook,
+                    "http://127.0.0.1:1/w",
+                )],
+                vec!["suricata".to_owned()],
+                PiiConfig::default(),
+            );
+            c_rule.pipelines = PipelinesConfig {
+                enabled: true,
+                pipelines: vec![PipelineDef {
+                    name: "p".to_owned(),
+                    steps: vec![TransformStep::Set {
+                        field: "x".to_owned(),
+                        value: "1".to_owned(),
+                    }],
+                }],
+                routes: vec![RouteConfig {
+                    name: "r".to_owned(),
+                    filter: "true".to_owned(),
+                    pipeline: "p".to_owned(),
+                    output: "default".to_owned(),
+                    final_route: true,
+                    copy: false,
+                }],
+            };
+            excluded_cases.push(("pipeline_route", c_rule));
+
+            let mut d_rb = test_dest("ch", DestinationKind::Clickhouse, "http://127.0.0.1:1");
+            d_rb.format = "row_binary".to_owned();
+            excluded_cases.push((
+                "clickhouse_row_binary",
+                make_direct_type_cfg(
+                    vec![d_rb],
+                    vec!["suricata".to_owned()],
+                    PiiConfig::default(),
+                ),
+            ));
+
+            excluded_cases.push((
+                "otlp_http",
+                make_direct_type_cfg(
+                    vec![test_dest(
+                        "o",
+                        DestinationKind::OtlpHttp,
+                        "http://127.0.0.1:1",
+                    )],
+                    vec!["suricata".to_owned()],
+                    PiiConfig::default(),
+                ),
+            ));
+
+            excluded_cases.push((
+                "datadog",
+                make_direct_type_cfg(
+                    vec![test_dest(
+                        "dd",
+                        DestinationKind::DatadogLogs,
+                        "http://127.0.0.1:1",
+                    )],
+                    vec!["suricata".to_owned()],
+                    PiiConfig::default(),
+                ),
+            ));
+
+            let mut d_own = test_dest("w", DestinationKind::Webhook, "http://127.0.0.1:1/w");
+            d_own.names.insert("text".to_owned(), "msg".to_owned());
+            excluded_cases.push((
+                "own_names",
+                make_direct_type_cfg(
+                    vec![d_own],
+                    vec!["suricata".to_owned()],
+                    PiiConfig::default(),
+                ),
+            ));
+
+            for (name, cfg) in excluded_cases {
+                let pii = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+                let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+                let state = state_for(&cfg, pii, Arc::clone(&router), None);
+                assert!(
+                    !state.direct_types_eligible,
+                    "expected direct_types_eligible == false for {name}"
+                );
+                router.shutdown().await;
+            }
+        }
+
+        // 2. Test all supported destination forms across every fixture (with warmup + repeated hits,
+        //    plain records, ByteMarks-marked syslog headers, and incoming list fields).
+        let mut webhook_custom_attr =
+            test_dest("wh_f", DestinationKind::Webhook, "http://127.0.0.1:1/w");
+        webhook_custom_attr.attributes_field = Some("fields".to_owned());
+
+        let mut webhook_no_attr =
+            test_dest("wh_n", DestinationKind::Webhook, "http://127.0.0.1:1/w");
+        webhook_no_attr.attributes_field = Some(String::new());
+
+        let mut ch_json_attr = test_dest("ch_a", DestinationKind::Clickhouse, "http://127.0.0.1:1");
+        ch_json_attr.format = "json_each_row".to_owned();
+        ch_json_attr.attributes_field = Some("attributes".to_owned());
+
+        let mut ch_json_tmpl = test_dest("ch_t", DestinationKind::Clickhouse, "http://127.0.0.1:1");
+        ch_json_tmpl.format = "json_each_row".to_owned();
+        ch_json_tmpl.table = "logs_${service}".to_owned();
+
+        let mut splunk_fields = test_dest("sp_f", DestinationKind::SplunkHec, "http://127.0.0.1:1");
+        splunk_fields.source = Some("hallow-${service}".to_owned());
+        splunk_fields.sourcetype = Some("st-${severity}".to_owned());
+
+        let mut splunk_host_only =
+            test_dest("sp_h", DestinationKind::SplunkHec, "http://127.0.0.1:1");
+        splunk_host_only.attributes_field = Some(String::new());
+
+        let dest_forms: Vec<(&str, Vec<DestinationConfig>)> = vec![
+            (
+                "webhook_default",
+                vec![test_dest(
+                    "w",
+                    DestinationKind::Webhook,
+                    "http://127.0.0.1:1/w",
+                )],
+            ),
+            ("webhook_fields_name", vec![webhook_custom_attr]),
+            ("webhook_none_fields", vec![webhook_no_attr]),
+            (
+                "sumo_logic",
+                vec![test_dest(
+                    "sumo",
+                    DestinationKind::SumoLogic,
+                    "http://127.0.0.1:1/s",
+                )],
+            ),
+            ("clickhouse_json_attr", vec![ch_json_attr.clone()]),
+            ("clickhouse_json_tmpl_none", vec![ch_json_tmpl]),
+            ("splunk_fields", vec![splunk_fields.clone()]),
+            ("splunk_host_only", vec![splunk_host_only]),
+            (
+                "multi_fanout",
+                vec![
+                    test_dest("w", DestinationKind::Webhook, "http://127.0.0.1:1/w"),
+                    splunk_fields,
+                    ch_json_attr,
+                ],
+            ),
+        ];
+
+        for (form_label, dests) in dest_forms {
+            let cfg = make_direct_type_cfg(dests, all_ids.clone(), PiiConfig::default());
+            let pii_d = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let pii_t = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let router_d = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let router_t = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let state_d = state_for(&cfg, Arc::clone(&pii_d), Arc::clone(&router_d), None);
+            let state_t = state_for(&cfg, Arc::clone(&pii_t), Arc::clone(&router_t), None);
+            assert!(
+                state_d.direct_types_eligible,
+                "{form_label}: expected direct_types_eligible == true"
+            );
+
+            let mut sess_d = DirectBatchSession::new(&state_d);
+            let mut sess_t = DirectBatchSession::new(&state_t);
+            sess_t.set_direct_type_output_disabled(true);
+
+            let mut ready_d = Vec::new();
+            let mut ready_t = Vec::new();
+            let mut uid_seq = 100u64;
+            let mut marks = ByteMarks::default();
+            let mut now_ns_d = 1_767_225_600_000_000_000u64;
+            let mut now_ns_t = 1_767_225_600_000_000_000u64;
+
+            for (idx, (type_id, sample)) in all_samples.iter().enumerate() {
+                // 3 rounds per fixture: round 0 learns, rounds 1 & 2 exercise direct zero-tape path.
+                for round in 0..3 {
+                    pin_empty_batch_uids(&mut sess_d, &mut sess_t, &mut uid_seq);
+                    match (idx + round) % 3 {
+                        0 => {
+                            let rec = DirectLogRecord {
+                                timestamp_ns: 1_767_225_600_000_000_000 + (idx as u64) * 1000,
+                                severity_number: 9,
+                                severity_text: b"INFO",
+                                service_name: b"",
+                                body: sample.as_bytes(),
+                            };
+                            let fields = LogFields::default();
+                            sess_d.push_record(&rec, &fields, &state_d, &mut ready_d);
+                            sess_t.push_record(&rec, &fields, &state_t, &mut ready_t);
+                        }
+                        1 => {
+                            let line = format!(
+                                "<134>1 2026-04-12T10:00:00Z fw-01 edge-app 4242 - - {sample}"
+                            );
+                            let raw = line.as_bytes();
+                            marks.keep(0);
+                            marks.cover(raw, raw.len());
+                            let text = LogText::marked(raw, 0..raw.len(), &marks);
+                            sess_d.push_syslog_text_at(
+                                text,
+                                b"syslog",
+                                &state_d,
+                                10_000,
+                                &mut now_ns_d,
+                                &mut ready_d,
+                            );
+                            sess_t.push_syslog_text_at(
+                                text,
+                                b"syslog",
+                                &state_t,
+                                10_000,
+                                &mut now_ns_t,
+                                &mut ready_t,
+                            );
+                        }
+                        _ => {
+                            let list: &[(&[u8], &[u8])] = if round == 2 && idx % 5 == 0 {
+                                &[
+                                    (b"hallow.log_type", type_id.as_bytes()),
+                                    (b"host", b"incoming-host"),
+                                    (b"status", b"custom-status"),
+                                ]
+                            } else {
+                                &[
+                                    (b"host", b"incoming-host"),
+                                    (b"src_ip", b"198.51.100.9"),
+                                    (b"custom.tag", b"keep-me"),
+                                ]
+                            };
+                            let rec = DirectLogRecord {
+                                timestamp_ns: 1_767_225_600_000_000_000 + (idx as u64) * 1000,
+                                severity_number: 9,
+                                severity_text: b"INFO",
+                                service_name: b"edge-svc",
+                                body: sample.as_bytes(),
+                            };
+                            let fields = LogFields {
+                                list,
+                                ..Default::default()
+                            };
+                            sess_d.push_record(&rec, &fields, &state_d, &mut ready_d);
+                            sess_t.push_record(&rec, &fields, &state_t, &mut ready_t);
+                        }
+                    }
+                }
+            }
+
+            let counts_d = sess_d.flush_all(&state_d, &mut ready_d);
+            let counts_t = sess_t.flush_all(&state_t, &mut ready_t);
+            assert_direct_types_batches_equal(
+                form_label, counts_d, counts_t, &ready_d, &ready_t, &pii_d, &pii_t, &state_d,
+                &state_t,
+            );
+            router_d.shutdown().await;
+            router_t.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn direct_type_output_all_pii_modes_and_incoming_fields_match_tape() {
+        let allow = vec![
+            "fortinet-fortigate".to_owned(),
+            "suricata".to_owned(),
+            "nginx".to_owned(),
+            "cisco-asa".to_owned(),
+        ];
+
+        // Diverse corpus: clean, 1-email (benchmark case), multi-PII, %40 web email, 15-digit
+        // Luhn CC flow_id, non-plain body fallback, WebHit URL/UA, unknown log, incoming collisions.
+        let fg_clean = r#"date=2025-05-10 time=12:00:00 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" eventtime=1746878400000000000 srcip=10.1.2.3 srcport=54321 srcintf="port1" dstip=198.51.100.10 dstport=443 dstintf="wan1" sessionid=123456 proto=6 action="close" policyid=7 user="bob" sentbyte=1024 rcvdbyte=4096 duration=12"#;
+        let fg_email = r#"date=2025-05-10 time=12:00:01 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" eventtime=1746878401000000000 srcip=10.1.2.4 srcport=54322 srcintf="port1" dstip=198.51.100.11 dstport=443 dstintf="wan1" sessionid=123457 proto=6 action="close" policyid=7 user="alice@example.com" sentbyte=2048 rcvdbyte=8192 duration=25"#;
+        let fg_multi = r#"date=2025-05-10 time=12:00:02 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="warning" vd="root" eventtime=1746878402000000000 srcip=10.1.2.5 srcport=54323 srcintf="port1" dstip=198.51.100.12 dstport=443 dstintf="wan1" sessionid=123458 proto=6 action="deny" policyid=9 user="carol@corp.org" msg="ssn 123-45-6789 card 4111-1111-1111-1111 web=bob%40example.com aws=AKIAIOSFODNN7EXAMPLE phone=415-555-0199" sentbyte=512 rcvdbyte=0 duration=1"#;
+        let fg_nonplain = "date=2025-05-10 time=12:00:03 devname=\"fw-01\" devid=\"FG100F0000000001\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"root\" user=\"alice@example.com\" msg=\"caf\u{00e9} \\\"quoted\\\" \\\\ end\"";
+        let suri_clean = r#"{"timestamp":"2024-04-25T03:06:41.058582+0000","flow_id":123456789012345,"in_iface":"ens160","event_type":"flow","src_ip":"10.0.0.1","src_port":51000,"dest_ip":"20.0.0.1","dest_port":443,"proto":"TCP","flow":{"pkts_toserver":3,"pkts_toclient":4,"bytes_toserver":240,"bytes_toclient":512,"state":"closed"}}"#;
+        // 16-digit Luhn-valid Visa PAN in `flow_id` exercises Int >= 10^12 credit-card redaction!
+        let suri_luhn_int = r#"{"timestamp":"2024-04-25T03:06:42.058582+0000","flow_id":4111111111111111,"in_iface":"ens160","event_type":"flow","src_ip":"10.0.0.2","src_port":51001,"dest_ip":"20.0.0.2","dest_port":443,"proto":"TCP","user":"dave@example.com","flow":{"pkts_toserver":1,"pkts_toclient":1,"bytes_toserver":64,"bytes_toclient":64,"state":"closed"}}"#;
+        let nginx_web = r#"10.1.2.3 - alice@example.com [10/May/2025:12:00:00 +0000] "GET /api/v1/users?email=bob@example.com&id=7 HTTP/1.1" 200 1234 "https://app.example.com/" "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0.0.0""#;
+        let unknown_log = "plain unstructured message without known type alice@example.com";
+
+        let samples: &[&str] = &[
+            fg_clean,
+            fg_email,
+            fg_email,
+            fg_multi,
+            fg_nonplain,
+            suri_clean,
+            suri_luhn_int,
+            suri_luhn_int,
+            nginx_web,
+            nginx_web,
+            unknown_log,
+        ];
+
+        let pii_all_builtins = |action: PiiAction| PiiConfig {
+            enabled: true,
+            default_action: action,
+            detect_ssn: true,
+            detect_credit_card: true,
+            detect_email: true,
+            detect_jwt: true,
+            detect_aws_key: true,
+            detect_gcp_key: true,
+            detect_github_token: true,
+            detect_ipv4: true,
+            detect_phone: true,
+            hash_salt: "test-salt".to_owned(),
+            ff1_key_hex: "00112233445566778899aabbccddeeff".to_owned(),
+            ff1_tweak: "tweak-1".to_owned(),
+            ..Default::default()
+        };
+
+        let pii_email_only = |action: PiiAction, keep_last: usize| PiiConfig {
+            enabled: true,
+            default_action: action,
+            detect_email: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            detect_ipv4: false,
+            detect_phone: false,
+            mask_keep_last: keep_last,
+            ..Default::default()
+        };
+
+        let mut pii_custom = pii_email_only(PiiAction::Mask, 0);
+        pii_custom.skip_fields = vec!["user".to_owned(), "src_ip".to_owned()];
+        pii_custom.custom_rules = vec![
+            CustomPiiRule {
+                name: "devid".to_owned(),
+                pattern: r"FG100F\d+".to_owned(),
+                action: PiiAction::Mask,
+                replacement: r#"DEV-"MASK"\X"#.to_owned(),
+                keep_last: 0,
+            },
+            CustomPiiRule {
+                name: "drop_notice".to_owned(),
+                pattern: r"\bnotice\b".to_owned(),
+                action: PiiAction::DropField,
+                replacement: String::new(),
+                keep_last: 0,
+            },
+        ];
+
+        let pii_drop_all = PiiConfig {
+            enabled: true,
+            default_action: PiiAction::DropField,
+            detect_email: false,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            skip_fields: Vec::new(),
+            custom_rules: vec![CustomPiiRule {
+                name: "everything".to_owned(),
+                pattern: ".+".to_owned(),
+                action: PiiAction::DropField,
+                replacement: String::new(),
+                keep_last: 0,
+            }],
+            ..Default::default()
+        };
+
+        let pii_modes: Vec<(&str, PiiConfig)> = vec![
+            ("pii_off", PiiConfig::default()),
+            ("email_mask", pii_email_only(PiiAction::Mask, 0)),
+            ("email_keep_last_4", pii_email_only(PiiAction::Mask, 4)),
+            ("email_drop", pii_email_only(PiiAction::DropField, 0)),
+            ("all_mask", pii_all_builtins(PiiAction::Mask)),
+            ("all_sha256", pii_all_builtins(PiiAction::Sha256Hash)),
+            ("all_ff1", pii_all_builtins(PiiAction::Ff1Encrypt)),
+            ("all_drop", pii_all_builtins(PiiAction::DropField)),
+            ("custom_rules_and_skips", pii_custom),
+            ("drop_every_field", pii_drop_all),
+        ];
+
+        let mut ch_attr = test_dest("ch", DestinationKind::Clickhouse, "http://127.0.0.1:1");
+        ch_attr.format = "json_each_row".to_owned();
+        ch_attr.attributes_field = Some("attributes".to_owned());
+
+        let mut sp_host = test_dest("sph", DestinationKind::SplunkHec, "http://127.0.0.1:1");
+        sp_host.attributes_field = Some(String::new());
+
+        let dest_sets: Vec<(&str, Vec<DestinationConfig>)> = vec![
+            (
+                "webhook",
+                vec![test_dest(
+                    "w",
+                    DestinationKind::Webhook,
+                    "http://127.0.0.1:1/w",
+                )],
+            ),
+            (
+                "sumo",
+                vec![test_dest(
+                    "s",
+                    DestinationKind::SumoLogic,
+                    "http://127.0.0.1:1/s",
+                )],
+            ),
+            ("clickhouse", vec![ch_attr]),
+            (
+                "splunk",
+                vec![test_dest(
+                    "sp",
+                    DestinationKind::SplunkHec,
+                    "http://127.0.0.1:1",
+                )],
+            ),
+            ("splunk_host", vec![sp_host]),
+            (
+                "webhook_and_splunk",
+                vec![
+                    test_dest("w", DestinationKind::Webhook, "http://127.0.0.1:1/w"),
+                    test_dest("sp", DestinationKind::SplunkHec, "http://127.0.0.1:1"),
+                ],
+            ),
+        ];
+
+        let mut marks = ByteMarks::default();
+        for (pii_name, pii_cfg) in &pii_modes {
+            for (dest_name, dests) in &dest_sets {
+                let label = format!("{pii_name}/{dest_name}");
+                let cfg = make_direct_type_cfg(dests.clone(), allow.clone(), pii_cfg.clone());
+                let pii_d = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+                let pii_t = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+                let router_d = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+                let router_t = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+                let state_d = state_for(&cfg, Arc::clone(&pii_d), Arc::clone(&router_d), None);
+                let state_t = state_for(&cfg, Arc::clone(&pii_t), Arc::clone(&router_t), None);
+                assert!(state_d.direct_types_eligible, "{label}");
+
+                let mut sess_d = DirectBatchSession::new(&state_d);
+                let mut sess_t = DirectBatchSession::new(&state_t);
+                sess_t.set_direct_type_output_disabled(true);
+
+                let mut ready_d = Vec::new();
+                let mut ready_t = Vec::new();
+                let mut uid_seq = 1_000u64;
+                let mut now_d = 1_767_225_600_000_000_000u64;
+                let mut now_t = 1_767_225_600_000_000_000u64;
+
+                // Warmup + steady-state across plain, RFC 5424 marked, RFC 5424 with PII in host,
+                // RFC 3164, and incoming list with collisions.
+                for round in 0..2 {
+                    for (i, &sample) in samples.iter().enumerate() {
+                        // A. Marked RFC 5424 syslog (same header repeated to exercise KeptHeaders cache)
+                        pin_empty_batch_uids(&mut sess_d, &mut sess_t, &mut uid_seq);
+                        let line = format!(
+                            "<134>1 2026-04-12T10:00:00Z fw-host-01 edge-fw 4242 - - {sample}"
+                        );
+                        let raw = line.as_bytes();
+                        marks.keep(0);
+                        marks.cover(raw, raw.len());
+                        let text = LogText::marked(raw, 0..raw.len(), &marks);
+                        sess_d.push_syslog_text_at(
+                            text,
+                            b"syslog",
+                            &state_d,
+                            10_000,
+                            &mut now_d,
+                            &mut ready_d,
+                        );
+                        sess_t.push_syslog_text_at(
+                            text,
+                            b"syslog",
+                            &state_t,
+                            10_000,
+                            &mut now_t,
+                            &mut ready_t,
+                        );
+
+                        // B. RFC 5424 with email inside incoming `host` header + RFC 3164
+                        if round == 1 && i < 4 {
+                            pin_empty_batch_uids(&mut sess_d, &mut sess_t, &mut uid_seq);
+                            let pii_hdr = format!(
+                                "<134>1 2026-04-12T10:00:01Z admin@host.org edge-fw 7 - - {sample}"
+                            );
+                            sess_d.push_syslog_text_at(
+                                LogText::unmarked(pii_hdr.as_bytes()),
+                                b"syslog",
+                                &state_d,
+                                10_000,
+                                &mut now_d,
+                                &mut ready_d,
+                            );
+                            sess_t.push_syslog_text_at(
+                                LogText::unmarked(pii_hdr.as_bytes()),
+                                b"syslog",
+                                &state_t,
+                                10_000,
+                                &mut now_t,
+                                &mut ready_t,
+                            );
+
+                            pin_empty_batch_uids(&mut sess_d, &mut sess_t, &mut uid_seq);
+                            let bsd = format!("<134>May  1 12:00:00 bsd-host fw[9]: {sample}");
+                            sess_d.push_syslog_text_at(
+                                LogText::unmarked(bsd.as_bytes()),
+                                b"syslog",
+                                &state_d,
+                                10_000,
+                                &mut now_d,
+                                &mut ready_d,
+                            );
+                            sess_t.push_syslog_text_at(
+                                LogText::unmarked(bsd.as_bytes()),
+                                b"syslog",
+                                &state_t,
+                                10_000,
+                                &mut now_t,
+                                &mut ready_t,
+                            );
+                        }
+
+                        // C. Incoming `list` fields colliding with plan outputs
+                        if round == 1 && (i == 1 || i == 6) {
+                            pin_empty_batch_uids(&mut sess_d, &mut sess_t, &mut uid_seq);
+                            let rec = DirectLogRecord {
+                                timestamp_ns: 1_767_225_600_000_000_000 + (i as u64) * 1000,
+                                severity_number: 9,
+                                severity_text: b"INFO",
+                                service_name: b"edge-svc",
+                                body: sample.as_bytes(),
+                            };
+                            let list: &[(&[u8], &[u8])] = &[
+                                (b"host", b"list-host"),
+                                (b"user", b"incoming@example.com"),
+                                (b"status", b"preset"),
+                                (b"trace_id", b"0123456789abcdef"),
+                                (b"extra", b"v1"),
+                            ];
+                            let fields = LogFields {
+                                list,
+                                ..Default::default()
+                            };
+                            sess_d.push_record(&rec, &fields, &state_d, &mut ready_d);
+                            sess_t.push_record(&rec, &fields, &state_t, &mut ready_t);
+                        }
+                    }
+                }
+
+                let counts_d = sess_d.flush_all(&state_d, &mut ready_d);
+                let counts_t = sess_t.flush_all(&state_t, &mut ready_t);
+                assert_direct_types_batches_equal(
+                    &label, counts_d, counts_t, &ready_d, &ready_t, &pii_d, &pii_t, &state_d,
+                    &state_t,
+                );
+                router_d.shutdown().await;
+                router_t.shutdown().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn direct_type_output_twenty_thousand_mutated_logs_match_tape() {
+        const KV_MUT_VALS: &[&str] = &[
+            r#""alice@example.com""#,
+            r#""bob@corp.org""#,
+            r#""""#,
+            "0",
+            "443",
+            "65535",
+            "-7",
+            "1.5",
+            "0000000013",
+            "4111111111111111",
+            "true",
+            "false",
+            "notice",
+            "error",
+            "10.20.30.40",
+            r#""hello \"quoted\" \\ end""#,
+            r#""café""#,
+        ];
+        const JSON_MUT_VALS: &[&str] = &[
+            r#""alice@example.com""#,
+            r#""plain-val""#,
+            r#""""#,
+            "0",
+            "443",
+            "-42",
+            "3.14",
+            "4111111111111111",
+            "true",
+            "false",
+            "null",
+            r#"["a","b"]"#,
+            r#""escaped \"q\" \\ end""#,
+        ];
+
+        let candidates = [
+            "fortinet-fortigate",
+            "suricata",
+            "nginx",
+            "cisco-asa",
+            "pan.firewall",
+            "juniper-srx-firewall",
+            "microsoft-sysmon",
+            "microsoft-dns",
+            "iis",
+            "auth0",
+            "azure.activedirectory",
+            "keycloak",
+            "aws_neuron",
+            "cloudtrail",
+            "okta",
+        ];
+        let dir = std::path::Path::new("tests/fixtures/log_types");
+        let mut loaded_ids = Vec::new();
+        let mut seeds: Vec<(String, String)> = Vec::new();
+        for id in candidates {
+            let path = dir.join(format!("{id}_tests.json"));
+            if !path.exists() {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let fixture: DirectFixtureFile = serde_json::from_str(&raw).unwrap();
+            loaded_ids.push(fixture.id.clone());
+            for case in fixture.tests {
+                seeds.push((fixture.id.clone(), case.sample));
+            }
+        }
+        assert!(loaded_ids.len() >= 8, "loaded only {loaded_ids:?}");
+
+        let mut rng = DirectTestRng::new(0xA32D_1CEC_7001_CAFE);
+        let mut mutated: Vec<String> = Vec::with_capacity(20_000);
+        for i in 0..20_000usize {
+            let (_, base) = &seeds[i % seeds.len()];
+            if i < seeds.len() {
+                mutated.push(base.clone());
+                continue;
+            }
+            if base.trim_start().starts_with('{')
+                && let Ok(serde_json::Value::Object(mut obj)) =
+                    serde_json::from_str::<serde_json::Value>(base.trim())
+            {
+                let keys: Vec<String> = obj.keys().cloned().collect();
+                if !keys.is_empty() {
+                    let k = rng.pick(&keys).clone();
+                    let raw_v = *rng.pick(JSON_MUT_VALS);
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_v) {
+                        obj.insert(k, v);
+                    }
+                    if rng.below(5) == 0 {
+                        obj.insert(
+                            "user".to_owned(),
+                            serde_json::Value::String("u@e.co".to_owned()),
+                        );
+                    }
+                    if rng.below(8) == 0 && obj.len() > 2 {
+                        let rm = rng.pick(&keys);
+                        obj.remove(rm);
+                    }
+                }
+                mutated.push(serde_json::Value::Object(obj).to_string());
+            } else if base.contains('=') {
+                let mut parts: Vec<String> = base.split(' ').map(str::to_owned).collect();
+                if !parts.is_empty() {
+                    let edits = 1 + rng.below(2);
+                    for _ in 0..edits {
+                        let idx = rng.below(parts.len());
+                        if let Some((k, _)) = parts[idx].split_once('=')
+                            && !k.is_empty()
+                        {
+                            let new_v = *rng.pick(KV_MUT_VALS);
+                            parts[idx] = format!("{k}={new_v}");
+                        }
+                    }
+                    if rng.below(6) == 0 {
+                        parts.push(format!("extra_{}={}", rng.below(4), rng.pick(KV_MUT_VALS)));
+                    }
+                }
+                mutated.push(parts.join(" "));
+            } else {
+                let mut parts: Vec<String> = base.split(' ').map(str::to_owned).collect();
+                if !parts.is_empty() {
+                    let idx = rng.below(parts.len());
+                    parts[idx] = (*rng.pick(&[
+                        "200",
+                        "404",
+                        "500",
+                        "alice@example.com",
+                        "10.1.2.3",
+                        "/api/v1/ok",
+                    ]))
+                    .to_owned();
+                }
+                mutated.push(parts.join(" "));
+            }
+        }
+        assert_eq!(mutated.len(), 20_000);
+
+        // Pass A: Webhook + email-only PII + ByteMarks-marked RFC 5424 syslog frames.
+        {
+            let pii = PiiConfig {
+                enabled: true,
+                default_action: PiiAction::Mask,
+                detect_email: true,
+                detect_ssn: false,
+                detect_credit_card: false,
+                detect_jwt: false,
+                detect_aws_key: false,
+                detect_gcp_key: false,
+                detect_github_token: false,
+                ..Default::default()
+            };
+            let mut wh = test_dest("wh", DestinationKind::Webhook, "http://127.0.0.1:1/w");
+            wh.batch_max_bytes = 64 * 1024;
+            let cfg = make_direct_type_cfg(vec![wh], loaded_ids.clone(), pii);
+            let pii_d = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let pii_t = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let router_d = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let router_t = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let state_d = state_for(&cfg, Arc::clone(&pii_d), Arc::clone(&router_d), None);
+            let state_t = state_for(&cfg, Arc::clone(&pii_t), Arc::clone(&router_t), None);
+            assert!(state_d.direct_types_eligible);
+
+            let mut sess_d = DirectBatchSession::new(&state_d);
+            let mut sess_t = DirectBatchSession::new(&state_t);
+            sess_t.set_direct_type_output_disabled(true);
+
+            let mut ready_d = Vec::new();
+            let mut ready_t = Vec::new();
+            let mut marks = ByteMarks::default();
+            let mut now_d = 1_767_225_600_000_000_000u64;
+            let mut now_t = 1_767_225_600_000_000_000u64;
+            let headers = [
+                "<134>1 2026-04-12T10:00:00Z fw-01 edge-fw 4242 - - ",
+                "<134>1 2026-04-12T10:00:01Z ids-02 sensor 101 - - ",
+                "<131>1 2026-04-12T10:00:02Z web-03 proxy 88 - - ",
+            ];
+            let mut line = Vec::with_capacity(1024);
+
+            for (i, sample) in mutated.iter().enumerate() {
+                line.clear();
+                line.extend_from_slice(headers[i % headers.len()].as_bytes());
+                line.extend_from_slice(sample.as_bytes());
+                marks.keep(0);
+                marks.cover(&line, line.len());
+                let text = LogText::marked(&line, 0..line.len(), &marks);
+                sess_d.push_syslog_text_at(
+                    text,
+                    b"syslog",
+                    &state_d,
+                    10_000,
+                    &mut now_d,
+                    &mut ready_d,
+                );
+                sess_t.push_syslog_text_at(
+                    text,
+                    b"syslog",
+                    &state_t,
+                    10_000,
+                    &mut now_t,
+                    &mut ready_t,
+                );
+                if ready_d.len() >= 8 || ready_t.len() >= 8 {
+                    let cd = sess_d.take_counts(&state_d);
+                    let ct = sess_t.take_counts(&state_t);
+                    assert_direct_types_batches_equal(
+                        &format!("20k_webhook_email@{i}"),
+                        cd,
+                        ct,
+                        &ready_d,
+                        &ready_t,
+                        &pii_d,
+                        &pii_t,
+                        &state_d,
+                        &state_t,
+                    );
+                    ready_d.clear();
+                    ready_t.clear();
+                }
+            }
+            let cd = sess_d.flush_all(&state_d, &mut ready_d);
+            let ct = sess_t.flush_all(&state_t, &mut ready_t);
+            assert_direct_types_batches_equal(
+                "20k_webhook_email_final",
+                cd,
+                ct,
+                &ready_d,
+                &ready_t,
+                &pii_d,
+                &pii_t,
+                &state_d,
+                &state_t,
+            );
+            router_d.shutdown().await;
+            router_t.shutdown().await;
+        }
+
+        // Pass B: Multi-destination (Splunk HEC + ClickHouse JSONEachRow) + all built-ins PII
+        // across all 20,000 mutated logs with rotating incoming fields.
+        {
+            let pii = PiiConfig {
+                enabled: true,
+                detect_ssn: true,
+                detect_credit_card: true,
+                detect_email: true,
+                detect_jwt: true,
+                detect_aws_key: true,
+                detect_gcp_key: true,
+                detect_github_token: true,
+                ..Default::default()
+            };
+            let mut sp = test_dest("sp", DestinationKind::SplunkHec, "http://127.0.0.1:1");
+            sp.batch_max_bytes = 64 * 1024;
+            let mut ch = test_dest("ch", DestinationKind::Clickhouse, "http://127.0.0.1:1");
+            ch.format = "json_each_row".to_owned();
+            ch.attributes_field = Some("attributes".to_owned());
+            ch.batch_max_bytes = 64 * 1024;
+
+            let cfg = make_direct_type_cfg(vec![sp, ch], loaded_ids, pii);
+            let pii_d = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let pii_t = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let router_d = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let router_t = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let state_d = state_for(&cfg, Arc::clone(&pii_d), Arc::clone(&router_d), None);
+            let state_t = state_for(&cfg, Arc::clone(&pii_t), Arc::clone(&router_t), None);
+            assert!(state_d.direct_types_eligible);
+
+            let mut sess_d = DirectBatchSession::new(&state_d);
+            let mut sess_t = DirectBatchSession::new(&state_t);
+            sess_t.set_direct_type_output_disabled(true);
+
+            let mut ready_d = Vec::new();
+            let mut ready_t = Vec::new();
+            let mut uid_seq = 50_000u64;
+
+            for (i, sample) in mutated.iter().enumerate() {
+                pin_empty_batch_uids(&mut sess_d, &mut sess_t, &mut uid_seq);
+                let rec = DirectLogRecord {
+                    timestamp_ns: 1_767_225_600_000_000_000 + (i as u64) * 1000,
+                    severity_number: 9,
+                    severity_text: b"INFO",
+                    service_name: b"edge-svc",
+                    body: sample.as_bytes(),
+                };
+                let list_a: &[(&[u8], &[u8])] = &[(b"host", b"h-a"), (b"env", b"prod")];
+                let list_b: &[(&[u8], &[u8])] = &[(b"src_ip", b"192.0.2.1"), (b"status", b"keep")];
+                let fields = match i % 3 {
+                    0 => LogFields::default(),
+                    1 => LogFields {
+                        list: list_a,
+                        ..Default::default()
+                    },
+                    _ => LogFields {
+                        list: list_b,
+                        ..Default::default()
+                    },
+                };
+                sess_d.push_record(&rec, &fields, &state_d, &mut ready_d);
+                sess_t.push_record(&rec, &fields, &state_t, &mut ready_t);
+                if ready_d.len() >= 16 || ready_t.len() >= 16 {
+                    let cd = sess_d.take_counts(&state_d);
+                    let ct = sess_t.take_counts(&state_t);
+                    assert_direct_types_batches_equal(
+                        &format!("20k_multi_all_pii@{i}"),
+                        cd,
+                        ct,
+                        &ready_d,
+                        &ready_t,
+                        &pii_d,
+                        &pii_t,
+                        &state_d,
+                        &state_t,
+                    );
+                    ready_d.clear();
+                    ready_t.clear();
+                }
+            }
+            let cd = sess_d.flush_all(&state_d, &mut ready_d);
+            let ct = sess_t.flush_all(&state_t, &mut ready_t);
+            assert_direct_types_batches_equal(
+                "20k_multi_all_pii_final",
+                cd,
+                ct,
+                &ready_d,
+                &ready_t,
+                &pii_d,
+                &pii_t,
+                &state_d,
+                &state_t,
+            );
+            router_d.shutdown().await;
+            router_t.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn direct_type_output_sumo_vendor_cap_rollback_matches_tape() {
+        let pii = PiiConfig {
+            enabled: true,
+            detect_email: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            ..Default::default()
+        };
+        let pad = "x".repeat(400);
+        let fg = format!(
+            r#"<134>1 2026-04-12T10:00:00Z fw-01 edge-fw 4242 - - date=2025-05-10 time=12:00:00 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.1.2.3 srcport=54321 dstip=198.51.100.10 dstport=443 proto=6 action="close" user="alice@example.com" msg="{pad}""#
+        );
+
+        // Test both single-dest (MaskInline) and multi-dest (SumoLogic + ClickHouse) vendor-cap rollback.
+        let mut sumo = test_dest("sumo", DestinationKind::SumoLogic, "http://127.0.0.1:1/s");
+        sumo.batch_max_bytes = 256 * 1024;
+        let mut ch = test_dest("ch", DestinationKind::Clickhouse, "http://127.0.0.1:1");
+        ch.format = "json_each_row".to_owned();
+        ch.attributes_field = Some("attributes".to_owned());
+        ch.batch_max_bytes = 256 * 1024;
+
+        for (label, dests) in [
+            ("sumo_single_vcap_rollback", vec![sumo.clone()]),
+            ("sumo_ch_multi_vcap_rollback", vec![sumo, ch]),
+        ] {
+            let cfg = make_direct_type_cfg(
+                dests,
+                vec!["fortinet-fortigate".to_owned(), "suricata".to_owned()],
+                pii.clone(),
+            );
+            let pii_d = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let pii_t = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let router_d = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let router_t = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let mut state_d = state_for(&cfg, Arc::clone(&pii_d), Arc::clone(&router_d), None);
+            let mut state_t = state_for(&cfg, Arc::clone(&pii_t), Arc::clone(&router_t), None);
+            assert!(state_d.direct_types_eligible, "{label}");
+
+            // Force vendor_cap_bytes (8 KiB) well below max_bytes (~247 KiB) so every ~5 rows
+            // genuinely triggers rollback-and-retry on both direct and tape paths.
+            for st in [&mut state_d, &mut state_t] {
+                for slot in &mut st.plan.as_mut().unwrap().targets {
+                    if let Some(t) = slot.as_mut() {
+                        t.vendor_cap_bytes = Some(8 * 1024);
+                    }
+                }
+            }
+
+            let mut sess_d = DirectBatchSession::new(&state_d);
+            let mut sess_t = DirectBatchSession::new(&state_t);
+            sess_t.set_direct_type_output_disabled(true);
+
+            let mut ready_d = Vec::new();
+            let mut ready_t = Vec::new();
+            let mut now_d = 1_767_225_600_000_000_000u64;
+            let mut now_t = 1_767_225_600_000_000_000u64;
+
+            for _ in 0..80 {
+                sess_d.push_syslog_text_at(
+                    LogText::unmarked(fg.as_bytes()),
+                    b"syslog",
+                    &state_d,
+                    10_000,
+                    &mut now_d,
+                    &mut ready_d,
+                );
+                sess_t.push_syslog_text_at(
+                    LogText::unmarked(fg.as_bytes()),
+                    b"syslog",
+                    &state_t,
+                    10_000,
+                    &mut now_t,
+                    &mut ready_t,
+                );
+            }
+            let cd = sess_d.flush_all(&state_d, &mut ready_d);
+            let ct = sess_t.flush_all(&state_t, &mut ready_t);
+            assert!(
+                ready_d.len() >= 10,
+                "{label}: expected vendor cap rollbacks"
+            );
+            assert_direct_types_batches_equal(
+                label, cd, ct, &ready_d, &ready_t, &pii_d, &pii_t, &state_d, &state_t,
+            );
+            router_d.shutdown().await;
+            router_t.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_type_interleaved_unmatched_syslog_fields_scanned_matches_tape() {
+        let fg = "<134>1 2026-04-12T10:00:00Z fw-host-01 edge-fw 4242 - - \
+                  date=2025-05-10 time=12:00:00 devname=\"fw-01\" devid=\"FGT1\" \
+                  logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"notice\" \
+                  srcip=10.0.0.1 dstip=10.0.0.2 action=\"accept\" user=\"alice@example.com\"";
+        let unknown = "<134>1 2026-04-12T10:00:00Z fw-host-01 edge-fw 4242 - - \
+                       completely unrelated plain text log line without any type markers";
+
+        let email_mask = PiiConfig {
+            enabled: true,
+            default_action: PiiAction::Mask,
+            detect_email: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            detect_ipv4: false,
+            detect_phone: false,
+            ..Default::default()
+        };
+        let all_mask = PiiConfig {
+            enabled: true,
+            default_action: PiiAction::Mask,
+            detect_ipv4: true,
+            detect_phone: true,
+            ..Default::default()
+        };
+
+        for (label, pii_cfg) in [("email_mask", email_mask), ("all_mask", all_mask)] {
+            let dests = vec![test_dest(
+                "w",
+                DestinationKind::Webhook,
+                "http://127.0.0.1:1/w",
+            )];
+            let cfg = make_direct_type_cfg(dests, vec!["fortinet-fortigate".to_owned()], pii_cfg);
+            let pii_d = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let pii_t = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let router_d = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let router_t = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let state_d = state_for(&cfg, Arc::clone(&pii_d), Arc::clone(&router_d), None);
+            let state_t = state_for(&cfg, Arc::clone(&pii_t), Arc::clone(&router_t), None);
+            assert!(state_d.direct_types_eligible, "{label}");
+
+            let mut sess_d = DirectBatchSession::new(&state_d);
+            let mut sess_t = DirectBatchSession::new(&state_t);
+            sess_t.set_direct_type_output_disabled(true);
+
+            let mut ready_d = Vec::new();
+            let mut ready_t = Vec::new();
+            let mut now_d = 1_767_225_600_000_000_000u64;
+            let mut now_t = 1_767_225_600_000_000_000u64;
+
+            for line in [fg, fg, unknown, fg, unknown] {
+                sess_d.push_syslog_text_at(
+                    LogText::unmarked(line.as_bytes()),
+                    b"syslog",
+                    &state_d,
+                    10_000,
+                    &mut now_d,
+                    &mut ready_d,
+                );
+                sess_t.push_syslog_text_at(
+                    LogText::unmarked(line.as_bytes()),
+                    b"syslog",
+                    &state_t,
+                    10_000,
+                    &mut now_t,
+                    &mut ready_t,
+                );
+            }
+            let cd = sess_d.flush_all(&state_d, &mut ready_d);
+            let ct = sess_t.flush_all(&state_t, &mut ready_t);
+            assert_direct_types_batches_equal(
+                label, cd, ct, &ready_d, &ready_t, &pii_d, &pii_t, &state_d, &state_t,
+            );
+            router_d.shutdown().await;
+            router_t.shutdown().await;
+        }
     }
 }

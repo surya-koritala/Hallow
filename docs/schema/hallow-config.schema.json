@@ -3617,6 +3617,60 @@
         }
       }
     },
+    "WindowsEventsSourceConfig": {
+      "description": "Live Windows Event Log channel subscription ([sources.windows_events]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable live Windows Event Log subscription (Windows only)."
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "Application",
+            "System",
+            "Security"
+          ],
+          "description": "Windows Event Log channels to subscribe to."
+        },
+        "query": {
+          "type": "string",
+          "default": "*",
+          "description": "XPath event query filter passed to EvtSubscribe."
+        },
+        "read_existing": {
+          "type": "boolean",
+          "default": false,
+          "description": "Read existing records on first run when no saved bookmark exists (false reads only new events)."
+        },
+        "include_message": {
+          "type": "boolean",
+          "default": true,
+          "description": "Format human-readable event message text via EvtFormatMessage."
+        },
+        "include_xml": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include rendered event XML (as evtx.xml when a message is present, or as the body otherwise)."
+        },
+        "service_name": {
+          "type": "string",
+          "default": "windows-events",
+          "description": "Default service.name attached to emitted OTLP log records."
+        },
+        "checkpoint_path": {
+          "type": "string",
+          "default": "",
+          "description": "File that remembers each channel bookmark so a restart continues there without loss. Empty: %ProgramData%\\Hallow\\windows-events.json."
+        }
+      }
+    },
     "PrometheusScrapeTarget": {
       "description": "Static Prometheus / OpenMetrics HTTP(S) scrape target ([[sources.prometheus_scrape.targets]]).",
       "type": "object",
@@ -4230,6 +4284,9 @@
         "evtx": {
           "$ref": "#/$defs/EvtxSourceConfig"
         },
+        "windows_events": {
+          "$ref": "#/$defs/WindowsEventsSourceConfig"
+        },
         "prometheus_scrape": {
           "$ref": "#/$defs/PrometheusScrapeConfig"
         },
@@ -4284,6 +4341,7 @@
         "slack",
         "pagerduty",
         "webhook",
+        "sumo_logic",
         "otlp_grpc",
         "opensearch",
         "cloudwatch_logs",
@@ -4293,7 +4351,8 @@
         "postgres",
         "redis",
         "firehose",
-        "sqs"
+        "sqs",
+        "databricks"
       ],
       "default": "otlp_http",
       "description": "Native enterprise destination wire connector kind."
@@ -4319,7 +4378,7 @@
         "endpoint": {
           "type": "string",
           "default": "",
-          "description": "Target HTTP/HTTPS URL or host:port (for Kafka/NATS/Syslog/Splunk S2S). object_storage: s3://, gs://, az:// or file:// with a folder, which may have ${service}. postgres: postgres://user@host:5432/database. redis: redis://host:6379/0. sqs: URL of the queue."
+          "description": "Target HTTP/HTTPS URL or host:port (for Kafka/NATS/Syslog/Splunk S2S). databricks: Zerobus Ingest URL (https://<workspace-id>.zerobus.<region>.cloud.databricks.com or .azuredatabricks.net); /v1/logs, /v1/traces and /v1/metrics are added automatically. sumo_logic: full HTTP Source URL (https://<host>/receiver/v1/http/<code>; the code is hidden in logs, errors, and the console). object_storage: s3://, gs://, az:// or file:// with a folder, which may have ${service}. postgres: postgres://user@host:5432/database. redis: redis://host:6379/0. sqs: URL of the queue."
         },
         "signals": {
           "type": "array",
@@ -4395,22 +4454,22 @@
         "oauth_token_url": {
           "type": "string",
           "default": "",
-          "description": "Optional OAuth2 token endpoint URL for Kafka OAUTHBEARER client_credentials token acquisition."
+          "description": "OAuth2 token endpoint URL for Kafka OAUTHBEARER or Databricks workspace URL (https://<workspace>.cloud.databricks.com; /oidc/v1/token is added when no path is given)."
         },
         "oauth_client_id": {
           "type": "string",
           "default": "",
-          "description": "Optional OAuth2 client_id for Kafka OAUTHBEARER client_credentials grant."
+          "description": "OAuth2 client_id for Kafka OAUTHBEARER or Databricks service principal client_credentials grant."
         },
         "oauth_client_secret_env": {
           "type": "string",
           "default": "",
-          "description": "Optional environment variable name supplying the OAuth2 client_secret for Kafka OAUTHBEARER."
+          "description": "Environment variable name supplying the OAuth2 client_secret for Kafka OAUTHBEARER or Databricks."
         },
         "oauth_scope": {
           "type": "string",
           "default": "",
-          "description": "Optional OAuth2 scope for Kafka OAUTHBEARER client_credentials grant."
+          "description": "Optional OAuth2 scope for Kafka OAUTHBEARER or Databricks (defaults to zerobus for databricks)."
         },
         "oauth_token_env": {
           "type": "string",
@@ -4438,7 +4497,7 @@
             "snappy"
           ],
           "default": "none",
-          "description": "Outbound wire payload compression."
+          "description": "Outbound wire payload compression (defaults to gzip for sumo_logic, none for other kinds)."
         },
         "format": {
           "type": "string",
@@ -4448,10 +4507,11 @@
             "row_binary",
             "arrow_stream",
             "json",
-            "text"
+            "text",
+            "protobuf"
           ],
           "default": "",
-          "description": "clickhouse: json_each_row, row_binary or arrow_stream. kafka, nats, redis, sqs, firehose, object_storage, splunk_hec, loki, cloudwatch_logs: json sends all of a log, text only its text (the default of kafka, nats, splunk_hec, loki and cloudwatch_logs)."
+          "description": "clickhouse: json_each_row, row_binary or arrow_stream. databricks: protobuf (OTLP protobuf, the default). kafka, nats, redis, sqs, firehose, object_storage, splunk_hec, loki, cloudwatch_logs: json sends all of a log, text only its text (the default of kafka, nats, splunk_hec, loki and cloudwatch_logs)."
         },
         "index": {
           "type": "string",
@@ -4496,7 +4556,7 @@
         "table": {
           "type": "string",
           "default": "hallow_logs",
-          "description": "Target SQL table (ClickHouse/Postgres/Snowflake/BigQuery; supports ${service}/${severity} templates)."
+          "description": "Target SQL table (ClickHouse/Postgres/Snowflake/BigQuery; supports ${service}/${severity} templates). databricks: three-part catalog.schema.prefix (for example main.telemetry.hallow), which maps to _otel_logs, _otel_spans and _otel_metrics tables."
         },
         "database": {
           "type": "string",
@@ -4565,7 +4625,7 @@
         },
         "attributes_field": {
           "type": "string",
-          "description": "Where the other fields of a log go (host, file, pod, trace ids, hallow.dedup.count, ...): the name of a JSON member with all of them, or . to have them next to the text. An empty string leaves them out. webhook, elastic_bulk, opensearch and JSON messages: attributes if not set. datadog_logs, gcp_logging and splunk_hec, loki, cloudwatch_logs with format json: . if not set. splunk_hec: sent in fields and host. loki: structured_metadata keeps them with each line. clickhouse: name of a Map(String, String) column that the table must have (not sent if not set), or . if the table has a column for each field. azure_monitor, sentinel, snowflake, bigquery: name of a column that the table must have (not sent if not set). postgres: the column attributes."
+          "description": "Where the other fields of a log go (host, file, pod, trace ids, hallow.dedup.count, ...): the name of a JSON member with all of them, or . to have them next to the text. An empty string leaves them out. webhook, sumo_logic, elastic_bulk, opensearch and JSON messages: attributes if not set. datadog_logs, gcp_logging and splunk_hec, loki, cloudwatch_logs with format json: . if not set. splunk_hec: sent in fields and host. loki: structured_metadata keeps them with each line. clickhouse: name of a Map(String, String) column that the table must have (not sent if not set), or . if the table has a column for each field. azure_monitor, sentinel, snowflake, bigquery: name of a column that the table must have (not sent if not set). postgres: the column attributes."
         },
         "resource_field": {
           "type": "string",
@@ -4748,7 +4808,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Additional custom HTTP headers sent to this destination."
+          "description": "Additional custom HTTP headers sent to this destination (for example X-Sumo-Category, X-Sumo-Name, and X-Sumo-Host on sumo_logic)."
         },
         "price_per_gb": {
           "type": "number",

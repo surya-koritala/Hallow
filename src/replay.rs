@@ -203,6 +203,12 @@ fn parse_target_json(raw: &[u8], target: &mut DestinationConfig) {
         "token_env" => target.token_env = mini_json::value_as_string(v),
         "username" => target.username = mini_json::value_as_string(v),
         "password" => target.password = mini_json::value_as_string(v),
+        "oauth_token_url" => target.oauth_token_url = mini_json::value_as_string(v),
+        "oauth_client_id" => target.oauth_client_id = mini_json::value_as_string(v),
+        "oauth_client_secret_env" => {
+            target.oauth_client_secret_env = mini_json::value_as_string(v);
+        }
+        "oauth_scope" => target.oauth_scope = mini_json::value_as_string(v),
         "compression" => target.compression = mini_json::value_as_string(v),
         "format" => target.format = mini_json::value_as_string(v),
         "index" => target.index = mini_json::value_as_string(v),
@@ -257,11 +263,13 @@ pub fn parse_destination_kind(raw: &str) -> Option<DestinationKind> {
         "gcp_logging" | "cloud_logging" => Some(DestinationKind::GcpLogging),
         "azure_monitor" => Some(DestinationKind::AzureMonitor),
         "webhook" => Some(DestinationKind::Webhook),
+        "sumo_logic" | "sumologic" => Some(DestinationKind::SumoLogic),
         "object_storage" | "s3" => Some(DestinationKind::ObjectStorage),
         "postgres" | "postgresql" => Some(DestinationKind::Postgres),
         "redis" | "valkey" => Some(DestinationKind::Redis),
         "firehose" => Some(DestinationKind::Firehose),
         "sqs" => Some(DestinationKind::Sqs),
+        "databricks" => Some(DestinationKind::Databricks),
         _ => None,
     }
 }
@@ -1551,6 +1559,8 @@ mod tests {
             ("slack", DestinationKind::Slack),
             ("pagerduty", DestinationKind::Pagerduty),
             ("webhook", DestinationKind::Webhook),
+            ("sumo_logic", DestinationKind::SumoLogic),
+            ("sumologic", DestinationKind::SumoLogic),
         ] {
             assert_eq!(parse_destination_kind(name), Some(expected));
         }

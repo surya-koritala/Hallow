@@ -21,7 +21,7 @@ use crate::destinations::fields::{
 };
 use crate::direct_path::is_plain_json_text;
 use crate::pipeline::text_regex;
-use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
+use crate::tape::{ByteRange, EventTape, FieldValue, MAX_KEY_BYTES, fmt_i64_buf};
 use crate::wire::{append_len_field, read_len_delimited, read_tag, read_varint, skip_field};
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
@@ -289,6 +289,12 @@ impl PiiCache {
         self.tally.redactions += redactions;
     }
 
+    /// Count clean fields that skipped full regex scanning (e.g. cached headers or clean body subslices).
+    #[inline]
+    pub(crate) fn add_scanned_fields(&mut self, fields: u64) {
+        self.tally.fields += fields;
+    }
+
     /// Drop oversized scratch allocations before returning a session to the pool.
     pub(crate) fn trim(&mut self) {
         self.tally = PiiTally::default();
@@ -300,6 +306,10 @@ impl PiiCache {
         self.scan.windows.clear();
         if self.scan.windows.capacity() > 1024 {
             self.scan.windows = Vec::with_capacity(16);
+        }
+        self.scan.body_windows.clear();
+        if self.scan.body_windows.capacity() > 1024 {
+            self.scan.body_windows = Vec::with_capacity(16);
         }
     }
 }
@@ -347,6 +357,8 @@ struct Scan {
     /// One for each rule. When empty, each regex takes one from its own shared pool.
     caches: Vec<Option<MetaCache>>,
     windows: Vec<Window>,
+    /// Trigger windows collected from the raw event body so clean body-subslice fields can skip scanning.
+    body_windows: Vec<Window>,
     /// The next match of each rule.
     next: Vec<Next>,
 }
@@ -602,6 +614,30 @@ pub enum RedactOutcome<'a> {
     DropField,
 }
 
+/// Precomputed classification of `skip_fields` so common configs avoid per-field slice scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SkipFieldsMode {
+    None,
+    TraceSpan { trace: bool, span: bool },
+    Custom,
+}
+
+/// Outcome of direct-path body redaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectBodyMask {
+    Clean,
+    Redacted,
+    DropField,
+}
+
+/// Outcome of direct-path single-field redaction into `PiiCache::scratch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectFieldMask {
+    Clean,
+    Redacted,
+    DropField,
+}
+
 /// Compiled single-pass multi-pattern PII redaction firewall.
 pub struct PiiFirewall {
     enabled: bool,
@@ -613,6 +649,7 @@ pub struct PiiFirewall {
     hash_hex_len: usize,
     ff1: Option<Ff1Cipher>,
     skip_fields: Vec<Vec<u8>>,
+    skip_mode: SkipFieldsMode,
     metrics: PiiMetrics,
 }
 
@@ -688,6 +725,25 @@ impl PiiFirewall {
             None
         };
 
+        let skip_fields: Vec<Vec<u8>> = cfg
+            .skip_fields
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        let skip_mode = if skip_fields.is_empty() {
+            SkipFieldsMode::None
+        } else if skip_fields
+            .iter()
+            .all(|s| matches!(s.as_slice(), b"trace_id" | b"span_id"))
+        {
+            SkipFieldsMode::TraceSpan {
+                trace: skip_fields.iter().any(|s| s.as_slice() == b"trace_id"),
+                span: skip_fields.iter().any(|s| s.as_slice() == b"span_id"),
+            }
+        } else {
+            SkipFieldsMode::Custom
+        };
+
         Ok(Self {
             enabled: !rules.is_empty(),
             triggers,
@@ -696,11 +752,8 @@ impl PiiFirewall {
             hash_salt: cfg.resolve_hash_salt().into_bytes(),
             hash_hex_len: cfg.hash_hex_len.clamp(8, 64),
             ff1,
-            skip_fields: cfg
-                .skip_fields
-                .iter()
-                .map(|s| s.as_bytes().to_vec())
-                .collect(),
+            skip_fields,
+            skip_mode,
             metrics: PiiMetrics::default(),
         })
     }
@@ -713,8 +766,26 @@ impl PiiFirewall {
 
     /// Whether there are no custom rules, which come last.
     #[inline]
-    fn has_only_builtin(&self) -> bool {
+    pub(crate) fn has_only_builtin(&self) -> bool {
         self.finders.last().is_some_and(|last| last.trigger != 0)
+    }
+
+    /// Classification of `skip_fields` for fast per-field checks.
+    #[inline]
+    pub(crate) const fn skip_mode(&self) -> SkipFieldsMode {
+        self.skip_mode
+    }
+
+    /// Whether `key` is in `skip_fields`.
+    #[inline]
+    pub(crate) fn is_skipped_key(&self, key: &[u8]) -> bool {
+        !self.skip_fields.is_empty() && self.skip_fields.iter().any(|sk| sk.as_slice() == key)
+    }
+
+    /// Whether built-in rules can match an integer starting with `first_digit`.
+    #[inline]
+    pub(crate) const fn int_may_match_builtin(&self, first_digit: u8) -> bool {
+        (self.triggers.on & TRIG_CC) != 0 && matches!(first_digit, b'3'..=b'6')
     }
 
     /// Whether only built-in e-mail detection is enabled.
@@ -766,6 +837,7 @@ impl PiiFirewall {
             scan: Scan {
                 caches,
                 windows: Vec::with_capacity(16),
+                body_windows: Vec::with_capacity(16),
                 next: Vec::with_capacity(self.finders.len()),
             },
             tally: PiiTally::default(),
@@ -835,7 +907,7 @@ impl PiiFirewall {
     /// Whether to look for personal data in the digits of a number. Only a card number is that long,
     /// and custom rules can look for any number.
     #[inline]
-    fn looks_into(&self, number: i64) -> bool {
+    pub(crate) fn looks_into(&self, number: i64) -> bool {
         number >= 1_000_000_000_000 || !self.has_only_builtin()
     }
 
@@ -979,7 +1051,7 @@ impl PiiFirewall {
         }
         let only_builtin = self.has_only_builtin();
         let has_web = if self.is_email_only() {
-            if let Some(res) = self.redact_email_only(input, out) {
+            if let Some(res) = self.redact_email_only(input, out, None) {
                 return res;
             }
             true
@@ -999,7 +1071,11 @@ impl PiiFirewall {
         &self,
         input: &'a [u8],
         out: &mut O,
+        mut record_windows: Option<&mut Vec<Window>>,
     ) -> Option<RedactOutcome<'a>> {
+        if let Some(w) = record_windows.as_deref_mut() {
+            w.clear();
+        }
         let rule = &self.rules[0];
         let mut cursor = 0usize;
         let mut scan_pos = 0usize;
@@ -1020,6 +1096,14 @@ impl PiiFirewall {
                 // `%` is allowed inside an e-mail local part, so keep `cursor` unchanged.
                 scan_pos = at + 1;
                 continue;
+            }
+            if let Some(w) = record_windows.as_deref_mut() {
+                w.push(Window {
+                    start: at,
+                    end: at + 1,
+                    triggers: TRIG_EMAIL,
+                    after_escape: false,
+                });
             }
             if let Some((start, end)) = match_email_at(input, cursor, at) {
                 if rule.action == PiiAction::DropField {
@@ -1065,6 +1149,7 @@ impl PiiFirewall {
             caches,
             windows,
             next,
+            ..
         } = scan;
         let mut cursor = 0usize;
         let mut last_copied = 0usize;
@@ -1156,6 +1241,7 @@ impl PiiFirewall {
             &mut cache.scratch,
             &mut cache.scan,
             &mut cache.tally,
+            Some(&mut cache.clean),
         )
     }
 
@@ -1168,12 +1254,187 @@ impl PiiFirewall {
         scratch: &mut Vec<u8>,
     ) -> usize {
         let mut tally = PiiTally::default();
-        let total =
-            self.redact_event_inner(tape, event_idx, scratch, &mut Scan::default(), &mut tally);
+        let total = self.redact_event_inner(
+            tape,
+            event_idx,
+            scratch,
+            &mut Scan::default(),
+            &mut tally,
+            None,
+        );
         self.add_counts(tally);
         total
     }
 
+    /// Redact `body` while recording the complete sorted trigger windows in `scan.body_windows`
+    /// (for built-in-only firewalls). Returns `(outcome, body_windows_complete)`.
+    fn redact_body_recording_windows<'a, O: MaskOut>(
+        &self,
+        body: &'a [u8],
+        out: &mut O,
+        scan: &mut Scan,
+    ) -> (RedactOutcome<'a>, bool) {
+        if self.is_email_only() {
+            if let Some(res) = self.redact_email_only(body, out, Some(&mut scan.body_windows)) {
+                let complete = !matches!(res, RedactOutcome::DropField);
+                return (res, complete);
+            }
+            collect_trigger_windows(body, &self.triggers, true, &mut scan.windows);
+            let res = self.redact_matches(body, out, scan);
+            std::mem::swap(&mut scan.windows, &mut scan.body_windows);
+            return (res, true);
+        }
+        let has_web = self.triggers.on & TRIG_WEB_EMAIL != 0 && out.has_web_email(body);
+        collect_trigger_windows(body, &self.triggers, has_web, &mut scan.windows);
+        if scan.windows.is_empty() {
+            scan.body_windows.clear();
+            return (RedactOutcome::Clean(Cow::Borrowed(body)), true);
+        }
+        let res = self.redact_matches(body, out, scan);
+        std::mem::swap(&mut scan.windows, &mut scan.body_windows);
+        (res, true)
+    }
+
+    /// Mask a log body once on the direct type-output path, recording trigger windows in
+    /// `cache.scan.body_windows` so clean body-subslice fields skip per-field scanning.
+    /// Returns `(outcome, body_windows_ready)`.
+    #[inline]
+    pub(crate) fn mask_body_direct<O: MaskOut>(
+        &self,
+        body: &[u8],
+        no_email_marks: bool,
+        cache: &mut PiiCache,
+        out: &mut O,
+    ) -> (DirectBodyMask, bool) {
+        if !self.enabled {
+            return (DirectBodyMask::Clean, false);
+        }
+        cache.tally.events += 1;
+        if body.is_empty() {
+            cache.scan.body_windows.clear();
+            return (DirectBodyMask::Clean, false);
+        }
+        cache.tally.fields += 1;
+        if self.is_email_only() && no_email_marks {
+            cache.scan.body_windows.clear();
+            return (DirectBodyMask::Clean, true);
+        }
+        let (res, complete) = if self.has_only_builtin() {
+            self.redact_body_recording_windows(body, out, &mut cache.scan)
+        } else {
+            (self.redact_uncounted(body, out, &mut cache.scan), false)
+        };
+        cache.tally.count(&res);
+        let outcome = match res {
+            RedactOutcome::Clean(_) => DirectBodyMask::Clean,
+            RedactOutcome::Redacted { .. } => DirectBodyMask::Redacted,
+            RedactOutcome::DropField => DirectBodyMask::DropField,
+        };
+        (outcome, complete)
+    }
+
+    /// Whether `orig_body[start..end]` cannot match any built-in PII rule given the trigger
+    /// windows recorded from `orig_body`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn body_subslice_is_clean(
+        orig_body: &[u8],
+        start: usize,
+        end: usize,
+        cache: &PiiCache,
+    ) -> bool {
+        let left_ok = start == 0 || {
+            let prev = orig_body[start - 1];
+            !is_ascii_word(prev) && prev != b'\\'
+        };
+        if !left_ok {
+            return false;
+        }
+        let windows = &cache.scan.body_windows;
+        match windows.as_slice() {
+            [] => true,
+            [w] => start >= w.end || w.start >= end,
+            _ => !overlaps_any_window(windows, start, end),
+        }
+    }
+
+    /// Redact a single non-empty field value (already counted in `tally.fields`) into
+    /// `cache.scratch`, using the short clean-text cache first.
+    #[inline]
+    pub(crate) fn redact_value_into_scratch(
+        &self,
+        value: &[u8],
+        cache: &mut PiiCache,
+    ) -> DirectFieldMask {
+        if cache.clean.has(value) {
+            return DirectFieldMask::Clean;
+        }
+        let res = self.redact_uncounted(value, &mut cache.scratch, &mut cache.scan);
+        cache.tally.count(&res);
+        match res {
+            RedactOutcome::Clean(_) => {
+                cache.clean.add(value);
+                DirectFieldMask::Clean
+            }
+            RedactOutcome::Redacted { .. } => DirectFieldMask::Redacted,
+            RedactOutcome::DropField => DirectFieldMask::DropField,
+        }
+    }
+
+    /// Conservative check whether a constant string could match any built-in PII rule.
+    pub(crate) fn const_has_builtin_trigger(bytes: &[u8]) -> bool {
+        if bytes.len() < 5 {
+            return false;
+        }
+        let mut has_digit = false;
+        let mut has_token_char = false;
+        for &b in bytes {
+            match b {
+                b'@' | b'%' | b'\\' => return true,
+                b'0'..=b'9' => has_digit = true,
+                b'J' | b'A' | b'z' | b'_' => has_token_char = true,
+                _ => {}
+            }
+        }
+        has_digit || (has_token_char && bytes.len() >= 16)
+    }
+
+    fn prescan_body_windows(&self, body: &[u8], out: &mut Vec<Window>) {
+        out.clear();
+        if self.is_email_only() {
+            let mut pos = 0usize;
+            while pos < body.len() {
+                let Some(rel) = memchr2(b'@', b'%', &body[pos..]) else {
+                    break;
+                };
+                let at = pos + rel;
+                if body[at] == b'@' {
+                    out.push(Window {
+                        start: at,
+                        end: at + 1,
+                        triggers: TRIG_EMAIL,
+                        after_escape: false,
+                    });
+                    pos = at + 1;
+                } else if body[at + 1..].starts_with(b"40") {
+                    out.push(Window {
+                        start: at,
+                        end: at + 3,
+                        triggers: TRIG_WEB_EMAIL,
+                        after_escape: false,
+                    });
+                    pos = at + 3;
+                } else {
+                    pos = at + 1;
+                }
+            }
+        } else {
+            let has_web = self.triggers.on & TRIG_WEB_EMAIL != 0 && has_web_email(body);
+            collect_trigger_windows(body, &self.triggers, has_web, out);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn redact_event_inner(
         &self,
         tape: &mut EventTape,
@@ -1181,22 +1442,31 @@ impl PiiFirewall {
         scratch: &mut Vec<u8>,
         scan: &mut Scan,
         tally: &mut PiiTally,
+        mut clean: Option<&mut CleanTexts>,
     ) -> usize {
         if !self.enabled {
             return 0;
         }
         tally.events += 1;
         let mut total = 0usize;
+        let Some(init_ev) = tape.event(event_idx).copied() else {
+            return 0;
+        };
+        let orig_body = init_ev.body;
+        let only_builtin = self.has_only_builtin();
+        let mut body_windows_ready = false;
 
-        // 1. Redact raw event body (zero-copy when clean).
-        if let Some(ev) = tape.event(event_idx).copied()
-            && !ev.body.is_empty()
-            && !ev.masks_body_late
-        {
+        // 1. Redact raw event body (zero-copy when clean) and keep its trigger windows for Step 2.
+        if !orig_body.is_empty() && !init_ev.masks_body_late {
             tally.fields += 1;
             let outcome = {
-                let body = tape.slice(ev.body);
-                let res = self.redact_uncounted(body, scratch, scan);
+                let body = tape.slice(orig_body);
+                let (res, complete) = if only_builtin {
+                    self.redact_body_recording_windows(body, scratch, scan)
+                } else {
+                    (self.redact_uncounted(body, scratch, scan), false)
+                };
+                body_windows_ready = complete;
                 tally.count(&res);
                 match res {
                     RedactOutcome::Clean(_) => 0,
@@ -1211,27 +1481,26 @@ impl PiiFirewall {
                 tape.set_body(event_idx, scratch);
                 total += outcome;
             }
+        } else if only_builtin && !orig_body.is_empty() && init_ev.field_len >= 2 {
+            self.prescan_body_windows(tape.slice(orig_body), &mut scan.body_windows);
+            body_windows_ready = true;
         }
 
         // 2. Redact every active field on the event.
-        let Some(ev) = tape.event(event_idx).copied() else {
-            return total;
-        };
-        let field_count = ev.field_len as usize;
+        let field_count = init_ev.field_len as usize;
         let mut key_buf = [0u8; MAX_KEY_BYTES];
+        let mut num_buf = [0u8; 32];
         for offset in 0..field_count {
             let field = match tape.raw_fields(event_idx).get(offset).copied() {
                 Some(f) if f.active => f,
                 _ => continue,
             };
-            let digits;
-            let value = match field.value {
+            let (value, sub_range) = match field.value {
                 FieldValue::Str(text) | FieldValue::Json(text) if !text.is_empty() => {
-                    tape.slice(text)
+                    (tape.slice(text), Some(text))
                 }
                 FieldValue::Int(number) if self.looks_into(number) => {
-                    digits = number.to_string();
-                    digits.as_bytes()
+                    (fmt_i64_buf(number, &mut num_buf), None)
                 }
                 _ => continue,
             };
@@ -1242,11 +1511,48 @@ impl PiiFirewall {
                 }
             }
             tally.fields += 1;
+
+            // Body subslices with a clean left boundary and no overlapping body trigger window
+            // cannot match any built-in PII rule.
+            if body_windows_ready
+                && let Some(r) = sub_range
+                && is_subrange(r, orig_body)
+            {
+                let rel_start = (r.start - orig_body.start) as usize;
+                let rel_end = rel_start + r.len as usize;
+                let orig_bytes = tape.slice(orig_body);
+                let left_ok = rel_start == 0 || {
+                    let prev = orig_bytes[rel_start - 1];
+                    !is_ascii_word(prev) && prev != b'\\'
+                };
+                if left_ok && !overlaps_any_window(&scan.body_windows, rel_start, rel_end) {
+                    continue;
+                }
+            }
+
+            // Positive 13+ digit integers can only match built-in credit cards (`[3-6]...`).
+            if sub_range.is_none()
+                && only_builtin
+                && ((self.triggers.on & TRIG_CC) == 0
+                    || !matches!(value.first(), Some(b'3'..=b'6')))
+            {
+                continue;
+            }
+
+            if clean.as_ref().is_some_and(|c| c.has(value)) {
+                continue;
+            }
+
             let action = {
                 let res = self.redact_uncounted(value, scratch, scan);
                 tally.count(&res);
                 match res {
-                    RedactOutcome::Clean(_) => 0,
+                    RedactOutcome::Clean(_) => {
+                        if let Some(c) = clean.as_deref_mut() {
+                            c.add(value);
+                        }
+                        0
+                    }
                     RedactOutcome::Redacted { matches } => matches,
                     RedactOutcome::DropField => usize::MAX,
                 }
@@ -1875,6 +2181,25 @@ fn collect_builtin_pii_rules(
             ));
         }
     }
+}
+
+#[inline]
+fn is_subrange(inner: ByteRange, outer: ByteRange) -> bool {
+    inner.start >= outer.start
+        && u64::from(inner.start - outer.start) + u64::from(inner.len) <= u64::from(outer.len)
+}
+
+#[inline]
+fn overlaps_any_window(windows: &[Window], start: usize, end: usize) -> bool {
+    for w in windows {
+        if w.start >= end {
+            return false;
+        }
+        if w.end > start {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -4308,5 +4633,279 @@ mod tests {
         cache.trim();
         assert!(!cache.clean.has(b"edge-01"));
         assert!(cache.clean.0.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn body_precheck_matches_per_field_for_all_kinds_kv_and_json() {
+        use crate::log_types::{LogShapeCache, LogTypeRegistry, LogTypesConfig};
+        use crate::tape::EventKind;
+        type EventSnap = (Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>);
+
+        let reg = LogTypeRegistry::compile(&LogTypesConfig {
+            enabled: true,
+            allow: vec!["fortinet-fortigate".to_owned(), "suricata".to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Every built-in PII kind (SSN, CC, JWT, AWS, GCP, GitHub ghp_ & github_pat_, email,
+        // %40 web email, IPv4, phone), plus custom token, overlapping non-Luhn card, and clean text.
+        let payloads: &[(&str, &str)] = &[
+            ("clean", "normal_user_activity_2025"),
+            ("ssn", "123-45-6789"),
+            ("cc_plain", "4111111111111111"),
+            ("cc_spaced", "4111 1111 1111 1111"),
+            ("cc_overlap", "5555 4111 1111 1111 1111"),
+            (
+                "jwt",
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+            ),
+            ("aws", "AKIAIOSFODNN7EXAMPLE"),
+            ("gcp", "AIzaSyA1234567890abcdefghijklmnopqrstuv"),
+            ("gh_classic", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+            ("gh_fine", "github_pat_11ABCDEFG0abcdefghijklmnop"),
+            ("email", "alice.smith@example.com"),
+            ("web_email", "https://ex.test/?u=bob%40example.org"),
+            ("ipv4", "192.168.42.77"),
+            ("phone_dash", "555-123-4567"),
+            ("phone_plus", "+1-555-987-6543"),
+            ("phone_paren", "(555) 234-5678"),
+            ("custom", "CUST-98765"),
+            ("esc_email", r"alice\u0040example.com"),
+        ];
+
+        // Reference per-field masking without body pre-check or CleanTexts shortcut.
+        let redact_reference_tape = |fw: &PiiFirewall,
+                                     tape: &mut EventTape,
+                                     ev_idx: usize|
+         -> (usize, u64, u64, u64, u64) {
+            let mut total = 0usize;
+            let events = 1u64;
+            let mut fields = 0u64;
+            let mut redactions = 0u64;
+            let mut dropped = 0u64;
+            let mut scratch = Vec::new();
+            let mut scan = Scan::default();
+
+            let ev = *tape.event(ev_idx).unwrap();
+            if !ev.body.is_empty() && !ev.masks_body_late {
+                fields += 1;
+                let outcome = {
+                    let res = fw.redact_uncounted(tape.slice(ev.body), &mut scratch, &mut scan);
+                    match res {
+                        RedactOutcome::Clean(_) => 0,
+                        RedactOutcome::Redacted { matches } => {
+                            redactions += matches as u64;
+                            matches
+                        }
+                        RedactOutcome::DropField => {
+                            redactions += 1;
+                            dropped += 1;
+                            usize::MAX
+                        }
+                    }
+                };
+                if outcome == usize::MAX {
+                    tape.set_body(ev_idx, b"");
+                    total += 1;
+                } else if outcome > 0 {
+                    tape.set_body(ev_idx, &scratch);
+                    total += outcome;
+                }
+            }
+            let field_count = ev.field_len as usize;
+            let mut key_buf = [0u8; MAX_KEY_BYTES];
+            for offset in 0..field_count {
+                let field = match tape.raw_fields(ev_idx).get(offset).copied() {
+                    Some(f) if f.active => f,
+                    _ => continue,
+                };
+                let mut num_buf = [0u8; 32];
+                let value = match field.value {
+                    FieldValue::Str(r) | FieldValue::Json(r) if !r.is_empty() => tape.slice(r),
+                    FieldValue::Int(n) if fw.looks_into(n) => fmt_i64_buf(n, &mut num_buf),
+                    _ => continue,
+                };
+                let key_bytes = tape.slice(field.key);
+                if fw.skip_fields.iter().any(|sk| sk.as_slice() == key_bytes) {
+                    continue;
+                }
+                fields += 1;
+                let action = {
+                    let res = fw.redact_uncounted(value, &mut scratch, &mut scan);
+                    match res {
+                        RedactOutcome::Clean(_) => 0,
+                        RedactOutcome::Redacted { matches } => {
+                            redactions += matches as u64;
+                            matches
+                        }
+                        RedactOutcome::DropField => {
+                            redactions += 1;
+                            dropped += 1;
+                            usize::MAX
+                        }
+                    }
+                };
+                if action == 0 {
+                    continue;
+                }
+                let klen = key_bytes.len().min(MAX_KEY_BYTES);
+                key_buf[..klen].copy_from_slice(&key_bytes[..klen]);
+                if action == usize::MAX {
+                    tape.drop_field(ev_idx, &key_buf[..klen]);
+                    total += 1;
+                } else {
+                    let new_r = tape.push_bytes(&scratch);
+                    tape.set_field(ev_idx, &key_buf[..klen], FieldValue::Str(new_r));
+                    total += action;
+                }
+            }
+            (total, events, fields, redactions, dropped)
+        };
+
+        let snapshot = |tape: &EventTape, ev_idx: usize| -> EventSnap {
+            let ev = *tape.event(ev_idx).unwrap();
+            let body = tape.slice(ev.body).to_vec();
+            let fields = tape
+                .iter_fields(ev_idx)
+                .map(|(k, v)| {
+                    let vb = match v {
+                        FieldValue::Str(r) | FieldValue::Json(r) => tape.slice(r).to_vec(),
+                        FieldValue::Int(i) => i.to_string().into_bytes(),
+                        FieldValue::Float(f) => f.to_string().into_bytes(),
+                        FieldValue::Bool(b) => b.to_string().into_bytes(),
+                        FieldValue::Null => b"null".to_vec(),
+                    };
+                    (k.to_vec(), vb)
+                })
+                .collect();
+            (body, fields)
+        };
+
+        let mut configs: Vec<(&str, PiiConfig)> = Vec::new();
+        // 1. Email-only mode (Mask and DropField).
+        for action in [PiiAction::Mask, PiiAction::DropField] {
+            let mut cfg = all_off_pii_config();
+            cfg.detect_email = true;
+            cfg.default_action = action;
+            configs.push((
+                if action == PiiAction::Mask {
+                    "email_only_mask"
+                } else {
+                    "email_only_drop"
+                },
+                cfg,
+            ));
+        }
+        // 2. All built-in detectors across all 4 actions (+ keep_last = 4).
+        for (name, action, keep_last) in [
+            ("all_mask", PiiAction::Mask, 0usize),
+            ("all_mask_keep4", PiiAction::Mask, 4usize),
+            ("all_sha256", PiiAction::Sha256Hash, 0usize),
+            ("all_ff1", PiiAction::Ff1Encrypt, 0usize),
+            ("all_drop", PiiAction::DropField, 0usize),
+        ] {
+            let mut cfg = PiiConfig {
+                enabled: true,
+                detect_ipv4: true,
+                detect_phone: true,
+                default_action: action,
+                mask_keep_last: keep_last,
+                hash_salt: "test-salt".to_owned(),
+                ff1_key_hex: "00112233445566778899aabbccddeeff".to_owned(),
+                skip_fields: vec!["hallow.log_type".to_owned()],
+                ..Default::default()
+            };
+            if name == "all_mask" {
+                cfg.skip_fields.clear();
+            }
+            configs.push((name, cfg));
+        }
+        // 3. Built-in + custom regex rule.
+        let mut custom_cfg = PiiConfig {
+            enabled: true,
+            detect_ipv4: true,
+            detect_phone: true,
+            ..Default::default()
+        };
+        custom_cfg.custom_rules.push(CustomPiiRule {
+            name: "cust".to_owned(),
+            pattern: r"\bCUST-\d{5}\b".to_owned(),
+            action: PiiAction::Mask,
+            replacement: "[REDACTED:CUST]".to_owned(),
+            keep_last: 0,
+        });
+        configs.push(("all_plus_custom", custom_cfg));
+
+        let mut shapes = LogShapeCache::default();
+        for (cfg_name, cfg) in &configs {
+            let fw = PiiFirewall::compile(cfg).unwrap();
+            let mut cache = fw.new_cache();
+            for &(tag, secret) in payloads {
+                // Build a FortiGate KV log and a Suricata JSON log embedding `secret` in a field.
+                let kv_body = format!(
+                    "date=2025-05-10 time=11:37:47 devname=\"hq-fw1\" devid=\"FG100ETK18001234\" \
+                     eventtime=1746873467369913239 tz=\"-0700\" logid=\"0000000013\" \
+                     type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"vdom1\" \
+                     srcip=192.0.2.11 srcport=58012 dstip=203.0.113.55 dstport=80 \
+                     sessionid=105048 proto=6 action=\"close\" user=\"{secret}\" \
+                     msg=\"check {secret} end\" duration=116"
+                );
+                let json_secret = if tag == "esc_email" {
+                    secret.to_owned()
+                } else {
+                    secret.replace('\\', "\\\\").replace('"', "\\\"")
+                };
+                let json_body = format!(
+                    r#"{{"timestamp":"2025-05-10T11:37:47.000000+0000","flow_id":674704251484567,"event_type":"alert","src_ip":"192.0.2.11","src_port":58012,"dest_ip":"203.0.113.55","dest_port":80,"proto":"TCP","card_int":4111111111111111,"alert":{{"action":"allowed","signature":"{json_secret}","category":"Test"}},"payload_str":"{json_secret}"}}"#
+                );
+
+                for (fmt_name, body, late) in [
+                    ("kv", kv_body.as_str(), false),
+                    ("kv_late", kv_body.as_str(), true),
+                    ("json", json_body.as_str(), false),
+                    ("json_late", json_body.as_str(), true),
+                ] {
+                    let mut tape_fast = EventTape::default();
+                    let ev_fast = tape_fast.push_event(EventKind::Log, 0, 9, b"", body.as_bytes());
+                    assert!(
+                        reg.apply_to_tape(&mut tape_fast, ev_fast, 0, &mut shapes),
+                        "expected log_type match for {fmt_name}/{tag}"
+                    );
+                    if late {
+                        tape_fast.event_mut(ev_fast).unwrap().masks_body_late = true;
+                    }
+                    let mut tape_ref = tape_fast.clone();
+
+                    let before_ev = fw.metrics().events_scanned.load(Ordering::Relaxed);
+                    let before_f = fw.metrics().fields_scanned.load(Ordering::Relaxed);
+                    let before_r = fw.metrics().redactions_total.load(Ordering::Relaxed);
+                    let before_d = fw.metrics().fields_dropped.load(Ordering::Relaxed);
+
+                    let got_total = fw.redact_event_cached(&mut tape_fast, ev_fast, &mut cache);
+                    let got_ev = fw.metrics().events_scanned.load(Ordering::Relaxed) - before_ev;
+                    let got_f = fw.metrics().fields_scanned.load(Ordering::Relaxed) - before_f;
+                    let got_r = fw.metrics().redactions_total.load(Ordering::Relaxed) - before_r;
+                    let got_d = fw.metrics().fields_dropped.load(Ordering::Relaxed) - before_d;
+
+                    let (ref_total, ref_ev, ref_f, ref_r, ref_d) =
+                        redact_reference_tape(&fw, &mut tape_ref, ev_fast);
+
+                    let label = format!("{cfg_name}/{fmt_name}/{tag}");
+                    assert_eq!(got_total, ref_total, "{label}: total redactions mismatch");
+                    assert_eq!(
+                        (got_ev, got_f, got_r, got_d),
+                        (ref_ev, ref_f, ref_r, ref_d),
+                        "{label}: metrics mismatch"
+                    );
+                    assert_eq!(
+                        snapshot(&tape_fast, ev_fast),
+                        snapshot(&tape_ref, ev_fast),
+                        "{label}: body/fields mismatch"
+                    );
+                }
+            }
+        }
     }
 }

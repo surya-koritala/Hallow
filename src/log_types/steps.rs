@@ -127,9 +127,67 @@ pub(super) enum CompiledSchemaMapper {
 
 #[derive(Debug)]
 pub(super) struct CompiledLogType {
-    json_hint: bool,
-    has_message_grok: bool,
-    processors: Vec<CompiledProcessor>,
+    pub(super) json_hint: bool,
+    pub(super) has_message_grok: bool,
+    pub(super) processors: Vec<CompiledProcessor>,
+}
+
+impl CompiledLogType {
+    /// Returns the root `KeyValue` grok rule if a top-level `message` KV grok runs first.
+    pub(super) fn message_kv_rule(&self) -> Option<super::grok::KvRuleInfo<'_>> {
+        find_message_kv_rule(&self.processors)
+    }
+
+    /// Returns the first top-level `message` grok parser with compiled positional rules.
+    pub(super) fn message_positional_parser(&self) -> Option<&CompiledGrokParser> {
+        find_message_positional_parser(&self.processors)
+    }
+}
+
+fn find_message_kv_rule(procs: &[CompiledProcessor]) -> Option<super::grok::KvRuleInfo<'_>> {
+    for proc in procs {
+        match proc {
+            CompiledProcessor::Grok { source, parser } if source == "message" => {
+                return parser.kv_rule_info();
+            }
+            CompiledProcessor::Pipeline {
+                filter: None,
+                processors,
+            } => {
+                if let Some(info) = find_message_kv_rule(processors) {
+                    return Some(info);
+                }
+            }
+            CompiledProcessor::Pipeline {
+                filter: Some(_), ..
+            } => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_message_positional_parser(procs: &[CompiledProcessor]) -> Option<&CompiledGrokParser> {
+    for proc in procs {
+        match proc {
+            CompiledProcessor::Grok { source, parser } if source == "message" => {
+                return parser.has_positional_rules().then_some(parser);
+            }
+            CompiledProcessor::Pipeline {
+                filter: None,
+                processors,
+            } => {
+                if let Some(parser) = find_message_positional_parser(processors) {
+                    return Some(parser);
+                }
+            }
+            CompiledProcessor::Pipeline {
+                filter: Some(_), ..
+            } => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 #[derive(Default)]

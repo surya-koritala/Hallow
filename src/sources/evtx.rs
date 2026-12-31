@@ -883,7 +883,7 @@ fn unescape_xml(input: &str) -> String {
     out
 }
 
-fn extract_xml_attr(tag_attrs: &str, name: &str) -> Option<String> {
+pub(crate) fn extract_xml_attr(tag_attrs: &str, name: &str) -> Option<String> {
     let mut rest = tag_attrs;
     while let Some(eq_idx) = rest.find('=') {
         let key = rest[..eq_idx].split_ascii_whitespace().next_back()?;
@@ -904,7 +904,10 @@ fn extract_xml_attr(tag_attrs: &str, name: &str) -> Option<String> {
     None
 }
 
-fn find_xml_element<'a>(xml: &'a str, name: &str) -> Option<(&'a str, &'a str, &'a str)> {
+pub(crate) fn find_xml_element<'a>(
+    xml: &'a str,
+    name: &str,
+) -> Option<(&'a str, &'a str, &'a str)> {
     let mut pos = 0usize;
     while let Some(rel) = xml[pos..].find('<') {
         let lt = pos + rel;
@@ -939,7 +942,11 @@ fn find_xml_element<'a>(xml: &'a str, name: &str) -> Option<(&'a str, &'a str, &
     None
 }
 
-fn build_evtx_record(record_id: u64, timestamp_unix_ns: u64, rendered_xml: String) -> EvtxRecord {
+pub(crate) fn build_evtx_record(
+    record_id: u64,
+    timestamp_unix_ns: u64,
+    rendered_xml: String,
+) -> EvtxRecord {
     let provider_el = find_xml_element(&rendered_xml, "Provider");
     let provider = provider_el
         .and_then(|(attrs, _, _)| extract_xml_attr(attrs, "Name"))

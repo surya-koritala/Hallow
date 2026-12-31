@@ -542,13 +542,27 @@ fn real_tpls(data: &[u8], k: usize, t: usize, threads: usize) -> Vec<Tpl> {
             continue;
         }
         one.buf.extend_from_slice(&r[..a]);
-        one.buf.extend_from_slice(b"user=alice@example.com ");
+        let text = &r[a..a + b];
+        // a log in JSON stays one
+        let json = text.strip_prefix(b"{").and_then(|t| t.strip_suffix(b"}")).filter(|t| !t.is_empty());
+        if let Some(members) = json {
+            one.buf.extend_from_slice(b"{\"user\":\"alice@example.com\",");
+            one.buf.extend_from_slice(members);
+            one.buf.extend_from_slice(b",\"mark\":\"");
+        } else {
+            one.buf.extend_from_slice(b"user=alice@example.com ");
+        }
         let m = one.buf.len();
         one.buf.extend_from_slice(b"~zaaaaa-aaaaaaaaaaaa-aaaaaaaaaaaaaaaa ");
-        one.buf.extend_from_slice(&r[a..a + b]);
-        one.buf.push(b' ');
+        if json.is_none() {
+            one.buf.extend_from_slice(text);
+            one.buf.push(b' ');
+        }
         one.at.push((m, one.buf.len()));
         one.buf.extend_from_slice(b"~eaaaa");
+        if json.is_some() {
+            one.buf.extend_from_slice(b"\"}");
+        }
         one.buf.extend_from_slice(&r[a + b..]);
         if one.at.len() == k {
             all.push(std::mem::replace(&mut one, Tpl { buf: Vec::new(), at: Vec::new() }));

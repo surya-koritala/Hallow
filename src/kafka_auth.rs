@@ -22,10 +22,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io;
 use std::num::NonZeroU32;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 const MIN_SCRAM_ITERATIONS: u32 = 4_096;
 const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
@@ -37,8 +37,9 @@ const BASE64_ALPHABET: &[u8; 64] =
 /// Safety skew subtracted from `OAuth2` token expiration to trigger proactive refresh (30 seconds).
 pub const OAUTH_REFRESH_SKEW_SECS: u64 = 30;
 const DEFAULT_OAUTH_TTL_SECS: u64 = 3_600;
-const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
-const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_OAUTH_CACHE_ENTRIES: usize = 1024;
+pub(crate) const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
+pub(crate) const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Official AWS MSK IAM SASL protocol payload version.
 pub const AWS_MSK_IAM_VERSION: &str = "2020_10_22";
@@ -789,7 +790,12 @@ impl std::fmt::Debug for CachedOAuthToken {
 impl CachedOAuthToken {
     /// Returns `true` when the token remains outside the 30-second early refresh window.
     pub const fn is_fresh(&self, now_epoch_secs: u64) -> bool {
-        now_epoch_secs.saturating_add(OAUTH_REFRESH_SKEW_SECS) < self.expires_at_epoch_secs
+        self.is_fresh_with_margin(now_epoch_secs, OAUTH_REFRESH_SKEW_SECS)
+    }
+
+    /// Returns `true` when the token remains outside `margin_secs` before expiration.
+    pub(crate) const fn is_fresh_with_margin(&self, now_secs: u64, margin_secs: u64) -> bool {
+        now_secs.saturating_add(margin_secs) < self.expires_at_epoch_secs
     }
 
     /// Return the bearer token string.
@@ -803,17 +809,171 @@ impl CachedOAuthToken {
     }
 }
 
-/// Thread-safe in-memory cache for `OAuth2` `client_credentials` bearer tokens with
-/// automatic 30-second pre-expiry refresh.
 #[derive(Debug, Default)]
+struct TokenSlot {
+    cached: RwLock<Option<CachedOAuthToken>>,
+    refresh: AsyncMutex<()>,
+}
+
+/// Bounded per-key `OAuth2` token cache with per-entry async single-flight refresh locks so
+/// fetching one token never blocks callers for other keys.
+#[derive(Debug)]
+pub(crate) struct TokenCache {
+    slots: Mutex<HashMap<String, Arc<TokenSlot>>>,
+    max_entries: usize,
+    refresh_margin_secs: u64,
+}
+
+impl TokenCache {
+    pub(crate) fn new(refresh_margin_secs: u64) -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            max_entries: MAX_OAUTH_CACHE_ENTRIES,
+            refresh_margin_secs,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_entries(refresh_margin_secs: u64, max_entries: usize) -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            max_entries: max_entries.max(1),
+            refresh_margin_secs,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    fn slot_for(&self, key: &str, now_epoch_secs: u64) -> Arc<TokenSlot> {
+        let mut map = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = map.get(key) {
+            return Arc::clone(slot);
+        }
+        if map.len() >= self.max_entries {
+            map.retain(|_, slot| {
+                if Arc::strong_count(slot) > 1 {
+                    return true;
+                }
+                slot.cached.try_read().is_ok_and(|guard| {
+                    guard.as_ref().is_some_and(|tok| {
+                        tok.is_fresh_with_margin(now_epoch_secs, self.refresh_margin_secs)
+                    })
+                })
+            });
+            if map.len() >= self.max_entries {
+                let evict = map
+                    .iter()
+                    .find(|(_, slot)| Arc::strong_count(slot) == 1)
+                    .or_else(|| map.iter().next())
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = evict {
+                    map.remove(&k);
+                }
+            }
+        }
+        let slot = Arc::new(TokenSlot::default());
+        map.insert(key.to_owned(), Arc::clone(&slot));
+        slot
+    }
+
+    /// Return a cached fresh token or execute a single-flight token exchange for `key`.
+    /// When `failed_token` is `Some(bad)`, forces a refresh if the cache still holds `bad`,
+    /// and clears `bad` if the refresh itself fails.
+    pub(crate) async fn get_or_fetch<E, F, Fut>(
+        &self,
+        key: &str,
+        now_epoch_secs: u64,
+        failed_token: Option<&str>,
+        fetch: F,
+    ) -> Result<String, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CachedOAuthToken, E>>,
+    {
+        let slot = self.slot_for(key, now_epoch_secs);
+
+        if failed_token.is_none() {
+            let guard = slot.cached.read().await;
+            if let Some(tok) = guard.as_ref()
+                && tok.is_fresh_with_margin(now_epoch_secs, self.refresh_margin_secs)
+            {
+                return Ok(tok.token().to_owned());
+            }
+        }
+
+        let _refresh_guard = slot.refresh.lock().await;
+        {
+            let guard = slot.cached.read().await;
+            if let Some(tok) = guard.as_ref()
+                && tok.is_fresh_with_margin(now_epoch_secs, self.refresh_margin_secs)
+                && failed_token != Some(tok.token())
+            {
+                return Ok(tok.token().to_owned());
+            }
+        }
+
+        match fetch().await {
+            Ok(fresh) => {
+                let token = fresh.token().to_owned();
+                *slot.cached.write().await = Some(fresh);
+                Ok(token)
+            }
+            Err(err) => {
+                if let Some(bad) = failed_token {
+                    let mut guard = slot.cached.write().await;
+                    if guard.as_ref().is_some_and(|tok| tok.token() == bad) {
+                        *guard = None;
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Clear any cached token for `key`, or only clear it when it still matches `expected`.
+    pub(crate) async fn invalidate(&self, key: &str, expected: Option<&str>) {
+        let slot = {
+            let mut map = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            if expected.is_none() {
+                map.remove(key)
+            } else {
+                map.get(key).cloned()
+            }
+        };
+        if let Some(slot) = slot {
+            let mut guard = slot.cached.write().await;
+            if expected.is_none_or(|bad| guard.as_ref().is_some_and(|tok| tok.token() == bad)) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+/// Thread-safe in-memory cache for `OAuth2` `client_credentials` bearer tokens with
+/// automatic 30-second pre-expiry refresh and per-entry refresh locks.
+#[derive(Debug)]
 pub struct OAuthBearerTokenCache {
-    entries: RwLock<HashMap<String, CachedOAuthToken>>,
+    inner: TokenCache,
+}
+
+impl Default for OAuthBearerTokenCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl OAuthBearerTokenCache {
     /// Construct an empty `OAuthBearerTokenCache`.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: TokenCache::new(OAUTH_REFRESH_SKEW_SECS),
+        }
     }
 
     /// Return a fresh cached token or execute an `OAuth2` `client_credentials` token
@@ -842,26 +1002,18 @@ impl OAuthBearerTokenCache {
             );
         }
         let key = oauth_cache_key(url, cid, secret, scope);
-        {
-            let guard = self.entries.read().await;
-            if let Some(entry) = guard.get(&key)
-                && entry.is_fresh(now_epoch_secs)
-            {
-                return Ok(entry.token.clone());
-            }
-        }
-        let mut guard = self.entries.write().await;
-        if let Some(entry) = guard.get(&key)
-            && entry.is_fresh(now_epoch_secs)
-        {
-            return Ok(entry.token.clone());
-        }
-        let fresh =
-            fetch_oauth2_client_credentials_token(client, url, cid, secret, scope, now_epoch_secs)
-                .await?;
-        let token = fresh.token.clone();
-        guard.insert(key, fresh);
-        Ok(token)
+        self.inner
+            .get_or_fetch(&key, now_epoch_secs, None, || {
+                fetch_oauth2_client_credentials_token(
+                    client,
+                    url,
+                    cid,
+                    secret,
+                    scope,
+                    now_epoch_secs,
+                )
+            })
+            .await
     }
 
     /// Evict any cached token for the given `OAuth2` client tuple.
@@ -878,7 +1030,11 @@ impl OAuthBearerTokenCache {
             client_secret.trim(),
             scope,
         );
-        self.entries.write().await.remove(&key);
+        self.inner.invalidate(&key, None).await;
+    }
+
+    async fn invalidate_if_matches(&self, key: &str, rejected_token: &str) {
+        self.inner.invalidate(key, Some(rejected_token)).await;
     }
 }
 
@@ -968,7 +1124,7 @@ async fn fetch_oauth2_client_credentials_token(
     parse_oauth2_token_response(&body, now_epoch_secs)
 }
 
-fn parse_oauth2_token_response(
+pub(crate) fn parse_oauth2_token_response(
     body: &[u8],
     now_epoch_secs: u64,
 ) -> Result<CachedOAuthToken, String> {
@@ -995,14 +1151,14 @@ async fn resolve_oauthbearer_token(
     config: &KafkaSaslConfig,
     cache: &OAuthBearerTokenCache,
     now_epoch_secs: u64,
-) -> io::Result<String> {
+) -> io::Result<(String, Option<String>)> {
     if let Some(tok) = config
         .oauth_token
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty())
     {
-        return Ok(tok.to_owned());
+        return Ok((tok.to_owned(), None));
     }
     if let Some(url) = config
         .oauth_token_url
@@ -1014,7 +1170,7 @@ async fn resolve_oauthbearer_token(
         let client_secret = config.oauth_client_secret.as_deref().unwrap_or("");
         let http_client = build_http_client(&config.tls, false)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        return cache
+        let token = cache
             .get_or_fetch_client_credentials(
                 &http_client,
                 url,
@@ -1024,11 +1180,18 @@ async fn resolve_oauthbearer_token(
                 now_epoch_secs,
             )
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e));
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+        let key = oauth_cache_key(
+            url,
+            client_id.trim(),
+            client_secret.trim(),
+            config.oauth_scope.as_deref(),
+        );
+        return Ok((token, Some(key)));
     }
     let pw = config.password.trim();
     if !pw.is_empty() {
-        return Ok(pw.to_owned());
+        return Ok((pw.to_owned(), None));
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -1306,7 +1469,7 @@ where
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
-fn percent_encode_rfc3986(raw: &str) -> String {
+pub(crate) fn percent_encode_rfc3986(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for &b in raw.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -1326,7 +1489,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         let _ = write!(out, "{b:02x}");
@@ -1366,7 +1529,7 @@ fn format_amz_date(epoch_secs: u64) -> String {
     format!("{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z")
 }
 
-fn current_epoch_secs() -> u64 {
+pub(crate) fn current_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -1443,7 +1606,7 @@ where
             .await
         }
         SaslMechanism::OAuthBearer => {
-            let token =
+            let (token, cache_key) =
                 resolve_oauthbearer_token(config, providers.oauth_cache, providers.now_epoch_secs)
                     .await?;
             let initial = encode_oauthbearer_initial_response(&token, &config.oauth_extensions)
@@ -1454,8 +1617,27 @@ where
             push_kafka_bytes(&mut auth_body, &initial);
             *corr_id = corr_id.wrapping_add(1);
             let resp = kafka_auth_rpc(stream, 36, 1, *corr_id, client_id, &auth_body).await?;
-            let challenge = parse_sasl_authenticate_response(&resp)?;
+            let challenge = match parse_sasl_authenticate_response(&resp) {
+                Ok(challenge) => challenge,
+                Err(err) => {
+                    if err.kind() == io::ErrorKind::PermissionDenied
+                        && let Some(key) = cache_key.as_deref()
+                    {
+                        providers
+                            .oauth_cache
+                            .invalidate_if_matches(key, &token)
+                            .await;
+                    }
+                    return Err(err);
+                }
+            };
             if !challenge.is_empty() {
+                if let Some(key) = cache_key.as_deref() {
+                    providers
+                        .oauth_cache
+                        .invalidate_if_matches(key, &token)
+                        .await;
+                }
                 // RFC 7628 §3.2.2: acknowledge non-empty JSON error challenge with single 0x01 byte.
                 let detail = String::from_utf8_lossy(&challenge).into_owned();
                 let mut ack_body = Vec::with_capacity(5);
@@ -3183,5 +3365,321 @@ mod tests {
 
         broker.await.unwrap();
         sts_srv.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn oauth_cache_uses_per_entry_locks_without_blocking_other_clusters() {
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (ent_s, rel_s) = (Arc::clone(&entered), Arc::clone(&release));
+        let (first_hits, second_hits, third_hits) = (
+            Arc::clone(&hits_a),
+            Arc::clone(&hits_b),
+            Arc::clone(&hits_c),
+        );
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (ent, rel) = (Arc::clone(&ent_s), Arc::clone(&rel_s));
+                let (ha, hb, hc) = (
+                    Arc::clone(&first_hits),
+                    Arc::clone(&second_hits),
+                    Arc::clone(&third_hits),
+                );
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let (ent, rel) = (Arc::clone(&ent), Arc::clone(&rel));
+                        let (ha, hb, hc) = (Arc::clone(&ha), Arc::clone(&hb), Arc::clone(&hc));
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let _ = req.into_body().collect().await;
+                            let body = match path.as_str() {
+                                "/idp-a" => {
+                                    let n = ha.fetch_add(1, Ordering::SeqCst) + 1;
+                                    ent.notify_one();
+                                    rel.notified().await;
+                                    format!(
+                                        "{{\"access_token\":\"tok-a-{n}\",\"expires_in\":3600}}"
+                                    )
+                                }
+                                "/idp-b" => {
+                                    let n = hb.fetch_add(1, Ordering::SeqCst) + 1;
+                                    format!(
+                                        "{{\"access_token\":\"tok-b-{n}\",\"expires_in\":3600}}"
+                                    )
+                                }
+                                _ => {
+                                    let n = hc.fetch_add(1, Ordering::SeqCst) + 1;
+                                    format!(
+                                        "{{\"access_token\":\"tok-c-{n}\",\"expires_in\":3600}}"
+                                    )
+                                }
+                            };
+                            Ok::<_, Infallible>(
+                                http::Response::builder()
+                                    .status(200)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let cli = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+        let cache = Arc::new(OAuthBearerTokenCache::new());
+        let url_a = format!("http://{addr}/idp-a");
+        let url_b = format!("http://{addr}/idp-b");
+        let url_c = format!("http://{addr}/idp-c");
+
+        // Pre-populate cluster B so it has a fresh cached token.
+        let tok_b0 = cache
+            .get_or_fetch_client_credentials(&cli, &url_b, "cid-b", "sec-b", None, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(tok_b0, "tok-b-1");
+
+        // Start two concurrent fetches for cluster A; the first pauses inside HTTP I/O.
+        let (c1, cli1, ua1) = (Arc::clone(&cache), cli.clone(), url_a.clone());
+        let t1 = tokio::spawn(async move {
+            c1.get_or_fetch_client_credentials(&cli1, &ua1, "cid-a", "sec-a", None, 1_000)
+                .await
+        });
+        entered.notified().await;
+
+        let (c2, cli2, ua2) = (Arc::clone(&cache), cli.clone(), url_a.clone());
+        let t2 = tokio::spawn(async move {
+            c2.get_or_fetch_client_credentials(&cli2, &ua2, "cid-a", "sec-a", None, 1_000)
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        // While cluster A is stalled in HTTP I/O, both a cached read for cluster B and a fresh
+        // fetch for cluster C must complete immediately without blocking.
+        let tok_b1 = tokio::time::timeout(
+            Duration::from_secs(1),
+            cache.get_or_fetch_client_credentials(&cli, &url_b, "cid-b", "sec-b", None, 1_000),
+        )
+        .await
+        .expect("cluster B cache hit blocked on cluster A token fetch")
+        .unwrap();
+        assert_eq!(tok_b1, "tok-b-1");
+
+        let third_token = tokio::time::timeout(
+            Duration::from_secs(1),
+            cache.get_or_fetch_client_credentials(&cli, &url_c, "cid-c", "sec-c", None, 1_000),
+        )
+        .await
+        .expect("cluster C fresh fetch blocked on cluster A token fetch")
+        .unwrap();
+        assert_eq!(third_token, "tok-c-1");
+
+        release.notify_one();
+        assert_eq!(t1.await.unwrap().unwrap(), "tok-a-1");
+        assert_eq!(t2.await.unwrap().unwrap(), "tok-a-1");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_c.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn oauthbearer_invalidates_cached_token_on_broker_rejection() {
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&token_hits);
+        let oauth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oauth_addr = oauth_listener.local_addr().unwrap();
+        let oauth_srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = oauth_listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                            let body = format!(
+                                "{{\"access_token\":\"revoked-flow-{n}\",\"expires_in\":3600}}"
+                            );
+                            Ok::<_, Infallible>(
+                                http::Response::builder()
+                                    .status(200)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let kafka_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kafka_addr = kafka_listener.local_addr().unwrap();
+        let broker = tokio::spawn(async move {
+            let mut hs = Vec::new();
+            hs.extend_from_slice(&0i16.to_be_bytes());
+            hs.extend_from_slice(&1i32.to_be_bytes());
+            push_kafka_str(&mut hs, "OAUTHBEARER");
+
+            // Conn 1: broker rejects token 1 with non-zero error_code (58).
+            let (mut s1, _) = kafka_listener.accept().await.unwrap();
+            let (_, _, corr, _) = read_kafka_frame(&mut s1).await.unwrap();
+            write_kafka_resp(&mut s1, corr, &hs).await;
+            let (_, _, corr, body) = read_kafka_frame(&mut s1).await.unwrap();
+            assert_eq!(
+                extract_kafka_auth_bytes(&body),
+                b"n,,\x01auth=Bearer revoked-flow-1\x01\x01"
+            );
+            write_kafka_resp(
+                &mut s1,
+                corr,
+                &build_sasl_auth_v1_resp(58, Some("token revoked"), b"", 0),
+            )
+            .await;
+
+            // Conn 2: client must fetch token 2; broker rejects it via RFC 7628 JSON challenge.
+            let (mut s2, _) = kafka_listener.accept().await.unwrap();
+            let (_, _, corr, _) = read_kafka_frame(&mut s2).await.unwrap();
+            write_kafka_resp(&mut s2, corr, &hs).await;
+            let (_, _, corr, body) = read_kafka_frame(&mut s2).await.unwrap();
+            assert_eq!(
+                extract_kafka_auth_bytes(&body),
+                b"n,,\x01auth=Bearer revoked-flow-2\x01\x01"
+            );
+            write_kafka_resp(
+                &mut s2,
+                corr,
+                &build_sasl_auth_v1_resp(0, None, br#"{"status":"invalid_token"}"#, 0),
+            )
+            .await;
+            let (_, _, corr, ack) = read_kafka_frame(&mut s2).await.unwrap();
+            assert_eq!(extract_kafka_auth_bytes(&ack), b"\x01");
+            write_kafka_resp(
+                &mut s2,
+                corr,
+                &build_sasl_auth_v1_resp(58, Some("invalid_token"), b"", 0),
+            )
+            .await;
+
+            // Conn 3 & 4: client fetches token 3 once, broker accepts, and Conn 4 reuses token 3.
+            for _ in 0..2 {
+                let (mut s, _) = kafka_listener.accept().await.unwrap();
+                let (_, _, corr, _) = read_kafka_frame(&mut s).await.unwrap();
+                write_kafka_resp(&mut s, corr, &hs).await;
+                let (_, _, corr, body) = read_kafka_frame(&mut s).await.unwrap();
+                assert_eq!(
+                    extract_kafka_auth_bytes(&body),
+                    b"n,,\x01auth=Bearer revoked-flow-3\x01\x01"
+                );
+                write_kafka_resp(
+                    &mut s,
+                    corr,
+                    &build_sasl_auth_v1_resp(0, None, b"", 3_600_000),
+                )
+                .await;
+            }
+        });
+
+        let cache = OAuthBearerTokenCache::new();
+        let aws_provider = AwsCredentialProvider::new();
+        let aws_endpoints = AwsAuthEndpoints::default();
+        let role_cache = AwsRoleCredCache::default();
+        let providers = AwsMskAuthProviders {
+            oauth_cache: &cache,
+            aws_provider: &aws_provider,
+            aws_endpoints: &aws_endpoints,
+            role_cache: &role_cache,
+            now_epoch_secs: 10_000,
+            env_fn: |_: &str| None,
+        };
+        let cfg = KafkaSaslConfig {
+            mechanism: SaslMechanism::OAuthBearer,
+            oauth_token_url: Some(format!("http://{oauth_addr}/token")),
+            oauth_client_id: Some("cid".to_owned()),
+            oauth_client_secret: Some("sec".to_owned()),
+            ..KafkaSaslConfig::default()
+        };
+
+        // 1: non-zero error_code invalidates cached token 1.
+        let mut s1 = TcpStream::connect(kafka_addr).await.unwrap();
+        let mut c1 = 0;
+        let e1 = authenticate_kafka_sasl_with_providers(&mut s1, "cli", &cfg, &mut c1, &providers)
+            .await
+            .unwrap_err();
+        assert_eq!(e1.kind(), io::ErrorKind::PermissionDenied);
+
+        // 2: RFC 7628 challenge invalidates cached token 2.
+        let mut s2 = TcpStream::connect(kafka_addr).await.unwrap();
+        let mut c2 = 0;
+        let e2 = authenticate_kafka_sasl_with_providers(&mut s2, "cli", &cfg, &mut c2, &providers)
+            .await
+            .unwrap_err();
+        assert_eq!(e2.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e2.to_string().contains("invalid_token"));
+
+        // 3 & 4: fresh token 3 succeeds and stays cached for Conn 4.
+        for _ in 0..2 {
+            let mut s = TcpStream::connect(kafka_addr).await.unwrap();
+            let mut c = 0;
+            authenticate_kafka_sasl_with_providers(&mut s, "cli", &cfg, &mut c, &providers)
+                .await
+                .unwrap();
+        }
+        assert_eq!(token_hits.load(Ordering::SeqCst), 3);
+
+        // Stale rejection for an older token must not evict the newer cached token 3.
+        let key = oauth_cache_key(&format!("http://{oauth_addr}/token"), "cid", "sec", None);
+        cache.invalidate_if_matches(&key, "revoked-flow-1").await;
+        let cli = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+        let still_tok3 = cache
+            .get_or_fetch_client_credentials(
+                &cli,
+                &format!("http://{oauth_addr}/token"),
+                "cid",
+                "sec",
+                None,
+                10_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(still_tok3, "revoked-flow-3");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 3);
+
+        broker.await.unwrap();
+        oauth_srv.abort();
     }
 }

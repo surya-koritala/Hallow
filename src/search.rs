@@ -17,8 +17,9 @@ use crate::search_index::{BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, RegexNeed
 use crate::sources::mini_json;
 use crate::wire::{read_fixed64, read_len_delimited, read_tag, read_varint, skip_field};
 use crate::word_index::{
-    CHUNK_ROWS, Phrase, WORD_INDEX_META_KEY, WORD_INDEX_META_KEY_V2, WordIndexLayout,
-    WordIndexVersion, service_key, trace_id_key,
+    CHUNK_ROWS, Phrase, WORD_INDEX_ATTRS_META_KEY, WORD_INDEX_META_KEY, WORD_INDEX_META_KEY_V2,
+    WordIndexLayout, WordIndexVersion, for_each_word, for_each_word_v2, is_word_byte, service_key,
+    trace_id_key,
 };
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, TimestampNanosecondType};
@@ -46,7 +47,7 @@ use parquet::file::statistics::Statistics;
 use regex_automata::{Input, meta::Regex};
 use serde::Deserialize;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::ops::Range;
@@ -64,7 +65,25 @@ const MAX_TOP_K: usize = 1_000;
 const DEFAULT_MAX_FILES: usize = 10_000;
 const HARD_MAX_FILES: usize = 100_000;
 const MAX_AGG_BUCKETS: usize = 65_536;
+const MAX_GROUP_KEYS: usize = 100_000;
+const OTHER_GROUP_KEY: &str = "other";
+const MAX_GROUP_BY_FIELDS: usize = 3;
+const EXACT_DISTINCT_LIMIT: usize = 4_096;
+/// Global cap on exact distinct hashes across all groups of one query (~2 MiB).
+const MAX_TOTAL_EXACT_DISTINCT: usize = 262_144;
+const DISTINCT_HLL_P: u32 = 10;
+const DISTINCT_HLL_M: usize = 1 << DISTINCT_HLL_P;
+const DISTINCT_HLL_MASK: u64 = (DISTINCT_HLL_M as u64) - 1;
+const MAX_DISTINCT_B64_LEN: usize = 65_536;
+const MAX_CONDITIONS: usize = 64;
+const MAX_AGGS_PER_STATS: usize = 16;
+const MAX_FIELDS_SELECTED: usize = 64;
+const DEFAULT_TOP_RARE_LIMIT: usize = 10;
+const MAX_JSON_DEPTH: usize = 32;
 const MAX_RESERVOIR_SAMPLES: usize = 4_096;
+const DEFAULT_AGG_MEMORY_BUDGET: u64 = 128 * 1024 * 1024;
+const SMALL_DISTINCT_LIMIT: usize = 16;
+const EXACT_DISTINCT_ENTRY_BYTES: usize = 16;
 const OVERFLOW_BUCKET_KEY: &str = "__overflow__";
 const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_TIMECHART_SPAN_NS: u64 = 300_000_000_000;
@@ -183,8 +202,17 @@ impl SearchRequest {
                 .map_err(|e| format!("invalid search body_regex: {e}"))?;
         }
         let _ = GroupBy::parse(&self.group_by)?;
-        if !self.query.trim().is_empty() {
-            let _ = parse_pipe_query(&self.query)?;
+        let pipe = if self.query.trim().is_empty() {
+            None
+        } else {
+            Some(parse_pipe_query(&self.query)?)
+        };
+        let eff_limit = effective_hit_limit_for_pipe(self.limit, pipe.as_ref());
+        if self.offset.saturating_add(eff_limit) > MAX_LIMIT {
+            return Err(format!(
+                "offset + limit ({} + {eff_limit}) exceeds maximum kept hits ({MAX_LIMIT})",
+                self.offset
+            ));
         }
         Ok(())
     }
@@ -252,6 +280,654 @@ impl SearchRequest {
     }
 }
 
+/// Typed value of a dynamic or selected field on a [`SearchHit`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SearchFieldValue {
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Null,
+}
+
+impl SearchFieldValue {
+    #[allow(clippy::cast_precision_loss)]
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Int(n) => Some(*n as f64),
+            Self::Float(f) => f.is_finite().then_some(*f),
+            Self::Str(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+            Self::Bool(_) | Self::Null => None,
+        }
+    }
+
+    fn as_display_string(&self) -> Cow<'_, str> {
+        match self {
+            Self::Str(s) => Cow::Borrowed(s),
+            Self::Int(n) => Cow::Owned(n.to_string()),
+            Self::Float(f) => {
+                if f.is_finite() {
+                    Cow::Owned(f.to_string())
+                } else {
+                    Cow::Borrowed("null")
+                }
+            }
+            Self::Bool(true) => Cow::Borrowed("true"),
+            Self::Bool(false) => Cow::Borrowed("false"),
+            Self::Null => Cow::Borrowed("null"),
+        }
+    }
+
+    fn as_group_key(&self) -> String {
+        match self {
+            Self::Null => "(none)".to_owned(),
+            Self::Str(s) if s.is_empty() => "(none)".to_owned(),
+            other => other.as_display_string().into_owned(),
+        }
+    }
+
+    fn to_sort_key(&self) -> DynSortKey {
+        match self {
+            Self::Int(n) => DynSortKey::Int(*n),
+            Self::Float(f) if f.is_finite() => {
+                let norm = if f.to_bits() == (-0.0_f64).to_bits() {
+                    0.0
+                } else {
+                    *f
+                };
+                DynSortKey::Float(norm)
+            }
+            Self::Bool(b) => DynSortKey::Str(if *b { "true" } else { "false" }.to_owned()),
+            Self::Str(s) => DynSortKey::Str(s.clone()),
+            Self::Null | Self::Float(_) => DynSortKey::Missing,
+        }
+    }
+
+    fn write_json(&self, out: &mut String) {
+        match self {
+            Self::Str(s) => push_json_str(out, s),
+            Self::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Float(f) => write_json_f64(out, *f),
+            Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Self::Null => out.push_str("null"),
+        }
+    }
+
+    fn from_json_slice(raw: &[u8]) -> Option<Self> {
+        let v = raw.trim_ascii();
+        if v.is_empty() {
+            return None;
+        }
+        if v == b"null" {
+            return Some(Self::Null);
+        }
+        if v == b"true" {
+            return Some(Self::Bool(true));
+        }
+        if v == b"false" {
+            return Some(Self::Bool(false));
+        }
+        if v.starts_with(b"\"") {
+            return Some(Self::Str(mini_json::value_as_string(v)));
+        }
+        if v.starts_with(b"{") || v.starts_with(b"[") {
+            return Some(Self::Str(String::from_utf8_lossy(v).into_owned()));
+        }
+        let s = std::str::from_utf8(v).ok()?;
+        if let Ok(n) = s.parse::<i64>() {
+            return Some(Self::Int(n));
+        }
+        let f = s.parse::<f64>().ok()?;
+        if f.is_finite() {
+            Some(Self::Float(f))
+        } else {
+            Some(Self::Null)
+        }
+    }
+}
+
+/// Whether a `distinct(...)` aggregation was computed exactly or with a sketch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistinctMode {
+    Exact,
+    Sketch,
+}
+
+impl DistinctMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Sketch => "sketch",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "exact" => Some(Self::Exact),
+            "sketch" => Some(Self::Sketch),
+            _ => None,
+        }
+    }
+}
+
+/// Strict total-order sort key across numeric, text, and missing dynamic field values.
+#[derive(Debug, Clone)]
+enum DynSortKey {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Missing,
+}
+
+/// Exact mathematical order between an `i64` and a finite `f64` (guarantees transitivity).
+#[allow(clippy::cast_possible_truncation)]
+fn cmp_i64_f64(i: i64, f: f64) -> std::cmp::Ordering {
+    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0;
+    const MAX_I64_EXCL_F64: f64 = 9_223_372_036_854_775_808.0;
+    if f < MIN_I64_F64 {
+        return std::cmp::Ordering::Greater;
+    }
+    if f >= MAX_I64_EXCL_F64 {
+        return std::cmp::Ordering::Less;
+    }
+    let trunc = f.trunc();
+    let ti = trunc as i64;
+    i.cmp(&ti).then_with(|| 0.0_f64.total_cmp(&(f - trunc)))
+}
+
+impl DynSortKey {
+    fn from_u64(v: u64) -> Self {
+        if let Ok(i) = i64::try_from(v) {
+            Self::Int(i)
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            Self::Float(v as f64)
+        }
+    }
+
+    fn cmp_directed(&self, other: &Self, descending: bool) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Missing, Self::Missing) => std::cmp::Ordering::Equal,
+            (Self::Missing, _) => std::cmp::Ordering::Greater,
+            (_, Self::Missing) => std::cmp::Ordering::Less,
+            _ => {
+                let ord = match (self, other) {
+                    (Self::Int(a), Self::Int(b)) => a.cmp(b),
+                    (Self::Float(a), Self::Float(b)) => a.total_cmp(b),
+                    (Self::Int(a), Self::Float(b)) => cmp_i64_f64(*a, *b),
+                    (Self::Float(a), Self::Int(b)) => cmp_i64_f64(*b, *a).reverse(),
+                    (Self::Int(_) | Self::Float(_), Self::Str(_)) => std::cmp::Ordering::Less,
+                    (Self::Str(_), Self::Int(_) | Self::Float(_)) => std::cmp::Ordering::Greater,
+                    (Self::Str(a), Self::Str(b)) => a.cmp(b),
+                    (Self::Missing, _) | (_, Self::Missing) => std::cmp::Ordering::Equal,
+                };
+                if descending { ord.reverse() } else { ord }
+            }
+        }
+    }
+}
+
+fn distinct_hash64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ (bytes.len() as u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        h ^= word;
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
+    }
+    for &b in chunks.remainder() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn hll_observe(regs: &mut [u8; DISTINCT_HLL_M], hash: u64) {
+    let idx = (hash & DISTINCT_HLL_MASK) as usize;
+    let rem = hash >> DISTINCT_HLL_P;
+    let lz = rem.leading_zeros().saturating_sub(DISTINCT_HLL_P);
+    let rho = (lz + 1).min(64 - DISTINCT_HLL_P + 1) as u8;
+    if rho > regs[idx] {
+        regs[idx] = rho;
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn hll_estimate(regs: &[u8; DISTINCT_HLL_M]) -> u64 {
+    let m = DISTINCT_HLL_M as f64;
+    let alpha_m = 0.7213 / (1.0 + 1.079 / m);
+    let mut sum = 0.0_f64;
+    let mut zeros = 0_u32;
+    for &r in regs {
+        if r == 0 {
+            zeros += 1;
+        }
+        sum += 2.0_f64.powi(-i32::from(r));
+    }
+    let raw = alpha_m * m * m / sum;
+    let est = if raw <= 2.5 * m && zeros > 0 {
+        m * (m / f64::from(zeros)).ln()
+    } else {
+        raw
+    };
+    est.round().max(0.0) as u64
+}
+
+const DISTINCT_B64_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn distinct_b64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(DISTINCT_B64_TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(DISTINCT_B64_TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(DISTINCT_B64_TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(DISTINCT_B64_TABLE[(n & 63) as usize] as char);
+    }
+    let rem = chunks.remainder();
+    match rem.len() {
+        1 => {
+            let n = u32::from(rem[0]) << 16;
+            out.push(DISTINCT_B64_TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(DISTINCT_B64_TABLE[((n >> 12) & 63) as usize] as char);
+        }
+        2 => {
+            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+            out.push(DISTINCT_B64_TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(DISTINCT_B64_TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(DISTINCT_B64_TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        _ => {}
+    }
+    out
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn distinct_b64_decode(input: &str) -> Option<Vec<u8>> {
+    if input.len() > MAX_DISTINCT_B64_LEN {
+        return None;
+    }
+    let mut out = Vec::with_capacity((input.len() / 4) * 3 + 3);
+    let mut acc = 0_u32;
+    let mut bits = 0_u32;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val: u32 = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a' + 26),
+            b'0'..=b'9' => u32::from(b - b'0' + 52),
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn distinct_zstd_decompress_max(raw: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut dec = zstd::stream::read::Decoder::new(raw).ok()?;
+    let mut out = Vec::with_capacity(raw.len().min(max_bytes));
+    let limit = u64::try_from(max_bytes.saturating_add(1)).ok()?;
+    dec.by_ref().take(limit).read_to_end(&mut out).ok()?;
+    if out.len() > max_bytes {
+        return None;
+    }
+    Some(out)
+}
+
+/// Single byte budget shared across all aggregation state of one query.
+#[derive(Debug, Clone, Copy)]
+struct QueryMemoryBudget {
+    used: usize,
+    limit: usize,
+    exhausted: bool,
+}
+
+impl QueryMemoryBudget {
+    fn new(limit_bytes: u64) -> Self {
+        Self {
+            used: 0,
+            limit: usize::try_from(limit_bytes).unwrap_or(usize::MAX).max(1),
+            exhausted: false,
+        }
+    }
+
+    const fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    fn try_alloc(&mut self, bytes: usize) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        let next = self.used.saturating_add(bytes);
+        if next > self.limit {
+            self.exhausted = true;
+            return false;
+        }
+        self.used = next;
+        true
+    }
+
+    fn release(&mut self, bytes: usize) {
+        self.used = self.used.saturating_sub(bytes);
+    }
+
+    fn exhausted_error(&self) -> String {
+        format!(
+            "search memory budget ({} bytes) exceeded during query aggregation; narrow the query or increase search.memory_budget",
+            self.limit
+        )
+    }
+}
+
+/// Exact distinct counter up to [`EXACT_DISTINCT_LIMIT`], promoting losslessly to a sketch.
+#[derive(Debug, Clone)]
+enum DistinctState {
+    Small(Vec<u64>),
+    Exact(HashSet<u64>),
+    Sketch(Box<[u8; DISTINCT_HLL_M]>),
+}
+
+impl Default for DistinctState {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl DistinctState {
+    fn observe_bytes(
+        &mut self,
+        bytes: &[u8],
+        exact_budget: &mut usize,
+        mem: &mut QueryMemoryBudget,
+    ) {
+        self.observe_hash(distinct_hash64(bytes), exact_budget, mem);
+    }
+
+    fn observe_hash(&mut self, h: u64, exact_budget: &mut usize, mem: &mut QueryMemoryBudget) {
+        if mem.is_exhausted() {
+            return;
+        }
+        match self {
+            Self::Small(v) => {
+                if v.contains(&h) {
+                    return;
+                }
+                if v.len() < SMALL_DISTINCT_LIMIT {
+                    if v.len() == v.capacity() {
+                        let next_cap = if v.capacity() == 0 {
+                            4
+                        } else {
+                            (v.capacity() * 2).min(SMALL_DISTINCT_LIMIT)
+                        };
+                        let delta = (next_cap - v.capacity()) * std::mem::size_of::<u64>();
+                        if !mem.try_alloc(delta) {
+                            return;
+                        }
+                        v.reserve_exact(next_cap - v.len());
+                    }
+                    v.push(h);
+                    return;
+                }
+                let old_bytes = v.capacity() * std::mem::size_of::<u64>();
+                if *exact_budget + v.len() < MAX_TOTAL_EXACT_DISTINCT {
+                    let new_bytes = (v.len() + 1) * EXACT_DISTINCT_ENTRY_BYTES;
+                    if !mem.try_alloc(new_bytes.saturating_sub(old_bytes)) {
+                        return;
+                    }
+                    let old = std::mem::take(v);
+                    let mut set = HashSet::with_capacity(old.len() + 16);
+                    for x in old {
+                        set.insert(x);
+                    }
+                    set.insert(h);
+                    *exact_budget += set.len();
+                    *self = Self::Exact(set);
+                } else {
+                    if !mem.try_alloc(DISTINCT_HLL_M.saturating_sub(old_bytes)) {
+                        return;
+                    }
+                    let old = std::mem::take(v);
+                    let mut regs = Box::new([0_u8; DISTINCT_HLL_M]);
+                    for x in old {
+                        hll_observe(&mut regs, x);
+                    }
+                    hll_observe(&mut regs, h);
+                    *self = Self::Sketch(regs);
+                }
+            }
+            Self::Exact(set) => {
+                if set.contains(&h) {
+                    return;
+                }
+                if set.len() < EXACT_DISTINCT_LIMIT && *exact_budget < MAX_TOTAL_EXACT_DISTINCT {
+                    if !mem.try_alloc(EXACT_DISTINCT_ENTRY_BYTES) {
+                        return;
+                    }
+                    set.insert(h);
+                    *exact_budget += 1;
+                    return;
+                }
+                let old_bytes = set.len() * EXACT_DISTINCT_ENTRY_BYTES;
+                if DISTINCT_HLL_M > old_bytes {
+                    if !mem.try_alloc(DISTINCT_HLL_M - old_bytes) {
+                        return;
+                    }
+                } else {
+                    mem.release(old_bytes - DISTINCT_HLL_M);
+                }
+                let old = std::mem::take(set);
+                *exact_budget = exact_budget.saturating_sub(old.len());
+                let mut regs = Box::new([0_u8; DISTINCT_HLL_M]);
+                for x in old {
+                    hll_observe(&mut regs, x);
+                }
+                hll_observe(&mut regs, h);
+                *self = Self::Sketch(regs);
+            }
+            Self::Sketch(regs) => hll_observe(regs, h),
+        }
+    }
+
+    fn promote_to_sketch(&mut self, exact_budget: &mut usize, mem: &mut QueryMemoryBudget) -> bool {
+        match self {
+            Self::Small(v) => {
+                let old_bytes = v.capacity() * std::mem::size_of::<u64>();
+                if !mem.try_alloc(DISTINCT_HLL_M.saturating_sub(old_bytes)) {
+                    return false;
+                }
+                let old = std::mem::take(v);
+                let mut regs = Box::new([0_u8; DISTINCT_HLL_M]);
+                for x in old {
+                    hll_observe(&mut regs, x);
+                }
+                *self = Self::Sketch(regs);
+                true
+            }
+            Self::Exact(set) => {
+                let old_bytes = set.len() * EXACT_DISTINCT_ENTRY_BYTES;
+                if DISTINCT_HLL_M > old_bytes {
+                    if !mem.try_alloc(DISTINCT_HLL_M - old_bytes) {
+                        return false;
+                    }
+                } else {
+                    mem.release(old_bytes - DISTINCT_HLL_M);
+                }
+                let old = std::mem::take(set);
+                *exact_budget = exact_budget.saturating_sub(old.len());
+                let mut regs = Box::new([0_u8; DISTINCT_HLL_M]);
+                for x in old {
+                    hll_observe(&mut regs, x);
+                }
+                *self = Self::Sketch(regs);
+                true
+            }
+            Self::Sketch(_) => true,
+        }
+    }
+
+    fn merge(&mut self, other: Self, exact_budget: &mut usize, mem: &mut QueryMemoryBudget) {
+        if mem.is_exhausted() {
+            return;
+        }
+        match other {
+            Self::Small(v) => {
+                for h in v {
+                    self.observe_hash(h, exact_budget, mem);
+                    if mem.is_exhausted() {
+                        return;
+                    }
+                }
+            }
+            Self::Exact(set) => {
+                for h in set {
+                    self.observe_hash(h, exact_budget, mem);
+                    if mem.is_exhausted() {
+                        return;
+                    }
+                }
+            }
+            Self::Sketch(other_regs) => {
+                if !self.promote_to_sketch(exact_budget, mem) {
+                    return;
+                }
+                if let Self::Sketch(regs) = self {
+                    for (dst, &src) in regs.iter_mut().zip(other_regs.iter()) {
+                        if src > *dst {
+                            *dst = src;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn count(&self) -> u64 {
+        match self {
+            Self::Small(v) => v.len() as u64,
+            Self::Exact(set) => set.len() as u64,
+            Self::Sketch(regs) => hll_estimate(regs),
+        }
+    }
+
+    const fn mode(&self) -> DistinctMode {
+        match self {
+            Self::Small(_) | Self::Exact(_) => DistinctMode::Exact,
+            Self::Sketch(_) => DistinctMode::Sketch,
+        }
+    }
+
+    fn encode(&self) -> String {
+        match self {
+            Self::Small(v) => {
+                let mut hashes = v.clone();
+                hashes.sort_unstable();
+                let mut raw = Vec::with_capacity(hashes.len() * 8);
+                for h in hashes {
+                    raw.extend_from_slice(&h.to_le_bytes());
+                }
+                encode_distinct_bytes("er", "ez", &raw)
+            }
+            Self::Exact(set) => {
+                let mut hashes: Vec<u64> = set.iter().copied().collect();
+                hashes.sort_unstable();
+                let mut raw = Vec::with_capacity(hashes.len() * 8);
+                for h in hashes {
+                    raw.extend_from_slice(&h.to_le_bytes());
+                }
+                encode_distinct_bytes("er", "ez", &raw)
+            }
+            Self::Sketch(regs) => encode_distinct_bytes("sr", "sz", regs.as_slice()),
+        }
+    }
+
+    fn decode(encoded: &str) -> Option<Self> {
+        let (tag, b64) = encoded.split_once(':')?;
+        let payload = distinct_b64_decode(b64)?;
+        match tag {
+            "er" | "ez" => {
+                let max_bytes = EXACT_DISTINCT_LIMIT * 8;
+                let raw = if tag == "ez" {
+                    distinct_zstd_decompress_max(&payload, max_bytes)?
+                } else {
+                    if payload.len() > max_bytes {
+                        return None;
+                    }
+                    payload
+                };
+                if !raw.len().is_multiple_of(8) {
+                    return None;
+                }
+                let n = raw.len() / 8;
+                if n <= 16 {
+                    let mut v = Vec::with_capacity(n);
+                    for chunk in raw.chunks_exact(8) {
+                        let h = u64::from_le_bytes([
+                            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                            chunk[7],
+                        ]);
+                        if !v.contains(&h) {
+                            v.push(h);
+                        }
+                    }
+                    Some(Self::Small(v))
+                } else {
+                    let mut set = HashSet::with_capacity(n);
+                    for chunk in raw.chunks_exact(8) {
+                        set.insert(u64::from_le_bytes([
+                            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                            chunk[7],
+                        ]));
+                    }
+                    Some(Self::Exact(set))
+                }
+            }
+            "sr" | "sz" => {
+                let raw = if tag == "sz" {
+                    distinct_zstd_decompress_max(&payload, DISTINCT_HLL_M)?
+                } else {
+                    payload
+                };
+                let regs: Box<[u8; DISTINCT_HLL_M]> = raw.into_boxed_slice().try_into().ok()?;
+                Some(Self::Sketch(regs))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn encode_distinct_bytes(raw_tag: &str, zstd_tag: &str, raw: &[u8]) -> String {
+    if raw.len() >= 128
+        && let Ok(compressed) = zstd::stream::encode_all(raw, 1)
+        && compressed.len() < raw.len()
+    {
+        return format!("{zstd_tag}:{}", distinct_b64_encode(&compressed));
+    }
+    format!("{raw_tag}:{}", distinct_b64_encode(raw))
+}
+
 /// Single matched log record, trace span, or metric datapoint returned by a Cold Lake search.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchHit {
@@ -270,6 +946,8 @@ pub struct SearchHit {
     pub metric_value: Option<f64>,
     pub attributes_json: String,
     pub source_file: String,
+    /// Selected or dynamic field values populated when `| fields ...` is used.
+    pub fields: Vec<(String, SearchFieldValue)>,
 }
 
 /// Aggregated top-K bucket produced when `group_by` is configured.
@@ -289,6 +967,10 @@ pub struct StatsRow {
     pub count: u64,
     /// How many rows had a number, for each entry of `values`. Empty if all `count` rows had one.
     pub value_counts: Vec<u64>,
+    /// Whether each `distinct(...)` column was exact or a sketch. Empty when unused.
+    pub distinct_modes: Vec<(String, DistinctMode)>,
+    /// Serialized `distinct(...)` state for distributed shard merging. Empty when unused.
+    pub(crate) distinct_sketches: Vec<(String, String)>,
 }
 
 impl StatsRow {
@@ -316,6 +998,10 @@ pub struct TimechartBucket {
     pub value: f64,
     /// How many rows had a number, if not all `count` rows had one.
     pub value_count: Option<u64>,
+    /// Exact or sketch mode when `timechart` aggregates with `distinct(...)`.
+    pub distinct_mode: Option<DistinctMode>,
+    /// Serialized `distinct(...)` state for distributed shard merging.
+    pub(crate) distinct_sketch: Option<String>,
 }
 
 /// Deterministic summary, paginated hits, pipe stats, timechart, and top-K aggregations returned by [`execute_search`].
@@ -337,6 +1023,10 @@ pub struct SearchReport {
     pub errors: Vec<String>,
     pub distributed: bool,
     pub workers_queried: usize,
+    /// Column names chosen by `| fields ...`. Empty when all default columns are returned.
+    pub selected_fields: Vec<String>,
+    /// Diagnostic notes (such as group key limit overflow). Empty when none apply.
+    pub notes: Vec<String>,
 }
 
 impl SearchReport {
@@ -406,16 +1096,27 @@ impl SearchReport {
             if let Some(n) = tb.value_count {
                 let _ = write!(out, ",\"value_count\":{n}");
             }
+            if let Some(mode) = tb.distinct_mode {
+                out.push_str(",\"distinct_mode\":");
+                push_json_str(&mut out, mode.as_str());
+            }
+            if let Some(ref sk) = tb.distinct_sketch {
+                out.push_str(",\"distinct_sketch\":");
+                push_json_str(&mut out, sk);
+            }
             out.push('}');
         }
-        out.push_str("],\"errors\":[");
-        for (i, e) in self.errors.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            push_json_str(&mut out, e);
+        out.push_str("],\"errors\":");
+        write_json_str_array(&mut out, &self.errors);
+        if !self.selected_fields.is_empty() {
+            out.push_str(",\"fields\":");
+            write_json_str_array(&mut out, &self.selected_fields);
         }
-        out.push_str("]}");
+        if !self.notes.is_empty() {
+            out.push_str(",\"notes\":");
+            write_json_str_array(&mut out, &self.notes);
+        }
+        out.push('}');
         out
     }
 
@@ -456,6 +1157,8 @@ impl SearchReport {
                 "stats_rows" => report.stats_rows = parse_report_stats_json(v, &mut err),
                 "timeline" => report.timeline = parse_report_timeline_json(v, &mut err),
                 "errors" => parse_json_string_array(k, v, &mut report.errors, &mut err),
+                "fields" => parse_json_string_array(k, v, &mut report.selected_fields, &mut err),
+                "notes" => parse_json_string_array(k, v, &mut report.notes, &mut err),
                 _ => {}
             }
         });
@@ -506,9 +1209,15 @@ impl SearchReport {
         );
 
         render_buckets_table(&mut out, &self.buckets);
-        render_stats_table(&mut out, &self.stats_rows);
+        render_stats_table(&mut out, &self.stats_rows, &self.selected_fields);
         render_timeline_table(&mut out, &self.timeline);
-        render_hits_table(&mut out, &self.hits);
+        render_hits_table(&mut out, &self.hits, &self.selected_fields);
+        if !self.notes.is_empty() {
+            let _ = writeln!(out, "\nNotes:");
+            for n in &self.notes {
+                let _ = writeln!(out, "  - {}", sanitize_table_cell(n, 200));
+            }
+        }
         if !self.errors.is_empty() {
             let _ = writeln!(out, "\nFile errors ({} total):", self.file_errors);
             for e in &self.errors {
@@ -517,6 +1226,17 @@ impl SearchReport {
         }
         out
     }
+}
+
+fn write_json_str_array(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(out, s);
+    }
+    out.push(']');
 }
 
 fn write_json_f64(out: &mut String, val: f64) {
@@ -565,6 +1285,18 @@ fn write_hit_json(out: &mut String, hit: &SearchHit) {
     push_json_str(out, &hit.attributes_json);
     out.push_str(",\"source_file\":");
     push_json_str(out, &hit.source_file);
+    if !hit.fields.is_empty() {
+        out.push_str(",\"fields\":{");
+        for (i, (k, v)) in hit.fields.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(out, k);
+            out.push(':');
+            v.write_json(out);
+        }
+        out.push('}');
+    }
     out.push('}');
 }
 
@@ -599,6 +1331,30 @@ fn write_stats_row_json(out: &mut String, row: &StatsRow) {
         }
         out.push('}');
     }
+    if !row.distinct_modes.is_empty() {
+        out.push_str(",\"distinct_modes\":{");
+        for (i, (k, mode)) in row.distinct_modes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(out, k);
+            out.push(':');
+            push_json_str(out, mode.as_str());
+        }
+        out.push('}');
+    }
+    if !row.distinct_sketches.is_empty() {
+        out.push_str(",\"distinct_sketches\":{");
+        for (i, (k, sk)) in row.distinct_sketches.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(out, k);
+            out.push(':');
+            push_json_str(out, sk);
+        }
+        out.push('}');
+    }
     out.push('}');
 }
 
@@ -623,12 +1379,44 @@ fn render_buckets_table(out: &mut String, buckets: &[SearchBucket]) {
     }
 }
 
-fn render_stats_table(out: &mut String, rows: &[StatsRow]) {
+fn render_stats_table(out: &mut String, rows: &[StatsRow], selected_fields: &[String]) {
     if rows.is_empty() {
         return;
     }
     let _ = writeln!(out, "\nStats ({} rows):", rows.len());
     for row in rows {
+        if !selected_fields.is_empty() {
+            let parts: Vec<String> = selected_fields
+                .iter()
+                .map(|col| {
+                    if let Some((_, v)) = row
+                        .group_keys
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(col))
+                    {
+                        format!("{col}={}", sanitize_table_cell(v, 24))
+                    } else if let Some((_, v)) =
+                        row.values.iter().find(|(k, _)| k.eq_ignore_ascii_case(col))
+                    {
+                        let mode_tag = row
+                            .distinct_modes
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(col))
+                            .map_or("", |(_, m)| match m {
+                                DistinctMode::Exact => " (exact)",
+                                DistinctMode::Sketch => " (sketch)",
+                            });
+                        format!("{col}={v:.3}{mode_tag}")
+                    } else if col.eq_ignore_ascii_case("count") {
+                        format!("{col}={}", row.count)
+                    } else {
+                        format!("{col}=-")
+                    }
+                })
+                .collect();
+            let _ = writeln!(out, "  {}", parts.join("  "));
+            continue;
+        }
         let group_part = if row.group_keys.is_empty() {
             "all".to_owned()
         } else {
@@ -641,7 +1429,16 @@ fn render_stats_table(out: &mut String, rows: &[StatsRow]) {
         let vals_part = row
             .values
             .iter()
-            .map(|(k, v)| format!("{k}={v:.3}"))
+            .map(|(k, v)| {
+                let mode_tag = row.distinct_modes.iter().find(|(mk, _)| mk == k).map_or(
+                    "",
+                    |(_, m)| match m {
+                        DistinctMode::Exact => " (exact)",
+                        DistinctMode::Sketch => " (sketch)",
+                    },
+                );
+                format!("{k}={v:.3}{mode_tag}")
+            })
             .collect::<Vec<_>>()
             .join("  ");
         let _ = writeln!(
@@ -666,17 +1463,57 @@ fn render_timeline_table(out: &mut String, timeline: &[TimechartBucket]) {
     for tb in timeline {
         let ts = format_utc_timestamp(tb.bucket_start_ns);
         let series = sanitize_table_cell(&tb.series, 20);
+        let mode_tag = match tb.distinct_mode {
+            Some(DistinctMode::Exact) => " (exact)",
+            Some(DistinctMode::Sketch) => " (sketch)",
+            None => "",
+        };
         let _ = writeln!(
             out,
-            "{ts:<20}  {series:<20}  {:>10}  {:>14.3}",
+            "{ts:<20}  {series:<20}  {:>10}  {:>14.3}{mode_tag}",
             tb.count, tb.value
         );
     }
 }
 
-fn render_hits_table(out: &mut String, hits: &[SearchHit]) {
+fn render_hits_table(out: &mut String, hits: &[SearchHit], selected_fields: &[String]) {
     if hits.is_empty() {
         let _ = writeln!(out, "\nNo matching hits returned.");
+        return;
+    }
+    if !selected_fields.is_empty() && hits.iter().any(|h| !h.fields.is_empty()) {
+        let _ = writeln!(out, "\nHits ({} shown):", hits.len());
+        let header: Vec<String> = selected_fields
+            .iter()
+            .map(|f| format!("{:<20}", sanitize_table_cell(&f.to_ascii_uppercase(), 20)))
+            .collect();
+        let header_line = header.join("  ");
+        let _ = writeln!(out, "{header_line}");
+        let _ = writeln!(out, "{}", "-".repeat(header_line.len()));
+        for hit in hits {
+            let cells: Vec<String> = selected_fields
+                .iter()
+                .map(|f| {
+                    let text = hit.fields.iter().find(|(k, _)| k == f).map_or_else(
+                        || "-".to_owned(),
+                        |(_, val)| match val {
+                            SearchFieldValue::Null => "-".to_owned(),
+                            SearchFieldValue::Int(ns)
+                                if matches!(
+                                    f.to_ascii_lowercase().as_str(),
+                                    "time" | "timestamp"
+                                ) =>
+                            {
+                                format_utc_timestamp(u64::try_from(*ns).unwrap_or(0))
+                            }
+                            other => other.as_display_string().into_owned(),
+                        },
+                    );
+                    format!("{:<20}", sanitize_table_cell(&text, 20))
+                })
+                .collect();
+            let _ = writeln!(out, "{}", cells.join("  "));
+        }
         return;
     }
     let _ = writeln!(out, "\nHits ({} shown):", hits.len());
@@ -968,6 +1805,21 @@ fn parse_report_hits_json(v: &[u8], err: &mut Option<String>) -> Vec<SearchHit> 
                     parse_json_string_into(k, val, &mut hit.attributes_json, err);
                 }
                 "source_file" => parse_json_string_into(k, val, &mut hit.source_file, err),
+                "fields" if val != b"null" => {
+                    let f_ok = mini_json::for_each_object_field(val, |fk, fv| {
+                        if err.is_some() {
+                            return;
+                        }
+                        if let Some(parsed_val) = SearchFieldValue::from_json_slice(fv) {
+                            hit.fields.push((fk.to_owned(), parsed_val));
+                        } else {
+                            *err = Some(format!("invalid field value for '{fk}' in hit"));
+                        }
+                    });
+                    if !f_ok && err.is_none() {
+                        *err = Some("invalid 'fields' object in hit".to_owned());
+                    }
+                }
                 _ => {}
             }
         });
@@ -1017,6 +1869,7 @@ fn parse_report_buckets_json(v: &[u8], err: &mut Option<String>) -> Vec<SearchBu
     buckets
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_report_stats_json(v: &[u8], err: &mut Option<String>) -> Vec<StatsRow> {
     if v == b"null" {
         return Vec::new();
@@ -1067,6 +1920,42 @@ fn parse_report_stats_json(v: &[u8], err: &mut Option<String>) -> Vec<StatsRow> 
                         *err = Some("invalid 'value_counts' object in stats_rows".to_owned());
                     }
                 }
+                "distinct_modes" => {
+                    if val != b"null" {
+                        let m_ok = mini_json::for_each_object_field(val, |mk, mv| {
+                            if err.is_some() {
+                                return;
+                            }
+                            let mut s = String::new();
+                            parse_json_string_into(mk, mv, &mut s, err);
+                            if err.is_none() {
+                                if let Some(mode) = DistinctMode::parse(&s) {
+                                    row.distinct_modes.push((mk.to_owned(), mode));
+                                } else {
+                                    *err = Some(format!("invalid distinct_mode '{s}'"));
+                                }
+                            }
+                        });
+                        if !m_ok && err.is_none() {
+                            *err = Some("invalid 'distinct_modes' object in stats_rows".to_owned());
+                        }
+                    }
+                }
+                "distinct_sketches" if val != b"null" => {
+                    let s_ok = mini_json::for_each_object_field(val, |sk, sv| {
+                        if err.is_some() {
+                            return;
+                        }
+                        let mut s = String::new();
+                        parse_json_string_into(sk, sv, &mut s, err);
+                        if err.is_none() {
+                            row.distinct_sketches.push((sk.to_owned(), s));
+                        }
+                    });
+                    if !s_ok && err.is_none() {
+                        *err = Some("invalid 'distinct_sketches' object in stats_rows".to_owned());
+                    }
+                }
                 _ => {}
             }
         });
@@ -1108,6 +1997,26 @@ fn parse_report_timeline_json(v: &[u8], err: &mut Option<String>) -> Vec<Timecha
                 "count" => tb.count = parse_json_u64_val(k, val, err),
                 "value" => tb.value = parse_json_opt_f64(k, val, err).unwrap_or(0.0),
                 "value_count" => parse_json_opt_u64(k, val, &mut tb.value_count, err),
+                "distinct_mode" => {
+                    if val != b"null" {
+                        let mut s = String::new();
+                        parse_json_string_into(k, val, &mut s, err);
+                        if err.is_none() {
+                            if let Some(mode) = DistinctMode::parse(&s) {
+                                tb.distinct_mode = Some(mode);
+                            } else {
+                                *err = Some(format!("invalid distinct_mode '{s}'"));
+                            }
+                        }
+                    }
+                }
+                "distinct_sketch" if val != b"null" => {
+                    let mut s = String::new();
+                    parse_json_string_into(k, val, &mut s, err);
+                    if err.is_none() {
+                        tb.distinct_sketch = Some(s);
+                    }
+                }
                 _ => {}
             }
         });
@@ -1374,6 +2283,42 @@ impl GroupBy {
     }
 }
 
+/// Comparison operator in a field filter condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Regex,
+    NotRegex,
+}
+
+/// Filter condition on any built-in, attribute, or JSON log field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldCondition {
+    pub field: String,
+    pub op: CompareOp,
+    pub value: String,
+    pub quoted: bool,
+}
+
+/// Direction of a `| top` or `| rare` stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopRareKind {
+    Top,
+    Rare,
+}
+
+/// Parsed `| top [N] <fields>` or `| rare [N] <fields>` stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopRareStage {
+    pub kind: TopRareKind,
+    pub limit: usize,
+}
+
 /// Parsed filter predicates from stage 0 of a Pipe Query Language expression.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipeFilterSpec {
@@ -1384,10 +2329,38 @@ pub struct PipeFilterSpec {
     pub body_regex: Option<String>,
     pub extra_body_regexes: Vec<String>,
     pub words: Vec<String>,
+    pub field_conditions: Vec<FieldCondition>,
+}
+
+fn is_valid_field_name(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    if bytes[bytes.len() - 1] == b'.' {
+        return false;
+    }
+    let mut prev_dot = false;
+    for &b in bytes {
+        if b == b'.' {
+            if prev_dot {
+                return false;
+            }
+            prev_dot = true;
+        } else if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            prev_dot = false;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// Numeric row field supported by `| stats` and `| timechart` aggregations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MetricField {
     DurationMs,
     DurationNs,
@@ -1395,24 +2368,28 @@ pub enum MetricField {
     SeverityNumber,
     BodyBytes,
     TimestampNs,
+    Field(String),
 }
 
 impl MetricField {
     fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("aggregation field must not be empty".to_owned());
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
             "duration_ms" => Ok(Self::DurationMs),
             "duration_ns" => Ok(Self::DurationNs),
             "metric_value" => Ok(Self::MetricValue),
             "severity_number" => Ok(Self::SeverityNumber),
             "body_bytes" => Ok(Self::BodyBytes),
             "timestamp_ns" => Ok(Self::TimestampNs),
-            other => Err(format!(
-                "unsupported aggregation field '{other}' (expected duration_ms, duration_ns, metric_value, severity_number, body_bytes, or timestamp_ns)"
-            )),
+            _ if is_valid_field_name(trimmed) => Ok(Self::Field(trimmed.to_owned())),
+            _ => Err(format!("invalid aggregation field '{trimmed}'")),
         }
     }
 
-    const fn as_str(self) -> &'static str {
+    fn as_str(&self) -> &str {
         match self {
             Self::DurationMs => "duration_ms",
             Self::DurationNs => "duration_ns",
@@ -1420,28 +2397,44 @@ impl MetricField {
             Self::SeverityNumber => "severity_number",
             Self::BodyBytes => "body_bytes",
             Self::TimestampNs => "timestamp_ns",
+            Self::Field(name) => name.as_str(),
         }
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn extract(self, row: &MatchedRowRef<'_>) -> Option<f64> {
+    fn extract(&self, row: &MatchedRowRef<'_>) -> Option<f64> {
         match self {
-            Self::DurationMs => (row.signal == "traces" || row.duration_ns > 0)
-                .then(|| row.duration_ns as f64 / 1_000_000.0),
-            Self::DurationNs => {
-                (row.signal == "traces" || row.duration_ns > 0).then_some(row.duration_ns as f64)
+            Self::DurationMs => {
+                if row.signal == "traces" || row.duration_ns > 0 {
+                    Some(row.duration_ns as f64 / 1_000_000.0)
+                } else {
+                    row.dyn_field("duration_ms")
+                        .and_then(SearchFieldValue::as_f64)
+                }
             }
-            Self::MetricValue => row.metric_value.filter(|v| v.is_finite()),
+            Self::DurationNs => {
+                if row.signal == "traces" || row.duration_ns > 0 {
+                    Some(row.duration_ns as f64)
+                } else {
+                    row.dyn_field("duration_ns")
+                        .and_then(SearchFieldValue::as_f64)
+                }
+            }
+            Self::MetricValue => row.metric_value.filter(|v| v.is_finite()).or_else(|| {
+                row.dyn_field("metric_value")
+                    .and_then(SearchFieldValue::as_f64)
+            }),
             Self::SeverityNumber => (row.signal == "logs" || row.severity_number > 0)
                 .then(|| f64::from(row.severity_number)),
             Self::BodyBytes => Some(row.body_bytes as f64),
             Self::TimestampNs => Some(row.timestamp_ns as f64),
+            Self::Field(name) => row.dyn_field(name).and_then(SearchFieldValue::as_f64),
         }
     }
 }
 
 /// Supported aggregation functions in `| stats` and `| timechart`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AggFunc {
     Count,
     Sum(MetricField),
@@ -1451,12 +2444,13 @@ pub enum AggFunc {
     P50(MetricField),
     P95(MetricField),
     P99(MetricField),
+    Distinct(PipeDimension),
 }
 
 impl AggFunc {
-    const fn field(self) -> Option<MetricField> {
+    const fn field(&self) -> Option<&MetricField> {
         match self {
-            Self::Count => None,
+            Self::Count | Self::Distinct(_) => None,
             Self::Sum(f)
             | Self::Avg(f)
             | Self::Min(f)
@@ -1467,7 +2461,14 @@ impl AggFunc {
         }
     }
 
-    const fn needs_reservoir(self) -> bool {
+    const fn distinct_dim(&self) -> Option<&PipeDimension> {
+        match self {
+            Self::Distinct(dim) => Some(dim),
+            _ => None,
+        }
+    }
+
+    const fn needs_reservoir(&self) -> bool {
         matches!(self, Self::P50(_) | Self::P95(_) | Self::P99(_))
     }
 }
@@ -1479,8 +2480,8 @@ pub struct AggSpec {
     pub alias: String,
 }
 
-/// Grouping dimension supported in `| stats ... by <dim>` and `| timechart ... by <dim>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Grouping dimension supported in `| stats ... by <dim>`, `| timechart ... by <dim>`, and `distinct(<dim>)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PipeDimension {
     Service,
     Severity,
@@ -1489,11 +2490,16 @@ pub enum PipeDimension {
     Status,
     Metric,
     Signal,
+    Field(String),
 }
 
 impl PipeDimension {
     fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("group_by dimension must not be empty".to_owned());
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
             "service" | "service_name" => Ok(Self::Service),
             "severity" => Ok(Self::Severity),
             "hour" => Ok(Self::Hour),
@@ -1501,13 +2507,12 @@ impl PipeDimension {
             "status" => Ok(Self::Status),
             "metric" | "metric_name" => Ok(Self::Metric),
             "signal" => Ok(Self::Signal),
-            other => Err(format!(
-                "unsupported pipe group_by dimension '{other}' (expected service, severity, hour, span_name, status, metric, or signal)"
-            )),
+            _ if is_valid_field_name(trimmed) => Ok(Self::Field(trimmed.to_owned())),
+            _ => Err(format!("invalid group_by dimension '{trimmed}'")),
         }
     }
 
-    const fn as_str(self) -> &'static str {
+    fn as_str(&self) -> &str {
         match self {
             Self::Service => "service",
             Self::Severity => "severity",
@@ -1516,10 +2521,11 @@ impl PipeDimension {
             Self::Status => "status",
             Self::Metric => "metric",
             Self::Signal => "signal",
+            Self::Field(name) => name.as_str(),
         }
     }
 
-    fn extract(self, row: &MatchedRowRef<'_>) -> String {
+    fn extract(&self, row: &MatchedRowRef<'_>) -> String {
         match self {
             Self::Service => {
                 if row.service_name.is_empty() {
@@ -1543,7 +2549,14 @@ impl PipeDimension {
                     row.span_name.to_owned()
                 }
             }
-            Self::Status => status_code_label(row.status_code).to_owned(),
+            Self::Status => {
+                if row.signal != "traces"
+                    && let Some(val) = row.dyn_field("status")
+                {
+                    return val.as_group_key();
+                }
+                status_code_label(row.status_code).to_owned()
+            }
             Self::Metric => {
                 if row.metric_name.is_empty() {
                     "(none)".to_owned()
@@ -1552,6 +2565,41 @@ impl PipeDimension {
                 }
             }
             Self::Signal => row.signal.to_owned(),
+            Self::Field(name) => row
+                .dyn_field(name)
+                .map_or_else(|| "(none)".to_owned(), SearchFieldValue::as_group_key),
+        }
+    }
+
+    fn extract_distinct<'a>(&self, row: &'a MatchedRowRef<'_>) -> Option<Cow<'a, str>> {
+        match self {
+            Self::Service => Some(Cow::Borrowed(if row.service_name.is_empty() {
+                "unknown"
+            } else {
+                row.service_name
+            })),
+            Self::Severity => Some(Cow::Owned(if row.signal == "logs" {
+                severity_bucket_key(row.severity_number, row.severity_text)
+            } else {
+                "UNSET".to_owned()
+            })),
+            Self::Hour => Some(Cow::Owned(format_utc_hour(row.timestamp_ns))),
+            Self::SpanName => (!row.span_name.is_empty()).then_some(Cow::Borrowed(row.span_name)),
+            Self::Status => {
+                if row.signal != "traces"
+                    && let Some(val) = row.dyn_field("status")
+                {
+                    return (!matches!(val, SearchFieldValue::Null))
+                        .then(|| val.as_display_string());
+                }
+                Some(Cow::Borrowed(status_code_label(row.status_code)))
+            }
+            Self::Metric => (!row.metric_name.is_empty()).then_some(Cow::Borrowed(row.metric_name)),
+            Self::Signal => Some(Cow::Borrowed(row.signal)),
+            Self::Field(name) => row
+                .dyn_field(name)
+                .filter(|v| !matches!(v, SearchFieldValue::Null))
+                .map(SearchFieldValue::as_display_string),
         }
     }
 }
@@ -1563,12 +2611,12 @@ pub struct StatsStage {
     pub group_by: Vec<PipeDimension>,
 }
 
-/// Parsed `| timechart [span=<dur>] [<agg>] [by <dim>]` pipe stage.
+/// Parsed `| timechart [span=<dur>] [<agg>] [by <dims>]` pipe stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimechartStage {
     pub span_ns: u64,
     pub agg: AggSpec,
-    pub group_by: Option<PipeDimension>,
+    pub group_by: Vec<PipeDimension>,
 }
 
 /// Parsed `| sort [-|+]<field>` pipe stage.
@@ -1586,6 +2634,8 @@ pub struct ParsedPipeQuery {
     pub timechart: Option<TimechartStage>,
     pub sort: Option<SortStage>,
     pub limit: Option<usize>,
+    pub fields: Vec<String>,
+    pub top_rare: Option<TopRareStage>,
 }
 
 /// Parse a Pipe Query Language expression (e.g., `service=api* severity>=ERROR | stats count(), p95(duration_ms) by service | sort -count | limit 10`).
@@ -1617,11 +2667,33 @@ pub fn parse_pipe_query(raw: &str) -> Result<ParsedPipeQuery, String> {
                 }
                 parsed.stats = Some(parse_stats_stage(rest)?);
             }
+            "top" => {
+                if parsed.stats.is_some() {
+                    return Err("duplicate aggregation stage ('top') in pipe query".to_owned());
+                }
+                let (st, tr) = parse_top_rare_stage(TopRareKind::Top, rest)?;
+                parsed.stats = Some(st);
+                parsed.top_rare = Some(tr);
+            }
+            "rare" => {
+                if parsed.stats.is_some() {
+                    return Err("duplicate aggregation stage ('rare') in pipe query".to_owned());
+                }
+                let (st, tr) = parse_top_rare_stage(TopRareKind::Rare, rest)?;
+                parsed.stats = Some(st);
+                parsed.top_rare = Some(tr);
+            }
             "timechart" => {
                 if parsed.timechart.is_some() {
                     return Err("duplicate 'timechart' stage in pipe query".to_owned());
                 }
                 parsed.timechart = Some(parse_timechart_stage(rest)?);
+            }
+            "fields" => {
+                if !parsed.fields.is_empty() {
+                    return Err("duplicate 'fields' stage in pipe query".to_owned());
+                }
+                parsed.fields = parse_fields_stage(rest)?;
             }
             "sort" => {
                 if parsed.sort.is_some() {
@@ -1637,17 +2709,29 @@ pub fn parse_pipe_query(raw: &str) -> Result<ParsedPipeQuery, String> {
             }
             other => {
                 return Err(format!(
-                    "unknown pipe stage '{other}' (expected stats, timechart, sort, or limit)"
+                    "unknown pipe stage '{other}' (expected stats, top, rare, timechart, fields, sort, or limit)"
                 ));
             }
         }
     }
+    if let Some(ref tr) = parsed.top_rare {
+        if parsed.sort.is_none() {
+            parsed.sort = Some(SortStage {
+                field: "count".to_owned(),
+                descending: tr.kind == TopRareKind::Top,
+            });
+        }
+        if parsed.limit.is_none() {
+            parsed.limit = Some(tr.limit);
+        }
+    }
     validate_sort_field(&parsed)?;
+    validate_fields_stage(&parsed)?;
     Ok(parsed)
 }
 
-/// Remove any `| limit <N>` stage from a pipe query when fanning out shard requests to workers so
-/// the Fleet Leader can apply the exact global limit after merging shard results.
+/// Rewrite per-shard pipe query stages (`limit`, `top`/`rare`, `fields`) so shards return full
+/// un-truncated aggregates/sketches and any sort column needed by the Fleet Leader's global merge.
 #[cfg_attr(not(feature = "enterprise"), allow(dead_code))]
 pub(crate) fn strip_pipe_limit_for_shard(query: &str) -> String {
     let Ok(stages) = split_pipe_stages(query) else {
@@ -1656,39 +2740,100 @@ pub(crate) fn strip_pipe_limit_for_shard(query: &str) -> String {
     if stages.len() <= 1 {
         return query.to_owned();
     }
-    let mut kept = Vec::with_capacity(stages.len());
-    kept.push(stages[0].trim());
-    let mut removed = false;
+    let parsed = parse_pipe_query(query).ok();
+    let mut kept: Vec<String> = Vec::with_capacity(stages.len());
+    kept.push(stages[0].trim().to_owned());
+    let mut changed = false;
     for stage in stages.iter().skip(1) {
         let trimmed = stage.trim();
         let (cmd, _) = split_first_word(trimmed);
-        if cmd.eq_ignore_ascii_case("limit") {
-            removed = true;
-            continue;
+        let cmd_low = cmd.to_ascii_lowercase();
+        match cmd_low.as_str() {
+            "limit" => {
+                changed = true;
+            }
+            "top" | "rare" => {
+                if let Some(ref p) = parsed
+                    && let Some(ref st) = p.stats
+                {
+                    let dims = st
+                        .group_by
+                        .iter()
+                        .map(PipeDimension::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    kept.push(format!("stats count() by {dims}"));
+                    changed = true;
+                } else {
+                    kept.push(trimmed.to_owned());
+                }
+            }
+            "fields" => {
+                if let Some(ref p) = parsed
+                    && (p.stats.is_some() || p.timechart.is_some())
+                {
+                    changed = true;
+                } else if let Some(ref p) = parsed {
+                    let mut extended = p.fields.clone();
+                    if let Some(ref sort) = p.sort
+                        && !extended.iter().any(|f| f == &sort.field)
+                    {
+                        extended.push(sort.field.clone());
+                    }
+                    if !extended.iter().any(|f| {
+                        matches!(
+                            f.to_ascii_lowercase().as_str(),
+                            "time" | "timestamp" | "timestamp_ns"
+                        )
+                    }) {
+                        extended.push("timestamp_ns".to_owned());
+                    }
+                    if !extended.iter().any(|f| {
+                        matches!(f.to_ascii_lowercase().as_str(), "service" | "service_name")
+                    }) {
+                        extended.push("service_name".to_owned());
+                    }
+                    if extended.len() != p.fields.len() && extended.len() <= MAX_FIELDS_SELECTED {
+                        kept.push(format!("fields {}", extended.join(", ")));
+                        changed = true;
+                    } else {
+                        kept.push(trimmed.to_owned());
+                    }
+                } else {
+                    kept.push(trimmed.to_owned());
+                }
+            }
+            _ => kept.push(trimmed.to_owned()),
         }
-        kept.push(trimmed);
     }
-    if !removed {
+    if !changed {
         return query.to_owned();
     }
     if kept.len() == 1 {
-        kept[0].to_owned()
+        kept.into_iter().next().unwrap_or_default()
     } else {
         kept.join(" | ")
     }
 }
 
-/// Return the effective hit pagination limit for `req`, accounting for any non-stats `| limit <N>`.
-#[cfg_attr(not(feature = "enterprise"), allow(dead_code))]
-pub(crate) fn effective_hit_limit(req: &SearchRequest) -> usize {
-    if !req.query.trim().is_empty()
-        && let Ok(pipe) = parse_pipe_query(&req.query)
-        && pipe.stats.is_none()
-        && let Some(lim) = pipe.limit
+fn effective_hit_limit_for_pipe(req_limit: usize, pipe: Option<&ParsedPipeQuery>) -> usize {
+    if let Some(p) = pipe
+        && p.stats.is_none()
+        && p.timechart.is_none()
+        && let Some(lim) = p.limit
     {
         return lim.clamp(1, MAX_LIMIT);
     }
-    req.limit.clamp(1, MAX_LIMIT)
+    req_limit.clamp(1, MAX_LIMIT)
+}
+
+/// Return the effective hit pagination limit for `req`, accounting for any non-stats `| limit <N>`.
+#[cfg_attr(not(feature = "enterprise"), allow(dead_code))]
+pub(crate) fn effective_hit_limit(req: &SearchRequest) -> usize {
+    let pipe = (!req.query.trim().is_empty())
+        .then(|| parse_pipe_query(&req.query).ok())
+        .flatten();
+    effective_hit_limit_for_pipe(req.limit, pipe.as_ref())
 }
 
 fn split_pipe_stages(raw: &str) -> Result<Vec<&str>, String> {
@@ -1799,7 +2944,14 @@ fn unquote_pipe_value(raw: &str) -> String {
     raw.to_owned()
 }
 
-fn find_unquoted_predicate_op(tok: &str) -> Option<(&str, &str, &str)> {
+fn is_quoted_pipe_value(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+}
+
+fn find_unquoted_predicate_op(tok: &str) -> Option<(&str, CompareOp, &str)> {
     let bytes = tok.as_bytes();
     if matches!(bytes.first(), Some(b'"' | b'\'')) {
         return None;
@@ -1808,14 +2960,33 @@ fn find_unquoted_predicate_op(tok: &str) -> Option<(&str, &str, &str)> {
         if b == b'"' || b == b'\'' {
             return None;
         }
-        if b == b'>' && bytes.get(i + 1) == Some(&b'=') {
-            return Some((&tok[..i], ">=", &tok[i + 2..]));
+        let next = bytes.get(i + 1).copied();
+        if b == b'!' && next == Some(b'=') {
+            return Some((&tok[..i], CompareOp::Ne, &tok[i + 2..]));
+        }
+        if b == b'!' && next == Some(b'~') {
+            return Some((&tok[..i], CompareOp::NotRegex, &tok[i + 2..]));
+        }
+        if b == b'>' && next == Some(b'=') {
+            return Some((&tok[..i], CompareOp::Ge, &tok[i + 2..]));
+        }
+        if b == b'<' && next == Some(b'=') {
+            return Some((&tok[..i], CompareOp::Le, &tok[i + 2..]));
+        }
+        if b == b'=' && next == Some(b'=') {
+            return Some((&tok[..i], CompareOp::Eq, &tok[i + 2..]));
+        }
+        if b == b'>' {
+            return Some((&tok[..i], CompareOp::Gt, &tok[i + 1..]));
+        }
+        if b == b'<' {
+            return Some((&tok[..i], CompareOp::Lt, &tok[i + 1..]));
         }
         if b == b'~' {
-            return Some((&tok[..i], "~", &tok[i + 1..]));
+            return Some((&tok[..i], CompareOp::Regex, &tok[i + 1..]));
         }
         if b == b'=' {
-            return Some((&tok[..i], "=", &tok[i + 1..]));
+            return Some((&tok[..i], CompareOp::Eq, &tok[i + 1..]));
         }
     }
     None
@@ -1857,38 +3028,66 @@ fn parse_pipe_filter_stage(stage: &str) -> Result<PipeFilterSpec, String> {
     let mut filter = PipeFilterSpec::default();
     for tok in split_whitespace_quote_aware(stage) {
         if let Some((key, op, raw_val)) = find_unquoted_predicate_op(tok) {
+            let quoted = is_quoted_pipe_value(raw_val);
             let val = unquote_pipe_value(raw_val);
-            match (key.to_ascii_lowercase().as_str(), op) {
-                ("service" | "service_name", "=") => {
+            let key_low = key.to_ascii_lowercase();
+            match (key_low.as_str(), op) {
+                ("service" | "service_name", CompareOp::Eq) if filter.service.is_none() => {
                     if val.trim().is_empty() {
                         return Err("service filter value must not be empty".to_owned());
                     }
                     filter.service = Some(val.trim().to_owned());
                 }
-                ("signal", "=") => {
+                ("signal", CompareOp::Eq) if filter.signal.is_none() => {
                     let _ = SearchSignal::parse(&val)?;
                     filter.signal = Some(val.trim().to_ascii_lowercase());
                 }
-                ("trace_id" | "trace_id_hex", "=") => {
-                    if val.trim().is_empty() {
+                // (the start of an id is enough, so `abc` and `abc*` are the same)
+                ("trace_id" | "trace_id_hex", CompareOp::Eq)
+                    if filter.trace_id_hex.is_none()
+                        && !matches!(val.trim(), "*" | "null")
+                        && !val.trim().trim_end_matches('*').contains('*') =>
+                {
+                    let start = val.trim().trim_end_matches('*');
+                    if start.is_empty() {
                         return Err("trace_id filter value must not be empty".to_owned());
                     }
-                    filter.trace_id_hex = Some(val.trim().to_ascii_lowercase());
+                    filter.trace_id_hex = Some(start.to_ascii_lowercase());
                 }
-                ("severity" | "min_severity", ">=" | "=") => {
+                ("severity" | "min_severity", CompareOp::Ge | CompareOp::Eq)
+                    if filter.min_severity.is_none() =>
+                {
                     filter.min_severity = Some(parse_severity_threshold(&val)?);
                 }
-                ("word", "=") => {
+                ("word", CompareOp::Eq) => {
                     if val.trim().is_empty() {
                         return Err("word filter value must not be empty".to_owned());
                     }
                     filter.words.push(val);
                 }
-                ("body" | "regex" | "body_regex", "~" | "=") => {
+                ("body" | "regex" | "body_regex", CompareOp::Regex | CompareOp::Eq) => {
                     append_pipe_regex(&mut filter, val)?;
                 }
                 _ => {
-                    return Err(format!("unsupported filter predicate '{tok}'"));
+                    if !is_valid_field_name(key) {
+                        return Err(format!("invalid filter field name in '{tok}'"));
+                    }
+                    if raw_val.is_empty() {
+                        return Err(format!("empty filter value in '{tok}'"));
+                    }
+                    if matches!(op, CompareOp::Regex | CompareOp::NotRegex) {
+                        let _ = Regex::new(&val)
+                            .map_err(|e| format!("invalid filter regex '{val}': {e}"))?;
+                    }
+                    if filter.field_conditions.len() >= MAX_CONDITIONS {
+                        return Err(format!("too many filter conditions (max {MAX_CONDITIONS})"));
+                    }
+                    filter.field_conditions.push(FieldCondition {
+                        field: key.to_owned(),
+                        op,
+                        value: val,
+                        quoted,
+                    });
                 }
             }
         } else {
@@ -1983,35 +3182,47 @@ fn parse_agg_spec(raw: &str) -> Result<AggSpec, String> {
         }
         "sum" => {
             let f = MetricField::parse(arg)?;
-            (AggFunc::Sum(f), format!("sum_{}", f.as_str()))
+            let a = format!("sum_{}", f.as_str());
+            (AggFunc::Sum(f), a)
         }
         "avg" => {
             let f = MetricField::parse(arg)?;
-            (AggFunc::Avg(f), format!("avg_{}", f.as_str()))
+            let a = format!("avg_{}", f.as_str());
+            (AggFunc::Avg(f), a)
         }
         "min" => {
             let f = MetricField::parse(arg)?;
-            (AggFunc::Min(f), format!("min_{}", f.as_str()))
+            let a = format!("min_{}", f.as_str());
+            (AggFunc::Min(f), a)
         }
         "max" => {
             let f = MetricField::parse(arg)?;
-            (AggFunc::Max(f), format!("max_{}", f.as_str()))
+            let a = format!("max_{}", f.as_str());
+            (AggFunc::Max(f), a)
         }
         "p50" => {
             let f = MetricField::parse(arg)?;
-            (AggFunc::P50(f), format!("p50_{}", f.as_str()))
+            let a = format!("p50_{}", f.as_str());
+            (AggFunc::P50(f), a)
         }
         "p95" => {
             let f = MetricField::parse(arg)?;
-            (AggFunc::P95(f), format!("p95_{}", f.as_str()))
+            let a = format!("p95_{}", f.as_str());
+            (AggFunc::P95(f), a)
         }
         "p99" => {
             let f = MetricField::parse(arg)?;
-            (AggFunc::P99(f), format!("p99_{}", f.as_str()))
+            let a = format!("p99_{}", f.as_str());
+            (AggFunc::P99(f), a)
+        }
+        "distinct" => {
+            let d = PipeDimension::parse(arg)?;
+            let a = format!("distinct_{}", d.as_str());
+            (AggFunc::Distinct(d), a)
         }
         other => {
             return Err(format!(
-                "unsupported aggregation function '{other}' (expected count, sum, avg, min, max, p50, p95, or p99)"
+                "unsupported aggregation function '{other}' (expected count, sum, avg, min, max, p50, p95, p99, or distinct)"
             ));
         }
     };
@@ -2019,6 +3230,24 @@ fn parse_agg_spec(raw: &str) -> Result<AggSpec, String> {
         func,
         alias: custom_alias.unwrap_or(default_alias),
     })
+}
+
+fn parse_group_by_dims(dims_str: &str, stage_name: &str) -> Result<Vec<PipeDimension>, String> {
+    if dims_str.is_empty() {
+        return Err(format!(
+            "{stage_name} 'by' clause requires at least one dimension"
+        ));
+    }
+    let mut group_by = Vec::new();
+    for dim in split_top_level_commas(dims_str) {
+        group_by.push(PipeDimension::parse(dim)?);
+    }
+    if group_by.len() > MAX_GROUP_BY_FIELDS {
+        return Err(format!(
+            "{stage_name} supports at most {MAX_GROUP_BY_FIELDS} group-by fields"
+        ));
+    }
+    Ok(group_by)
 }
 
 fn parse_stats_stage(rest: &str) -> Result<StatsStage, String> {
@@ -2031,18 +3260,94 @@ fn parse_stats_stage(rest: &str) -> Result<StatsStage, String> {
     }
     let mut aggs = Vec::new();
     for item in split_top_level_commas(aggs_part) {
+        if aggs.len() >= MAX_AGGS_PER_STATS {
+            return Err(format!(
+                "stats supports at most {MAX_AGGS_PER_STATS} aggregations"
+            ));
+        }
         aggs.push(parse_agg_spec(item)?);
     }
-    let mut group_by = Vec::new();
-    if let Some(dims_str) = dims_opt {
-        if dims_str.is_empty() {
-            return Err("stats 'by' clause requires at least one dimension".to_owned());
+    let group_by = match dims_opt {
+        Some(dims_str) => parse_group_by_dims(dims_str, "stats")?,
+        None => Vec::new(),
+    };
+    Ok(StatsStage { aggs, group_by })
+}
+
+fn parse_top_rare_stage(
+    kind: TopRareKind,
+    rest: &str,
+) -> Result<(StatsStage, TopRareStage), String> {
+    let stage_name = match kind {
+        TopRareKind::Top => "top",
+        TopRareKind::Rare => "rare",
+    };
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{stage_name} stage requires at least one field"));
+    }
+    let (first, tail) = split_first_word(trimmed);
+    let (limit, fields_str) = if let Ok(n) = first.parse::<usize>() {
+        if n == 0 {
+            return Err(format!("{stage_name} count must be at least 1"));
         }
-        for dim in split_top_level_commas(dims_str) {
-            group_by.push(PipeDimension::parse(dim)?);
+        (n.clamp(1, MAX_LIMIT), tail)
+    } else if let Some(val) = first
+        .strip_prefix("limit=")
+        .or_else(|| first.strip_prefix("LIMIT="))
+    {
+        let n = val
+            .parse::<usize>()
+            .map_err(|_| format!("invalid {stage_name} limit '{val}'"))?;
+        if n == 0 {
+            return Err(format!("{stage_name} count must be at least 1"));
+        }
+        (n.clamp(1, MAX_LIMIT), tail)
+    } else {
+        (DEFAULT_TOP_RARE_LIMIT, trimmed)
+    };
+    if fields_str.is_empty() {
+        return Err(format!("{stage_name} stage requires at least one field"));
+    }
+    let group_by = parse_group_by_dims(fields_str, stage_name)?;
+    let stats = StatsStage {
+        aggs: vec![AggSpec {
+            func: AggFunc::Count,
+            alias: "count".to_owned(),
+        }],
+        group_by,
+    };
+    Ok((stats, TopRareStage { kind, limit }))
+}
+
+fn parse_fields_stage(rest: &str) -> Result<Vec<String>, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Err("fields stage requires at least one field name".to_owned());
+    }
+    let parts: Vec<&str> = if trimmed.contains(',') {
+        split_top_level_commas(trimmed)
+    } else {
+        trimmed.split_whitespace().collect()
+    };
+    let mut fields = Vec::with_capacity(parts.len());
+    for part in parts {
+        if !is_valid_field_name(part) {
+            return Err(format!("invalid field name '{part}' in fields stage"));
+        }
+        if !fields.iter().any(|existing: &String| existing == part) {
+            if fields.len() >= MAX_FIELDS_SELECTED {
+                return Err(format!(
+                    "fields stage supports at most {MAX_FIELDS_SELECTED} fields"
+                ));
+            }
+            fields.push(part.to_owned());
         }
     }
-    Ok(StatsStage { aggs, group_by })
+    if fields.is_empty() {
+        return Err("fields stage requires at least one field name".to_owned());
+    }
+    Ok(fields)
 }
 
 fn parse_timechart_span_ns(raw: &str) -> Result<u64, String> {
@@ -2065,16 +3370,8 @@ fn parse_timechart_span_ns(raw: &str) -> Result<u64, String> {
 fn parse_timechart_stage(rest: &str) -> Result<TimechartStage, String> {
     let (head, dim_opt) = split_on_top_level_by(rest);
     let group_by = match dim_opt {
-        Some(dim_str) => {
-            if dim_str.is_empty() {
-                return Err("timechart 'by' clause requires a dimension".to_owned());
-            }
-            if dim_str.contains(',') {
-                return Err("timechart 'by' supports a single series dimension".to_owned());
-            }
-            Some(PipeDimension::parse(dim_str)?)
-        }
-        None => None,
+        Some(dim_str) => parse_group_by_dims(dim_str, "timechart")?,
+        None => Vec::new(),
     };
 
     let mut span_ns = DEFAULT_TIMECHART_SPAN_NS;
@@ -2128,15 +3425,11 @@ fn parse_sort_stage(rest: &str) -> Result<SortStage, String> {
             ));
         }
     }
-    if field_str.is_empty()
-        || !field_str
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if !is_valid_field_name(field_str) {
         return Err(format!("invalid sort field '{raw_field}'"));
     }
     Ok(SortStage {
-        field: field_str.to_ascii_lowercase(),
+        field: field_str.to_owned(),
         descending,
     })
 }
@@ -2152,27 +3445,11 @@ fn parse_limit_stage(rest: &str) -> Result<usize, String> {
     Ok(n.clamp(1, MAX_LIMIT))
 }
 
-fn is_valid_hit_sort_field(field: &str) -> bool {
+fn is_timechart_sort_field(field: &str, tc: &TimechartStage) -> bool {
     matches!(
-        field,
-        "count"
-            | "timestamp"
-            | "timestamp_ns"
-            | "duration_ms"
-            | "duration_ns"
-            | "metric_value"
-            | "service"
-            | "service_name"
-            | "severity"
-            | "severity_number"
-            | "span_name"
-            | "status"
-            | "status_code"
-            | "metric"
-            | "metric_name"
-            | "signal"
-            | "body_bytes"
-    )
+        field.to_ascii_lowercase().as_str(),
+        "bucket_start_ns" | "time" | "timestamp" | "timestamp_ns" | "series" | "count" | "value"
+    ) || tc.agg.alias.eq_ignore_ascii_case(field)
 }
 
 fn validate_sort_field(parsed: &ParsedPipeQuery) -> Result<(), String> {
@@ -2180,7 +3457,7 @@ fn validate_sort_field(parsed: &ParsedPipeQuery) -> Result<(), String> {
         return Ok(());
     };
     if let Some(ref stats) = parsed.stats {
-        let valid = sort.field == "count"
+        let valid = sort.field.eq_ignore_ascii_case("count")
             || stats
                 .aggs
                 .iter()
@@ -2192,10 +3469,717 @@ fn validate_sort_field(parsed: &ParsedPipeQuery) -> Result<(), String> {
         if !valid {
             return Err(format!("unknown stats sort field '{}'", sort.field));
         }
-    } else if !is_valid_hit_sort_field(&sort.field) {
-        return Err(format!("unknown sort field '{}'", sort.field));
     }
     Ok(())
+}
+
+fn validate_fields_stage(parsed: &ParsedPipeQuery) -> Result<(), String> {
+    if parsed.fields.is_empty() {
+        return Ok(());
+    }
+    if let Some(ref stats) = parsed.stats {
+        for col in &parsed.fields {
+            let valid = col.eq_ignore_ascii_case("count")
+                || stats.aggs.iter().any(|a| a.alias.eq_ignore_ascii_case(col))
+                || stats
+                    .group_by
+                    .iter()
+                    .any(|d| d.as_str().eq_ignore_ascii_case(col));
+            if !valid {
+                return Err(format!("unknown stats column '{col}' in fields stage"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn group_key_limit_note() -> String {
+    format!(
+        "group key limit ({MAX_GROUP_KEYS}) reached; remaining groups counted under \"{OTHER_GROUP_KEY}\""
+    )
+}
+
+fn push_unique_note(notes: &mut Vec<String>, note: String) {
+    if !notes.iter().any(|existing| existing == &note) && notes.len() < MAX_REPORT_ERRORS {
+        notes.push(note);
+    }
+}
+
+fn decode_any_value_typed(av: &[u8]) -> Option<SearchFieldValue> {
+    let mut pos = 0usize;
+    while pos < av.len() {
+        let (fnum, wt) = read_tag(av, &mut pos).ok()?;
+        match (fnum, wt) {
+            (1, WIRE_LEN) => {
+                let s = read_len_delimited(av, &mut pos).ok()?;
+                return Some(SearchFieldValue::Str(
+                    String::from_utf8_lossy(s).into_owned(),
+                ));
+            }
+            (2, WIRE_VARINT) => {
+                let v = read_varint(av, &mut pos).ok()?;
+                return Some(SearchFieldValue::Bool(v != 0));
+            }
+            (3, WIRE_VARINT) => {
+                let v = read_varint(av, &mut pos).ok()?;
+                return Some(SearchFieldValue::Int(v.cast_signed()));
+            }
+            (4, WIRE_I64) => {
+                let bits = read_fixed64(av, &mut pos).ok()?;
+                let f = f64::from_bits(bits);
+                return Some(if f.is_finite() {
+                    SearchFieldValue::Float(f)
+                } else {
+                    SearchFieldValue::Null
+                });
+            }
+            (5 | 6, WIRE_LEN) => {
+                let text = crate::destinations::fields::value_text(av);
+                return Some(SearchFieldValue::Str(
+                    String::from_utf8_lossy(&text).into_owned(),
+                ));
+            }
+            (7, WIRE_LEN) => {
+                let b = read_len_delimited(av, &mut pos).ok()?;
+                return Some(SearchFieldValue::Str(encode_hex_lower(b)));
+            }
+            _ => skip_field(av, &mut pos, wt).ok()?,
+        }
+    }
+    None
+}
+
+fn extract_any_value_kvlist(av: &[u8]) -> Option<&[u8]> {
+    let mut pos = 0usize;
+    while pos < av.len() {
+        let (fnum, wt) = read_tag(av, &mut pos).ok()?;
+        if fnum == 6 && wt == WIRE_LEN {
+            return read_len_delimited(av, &mut pos).ok();
+        }
+        skip_field(av, &mut pos, wt).ok()?;
+    }
+    None
+}
+
+fn decode_otlp_kv_raw(kv: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut key: &[u8] = &[];
+    let mut val: &[u8] = &[];
+    let mut pos = 0usize;
+    while pos < kv.len() {
+        let (fnum, wt) = read_tag(kv, &mut pos).ok()?;
+        match (fnum, wt) {
+            (1, WIRE_LEN) => key = read_len_delimited(kv, &mut pos).ok()?,
+            (2, WIRE_LEN) => val = read_len_delimited(kv, &mut pos).ok()?,
+            _ => skip_field(kv, &mut pos, wt).ok()?,
+        }
+    }
+    (!key.is_empty()).then_some((key, val))
+}
+
+fn key_matches_prefix(target: &str, prefix: &str) -> bool {
+    target.len() > prefix.len()
+        && target.as_bytes()[prefix.len()] == b'.'
+        && target.starts_with(prefix)
+}
+
+fn fill_fields_from_otlp_kvlist(
+    kvlist: &[u8],
+    prefix: &str,
+    names: &[String],
+    slots: &mut [Option<SearchFieldValue>],
+    remaining: &mut usize,
+    depth: usize,
+) {
+    if *remaining == 0 || kvlist.is_empty() || depth >= MAX_JSON_DEPTH {
+        return;
+    }
+    let mut pos = 0usize;
+    while pos < kvlist.len() && *remaining > 0 {
+        let Ok((fnum, wt)) = read_tag(kvlist, &mut pos) else {
+            break;
+        };
+        if fnum == 1 && wt == WIRE_LEN {
+            let Ok(kv) = read_len_delimited(kvlist, &mut pos) else {
+                break;
+            };
+            let Some((raw_key, av)) = decode_otlp_kv_raw(kv) else {
+                continue;
+            };
+            let Ok(key_str) = std::str::from_utf8(raw_key) else {
+                continue;
+            };
+            let full_key: Cow<'_, str> = if prefix.is_empty() {
+                Cow::Borrowed(key_str)
+            } else {
+                Cow::Owned(format!("{prefix}.{key_str}"))
+            };
+            let mut need_nested = false;
+            for (i, want) in names.iter().enumerate() {
+                if slots[i].is_some() {
+                    continue;
+                }
+                if want == full_key.as_ref() {
+                    if let Some(val) = decode_any_value_typed(av) {
+                        slots[i] = Some(val);
+                        *remaining -= 1;
+                    }
+                } else if key_matches_prefix(want, full_key.as_ref()) {
+                    need_nested = true;
+                }
+            }
+            if need_nested
+                && *remaining > 0
+                && let Some(nested) = extract_any_value_kvlist(av)
+            {
+                fill_fields_from_otlp_kvlist(
+                    nested,
+                    full_key.as_ref(),
+                    names,
+                    slots,
+                    remaining,
+                    depth + 1,
+                );
+            }
+        } else if skip_field(kvlist, &mut pos, wt).is_err() {
+            break;
+        }
+    }
+}
+
+fn fill_fields_from_otlp(
+    raw_proto: &[u8],
+    attr_field_num: u32,
+    names: &[String],
+    slots: &mut [Option<SearchFieldValue>],
+) {
+    if raw_proto.is_empty() || names.is_empty() {
+        return;
+    }
+    let mut remaining = slots.iter().filter(|s| s.is_none()).count();
+    if remaining == 0 {
+        return;
+    }
+    let mut pos = 0usize;
+    while pos < raw_proto.len() && remaining > 0 {
+        let Ok((fnum, wt)) = read_tag(raw_proto, &mut pos) else {
+            break;
+        };
+        if fnum == attr_field_num && wt == WIRE_LEN {
+            let Ok(kv) = read_len_delimited(raw_proto, &mut pos) else {
+                break;
+            };
+            let Some((raw_key, av)) = decode_otlp_kv_raw(kv) else {
+                continue;
+            };
+            let Ok(key_str) = std::str::from_utf8(raw_key) else {
+                continue;
+            };
+            let mut need_nested = false;
+            for (i, want) in names.iter().enumerate() {
+                if slots[i].is_some() {
+                    continue;
+                }
+                if want == key_str {
+                    if let Some(val) = decode_any_value_typed(av) {
+                        slots[i] = Some(val);
+                        remaining -= 1;
+                    }
+                } else if key_matches_prefix(want, key_str) {
+                    need_nested = true;
+                }
+            }
+            if need_nested
+                && remaining > 0
+                && let Some(nested) = extract_any_value_kvlist(av)
+            {
+                fill_fields_from_otlp_kvlist(nested, key_str, names, slots, &mut remaining, 1);
+            }
+        } else if skip_field(raw_proto, &mut pos, wt).is_err() {
+            break;
+        }
+    }
+}
+
+fn fill_json_object(
+    obj: &[u8],
+    prefix: &str,
+    names: &[String],
+    slots: &mut [Option<SearchFieldValue>],
+    remaining: &mut usize,
+    depth: usize,
+) {
+    if *remaining == 0 || depth >= MAX_JSON_DEPTH {
+        return;
+    }
+    let _ = mini_json::for_each_object_field(obj, |k, v| {
+        if *remaining == 0 {
+            return;
+        }
+        let full_key: Cow<'_, str> = if prefix.is_empty() {
+            Cow::Borrowed(k)
+        } else {
+            Cow::Owned(format!("{prefix}.{k}"))
+        };
+        let mut need_nested = false;
+        for (i, want) in names.iter().enumerate() {
+            if slots[i].is_some() {
+                continue;
+            }
+            if want == full_key.as_ref() {
+                if let Some(val) = SearchFieldValue::from_json_slice(v) {
+                    slots[i] = Some(val);
+                    *remaining -= 1;
+                }
+            } else if key_matches_prefix(want, full_key.as_ref()) {
+                need_nested = true;
+            }
+        }
+        if need_nested && *remaining > 0 && v.starts_with(b"{") {
+            fill_json_object(v, full_key.as_ref(), names, slots, remaining, depth + 1);
+        }
+    });
+}
+
+fn fill_fields_from_json(raw: &[u8], names: &[String], slots: &mut [Option<SearchFieldValue>]) {
+    if names.is_empty() {
+        return;
+    }
+    let mut remaining = slots.iter().filter(|s| s.is_none()).count();
+    if remaining == 0 {
+        return;
+    }
+    let trimmed = raw.trim_ascii();
+    if !trimmed.starts_with(b"{") {
+        return;
+    }
+    fill_json_object(trimmed, "", names, slots, &mut remaining, 0);
+}
+
+/// Cached extraction of requested dynamic fields per `raw_resource` dictionary entry.
+enum ResourceFieldCache<'a> {
+    Dict(
+        &'a DictionaryArray<Int32Type>,
+        Vec<Vec<Option<SearchFieldValue>>>,
+    ),
+    Plain(&'a BinaryArray),
+}
+
+impl<'a> ResourceFieldCache<'a> {
+    fn of(batch: &'a RecordBatch, names: &[String]) -> Option<Self> {
+        if names.is_empty() {
+            return None;
+        }
+        let col = batch.column_by_name("raw_resource")?;
+        if let Some(dict) = col.as_dictionary_opt::<Int32Type>() {
+            let values = dict.values().as_binary_opt::<i32>()?;
+            let entries = (0..values.len())
+                .map(|i| {
+                    let mut slots = vec![None; names.len()];
+                    if !values.is_null(i) {
+                        fill_fields_from_otlp(values.value(i), 1, names, &mut slots);
+                    }
+                    slots
+                })
+                .collect();
+            return Some(Self::Dict(dict, entries));
+        }
+        col.as_binary_opt::<i32>().map(Self::Plain)
+    }
+
+    fn fill_row(&self, row: usize, names: &[String], slots: &mut [Option<SearchFieldValue>]) {
+        match self {
+            Self::Dict(dict, entries) => {
+                if !dict.is_null(row)
+                    && let Ok(key) = usize::try_from(dict.keys().value(row))
+                    && let Some(cached) = entries.get(key)
+                {
+                    for (dst, src) in slots.iter_mut().zip(cached.iter()) {
+                        if dst.is_none()
+                            && let Some(val) = src
+                        {
+                            *dst = Some(val.clone());
+                        }
+                    }
+                }
+            }
+            Self::Plain(arr) => {
+                if !arr.is_null(row) {
+                    fill_fields_from_otlp(arr.value(row), 1, names, slots);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinCondCol {
+    Signal,
+    TimestampNs,
+    Service,
+    SeverityNumber,
+    SeverityText,
+    TraceId,
+    SpanId,
+    SpanName,
+    DurationMs,
+    DurationNs,
+    Status,
+    Body,
+    BodyBytes,
+    MetricName,
+    MetricValue,
+    MetricType,
+}
+
+fn builtin_cond_col(
+    field: &str,
+    kind: ParquetSchemaKind,
+    op: CompareOp,
+    val: &str,
+) -> Option<BuiltinCondCol> {
+    let low = field.to_ascii_lowercase();
+    match low.as_str() {
+        "signal" => return Some(BuiltinCondCol::Signal),
+        "time" | "timestamp" | "timestamp_ns" => return Some(BuiltinCondCol::TimestampNs),
+        "service" | "service_name" => return Some(BuiltinCondCol::Service),
+        "body_bytes" => return Some(BuiltinCondCol::BodyBytes),
+        _ => {}
+    }
+    match kind {
+        ParquetSchemaKind::Logs => match low.as_str() {
+            "severity_number" => Some(BuiltinCondCol::SeverityNumber),
+            "severity" => {
+                if matches!(
+                    op,
+                    CompareOp::Gt | CompareOp::Ge | CompareOp::Lt | CompareOp::Le
+                ) || val.trim().parse::<u8>().is_ok()
+                {
+                    Some(BuiltinCondCol::SeverityNumber)
+                } else {
+                    Some(BuiltinCondCol::SeverityText)
+                }
+            }
+            "severity_text" => Some(BuiltinCondCol::SeverityText),
+            "trace_id" | "trace_id_hex" => Some(BuiltinCondCol::TraceId),
+            "span_id" => Some(BuiltinCondCol::SpanId),
+            "body" => Some(BuiltinCondCol::Body),
+            _ => None,
+        },
+        ParquetSchemaKind::Traces => match low.as_str() {
+            "trace_id" | "trace_id_hex" => Some(BuiltinCondCol::TraceId),
+            "span_id" => Some(BuiltinCondCol::SpanId),
+            "span_name" => Some(BuiltinCondCol::SpanName),
+            "duration_ms" => Some(BuiltinCondCol::DurationMs),
+            "duration_ns" => Some(BuiltinCondCol::DurationNs),
+            "status" | "status_code" => Some(BuiltinCondCol::Status),
+            _ => None,
+        },
+        ParquetSchemaKind::Metrics => match low.as_str() {
+            "metric" | "metric_name" => Some(BuiltinCondCol::MetricName),
+            "metric_value" => Some(BuiltinCondCol::MetricValue),
+            "metric_type" => Some(BuiltinCondCol::MetricType),
+            _ => None,
+        },
+    }
+}
+
+struct CompiledFieldCondition {
+    field: String,
+    op: CompareOp,
+    value: String,
+    quoted: bool,
+    has_wildcard: bool,
+    int_val: Option<i64>,
+    num_val: Option<f64>,
+    severity_val: Option<u8>,
+    regex: Option<Regex>,
+}
+
+impl CompiledFieldCondition {
+    fn compile(cond: &FieldCondition) -> Result<Self, String> {
+        let regex = if matches!(cond.op, CompareOp::Regex | CompareOp::NotRegex) {
+            Some(
+                Regex::new(&cond.value)
+                    .map_err(|e| format!("invalid filter regex '{}': {e}", cond.value))?,
+            )
+        } else {
+            None
+        };
+        let has_wildcard = matches!(cond.op, CompareOp::Eq | CompareOp::Ne)
+            && (cond.value.contains('*') || cond.value.contains('?'));
+        let int_val = (!cond.quoted)
+            .then(|| cond.value.trim().parse::<i64>().ok())
+            .flatten();
+        let num_val = (!cond.quoted)
+            .then(|| {
+                cond.value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+            })
+            .flatten();
+        let severity_val = parse_severity_threshold(&cond.value).ok();
+        Ok(Self {
+            field: cond.field.clone(),
+            op: cond.op,
+            value: cond.value.clone(),
+            quoted: cond.quoted,
+            has_wildcard,
+            int_val,
+            num_val,
+            severity_val,
+            regex,
+        })
+    }
+
+    fn matches(&self, val: Option<&SearchFieldValue>) -> bool {
+        match self.op {
+            CompareOp::Eq => {
+                if !self.quoted && self.value == "null" {
+                    return matches!(val, None | Some(SearchFieldValue::Null));
+                }
+                let Some(v) = val else {
+                    return false;
+                };
+                if matches!(v, SearchFieldValue::Null) {
+                    return false;
+                }
+                self.matches_present_eq(v)
+            }
+            CompareOp::Ne => {
+                if !self.quoted && self.value == "null" {
+                    return val.is_some_and(|v| !matches!(v, SearchFieldValue::Null));
+                }
+                let Some(v) = val else {
+                    return false;
+                };
+                if matches!(v, SearchFieldValue::Null) {
+                    return false;
+                }
+                !self.matches_present_eq(v)
+            }
+            CompareOp::Gt | CompareOp::Ge | CompareOp::Lt | CompareOp::Le => {
+                let Some(v) = val else {
+                    return false;
+                };
+                if matches!(v, SearchFieldValue::Null) {
+                    return false;
+                }
+                let ord = if self.num_val.is_some() || self.int_val.is_some() {
+                    let Some(ord) = cmp_field_with_num(v, self.int_val, self.num_val) else {
+                        return false;
+                    };
+                    ord
+                } else {
+                    v.as_display_string().as_ref().cmp(self.value.as_str())
+                };
+                match self.op {
+                    CompareOp::Gt => ord.is_gt(),
+                    CompareOp::Ge => ord.is_ge(),
+                    CompareOp::Lt => ord.is_lt(),
+                    CompareOp::Le => ord.is_le(),
+                    _ => false,
+                }
+            }
+            CompareOp::Regex => {
+                let Some(v) = val else {
+                    return false;
+                };
+                if matches!(v, SearchFieldValue::Null) {
+                    return false;
+                }
+                let text = v.as_display_string();
+                self.regex
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(text.as_bytes()))
+            }
+            CompareOp::NotRegex => {
+                let Some(v) = val else {
+                    return false;
+                };
+                if matches!(v, SearchFieldValue::Null) {
+                    return false;
+                }
+                let text = v.as_display_string();
+                self.regex
+                    .as_ref()
+                    .is_some_and(|re| !re.is_match(text.as_bytes()))
+            }
+        }
+    }
+
+    fn matches_present_eq(&self, v: &SearchFieldValue) -> bool {
+        if self.has_wildcard {
+            return glob_match(&self.value, v.as_display_string().as_ref());
+        }
+        if self.quoted {
+            return v.as_display_string().as_ref() == self.value.as_str();
+        }
+        if v.as_display_string().as_ref() == self.value.as_str() {
+            return true;
+        }
+        if let Some(ord) = cmp_field_with_num(v, self.int_val, self.num_val) {
+            return ord.is_eq();
+        }
+        if let SearchFieldValue::Bool(b) = v {
+            if self.value.eq_ignore_ascii_case("true") {
+                return *b;
+            }
+            if self.value.eq_ignore_ascii_case("false") {
+                return !*b;
+            }
+        }
+        false
+    }
+
+    fn matches_severity_num(&self, sev_num: u8) -> bool {
+        let Some(rhs) = self.severity_val else {
+            return self.matches(Some(&SearchFieldValue::Int(i64::from(sev_num))));
+        };
+        let ord = sev_num.cmp(&rhs);
+        match self.op {
+            CompareOp::Eq => ord.is_eq(),
+            CompareOp::Ne => ord.is_ne(),
+            CompareOp::Gt => ord.is_gt(),
+            CompareOp::Ge => ord.is_ge(),
+            CompareOp::Lt => ord.is_lt(),
+            CompareOp::Le => ord.is_le(),
+            CompareOp::Regex | CompareOp::NotRegex => {
+                self.matches(Some(&SearchFieldValue::Int(i64::from(sev_num))))
+            }
+        }
+    }
+}
+
+fn cmp_field_with_num(
+    v: &SearchFieldValue,
+    rhs_int: Option<i64>,
+    rhs_f64: Option<f64>,
+) -> Option<std::cmp::Ordering> {
+    let (lhs_int, lhs_f64) = match v {
+        SearchFieldValue::Int(i) => (Some(*i), None),
+        SearchFieldValue::Float(f) if f.is_finite() => (None, Some(*f)),
+        SearchFieldValue::Str(s) => {
+            let trimmed = s.trim();
+            if let Ok(i) = trimmed.parse::<i64>() {
+                (Some(i), None)
+            } else if let Ok(f) = trimmed.parse::<f64>()
+                && f.is_finite()
+            {
+                (None, Some(f))
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    match (lhs_int, lhs_f64, rhs_int, rhs_f64) {
+        (Some(a), _, Some(b), _) => Some(a.cmp(&b)),
+        (Some(a), _, None, Some(b)) => Some(cmp_i64_f64(a, b)),
+        (None, Some(a), Some(b), _) => Some(cmp_i64_f64(b, a).reverse()),
+        (None, Some(a), None, Some(b)) => Some(a.total_cmp(&b)),
+        _ => None,
+    }
+}
+
+fn push_name(fields: &mut Vec<String>, name: &str) {
+    if !fields.iter().any(|existing| existing == name) {
+        fields.push(name.to_owned());
+    }
+}
+
+fn push_col(cols: &mut Vec<&'static str>, col: &'static str) {
+    if !cols.contains(&col) {
+        cols.push(col);
+    }
+}
+
+fn collect_agg_dyn_fields(pipe: &ParsedPipeQuery, signal: SearchSignal) -> Vec<String> {
+    let mut fields: Vec<String> = Vec::new();
+    let add_dim = |fields: &mut Vec<String>, dim: &PipeDimension| match dim {
+        PipeDimension::Field(name) => push_name(fields, name),
+        PipeDimension::Status if signal.matches_logs() || signal.matches_metrics() => {
+            push_name(fields, "status");
+        }
+        _ => {}
+    };
+    let add_metric = |fields: &mut Vec<String>, mf: &MetricField| match mf {
+        MetricField::Field(name) => push_name(fields, name),
+        MetricField::DurationMs if signal.matches_logs() || signal.matches_metrics() => {
+            push_name(fields, "duration_ms");
+        }
+        MetricField::DurationNs if signal.matches_logs() || signal.matches_metrics() => {
+            push_name(fields, "duration_ns");
+        }
+        _ => {}
+    };
+    let add_func = |fields: &mut Vec<String>, func: &AggFunc| {
+        if let Some(mf) = func.field() {
+            add_metric(fields, mf);
+        }
+        if let Some(dim) = func.distinct_dim() {
+            add_dim(fields, dim);
+        }
+    };
+
+    if let Some(ref stats) = pipe.stats {
+        for dim in &stats.group_by {
+            add_dim(&mut fields, dim);
+        }
+        for spec in &stats.aggs {
+            add_func(&mut fields, &spec.func);
+        }
+    }
+    if let Some(ref tc) = pipe.timechart {
+        for dim in &tc.group_by {
+            add_dim(&mut fields, dim);
+        }
+        add_func(&mut fields, &tc.agg.func);
+    }
+    if pipe.stats.is_none()
+        && let Some(ref sort) = pipe.sort
+    {
+        let is_tc_sort = pipe
+            .timechart
+            .as_ref()
+            .is_some_and(|tc| is_timechart_sort_field(&sort.field, tc));
+        if !is_tc_sort {
+            match sort.field.to_ascii_lowercase().as_str() {
+                "count" | "time" | "timestamp" | "timestamp_ns" | "service" | "service_name"
+                | "severity" | "severity_number" | "span_name" | "metric" | "metric_name"
+                | "metric_value" | "signal" | "body_bytes" | "body" | "trace_id"
+                | "trace_id_hex" | "span_id" | "source_file" => {}
+                "severity_text" => {
+                    if signal.matches_traces() || signal.matches_metrics() {
+                        push_name(&mut fields, &sort.field);
+                    }
+                }
+                "metric_type" => {
+                    if signal.matches_logs() || signal.matches_traces() {
+                        push_name(&mut fields, &sort.field);
+                    }
+                }
+                "duration_ms" => {
+                    if signal.matches_logs() || signal.matches_metrics() {
+                        push_name(&mut fields, "duration_ms");
+                    }
+                }
+                "duration_ns" => {
+                    if signal.matches_logs() || signal.matches_metrics() {
+                        push_name(&mut fields, "duration_ns");
+                    }
+                }
+                "status" | "status_code" => {
+                    if signal.matches_logs() || signal.matches_metrics() {
+                        push_name(&mut fields, &sort.field);
+                    }
+                }
+                _ => push_name(&mut fields, &sort.field),
+            }
+        }
+    }
+    fields
 }
 
 struct MatchedRowRef<'a> {
@@ -2210,6 +4194,15 @@ struct MatchedRowRef<'a> {
     body_bytes: usize,
     metric_name: &'a str,
     metric_value: Option<f64>,
+    dyn_fields: &'a [String],
+    dyn_values: &'a [Option<SearchFieldValue>],
+}
+
+impl MatchedRowRef<'_> {
+    fn dyn_field(&self, name: &str) -> Option<&SearchFieldValue> {
+        let idx = self.dyn_fields.iter().position(|f| f == name)?;
+        self.dyn_values.get(idx)?.as_ref()
+    }
 }
 
 struct CompiledSearchFilter {
@@ -2226,6 +4219,8 @@ struct CompiledSearchFilter {
     required_body_literals: Vec<String>,
     required_words: Vec<u64>,
     required_words_v2: Vec<u64>,
+    compiled_conditions: Vec<CompiledFieldCondition>,
+    agg_dyn_fields: Vec<String>,
     group_by: GroupBy,
     limit: usize,
     offset: usize,
@@ -2235,6 +4230,7 @@ struct CompiledSearchFilter {
 }
 
 impl CompiledSearchFilter {
+    #[allow(clippy::too_many_lines)]
     fn from_req(req: &SearchRequest) -> Result<Self, String> {
         req.validate()?;
         let pipe = if req.query.trim().is_empty() {
@@ -2290,6 +4286,13 @@ impl CompiledSearchFilter {
         required_words.dedup();
         required_words_v2.sort_unstable();
         required_words_v2.dedup();
+        let compiled_conditions: Vec<CompiledFieldCondition> = pipe
+            .filter
+            .field_conditions
+            .iter()
+            .map(CompiledFieldCondition::compile)
+            .collect::<Result<_, _>>()?;
+        let agg_dyn_fields = collect_agg_dyn_fields(&pipe, signal);
         let service = pipe
             .filter
             .service
@@ -2309,11 +4312,7 @@ impl CompiledSearchFilter {
             .filter
             .min_severity
             .map_or(req.min_severity, |p| req.min_severity.max(p));
-        let limit = if pipe.stats.is_none() {
-            pipe.limit.unwrap_or(req.limit).clamp(1, MAX_LIMIT)
-        } else {
-            req.limit.clamp(1, MAX_LIMIT)
-        };
+        let limit = effective_hit_limit_for_pipe(req.limit, Some(&pipe));
         Ok(Self {
             signal,
             from_ns: req.from_ns,
@@ -2328,6 +4327,8 @@ impl CompiledSearchFilter {
             required_body_literals,
             required_words,
             required_words_v2,
+            compiled_conditions,
+            agg_dyn_fields,
             group_by,
             limit,
             offset: req.offset,
@@ -2430,8 +4431,8 @@ impl NumericAggState {
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn push(&mut self, val: f64) {
-        if !val.is_finite() {
+    fn push(&mut self, val: f64, mem: &mut QueryMemoryBudget) {
+        if !val.is_finite() || mem.is_exhausted() {
             return;
         }
         self.sample_count += 1;
@@ -2444,6 +4445,18 @@ impl NumericAggState {
         }
         if self.track_samples {
             if self.samples.len() < MAX_RESERVOIR_SAMPLES {
+                if self.samples.len() == self.samples.capacity() {
+                    let next_cap = if self.samples.capacity() == 0 {
+                        16
+                    } else {
+                        (self.samples.capacity() * 2).min(MAX_RESERVOIR_SAMPLES)
+                    };
+                    let delta = (next_cap - self.samples.capacity()) * std::mem::size_of::<f64>();
+                    if !mem.try_alloc(delta) {
+                        return;
+                    }
+                    self.samples.reserve_exact(next_cap - self.samples.len());
+                }
                 self.samples.push(val);
             } else {
                 // Deterministic SplitMix64 reservoir sampling (Algorithm R).
@@ -2461,7 +4474,7 @@ impl NumericAggState {
     }
 
     /// How many of the rows had a number for `func`.
-    const fn value_count(&self, func: AggFunc, row_count: u64) -> u64 {
+    const fn value_count(&self, func: &AggFunc, row_count: u64) -> u64 {
         if func.field().is_some() {
             self.sample_count
         } else {
@@ -2470,9 +4483,9 @@ impl NumericAggState {
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn eval(&mut self, func: AggFunc, row_count: u64) -> f64 {
+    fn eval(&mut self, func: &AggFunc, row_count: u64) -> f64 {
         match func {
-            AggFunc::Count => row_count as f64,
+            AggFunc::Count | AggFunc::Distinct(_) => row_count as f64,
             AggFunc::Sum(_) => {
                 if self.sample_count == 0 {
                     0.0
@@ -2532,11 +4545,14 @@ impl NumericAggState {
 struct StatsGroupState {
     row_count: u64,
     aggs: Vec<NumericAggState>,
+    distincts: Vec<Option<DistinctState>>,
 }
 
 struct StatsAggregator {
     stage: StatsStage,
     groups: HashMap<Vec<String>, StatsGroupState>,
+    exact_budget: usize,
+    overflowed: bool,
 }
 
 impl StatsAggregator {
@@ -2544,18 +4560,40 @@ impl StatsAggregator {
         Self {
             stage,
             groups: HashMap::new(),
+            exact_budget: 0,
+            overflowed: false,
         }
     }
 
-    fn record(&mut self, row: &MatchedRowRef<'_>) {
+    fn group_entry_bytes(&self, key: &[String]) -> usize {
+        let key_bytes: usize = key
+            .iter()
+            .map(|s| s.len() + std::mem::size_of::<String>())
+            .sum();
+        let aggs_bytes = self.stage.aggs.len()
+            * (std::mem::size_of::<NumericAggState>()
+                + std::mem::size_of::<Option<DistinctState>>());
+        key_bytes + aggs_bytes + std::mem::size_of::<(Vec<String>, StatsGroupState)>() + 16
+    }
+
+    fn record(&mut self, row: &MatchedRowRef<'_>, mem: &mut QueryMemoryBudget) {
+        if mem.is_exhausted() {
+            return;
+        }
         let mut key: Vec<String> = self
             .stage
             .group_by
             .iter()
             .map(|dim| dim.extract(row))
             .collect();
-        if !self.groups.contains_key(&key) && self.groups.len() >= MAX_AGG_BUCKETS {
-            key = vec![OVERFLOW_BUCKET_KEY.to_owned(); self.stage.group_by.len()];
+        if !self.groups.contains_key(&key) {
+            if self.groups.len() >= MAX_GROUP_KEYS {
+                self.overflowed = true;
+                key = vec![OTHER_GROUP_KEY.to_owned(); self.stage.group_by.len()];
+            }
+            if !self.groups.contains_key(&key) && !mem.try_alloc(self.group_entry_bytes(&key)) {
+                return;
+            }
         }
         let state = self.groups.entry(key).or_insert_with(|| StatsGroupState {
             row_count: 0,
@@ -2565,18 +4603,45 @@ impl StatsAggregator {
                 .iter()
                 .map(|a| NumericAggState::new(a.func.needs_reservoir()))
                 .collect(),
+            distincts: self
+                .stage
+                .aggs
+                .iter()
+                .map(|a| a.func.distinct_dim().map(|_| DistinctState::default()))
+                .collect(),
         });
         state.row_count += 1;
-        for (spec, agg_state) in self.stage.aggs.iter().zip(&mut state.aggs) {
-            if let Some(field) = spec.func.field()
-                && let Some(val) = field.extract(row)
+        for ((spec, agg_state), dist_opt) in self
+            .stage
+            .aggs
+            .iter()
+            .zip(&mut state.aggs)
+            .zip(&mut state.distincts)
+        {
+            if let Some(field) = spec.func.field() {
+                if let Some(val) = field.extract(row) {
+                    agg_state.push(val, mem);
+                }
+            } else if let Some(dim) = spec.func.distinct_dim()
+                && let Some(dist) = dist_opt
+                && let Some(val) = dim.extract_distinct(row)
             {
-                agg_state.push(val);
+                dist.observe_bytes(val.as_bytes(), &mut self.exact_budget, mem);
+            }
+            if mem.is_exhausted() {
+                return;
             }
         }
     }
 
-    fn finish(self, sort: Option<&SortStage>, limit: Option<usize>) -> Vec<StatsRow> {
+    #[allow(clippy::cast_precision_loss)]
+    fn finish(
+        self,
+        sort: Option<&SortStage>,
+        limit: Option<usize>,
+        selected_fields: &[String],
+    ) -> (Vec<StatsRow>, bool) {
+        let overflowed = self.overflowed;
         let mut rows: Vec<StatsRow> = self
             .groups
             .into_iter()
@@ -2588,26 +4653,37 @@ impl StatsAggregator {
                     .zip(vals)
                     .map(|(d, v)| (d.as_str().to_owned(), v))
                     .collect();
-                let values = self
+                let mut values = Vec::with_capacity(self.stage.aggs.len());
+                let mut counts = Vec::with_capacity(self.stage.aggs.len());
+                let mut distinct_modes = Vec::new();
+                let mut distinct_sketches = Vec::new();
+                for ((spec, agg_state), dist_opt) in self
                     .stage
                     .aggs
                     .iter()
                     .zip(&mut state.aggs)
-                    .map(|(spec, agg_state)| {
-                        (
+                    .zip(&state.distincts)
+                {
+                    if let Some(dist) = dist_opt {
+                        values.push((spec.alias.clone(), dist.count() as f64));
+                        counts.push(state.row_count);
+                        distinct_modes.push((spec.alias.clone(), dist.mode()));
+                        distinct_sketches.push((spec.alias.clone(), dist.encode()));
+                    } else {
+                        values.push((
                             spec.alias.clone(),
-                            agg_state.eval(spec.func, state.row_count),
-                        )
-                    })
-                    .collect();
-                let counts = self.stage.aggs.iter().zip(&state.aggs);
-                let counts = counts.map(|(spec, agg)| agg.value_count(spec.func, state.row_count));
-                let counts = counts.collect();
+                            agg_state.eval(&spec.func, state.row_count),
+                        ));
+                        counts.push(agg_state.value_count(&spec.func, state.row_count));
+                    }
+                }
                 let mut row = StatsRow {
                     group_keys,
                     values,
                     count: state.row_count,
                     value_counts: Vec::new(),
+                    distinct_modes,
+                    distinct_sketches,
                 };
                 row.set_value_counts(counts);
                 row
@@ -2617,18 +4693,43 @@ impl StatsAggregator {
         if let Some(lim) = limit {
             rows.truncate(lim.clamp(1, MAX_LIMIT));
         }
-        rows
+        if !selected_fields.is_empty() {
+            for row in &mut rows {
+                project_stats_row(row, selected_fields);
+            }
+        }
+        (rows, overflowed)
     }
+}
+
+fn project_stats_row(row: &mut StatsRow, selected_fields: &[String]) {
+    let want = |name: &str| selected_fields.iter().any(|f| f.eq_ignore_ascii_case(name));
+    row.group_keys.retain(|(k, _)| want(k));
+    let mut new_values = Vec::new();
+    let mut new_counts = Vec::new();
+    for (idx, (k, v)) in row.values.iter().enumerate() {
+        if want(k) {
+            new_values.push((k.clone(), *v));
+            new_counts.push(row.value_count(idx));
+        }
+    }
+    row.values = new_values;
+    row.set_value_counts(new_counts);
+    row.distinct_modes.retain(|(k, _)| want(k));
+    row.distinct_sketches.retain(|(k, _)| want(k));
 }
 
 struct TimechartBucketState {
     row_count: u64,
     agg: NumericAggState,
+    distinct: Option<DistinctState>,
 }
 
 struct TimechartAggregator {
     stage: TimechartStage,
     buckets: HashMap<(u64, String), TimechartBucketState>,
+    exact_budget: usize,
+    overflowed: bool,
 }
 
 impl TimechartAggregator {
@@ -2636,58 +4737,148 @@ impl TimechartAggregator {
         Self {
             stage,
             buckets: HashMap::new(),
+            exact_budget: 0,
+            overflowed: false,
         }
     }
 
-    fn record(&mut self, row: &MatchedRowRef<'_>) {
+    fn series_for(&self, row: &MatchedRowRef<'_>) -> String {
+        match self.stage.group_by.as_slice() {
+            [] => "all".to_owned(),
+            [dim] => dim.extract(row),
+            dims => dims
+                .iter()
+                .map(|d| d.extract(row))
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
+    }
+
+    fn bucket_entry_bytes(series: &str) -> usize {
+        series.len() + std::mem::size_of::<((u64, String), TimechartBucketState)>() + 16
+    }
+
+    fn record(&mut self, row: &MatchedRowRef<'_>, mem: &mut QueryMemoryBudget) {
+        if mem.is_exhausted() {
+            return;
+        }
         let span = self.stage.span_ns.max(1);
         let bucket_start_ns = (row.timestamp_ns / span) * span;
-        let series = self
-            .stage
-            .group_by
-            .map_or_else(|| "all".to_owned(), |d| d.extract(row));
+        let series = self.series_for(row);
         let mut key = (bucket_start_ns, series);
-        if !self.buckets.contains_key(&key) && self.buckets.len() >= MAX_AGG_BUCKETS {
-            key = (0, OVERFLOW_BUCKET_KEY.to_owned());
+        if !self.buckets.contains_key(&key) {
+            if self.buckets.len() >= MAX_GROUP_KEYS {
+                self.overflowed = true;
+                let same_ts = (bucket_start_ns, OTHER_GROUP_KEY.to_owned());
+                key = if self.buckets.contains_key(&same_ts)
+                    || self.buckets.len() < MAX_GROUP_KEYS + 1_024
+                {
+                    same_ts
+                } else {
+                    (0, OTHER_GROUP_KEY.to_owned())
+                };
+            }
+            if !self.buckets.contains_key(&key) && !mem.try_alloc(Self::bucket_entry_bytes(&key.1))
+            {
+                return;
+            }
         }
         let track = self.stage.agg.func.needs_reservoir();
+        let is_distinct = self.stage.agg.func.distinct_dim().is_some();
         let state = self
             .buckets
             .entry(key)
             .or_insert_with(|| TimechartBucketState {
                 row_count: 0,
                 agg: NumericAggState::new(track),
+                distinct: is_distinct.then(DistinctState::default),
             });
         state.row_count += 1;
-        if let Some(field) = self.stage.agg.func.field()
-            && let Some(val) = field.extract(row)
+        if let Some(field) = self.stage.agg.func.field() {
+            if let Some(val) = field.extract(row) {
+                state.agg.push(val, mem);
+            }
+        } else if let Some(dim) = self.stage.agg.func.distinct_dim()
+            && let Some(ref mut dist) = state.distinct
+            && let Some(val) = dim.extract_distinct(row)
         {
-            state.agg.push(val);
+            dist.observe_bytes(val.as_bytes(), &mut self.exact_budget, mem);
         }
     }
 
-    fn finish(self) -> Vec<TimechartBucket> {
+    #[allow(clippy::cast_precision_loss)]
+    fn finish(
+        self,
+        sort: Option<&SortStage>,
+        limit: Option<usize>,
+    ) -> (Vec<TimechartBucket>, bool) {
+        let overflowed = self.overflowed;
         let mut out: Vec<TimechartBucket> = self
             .buckets
             .into_iter()
             .map(|((bucket_start_ns, series), mut state)| {
-                let (func, count) = (self.stage.agg.func, state.row_count);
-                TimechartBucket {
-                    bucket_start_ns,
-                    series,
-                    count,
-                    value: state.agg.eval(func, count),
-                    value_count: Some(state.agg.value_count(func, count)).filter(|n| *n != count),
+                let count = state.row_count;
+                if let Some(dist) = state.distinct {
+                    TimechartBucket {
+                        bucket_start_ns,
+                        series,
+                        count,
+                        value: dist.count() as f64,
+                        value_count: None,
+                        distinct_mode: Some(dist.mode()),
+                        distinct_sketch: Some(dist.encode()),
+                    }
+                } else {
+                    let func = &self.stage.agg.func;
+                    TimechartBucket {
+                        bucket_start_ns,
+                        series,
+                        count,
+                        value: state.agg.eval(func, count),
+                        value_count: Some(state.agg.value_count(func, count))
+                            .filter(|n| *n != count),
+                        distinct_mode: None,
+                        distinct_sketch: None,
+                    }
                 }
             })
             .collect();
-        out.sort_by(|a, b| {
-            a.bucket_start_ns
-                .cmp(&b.bucket_start_ns)
-                .then_with(|| a.series.cmp(&b.series))
-        });
-        out
+        if let Some(spec) = sort {
+            sort_timeline_buckets(&mut out, spec);
+        } else {
+            out.sort_by(|a, b| {
+                a.bucket_start_ns
+                    .cmp(&b.bucket_start_ns)
+                    .then_with(|| a.series.cmp(&b.series))
+            });
+        }
+        if let Some(lim) = limit {
+            out.truncate(lim.clamp(1, MAX_LIMIT));
+        }
+        (out, overflowed)
     }
+}
+
+fn sort_timeline_buckets(timeline: &mut [TimechartBucket], sort: &SortStage) {
+    let field_low = sort.field.to_ascii_lowercase();
+    timeline.sort_by(|a, b| {
+        let primary = match field_low.as_str() {
+            "bucket_start_ns" | "time" | "timestamp" | "timestamp_ns" => {
+                a.bucket_start_ns.cmp(&b.bucket_start_ns)
+            }
+            "series" => a.series.cmp(&b.series),
+            "count" => a.count.cmp(&b.count),
+            _ => a.value.total_cmp(&b.value),
+        };
+        let ordered = if sort.descending {
+            primary.reverse()
+        } else {
+            primary
+        };
+        ordered
+            .then_with(|| a.bucket_start_ns.cmp(&b.bucket_start_ns))
+            .then_with(|| a.series.cmp(&b.series))
+    });
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -2726,7 +4917,7 @@ fn compare_stats_row_field(a: &StatsRow, b: &StatsRow, field: &str) -> std::cmp:
     if val_a.is_some() || val_b.is_some() {
         return val_a.unwrap_or(0.0).total_cmp(&val_b.unwrap_or(0.0));
     }
-    if field == "count" {
+    if field.eq_ignore_ascii_case("count") {
         return a.count.cmp(&b.count);
     }
     let key_a = a
@@ -2742,30 +4933,134 @@ fn compare_stats_row_field(a: &StatsRow, b: &StatsRow, field: &str) -> std::cmp:
     key_a.cmp(key_b)
 }
 
+fn lookup_hit_dynamic_field(hit: &SearchHit, field: &str) -> Option<SearchFieldValue> {
+    let names = [field.to_owned()];
+    let mut slots = [None];
+    if !hit.attributes_json.is_empty() && hit.attributes_json != "{}" {
+        fill_fields_from_json(hit.attributes_json.as_bytes(), &names, &mut slots);
+    }
+    if slots[0].is_none() && !hit.body.is_empty() {
+        fill_fields_from_json(hit.body.as_bytes(), &names, &mut slots);
+    }
+    slots[0].take()
+}
+
+#[allow(clippy::too_many_lines)]
+fn extract_hit_sort_key(hit: &SearchHit, field: &str) -> DynSortKey {
+    let field_low = field.to_ascii_lowercase();
+    if let Some((_, val)) = hit.fields.iter().find(|(k, _)| k == field) {
+        if hit.signal == "traces"
+            && matches!(field_low.as_str(), "status" | "status_code")
+            && let SearchFieldValue::Str(s) = val
+        {
+            return DynSortKey::Int(i64::from(parse_status_label(s)));
+        }
+        if hit.signal == "logs"
+            && field_low == "severity"
+            && let SearchFieldValue::Str(s) = val
+        {
+            return DynSortKey::Int(i64::from(severity_from_label(s)));
+        }
+        return val.to_sort_key();
+    }
+    match field_low.as_str() {
+        "time" | "timestamp" | "timestamp_ns" => DynSortKey::from_u64(hit.timestamp_ns),
+        "duration_ms" => {
+            if hit.signal == "traces" || hit.duration_ns > 0 {
+                #[allow(clippy::cast_precision_loss)]
+                DynSortKey::Float(hit.duration_ns as f64 / 1_000_000.0)
+            } else {
+                lookup_hit_dynamic_field(hit, "duration_ms")
+                    .as_ref()
+                    .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key)
+            }
+        }
+        "duration_ns" => {
+            if hit.signal == "traces" || hit.duration_ns > 0 {
+                DynSortKey::from_u64(hit.duration_ns)
+            } else {
+                lookup_hit_dynamic_field(hit, "duration_ns")
+                    .as_ref()
+                    .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key)
+            }
+        }
+        "metric_value" => hit.metric_value.filter(|v| v.is_finite()).map_or_else(
+            || {
+                lookup_hit_dynamic_field(hit, "metric_value")
+                    .as_ref()
+                    .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key)
+            },
+            |v| {
+                let norm = if v.to_bits() == (-0.0_f64).to_bits() {
+                    0.0
+                } else {
+                    v
+                };
+                DynSortKey::Float(norm)
+            },
+        ),
+        "service" | "service_name" => DynSortKey::Str(hit.service_name.clone()),
+        "severity" | "severity_number" => DynSortKey::Int(i64::from(hit.severity_number)),
+        "severity_text" => {
+            if hit.signal == "logs" {
+                DynSortKey::Str(hit.severity_text.clone())
+            } else {
+                lookup_hit_dynamic_field(hit, field)
+                    .as_ref()
+                    .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key)
+            }
+        }
+        "span_name" => DynSortKey::Str(hit.span_name.clone()),
+        "status" | "status_code" => {
+            if hit.signal == "traces" {
+                DynSortKey::Int(i64::from(hit.status_code))
+            } else {
+                lookup_hit_dynamic_field(hit, field)
+                    .as_ref()
+                    .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key)
+            }
+        }
+        "metric" | "metric_name" => DynSortKey::Str(hit.metric_name.clone()),
+        "metric_type" => {
+            if hit.signal == "metrics" {
+                DynSortKey::Str(hit.severity_text.clone())
+            } else {
+                lookup_hit_dynamic_field(hit, field)
+                    .as_ref()
+                    .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key)
+            }
+        }
+        "signal" => DynSortKey::Str(hit.signal.clone()),
+        "body_bytes" => {
+            let len = if hit.signal == "traces" {
+                hit.span_name.len()
+            } else {
+                hit.body.len()
+            };
+            DynSortKey::from_u64(len as u64)
+        }
+        "body" => {
+            if hit.signal == "traces" {
+                DynSortKey::Str(hit.span_name.clone())
+            } else {
+                DynSortKey::Str(hit.body.clone())
+            }
+        }
+        "trace_id" | "trace_id_hex" => DynSortKey::Str(hit.trace_id.clone()),
+        "span_id" => DynSortKey::Str(hit.span_id.clone()),
+        "source_file" => DynSortKey::Str(hit.source_file.clone()),
+        "count" => DynSortKey::Int(0),
+        _ => lookup_hit_dynamic_field(hit, field)
+            .as_ref()
+            .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key),
+    }
+}
+
 fn sort_hits(hits: &mut [SearchHit], sort: &SortStage) {
     hits.sort_by(|a, b| {
-        let primary = match sort.field.as_str() {
-            "timestamp" | "timestamp_ns" => a.timestamp_ns.cmp(&b.timestamp_ns),
-            "duration_ms" | "duration_ns" => a.duration_ns.cmp(&b.duration_ns),
-            "metric_value" => a
-                .metric_value
-                .unwrap_or(f64::NEG_INFINITY)
-                .total_cmp(&b.metric_value.unwrap_or(f64::NEG_INFINITY)),
-            "service" | "service_name" => a.service_name.cmp(&b.service_name),
-            "severity" | "severity_number" => a.severity_number.cmp(&b.severity_number),
-            "span_name" => a.span_name.cmp(&b.span_name),
-            "status" | "status_code" => a.status_code.cmp(&b.status_code),
-            "metric" | "metric_name" => a.metric_name.cmp(&b.metric_name),
-            "signal" => a.signal.cmp(&b.signal),
-            "body_bytes" => a.body.len().cmp(&b.body.len()),
-            _ => std::cmp::Ordering::Equal,
-        };
-        let ordered = if sort.descending {
-            primary.reverse()
-        } else {
-            primary
-        };
-        ordered
+        let ka = extract_hit_sort_key(a, &sort.field);
+        let kb = extract_hit_sort_key(b, &sort.field);
+        ka.cmp_directed(&kb, sort.descending)
             .then_with(|| b.timestamp_ns.cmp(&a.timestamp_ns))
             .then_with(|| a.source_file.cmp(&b.source_file))
             .then_with(|| a.service_name.cmp(&b.service_name))
@@ -2778,27 +5073,25 @@ struct BucketAggregator {
 }
 
 impl BucketAggregator {
-    fn record(&mut self, key: &str, ts_ns: u64) {
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.0 += 1;
-            entry.1 = entry.1.min(ts_ns);
-            entry.2 = entry.2.max(ts_ns);
-            return;
-        }
-        if self.entries.len() >= MAX_AGG_BUCKETS {
-            let entry = self
-                .entries
-                .entry(OVERFLOW_BUCKET_KEY.to_owned())
-                .or_insert((0, ts_ns, ts_ns));
-            entry.0 += 1;
-            entry.1 = entry.1.min(ts_ns);
-            entry.2 = entry.2.max(ts_ns);
-            return;
-        }
-        self.entries.insert(key.to_owned(), (1, ts_ns, ts_ns));
+    fn entry_bytes(key: &str) -> usize {
+        key.len() + std::mem::size_of::<(String, (u64, u64, u64))>() + 16
     }
 
-    fn merge_entry(&mut self, key: &str, count: u64, min_ts_ns: u64, max_ts_ns: u64) {
+    fn record(&mut self, key: &str, ts_ns: u64, mem: &mut QueryMemoryBudget) {
+        self.merge_entry(key, 1, ts_ns, ts_ns, mem);
+    }
+
+    fn merge_entry(
+        &mut self,
+        key: &str,
+        count: u64,
+        min_ts_ns: u64,
+        max_ts_ns: u64,
+        mem: &mut QueryMemoryBudget,
+    ) {
+        if mem.is_exhausted() {
+            return;
+        }
         if let Some(entry) = self.entries.get_mut(key) {
             entry.0 = entry.0.saturating_add(count);
             entry.1 = entry.1.min(min_ts_ns);
@@ -2806,6 +5099,11 @@ impl BucketAggregator {
             return;
         }
         if self.entries.len() >= MAX_AGG_BUCKETS {
+            if !self.entries.contains_key(OVERFLOW_BUCKET_KEY)
+                && !mem.try_alloc(Self::entry_bytes(OVERFLOW_BUCKET_KEY))
+            {
+                return;
+            }
             let entry = self
                 .entries
                 .entry(OVERFLOW_BUCKET_KEY.to_owned())
@@ -2813,6 +5111,9 @@ impl BucketAggregator {
             entry.0 = entry.0.saturating_add(count);
             entry.1 = entry.1.min(min_ts_ns);
             entry.2 = entry.2.max(max_ts_ns);
+            return;
+        }
+        if !mem.try_alloc(Self::entry_bytes(key)) {
             return;
         }
         self.entries
@@ -2842,19 +5143,41 @@ struct SearchAccumulator {
     offset: usize,
     offset_u64: u64,
     end_u64: u64,
+    agg_budget: QueryMemoryBudget,
     agg: BucketAggregator,
     stats: Option<StatsAggregator>,
     timechart: Option<TimechartAggregator>,
     hit_sort: Option<SortStage>,
     stats_sort: Option<SortStage>,
     stats_limit: Option<usize>,
+    timechart_sort: Option<SortStage>,
+    timechart_limit: Option<usize>,
+    selected_fields: Vec<String>,
 }
 
 impl SearchAccumulator {
+    #[cfg(test)]
     fn new(filter: &CompiledSearchFilter) -> Self {
+        Self::new_with_budget(filter, DEFAULT_AGG_MEMORY_BUDGET)
+    }
+
+    fn new_with_budget(filter: &CompiledSearchFilter, memory_budget_bytes: u64) -> Self {
         let offset_u64 = u64::try_from(filter.offset).unwrap_or(u64::MAX);
         let limit_u64 = u64::try_from(filter.limit).unwrap_or(u64::MAX);
         let has_stats = filter.pipe.stats.is_some();
+        let timechart_sort = (!has_stats)
+            .then(|| {
+                let tc = filter.pipe.timechart.as_ref()?;
+                let sort = filter.pipe.sort.as_ref()?;
+                is_timechart_sort_field(&sort.field, tc).then(|| sort.clone())
+            })
+            .flatten();
+        let timechart_limit = (!has_stats && filter.pipe.timechart.is_some())
+            .then_some(filter.pipe.limit)
+            .flatten();
+        let hit_sort = (!has_stats && timechart_sort.is_none())
+            .then(|| filter.pipe.sort.clone())
+            .flatten();
         Self {
             report: SearchReport {
                 hits: Vec::with_capacity(filter.limit.min(256)),
@@ -2864,12 +5187,16 @@ impl SearchAccumulator {
             offset: filter.offset,
             offset_u64,
             end_u64: offset_u64.saturating_add(limit_u64),
+            agg_budget: QueryMemoryBudget::new(memory_budget_bytes),
             agg: BucketAggregator::default(),
             stats: filter.pipe.stats.clone().map(StatsAggregator::new),
             timechart: filter.pipe.timechart.clone().map(TimechartAggregator::new),
-            hit_sort: (!has_stats).then(|| filter.pipe.sort.clone()).flatten(),
+            hit_sort,
             stats_sort: has_stats.then(|| filter.pipe.sort.clone()).flatten(),
             stats_limit: has_stats.then_some(filter.pipe.limit).flatten(),
+            timechart_sort,
+            timechart_limit,
+            selected_fields: filter.pipe.fields.clone(),
         }
     }
 
@@ -2881,16 +5208,22 @@ impl SearchAccumulator {
     }
 
     fn record_match(&mut self, row: &MatchedRowRef<'_>, group_key: Option<String>) -> bool {
+        if self.agg_budget.is_exhausted() {
+            return false;
+        }
         let idx = self.report.rows_matched;
         self.report.rows_matched += 1;
         if let Some(k) = group_key {
-            self.agg.record(&k, row.timestamp_ns);
+            self.agg.record(&k, row.timestamp_ns, &mut self.agg_budget);
         }
         if let Some(ref mut stats) = self.stats {
-            stats.record(row);
+            stats.record(row, &mut self.agg_budget);
         }
         if let Some(ref mut tc) = self.timechart {
-            tc.record(row);
+            tc.record(row, &mut self.agg_budget);
+        }
+        if self.agg_budget.is_exhausted() {
+            return false;
         }
         if self.hit_sort.is_some() {
             return true;
@@ -2923,6 +5256,19 @@ impl SearchAccumulator {
             let start = self.offset.min(self.report.hits.len());
             let end = start.saturating_add(self.limit).min(self.report.hits.len());
             self.report.hits = self.report.hits[start..end].to_vec();
+            if !self.selected_fields.is_empty() {
+                for hit in &mut self.report.hits {
+                    if !hit.fields.is_empty() {
+                        let mut trimmed = Vec::with_capacity(self.selected_fields.len());
+                        for wanted in &self.selected_fields {
+                            if let Some((_, val)) = hit.fields.iter().find(|(k, _)| k == wanted) {
+                                trimmed.push((wanted.clone(), val.clone()));
+                            }
+                        }
+                        *hit = finalize_projected_hit(&hit.signal, &hit.source_file, trimmed);
+                    }
+                }
+            }
             let returned = u64::try_from(self.report.hits.len()).unwrap_or(u64::MAX);
             if self.offset_u64.saturating_add(returned) < self.report.rows_matched {
                 self.report.truncated = true;
@@ -2931,11 +5277,25 @@ impl SearchAccumulator {
         self.report.total_hits_returned = u64::try_from(self.report.hits.len()).unwrap_or(u64::MAX);
         self.report.buckets = self.agg.into_top_k(top_k);
         if let Some(stats) = self.stats {
-            self.report.stats_rows = stats.finish(self.stats_sort.as_ref(), self.stats_limit);
+            let (rows, overflowed) = stats.finish(
+                self.stats_sort.as_ref(),
+                self.stats_limit,
+                &self.selected_fields,
+            );
+            self.report.stats_rows = rows;
+            if overflowed {
+                push_unique_note(&mut self.report.notes, group_key_limit_note());
+            }
         }
         if let Some(tc) = self.timechart {
-            self.report.timeline = tc.finish();
+            let (timeline, overflowed) =
+                tc.finish(self.timechart_sort.as_ref(), self.timechart_limit);
+            self.report.timeline = timeline;
+            if overflowed {
+                push_unique_note(&mut self.report.notes, group_key_limit_note());
+            }
         }
+        self.report.selected_fields = self.selected_fields;
         self.report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.report
     }
@@ -2989,7 +5349,7 @@ fn open_search_store(req: &SearchRequest) -> Result<OpenStore, String> {
 pub async fn list_matching_files(req: &SearchRequest) -> Result<(Vec<String>, u64), String> {
     let filter = CompiledSearchFilter::from_req(req)?;
     let dest = req.source.trim();
-    if let Some(raw_path) = dest.strip_prefix("file://") {
+    if let Some(raw_path) = crate::config::local_path(dest) {
         let fs_path = Path::new(raw_path);
         if !fs_path.exists() {
             return Err(format!("search source path does not exist: {raw_path}"));
@@ -3028,6 +5388,7 @@ pub async fn list_matching_files(req: &SearchRequest) -> Result<(Vec<String>, u6
 
 /// Deterministically merge per-shard [`SearchReport`] results from distributed worker queries into
 /// a single global report honoring pagination, top-K buckets, pipe `stats`, `timechart`, `sort`, and `limit`.
+#[allow(clippy::too_many_lines)]
 pub fn merge_search_reports(
     reports: Vec<SearchReport>,
     req: &SearchRequest,
@@ -3039,6 +5400,7 @@ pub fn merge_search_reports(
         files_pruned,
         distributed: true,
         workers_queried,
+        selected_fields: pipe.fields.clone(),
         ..Default::default()
     };
 
@@ -3059,6 +5421,9 @@ pub fn merge_search_reports(
             if merged.errors.len() < MAX_REPORT_ERRORS {
                 merged.errors.push(err);
             }
+        }
+        for note in rep.notes {
+            push_unique_note(&mut merged.notes, note);
         }
         merged.elapsed_ms = merged.elapsed_ms.max(rep.elapsed_ms);
         any_truncated |= rep.truncated;
@@ -3093,9 +5458,40 @@ pub fn merge_search_reports(
     buckets.truncate(top_k);
     merged.buckets = buckets;
 
-    merged.timeline =
-        merge_timeline_buckets(shard_timeline, pipe.timechart.as_ref().map(|t| t.agg.func));
-    merged.stats_rows = merge_stats_rows(shard_stats, &pipe);
+    let tc_sort = if pipe.stats.is_none()
+        && let Some(ref tc) = pipe.timechart
+        && let Some(ref sort) = pipe.sort
+        && is_timechart_sort_field(&sort.field, tc)
+    {
+        Some(sort)
+    } else {
+        None
+    };
+    let tc_limit = (pipe.stats.is_none() && pipe.timechart.is_some())
+        .then_some(pipe.limit)
+        .flatten();
+    let mut merge_budget = QueryMemoryBudget::new(DEFAULT_AGG_MEMORY_BUDGET);
+    let (timeline, tc_overflow) = merge_timeline_buckets_inner(
+        shard_timeline,
+        pipe.timechart.as_ref().map(|t| &t.agg.func),
+        tc_sort,
+        tc_limit,
+        &mut merge_budget,
+    );
+    merged.timeline = timeline;
+    if tc_overflow {
+        push_unique_note(&mut merged.notes, group_key_limit_note());
+    }
+    let (stats_rows, stats_overflow) =
+        merge_stats_rows_inner(shard_stats, &pipe, &mut merge_budget);
+    merged.stats_rows = stats_rows;
+    if stats_overflow {
+        push_unique_note(&mut merged.notes, group_key_limit_note());
+    }
+    if merge_budget.is_exhausted() {
+        merged.truncated = true;
+        push_unique_note(&mut merged.notes, merge_budget.exhausted_error());
+    }
     merged
 }
 
@@ -3106,7 +5502,13 @@ fn merge_hits_into(
     pipe: &ParsedPipeQuery,
     any_truncated: bool,
 ) {
+    let is_tc_sort = pipe
+        .timechart
+        .as_ref()
+        .zip(pipe.sort.as_ref())
+        .is_some_and(|(tc, s)| is_timechart_sort_field(&s.field, tc));
     if pipe.stats.is_none()
+        && !is_tc_sort
         && let Some(ref sort) = pipe.sort
     {
         sort_hits(&mut hits, sort);
@@ -3118,30 +5520,41 @@ fn merge_hits_into(
                 .then_with(|| a.service_name.cmp(&b.service_name))
         });
     }
-    let eff_limit = if pipe.stats.is_none() {
-        pipe.limit.unwrap_or(req.limit).clamp(1, MAX_LIMIT)
-    } else {
-        req.limit.clamp(1, MAX_LIMIT)
-    };
+    let eff_limit = effective_hit_limit_for_pipe(req.limit, Some(pipe));
     let start = req.offset.min(hits.len());
     let end = start.saturating_add(eff_limit).min(hits.len());
-    merged.hits = hits[start..end].to_vec();
+    let mut page = hits[start..end].to_vec();
+    if !pipe.fields.is_empty() {
+        for hit in &mut page {
+            if !hit.fields.is_empty() {
+                let mut trimmed = Vec::with_capacity(pipe.fields.len());
+                for wanted in &pipe.fields {
+                    if let Some((_, val)) = hit.fields.iter().find(|(k, _)| k == wanted) {
+                        trimmed.push((wanted.clone(), val.clone()));
+                    }
+                }
+                *hit = finalize_projected_hit(&hit.signal, &hit.source_file, trimmed);
+            }
+        }
+    }
+    merged.hits = page;
     merged.total_hits_returned = u64::try_from(merged.hits.len()).unwrap_or(u64::MAX);
     let offset_u64 = u64::try_from(req.offset).unwrap_or(u64::MAX);
     merged.truncated = any_truncated
         || offset_u64.saturating_add(merged.total_hits_returned) < merged.rows_matched;
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MergeAggKind {
     Count,
     Sum,
     Min,
     Max,
     WeightedAvg,
+    Distinct,
 }
 
-fn merge_kind_for_func(func: AggFunc) -> MergeAggKind {
+fn merge_kind_for_func(func: &AggFunc) -> MergeAggKind {
     match func {
         AggFunc::Count => MergeAggKind::Count,
         AggFunc::Sum(_) => MergeAggKind::Sum,
@@ -3150,12 +5563,20 @@ fn merge_kind_for_func(func: AggFunc) -> MergeAggKind {
         AggFunc::Avg(_) | AggFunc::P50(_) | AggFunc::P95(_) | AggFunc::P99(_) => {
             MergeAggKind::WeightedAvg
         }
+        AggFunc::Distinct(_) => MergeAggKind::Distinct,
     }
 }
 
-fn infer_merge_kind(alias: &str, lookup: &HashMap<String, MergeAggKind>) -> MergeAggKind {
+fn infer_merge_kind(
+    alias: &str,
+    has_distinct_meta: bool,
+    lookup: &HashMap<String, MergeAggKind>,
+) -> MergeAggKind {
     if let Some(&k) = lookup.get(&alias.to_ascii_lowercase()) {
         return k;
+    }
+    if has_distinct_meta {
+        return MergeAggKind::Distinct;
     }
     let low = alias.to_ascii_lowercase();
     if low == "count" {
@@ -3166,6 +5587,8 @@ fn infer_merge_kind(alias: &str, lookup: &HashMap<String, MergeAggKind>) -> Merg
         MergeAggKind::Min
     } else if low.starts_with("max_") {
         MergeAggKind::Max
+    } else if low.starts_with("distinct_") {
+        MergeAggKind::Distinct
     } else {
         MergeAggKind::WeightedAvg
     }
@@ -3177,6 +5600,8 @@ struct MergedValue {
     /// How many rows had a number.
     count: u64,
     acc: f64,
+    distinct: Option<DistinctState>,
+    fallback_mode: Option<DistinctMode>,
 }
 
 impl MergedValue {
@@ -3185,6 +5610,8 @@ impl MergedValue {
             kind,
             count: 0,
             acc: 0.0,
+            distinct: None,
+            fallback_mode: None,
         }
     }
 
@@ -3200,9 +5627,39 @@ impl MergedValue {
             MergeAggKind::WeightedAvg => value.mul_add(count as f64, self.acc),
             MergeAggKind::Min if self.count > 0 => self.acc.min(value),
             MergeAggKind::Max if self.count > 0 => self.acc.max(value),
-            MergeAggKind::Min | MergeAggKind::Max => value,
+            MergeAggKind::Min | MergeAggKind::Max | MergeAggKind::Distinct => value,
         };
         self.count = self.count.saturating_add(count);
+    }
+
+    fn add_distinct(
+        &mut self,
+        sketch_opt: Option<&str>,
+        mode_opt: Option<DistinctMode>,
+        fallback_val: f64,
+        row_count: u64,
+        budget: &mut usize,
+        mem: &mut QueryMemoryBudget,
+    ) {
+        self.count = self.count.saturating_add(row_count);
+        if let Some(encoded) = sketch_opt
+            && let Some(decoded) = DistinctState::decode(encoded)
+        {
+            if let Some(ref mut cur) = self.distinct {
+                cur.merge(decoded, budget, mem);
+            } else {
+                let mut state = DistinctState::default();
+                state.merge(decoded, budget, mem);
+                self.distinct = Some(state);
+            }
+            return;
+        }
+        if fallback_val > self.acc {
+            self.acc = fallback_val;
+        }
+        if mode_opt == Some(DistinctMode::Sketch) || self.fallback_mode.is_none() {
+            self.fallback_mode = mode_opt.or(Some(DistinctMode::Sketch));
+        }
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -3210,23 +5667,101 @@ impl MergedValue {
         match self.kind {
             MergeAggKind::Count => self.count as f64,
             MergeAggKind::WeightedAvg if self.count > 0 => self.acc / self.count as f64,
+            MergeAggKind::Distinct => self
+                .distinct
+                .as_ref()
+                .map_or(self.acc, |d| d.count() as f64),
             _ => self.acc,
         }
     }
+
+    fn distinct_mode(&self) -> Option<DistinctMode> {
+        if self.kind != MergeAggKind::Distinct {
+            return None;
+        }
+        self.distinct
+            .as_ref()
+            .map(DistinctState::mode)
+            .or(self.fallback_mode)
+    }
+
+    fn distinct_sketch(&self) -> Option<String> {
+        if self.kind != MergeAggKind::Distinct {
+            return None;
+        }
+        self.distinct.as_ref().map(DistinctState::encode)
+    }
 }
 
+#[cfg(test)]
 fn merge_timeline_buckets(
     items: Vec<TimechartBucket>,
-    tc_func: Option<AggFunc>,
+    tc_func: Option<&AggFunc>,
 ) -> Vec<TimechartBucket> {
-    let kind = tc_func.map_or(MergeAggKind::Count, merge_kind_for_func);
+    let mut mem = QueryMemoryBudget::new(DEFAULT_AGG_MEMORY_BUDGET);
+    merge_timeline_buckets_inner(items, tc_func, None, None, &mut mem).0
+}
+
+fn merge_timeline_buckets_inner(
+    items: Vec<TimechartBucket>,
+    tc_func: Option<&AggFunc>,
+    sort: Option<&SortStage>,
+    limit: Option<usize>,
+    mem: &mut QueryMemoryBudget,
+) -> (Vec<TimechartBucket>, bool) {
+    let inferred_distinct = items
+        .iter()
+        .any(|tb| tb.distinct_mode.is_some() || tb.distinct_sketch.is_some());
+    let kind = tc_func.map_or(
+        if inferred_distinct {
+            MergeAggKind::Distinct
+        } else {
+            MergeAggKind::Count
+        },
+        merge_kind_for_func,
+    );
     let mut grouped: HashMap<(u64, String), (u64, MergedValue)> = HashMap::new();
+    let mut exact_budget = 0usize;
+    let mut overflowed = false;
     for item in items {
+        if mem.is_exhausted() {
+            break;
+        }
+        let mut key = (item.bucket_start_ns, item.series);
+        if !grouped.contains_key(&key) {
+            if grouped.len() >= MAX_GROUP_KEYS {
+                overflowed = true;
+                let same_ts = (key.0, OTHER_GROUP_KEY.to_owned());
+                key = if grouped.contains_key(&same_ts) || grouped.len() < MAX_GROUP_KEYS + 1_024 {
+                    same_ts
+                } else {
+                    (0, OTHER_GROUP_KEY.to_owned())
+                };
+            }
+            if !grouped.contains_key(&key) {
+                let entry_bytes =
+                    key.1.len() + std::mem::size_of::<((u64, String), (u64, MergedValue))>() + 16;
+                if !mem.try_alloc(entry_bytes) {
+                    break;
+                }
+            }
+        }
         let (count, merged) = grouped
-            .entry((item.bucket_start_ns, item.series))
-            .or_insert((0, MergedValue::new(kind)));
+            .entry(key)
+            .or_insert_with(|| (0, MergedValue::new(kind)));
         *count = count.saturating_add(item.count);
-        merged.add(item.value, item.value_count.unwrap_or(item.count));
+        if kind == MergeAggKind::Distinct {
+            merged.add_distinct(
+                item.distinct_sketch.as_deref(),
+                item.distinct_mode,
+                item.value,
+                item.count,
+                &mut exact_budget,
+                mem,
+            );
+        } else {
+            merged.add(item.value, item.value_count.unwrap_or(item.count));
+        }
     }
     let mut out: Vec<TimechartBucket> = grouped
         .into_iter()
@@ -3236,61 +5771,160 @@ fn merge_timeline_buckets(
                 series,
                 count,
                 value: merged.value(),
-                value_count: Some(merged.count).filter(|n| *n != count),
+                value_count: if kind == MergeAggKind::Distinct {
+                    None
+                } else {
+                    Some(merged.count).filter(|n| *n != count)
+                },
+                distinct_mode: merged.distinct_mode(),
+                distinct_sketch: merged.distinct_sketch(),
             },
         )
         .collect();
-    out.sort_by(|a, b| {
-        a.bucket_start_ns
-            .cmp(&b.bucket_start_ns)
-            .then_with(|| a.series.cmp(&b.series))
-    });
-    out
+    if let Some(spec) = sort {
+        sort_timeline_buckets(&mut out, spec);
+    } else {
+        out.sort_by(|a, b| {
+            a.bucket_start_ns
+                .cmp(&b.bucket_start_ns)
+                .then_with(|| a.series.cmp(&b.series))
+        });
+    }
+    if let Some(lim) = limit {
+        out.truncate(lim.clamp(1, MAX_LIMIT));
+    }
+    (out, overflowed)
 }
 
 /// The number of rows of a group, and its values.
 type MergedGroup = (u64, Vec<(String, MergedValue)>);
 
+#[cfg(test)]
 fn merge_stats_rows(rows: Vec<StatsRow>, pipe: &ParsedPipeQuery) -> Vec<StatsRow> {
+    let mut mem = QueryMemoryBudget::new(DEFAULT_AGG_MEMORY_BUDGET);
+    merge_stats_rows_inner(rows, pipe, &mut mem).0
+}
+
+#[allow(clippy::too_many_lines)]
+fn merge_stats_rows_inner(
+    rows: Vec<StatsRow>,
+    pipe: &ParsedPipeQuery,
+    mem: &mut QueryMemoryBudget,
+) -> (Vec<StatsRow>, bool) {
     let mut kind_lookup: HashMap<String, MergeAggKind> = HashMap::new();
     if let Some(ref stats) = pipe.stats {
         for spec in &stats.aggs {
             kind_lookup
                 .entry(spec.alias.to_ascii_lowercase())
-                .or_insert(merge_kind_for_func(spec.func));
+                .or_insert_with(|| merge_kind_for_func(&spec.func));
         }
     }
 
     // The rows of each group and its values in their first order.
     let mut groups: HashMap<Vec<(String, String)>, MergedGroup> = HashMap::new();
+    let mut exact_budget = 0usize;
+    let mut overflowed = false;
     for mut row in rows {
-        let group_keys = std::mem::take(&mut row.group_keys);
+        if mem.is_exhausted() {
+            break;
+        }
+        let mut group_keys = std::mem::take(&mut row.group_keys);
+        if !groups.contains_key(&group_keys) {
+            if groups.len() >= MAX_GROUP_KEYS {
+                overflowed = true;
+                group_keys = group_keys
+                    .into_iter()
+                    .map(|(k, _)| (k, OTHER_GROUP_KEY.to_owned()))
+                    .collect();
+            }
+            if !groups.contains_key(&group_keys) {
+                let key_bytes: usize = group_keys
+                    .iter()
+                    .map(|(k, v)| k.len() + v.len() + std::mem::size_of::<(String, String)>())
+                    .sum();
+                let entry_bytes =
+                    key_bytes + std::mem::size_of::<(Vec<(String, String)>, MergedGroup)>() + 16;
+                if !mem.try_alloc(entry_bytes) {
+                    break;
+                }
+            }
+        }
         let (count, cols) = groups.entry(group_keys).or_default();
         *count = count.saturating_add(row.count);
         for (idx, (alias, value)) in row.values.iter().enumerate() {
             if row.values[..idx].iter().any(|(name, _)| name == alias) {
                 continue; // (the query names this number twice)
             }
+            let sketch_opt = row
+                .distinct_sketches
+                .iter()
+                .find(|(k, _)| k == alias)
+                .map(|(_, s)| s.as_str());
+            let mode_opt = row
+                .distinct_modes
+                .iter()
+                .find(|(k, _)| k == alias)
+                .map(|(_, m)| *m);
             let known = cols.iter().position(|(name, _)| name == alias);
-            let at = known.unwrap_or_else(|| {
-                let kind = infer_merge_kind(alias, &kind_lookup);
+            let at = if let Some(pos) = known {
+                pos
+            } else {
+                let col_bytes = alias.len() + std::mem::size_of::<(String, MergedValue)>();
+                if !mem.try_alloc(col_bytes) {
+                    break;
+                }
+                let kind = infer_merge_kind(
+                    alias,
+                    sketch_opt.is_some() || mode_opt.is_some(),
+                    &kind_lookup,
+                );
                 cols.push((alias.clone(), MergedValue::new(kind)));
                 cols.len() - 1
-            });
-            cols[at].1.add(*value, row.value_count(idx));
+            };
+            if cols[at].1.kind == MergeAggKind::Distinct {
+                cols[at].1.add_distinct(
+                    sketch_opt,
+                    mode_opt,
+                    *value,
+                    row.count,
+                    &mut exact_budget,
+                    mem,
+                );
+                if mem.is_exhausted() {
+                    break;
+                }
+            } else {
+                cols[at].1.add(*value, row.value_count(idx));
+            }
         }
     }
 
     let mut out: Vec<StatsRow> = groups
         .into_iter()
         .map(|(group_keys, (count, cols))| {
-            let counts = cols.iter().map(|(_, merged)| merged.count).collect();
-            let values = cols.into_iter().map(|(name, m)| (name, m.value()));
+            let mut values = Vec::with_capacity(cols.len());
+            let mut counts = Vec::with_capacity(cols.len());
+            let mut distinct_modes = Vec::new();
+            let mut distinct_sketches = Vec::new();
+            for (name, merged) in cols {
+                values.push((name.clone(), merged.value()));
+                if let Some(mode) = merged.distinct_mode() {
+                    distinct_modes.push((name.clone(), mode));
+                    counts.push(count);
+                } else {
+                    counts.push(merged.count);
+                }
+                if let Some(sk) = merged.distinct_sketch() {
+                    distinct_sketches.push((name, sk));
+                }
+            }
             let mut row = StatsRow {
                 group_keys,
-                values: values.collect(),
+                values,
                 count,
                 value_counts: Vec::new(),
+                distinct_modes,
+                distinct_sketches,
             };
             row.set_value_counts(counts);
             row
@@ -3301,7 +5935,12 @@ fn merge_stats_rows(rows: Vec<StatsRow>, pipe: &ParsedPipeQuery) -> Vec<StatsRow
     if let Some(lim) = pipe.limit {
         out.truncate(lim.clamp(1, MAX_LIMIT));
     }
-    out
+    if !pipe.fields.is_empty() {
+        for row in &mut out {
+            project_stats_row(row, &pipe.fields);
+        }
+    }
+    (out, overflowed)
 }
 
 #[derive(Clone)]
@@ -3511,6 +6150,21 @@ struct SearchExecCtx {
     hits_satisfied: Arc<AtomicBool>,
 }
 
+fn effective_hit_sort(pipe: &ParsedPipeQuery) -> Option<SortStage> {
+    if pipe.stats.is_some() {
+        return None;
+    }
+    let sort = pipe.sort.as_ref()?;
+    if pipe
+        .timechart
+        .as_ref()
+        .is_some_and(|tc| is_timechart_sort_field(&sort.field, tc))
+    {
+        return None;
+    }
+    Some(sort.clone())
+}
+
 impl SearchExecCtx {
     fn new(
         store: Arc<dyn ObjectStore>,
@@ -3522,8 +6176,7 @@ impl SearchExecCtx {
         let cpu_threads = std::thread::available_parallelism()
             .map_or(4, std::num::NonZeroUsize::get)
             .clamp(1, 64);
-        let has_stats = filter.pipe.stats.is_some();
-        let hit_sort = (!has_stats).then(|| filter.pipe.sort.clone()).flatten();
+        let hit_sort = effective_hit_sort(&filter.pipe);
         let max_hits_per_file = filter.offset.saturating_add(filter.limit).min(MAX_LIMIT);
         Self {
             store,
@@ -4091,11 +6744,80 @@ fn file_pruned_by_body_token_filter(
         .any(|lit| !token_filter.might_contain_literal(lit))
 }
 
+fn col_is_empty_binary(rg: &RowGroupMetaData, name: &str) -> bool {
+    let Some(col) = find_leaf_col(rg, name) else {
+        return true;
+    };
+    let num_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+    if col_all_null(col, num_rows) {
+        return true;
+    }
+    if let Some(Statistics::ByteArray(s)) = col.statistics()
+        && s.max_bytes_opt().is_some_and(<[u8]>::is_empty)
+    {
+        return true;
+    }
+    false
+}
+
+/// Extract word-index keys guaranteed to exist in any value matching `value` (exact or glob).
+fn push_eq_word_keys(
+    value: &str,
+    has_wildcard: bool,
+    version: WordIndexVersion,
+    out: &mut Vec<u64>,
+) {
+    let mut emit = |slice: &[u8]| match version {
+        WordIndexVersion::V1 => for_each_word(slice, |k| out.push(k)),
+        WordIndexVersion::V2 => for_each_word_v2(slice, |k| out.push(k)),
+    };
+    if !has_wildcard {
+        emit(value.as_bytes());
+        return;
+    }
+    let bytes = value.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_word_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_word_byte(bytes[i]) {
+            i += 1;
+        }
+        let left_ok = start == 0 || !matches!(bytes[start - 1], b'*' | b'?');
+        let right_ok = i == bytes.len() || !matches!(bytes[i], b'*' | b'?');
+        if left_ok && right_ok {
+            emit(&bytes[start..i]);
+        }
+    }
+}
+
+fn can_match_formatted_number(value: &str, has_wildcard: bool) -> bool {
+    if !has_wildcard {
+        return value.parse::<f64>().is_ok_and(f64::is_finite);
+    }
+    let bytes = value.as_bytes();
+    let mut seen_dot = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'0'..=b'9' | b'*' | b'?' => {}
+            b'-' if i == 0 || matches!(bytes[i - 1], b'*' | b'?') => {}
+            b'.' if !seen_dot => seen_dot = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The keys of the word index that every matching row has.
 fn needed_keys(
     filter: &CompiledSearchFilter,
     kind: ParquetSchemaKind,
     version: WordIndexVersion,
+    rg: &RowGroupMetaData,
+    has_attr_word_index: bool,
 ) -> Vec<u64> {
     let mut keys = Vec::new();
     if kind != ParquetSchemaKind::Metrics {
@@ -4108,6 +6830,38 @@ fn needed_keys(
     if !filter.service.is_empty() && !filter.service.contains(['*', '?']) {
         keys.push(service_key(filter.service.as_bytes()));
     }
+    let can_use_dyn_words = has_attr_word_index
+        || (kind == ParquetSchemaKind::Logs
+            && col_is_empty_binary(rg, "raw_otlp_log")
+            && col_is_empty_binary(rg, "raw_resource"));
+    for cond in &filter.compiled_conditions {
+        // Unquoted numeric equalities match any numerically equal spelling (e.g. 200 vs 0200 or 2e2).
+        if cond.op != CompareOp::Eq
+            || (!cond.quoted
+                && (cond.value == "null" || cond.int_val.is_some() || cond.num_val.is_some()))
+        {
+            continue;
+        }
+        match builtin_cond_col(&cond.field, kind, cond.op, &cond.value) {
+            Some(BuiltinCondCol::Service) if !cond.has_wildcard => {
+                keys.push(service_key(cond.value.as_bytes()));
+            }
+            Some(BuiltinCondCol::Body) if kind == ParquetSchemaKind::Logs => {
+                push_eq_word_keys(&cond.value, cond.has_wildcard, version, &mut keys);
+            }
+            Some(BuiltinCondCol::SpanName) if kind == ParquetSchemaKind::Traces => {
+                push_eq_word_keys(&cond.value, cond.has_wildcard, version, &mut keys);
+            }
+            None if can_use_dyn_words
+                && !can_match_formatted_number(&cond.value, cond.has_wildcard) =>
+            {
+                push_eq_word_keys(&cond.value, cond.has_wildcard, version, &mut keys);
+            }
+            _ => {}
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
     keys
 }
 
@@ -4127,7 +6881,14 @@ async fn rows_by_word_index(
         let raw = kv_meta_str(&file.meta, WORD_INDEX_META_KEY)?;
         (WordIndexVersion::V1, raw)
     };
-    let keys = needed_keys(&ctx.filter, schema_kind, version);
+    let has_attr_word_index = kv_meta_str(&file.meta, WORD_INDEX_ATTRS_META_KEY) == Some("1");
+    let keys = needed_keys(
+        &ctx.filter,
+        schema_kind,
+        version,
+        file.meta.row_group(0),
+        has_attr_word_index,
+    );
     if keys.is_empty() {
         return None;
     }
@@ -4403,7 +7164,164 @@ fn row_group_pruned_by_stats(
         }
     }
 
+    // Row-group statistics pruning for built-in field conditions.
+    for cond in &filter.compiled_conditions {
+        if row_group_pruned_by_cond(rg, schema_kind, num_rows, cond) {
+            return true;
+        }
+    }
+
     false
+}
+
+fn schema_signal_name(kind: ParquetSchemaKind) -> &'static str {
+    match kind {
+        ParquetSchemaKind::Logs => "logs",
+        ParquetSchemaKind::Traces => "traces",
+        ParquetSchemaKind::Metrics => "metrics",
+    }
+}
+
+fn row_group_pruned_by_i64_range(
+    op: CompareOp,
+    min_v: i64,
+    max_v: i64,
+    nulls: Option<u64>,
+    rhs_i64: Option<i64>,
+    rhs_f64: Option<f64>,
+) -> bool {
+    let cmp_max = match (rhs_i64, rhs_f64) {
+        (Some(r), _) => max_v.cmp(&r),
+        (None, Some(r)) => cmp_i64_f64(max_v, r),
+        _ => return false,
+    };
+    let cmp_min = match (rhs_i64, rhs_f64) {
+        (Some(r), _) => min_v.cmp(&r),
+        (None, Some(r)) => cmp_i64_f64(min_v, r),
+        _ => return false,
+    };
+    match op {
+        CompareOp::Gt => cmp_max.is_le(),
+        CompareOp::Ge => cmp_max.is_lt(),
+        CompareOp::Lt => nulls == Some(0) && cmp_min.is_ge(),
+        CompareOp::Le => nulls == Some(0) && cmp_min.is_gt(),
+        CompareOp::Eq => cmp_max.is_lt() || (nulls == Some(0) && cmp_min.is_gt()),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn row_group_pruned_by_cond(
+    rg: &RowGroupMetaData,
+    schema_kind: ParquetSchemaKind,
+    num_rows: u64,
+    cond: &CompiledFieldCondition,
+) -> bool {
+    let Some(col_kind) = builtin_cond_col(&cond.field, schema_kind, cond.op, &cond.value) else {
+        return false;
+    };
+    match col_kind {
+        BuiltinCondCol::Signal => !cond.matches(Some(&SearchFieldValue::Str(
+            schema_signal_name(schema_kind).to_owned(),
+        ))),
+        BuiltinCondCol::DurationMs | BuiltinCondCol::DurationNs
+            if schema_kind == ParquetSchemaKind::Traces =>
+        {
+            let Some(col) = find_leaf_col(rg, "duration_ns") else {
+                return false;
+            };
+            if col_all_null(col, num_rows) {
+                return !cond.matches(Some(&SearchFieldValue::Int(0)));
+            }
+            let Some((min_v, max_v, nulls)) = int64_col_stats(col) else {
+                return false;
+            };
+            if col_kind == BuiltinCondCol::DurationNs {
+                row_group_pruned_by_i64_range(
+                    cond.op,
+                    min_v.max(0),
+                    max_v.max(0),
+                    nulls,
+                    cond.int_val,
+                    cond.num_val,
+                )
+            } else if cond.int_val.is_some() || cond.num_val.is_some() {
+                // Match row evaluation (`duration_ns as f64 / 1_000_000.0`) to avoid rounding inversions.
+                #[allow(clippy::cast_precision_loss)]
+                let (min_ms, max_ms) = (
+                    min_v.max(0) as f64 / 1_000_000.0,
+                    max_v.max(0) as f64 / 1_000_000.0,
+                );
+                let cmp_ms = |v: f64| match (cond.int_val, cond.num_val) {
+                    (Some(r), _) => cmp_i64_f64(r, v).reverse(),
+                    (None, Some(r)) => v.total_cmp(&r),
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                let (cmp_min, cmp_max) = (cmp_ms(min_ms), cmp_ms(max_ms));
+                match cond.op {
+                    CompareOp::Gt => cmp_max.is_le(),
+                    CompareOp::Ge => cmp_max.is_lt(),
+                    CompareOp::Lt => nulls == Some(0) && cmp_min.is_ge(),
+                    CompareOp::Le => nulls == Some(0) && cmp_min.is_gt(),
+                    CompareOp::Eq => cmp_max.is_lt() || (nulls == Some(0) && cmp_min.is_gt()),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        BuiltinCondCol::MetricValue if schema_kind == ParquetSchemaKind::Metrics => {
+            let Some(col) = find_leaf_col(rg, "value") else {
+                return false;
+            };
+            if col_all_null(col, num_rows) {
+                return !cond.matches(None);
+            }
+            let Some(Statistics::Double(s)) = col.statistics() else {
+                return false;
+            };
+            let (Some(&min_v), Some(&max_v)) = (s.min_opt(), s.max_opt()) else {
+                return false;
+            };
+            let Some(rhs) = cond.num_val else {
+                return false;
+            };
+            if !min_v.is_finite() || !max_v.is_finite() {
+                return false;
+            }
+            let no_nulls = s.null_count_opt() == Some(0);
+            match cond.op {
+                CompareOp::Gt => max_v <= rhs,
+                CompareOp::Ge => max_v < rhs,
+                CompareOp::Lt => no_nulls && min_v >= rhs,
+                CompareOp::Le => no_nulls && min_v > rhs,
+                CompareOp::Eq => max_v < rhs || (no_nulls && min_v > rhs),
+                _ => false,
+            }
+        }
+        BuiltinCondCol::SeverityNumber if schema_kind == ParquetSchemaKind::Logs => {
+            let Some(col) = find_leaf_col(rg, "severity_number") else {
+                return false;
+            };
+            let Some(rhs) = cond.severity_val else {
+                return false;
+            };
+            if let Some(Statistics::Int32(s)) = col.statistics()
+                && let (Some(&min_v), Some(&max_v)) = (s.min_opt(), s.max_opt())
+            {
+                return row_group_pruned_by_i64_range(
+                    cond.op,
+                    i64::from(min_v),
+                    i64::from(max_v),
+                    s.null_count_opt(),
+                    Some(i64::from(rhs)),
+                    None,
+                );
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn row_selection_from_indices(indices: &[usize], total_rows: usize) -> RowSelection {
@@ -4580,113 +7498,59 @@ fn needed_agg_sort_cols(
         }
     };
 
+    let has_dim = |target: &PipeDimension| -> bool {
+        filter.pipe.stats.as_ref().is_some_and(|s| {
+            s.group_by.contains(target)
+                || s.aggs.iter().any(|a| a.func.distinct_dim() == Some(target))
+        }) || filter.pipe.timechart.as_ref().is_some_and(|t| {
+            t.group_by.contains(target) || t.agg.func.distinct_dim() == Some(target)
+        })
+    };
+    let has_metric = |pred: fn(&MetricField) -> bool| -> bool {
+        filter
+            .pipe
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.aggs.iter().any(|a| a.func.field().is_some_and(pred)))
+            || filter
+                .pipe
+                .timechart
+                .as_ref()
+                .is_some_and(|t| t.agg.func.field().is_some_and(pred))
+    };
+    let sort_low = hit_sort.map(|s| s.field.to_ascii_lowercase());
+    let sort_is = |names: &[&str]| sort_low.as_deref().is_some_and(|s| names.contains(&s));
+
     let needs_ts = filter.group_by != GroupBy::None
         || filter.pipe.timechart.is_some()
         || hit_sort.is_some()
-        || filter.pipe.stats.as_ref().is_some_and(|s| {
-            s.group_by.contains(&PipeDimension::Hour)
-                || s.aggs
-                    .iter()
-                    .any(|a| a.func.field() == Some(MetricField::TimestampNs))
-        });
+        || has_dim(&PipeDimension::Hour)
+        || has_metric(|f| matches!(f, MetricField::TimestampNs));
     let needs_service = filter.group_by == GroupBy::Service
         || hit_sort.is_some()
-        || filter
-            .pipe
-            .stats
-            .as_ref()
-            .is_some_and(|s| s.group_by.contains(&PipeDimension::Service))
-        || filter
-            .pipe
-            .timechart
-            .as_ref()
-            .is_some_and(|t| t.group_by == Some(PipeDimension::Service));
+        || has_dim(&PipeDimension::Service);
     let needs_severity = filter.group_by == GroupBy::Severity
-        || hit_sort.is_some_and(|s| matches!(s.field.as_str(), "severity" | "severity_number"))
-        || filter.pipe.stats.as_ref().is_some_and(|s| {
-            s.group_by.contains(&PipeDimension::Severity)
-                || s.aggs
-                    .iter()
-                    .any(|a| a.func.field() == Some(MetricField::SeverityNumber))
-        })
-        || filter.pipe.timechart.as_ref().is_some_and(|t| {
-            t.group_by == Some(PipeDimension::Severity)
-                || t.agg.func.field() == Some(MetricField::SeverityNumber)
-        });
-    let needs_body_bytes = hit_sort.is_some_and(|s| s.field == "body_bytes")
-        || filter.pipe.stats.as_ref().is_some_and(|s| {
-            s.aggs
-                .iter()
-                .any(|a| a.func.field() == Some(MetricField::BodyBytes))
-        })
-        || filter
-            .pipe
-            .timechart
-            .as_ref()
-            .is_some_and(|t| t.agg.func.field() == Some(MetricField::BodyBytes));
-    let needs_duration = hit_sort
-        .is_some_and(|s| matches!(s.field.as_str(), "duration_ms" | "duration_ns"))
-        || filter.pipe.stats.as_ref().is_some_and(|s| {
-            s.aggs.iter().any(|a| {
-                matches!(
-                    a.func.field(),
-                    Some(MetricField::DurationMs | MetricField::DurationNs)
-                )
-            })
-        })
-        || filter.pipe.timechart.as_ref().is_some_and(|t| {
-            matches!(
-                t.agg.func.field(),
-                Some(MetricField::DurationMs | MetricField::DurationNs)
-            )
-        });
+        || sort_is(&["severity", "severity_number", "severity_text"])
+        || has_dim(&PipeDimension::Severity)
+        || has_metric(|f| matches!(f, MetricField::SeverityNumber));
+    let needs_body =
+        sort_is(&["body_bytes", "body"]) || has_metric(|f| matches!(f, MetricField::BodyBytes));
+    let needs_trace_id = sort_is(&["trace_id", "trace_id_hex"]);
+    let needs_span_id = sort_is(&["span_id"]);
+    let needs_duration = sort_is(&["duration_ms", "duration_ns"])
+        || has_metric(|f| matches!(f, MetricField::DurationMs | MetricField::DurationNs));
     let needs_span_name = filter.group_by == GroupBy::SpanName
-        || hit_sort.is_some_and(|s| s.field == "span_name")
-        || filter
-            .pipe
-            .stats
-            .as_ref()
-            .is_some_and(|s| s.group_by.contains(&PipeDimension::SpanName))
-        || filter
-            .pipe
-            .timechart
-            .as_ref()
-            .is_some_and(|t| t.group_by == Some(PipeDimension::SpanName));
+        || sort_is(&["span_name"])
+        || has_dim(&PipeDimension::SpanName);
     let needs_status = filter.group_by == GroupBy::Status
-        || hit_sort.is_some_and(|s| matches!(s.field.as_str(), "status" | "status_code"))
-        || filter
-            .pipe
-            .stats
-            .as_ref()
-            .is_some_and(|s| s.group_by.contains(&PipeDimension::Status))
-        || filter
-            .pipe
-            .timechart
-            .as_ref()
-            .is_some_and(|t| t.group_by == Some(PipeDimension::Status));
+        || sort_is(&["status", "status_code"])
+        || has_dim(&PipeDimension::Status);
     let needs_metric_name = filter.group_by == GroupBy::Metric
-        || hit_sort.is_some_and(|s| matches!(s.field.as_str(), "metric" | "metric_name"))
-        || filter
-            .pipe
-            .stats
-            .as_ref()
-            .is_some_and(|s| s.group_by.contains(&PipeDimension::Metric))
-        || filter
-            .pipe
-            .timechart
-            .as_ref()
-            .is_some_and(|t| t.group_by == Some(PipeDimension::Metric));
-    let needs_metric_val = hit_sort.is_some_and(|s| s.field == "metric_value")
-        || filter.pipe.stats.as_ref().is_some_and(|s| {
-            s.aggs
-                .iter()
-                .any(|a| a.func.field() == Some(MetricField::MetricValue))
-        })
-        || filter
-            .pipe
-            .timechart
-            .as_ref()
-            .is_some_and(|t| t.agg.func.field() == Some(MetricField::MetricValue));
+        || sort_is(&["metric", "metric_name"])
+        || has_dim(&PipeDimension::Metric);
+    let needs_metric_val =
+        sort_is(&["metric_value"]) || has_metric(|f| matches!(f, MetricField::MetricValue));
+    let needs_metric_type = sort_is(&["metric_type"]);
 
     match schema_kind {
         ParquetSchemaKind::Logs => {
@@ -4701,8 +7565,14 @@ fn needed_agg_sort_cols(
                 push("severity_number");
                 push("severity_text");
             }
-            if needs_body_bytes {
+            if needs_body {
                 push("body");
+            }
+            if needs_trace_id {
+                push("trace_id");
+            }
+            if needs_span_id {
+                push("span_id");
             }
         }
         ParquetSchemaKind::Traces => {
@@ -4712,7 +7582,7 @@ fn needed_agg_sort_cols(
             if needs_service {
                 push("service_name");
             }
-            if needs_span_name || needs_body_bytes {
+            if needs_span_name || needs_body {
                 push("span_name");
             }
             if needs_duration {
@@ -4720,6 +7590,12 @@ fn needed_agg_sort_cols(
             }
             if needs_status {
                 push("status_code");
+            }
+            if needs_trace_id {
+                push("trace_id");
+            }
+            if needs_span_id {
+                push("span_id");
             }
         }
         ParquetSchemaKind::Metrics => {
@@ -4729,18 +7605,272 @@ fn needed_agg_sort_cols(
             if needs_service {
                 push("service_name");
             }
-            if needs_metric_name || needs_body_bytes {
+            if needs_metric_name || needs_body {
                 push("metric_name");
             }
-            if needs_metric_val || needs_body_bytes {
+            if needs_metric_val || needs_body {
                 push("value");
             }
-            if needs_body_bytes {
+            if needs_metric_type {
+                push("metric_type");
+            }
+            if needs_body {
                 push("labels_json");
             }
         }
     }
     cols
+}
+
+fn is_selected_field_dynamic(field: &str, schema_kind: ParquetSchemaKind) -> bool {
+    let low = field.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "signal"
+            | "source_file"
+            | "time"
+            | "timestamp"
+            | "timestamp_ns"
+            | "service"
+            | "service_name"
+            | "body"
+            | "body_bytes"
+            | "attributes"
+            | "attributes_json"
+    ) {
+        return false;
+    }
+    match schema_kind {
+        ParquetSchemaKind::Logs => !matches!(
+            low.as_str(),
+            "severity"
+                | "severity_text"
+                | "severity_number"
+                | "trace_id"
+                | "trace_id_hex"
+                | "span_id"
+        ),
+        ParquetSchemaKind::Traces => !matches!(
+            low.as_str(),
+            "trace_id"
+                | "trace_id_hex"
+                | "span_id"
+                | "span_name"
+                | "duration_ms"
+                | "duration_ns"
+                | "status"
+                | "status_code"
+        ),
+        ParquetSchemaKind::Metrics => !matches!(
+            low.as_str(),
+            "metric" | "metric_name" | "metric_value" | "metric_type"
+        ),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn hit_payload_cols_for_query(
+    schema_kind: ParquetSchemaKind,
+    selected_fields: &[String],
+    rg: &RowGroupMetaData,
+) -> (Vec<&'static str>, Vec<String>, bool) {
+    if selected_fields.is_empty() {
+        return (hit_payload_cols(schema_kind).to_vec(), Vec::new(), false);
+    }
+    let mut cols: Vec<&'static str> = Vec::new();
+    let mut dyn_fields: Vec<String> = Vec::new();
+    for field in selected_fields {
+        let low = field.to_ascii_lowercase();
+        match (schema_kind, low.as_str()) {
+            (_, "signal" | "source_file") => {}
+            (ParquetSchemaKind::Logs, "time" | "timestamp" | "timestamp_ns") => {
+                push_col(&mut cols, "time_unix_nano");
+                push_col(&mut cols, "observed_time_unix_nano");
+            }
+            (ParquetSchemaKind::Traces, "time" | "timestamp" | "timestamp_ns") => {
+                push_col(&mut cols, "start_time_unix_nano");
+            }
+            (ParquetSchemaKind::Metrics, "time" | "timestamp" | "timestamp_ns") => {
+                push_col(&mut cols, "time_unix_nano");
+            }
+            (_, "service" | "service_name") => push_col(&mut cols, "service_name"),
+            (ParquetSchemaKind::Logs, "severity" | "severity_text") => {
+                push_col(&mut cols, "severity_number");
+                push_col(&mut cols, "severity_text");
+            }
+            (ParquetSchemaKind::Logs, "severity_number") => push_col(&mut cols, "severity_number"),
+            (ParquetSchemaKind::Logs | ParquetSchemaKind::Traces, "trace_id" | "trace_id_hex") => {
+                push_col(&mut cols, "trace_id");
+            }
+            (ParquetSchemaKind::Logs | ParquetSchemaKind::Traces, "span_id") => {
+                push_col(&mut cols, "span_id");
+            }
+            (ParquetSchemaKind::Traces, "span_name" | "body" | "body_bytes") => {
+                push_col(&mut cols, "span_name");
+            }
+            (ParquetSchemaKind::Traces, "duration_ms" | "duration_ns") => {
+                push_col(&mut cols, "duration_ns");
+            }
+            (ParquetSchemaKind::Traces, "status" | "status_code") => {
+                push_col(&mut cols, "status_code");
+            }
+            (ParquetSchemaKind::Logs, "body" | "body_bytes") => push_col(&mut cols, "body"),
+            (ParquetSchemaKind::Logs, "attributes" | "attributes_json") => {
+                push_col(&mut cols, "raw_otlp_log");
+                push_col(&mut cols, "raw_resource");
+            }
+            (ParquetSchemaKind::Traces, "attributes" | "attributes_json") => {
+                push_col(&mut cols, "raw_otlp_span");
+                push_col(&mut cols, "raw_resource");
+            }
+            (ParquetSchemaKind::Metrics, "metric" | "metric_name") => {
+                push_col(&mut cols, "metric_name");
+            }
+            (ParquetSchemaKind::Metrics, "metric_value") => push_col(&mut cols, "value"),
+            (ParquetSchemaKind::Metrics, "metric_type") => push_col(&mut cols, "metric_type"),
+            (ParquetSchemaKind::Metrics, "attributes" | "attributes_json") => {
+                push_col(&mut cols, "labels_json");
+            }
+            (ParquetSchemaKind::Metrics, "body" | "body_bytes") => {
+                push_col(&mut cols, "metric_name");
+                push_col(&mut cols, "value");
+                push_col(&mut cols, "labels_json");
+            }
+            _ => {
+                if !dyn_fields.iter().any(|existing| existing == field) {
+                    dyn_fields.push(field.clone());
+                }
+            }
+        }
+    }
+    let mut lazy_body = false;
+    if !dyn_fields.is_empty() {
+        match schema_kind {
+            ParquetSchemaKind::Logs => {
+                let log_empty = col_is_empty_binary(rg, "raw_otlp_log");
+                let res_empty = col_is_empty_binary(rg, "raw_resource");
+                if !log_empty {
+                    push_col(&mut cols, "raw_otlp_log");
+                }
+                if !res_empty {
+                    push_col(&mut cols, "raw_resource");
+                }
+                if !cols.contains(&"body") {
+                    if log_empty && res_empty {
+                        push_col(&mut cols, "body");
+                    } else {
+                        lazy_body = true;
+                    }
+                }
+            }
+            ParquetSchemaKind::Traces => {
+                if !col_is_empty_binary(rg, "raw_otlp_span") {
+                    push_col(&mut cols, "raw_otlp_span");
+                }
+                if !col_is_empty_binary(rg, "raw_resource") {
+                    push_col(&mut cols, "raw_resource");
+                }
+            }
+            ParquetSchemaKind::Metrics => push_col(&mut cols, "labels_json"),
+        }
+    }
+    (cols, dyn_fields, lazy_body)
+}
+
+fn selected_field_value_from_hit(
+    hit: &SearchHit,
+    field: &str,
+    schema_kind: ParquetSchemaKind,
+    dyn_fields: &[String],
+    dyn_slots: &[Option<SearchFieldValue>],
+) -> SearchFieldValue {
+    if is_selected_field_dynamic(field, schema_kind) {
+        return dyn_fields
+            .iter()
+            .position(|f| f == field)
+            .and_then(|idx| dyn_slots.get(idx))
+            .and_then(Option::as_ref)
+            .cloned()
+            .unwrap_or(SearchFieldValue::Null);
+    }
+    match field.to_ascii_lowercase().as_str() {
+        "signal" => SearchFieldValue::Str(hit.signal.clone()),
+        "source_file" => SearchFieldValue::Str(hit.source_file.clone()),
+        "time" | "timestamp" | "timestamp_ns" => {
+            SearchFieldValue::Int(i64::try_from(hit.timestamp_ns).unwrap_or(i64::MAX))
+        }
+        "service" | "service_name" => SearchFieldValue::Str(hit.service_name.clone()),
+        "severity" | "severity_text" | "metric_type" => {
+            SearchFieldValue::Str(hit.severity_text.clone())
+        }
+        "severity_number" => SearchFieldValue::Int(i64::from(hit.severity_number)),
+        "trace_id" | "trace_id_hex" => SearchFieldValue::Str(hit.trace_id.clone()),
+        "span_id" => SearchFieldValue::Str(hit.span_id.clone()),
+        "span_name" => SearchFieldValue::Str(hit.span_name.clone()),
+        "duration_ms" =>
+        {
+            #[allow(clippy::cast_precision_loss)]
+            SearchFieldValue::Float(hit.duration_ns as f64 / 1_000_000.0)
+        }
+        "duration_ns" => SearchFieldValue::Int(i64::try_from(hit.duration_ns).unwrap_or(i64::MAX)),
+        "status" | "status_code" => {
+            SearchFieldValue::Str(status_code_label(hit.status_code).to_owned())
+        }
+        "body" => {
+            if schema_kind == ParquetSchemaKind::Traces {
+                SearchFieldValue::Str(hit.span_name.clone())
+            } else {
+                SearchFieldValue::Str(hit.body.clone())
+            }
+        }
+        "body_bytes" => {
+            let len = if schema_kind == ParquetSchemaKind::Traces {
+                hit.span_name.len()
+            } else {
+                hit.body.len()
+            };
+            SearchFieldValue::Int(i64::try_from(len).unwrap_or(i64::MAX))
+        }
+        "metric" | "metric_name" => SearchFieldValue::Str(hit.metric_name.clone()),
+        "metric_value" => hit
+            .metric_value
+            .filter(|v| v.is_finite())
+            .map_or(SearchFieldValue::Null, SearchFieldValue::Float),
+        "attributes" | "attributes_json" => SearchFieldValue::Str(hit.attributes_json.clone()),
+        _ => SearchFieldValue::Null,
+    }
+}
+
+fn finalize_projected_hit(
+    signal: &str,
+    source_file: &str,
+    fields: Vec<(String, SearchFieldValue)>,
+) -> SearchHit {
+    let mut timestamp_ns = 0u64;
+    let mut service_name = String::new();
+    for (k, v) in &fields {
+        match k.to_ascii_lowercase().as_str() {
+            "time" | "timestamp" | "timestamp_ns" => {
+                if let SearchFieldValue::Int(n) = v {
+                    timestamp_ns = u64::try_from(*n).unwrap_or(0);
+                }
+            }
+            "service" | "service_name" => {
+                if let SearchFieldValue::Str(s) = v {
+                    service_name.clone_from(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    SearchHit {
+        signal: signal.to_owned(),
+        timestamp_ns,
+        service_name,
+        source_file: source_file.to_owned(),
+        fields,
+        ..Default::default()
+    }
 }
 
 fn hit_payload_cols(schema_kind: ParquetSchemaKind) -> &'static [&'static str] {
@@ -4755,6 +7885,7 @@ fn hit_payload_cols(schema_kind: ParquetSchemaKind) -> &'static [&'static str] {
             "span_id",
             "body",
             "raw_otlp_log",
+            "raw_resource",
         ],
         ParquetSchemaKind::Traces => &[
             "start_time_unix_nano",
@@ -4765,6 +7896,7 @@ fn hit_payload_cols(schema_kind: ParquetSchemaKind) -> &'static [&'static str] {
             "duration_ns",
             "status_code",
             "raw_otlp_span",
+            "raw_resource",
         ],
         ParquetSchemaKind::Metrics => &[
             "time_unix_nano",
@@ -4829,14 +7961,11 @@ fn build_hit_from_batch(
             let tid_hex = hex_id_col_at(batch, "trace_id", row);
             let sid_hex = hex_id_col_at(batch, "span_id", row);
             let body = str_col_at(batch, "body", row).unwrap_or_default();
-            let attrs = batch
-                .column_by_name("raw_otlp_log")
-                .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
-                .filter(|c| !c.is_null(row))
-                .map_or_else(
-                    || "{}".to_owned(),
-                    |c| extract_otlp_attrs_json(c.value(row), 6),
-                );
+            let attrs = extract_otlp_attrs_with_resource_json(
+                binary_col_at(batch, "raw_otlp_log", row),
+                6,
+                binary_col_at(batch, "raw_resource", row),
+            );
             SearchHit {
                 signal: "logs".to_owned(),
                 timestamp_ns: ts_ns,
@@ -4853,6 +7982,7 @@ fn build_hit_from_batch(
                 metric_value: None,
                 attributes_json: attrs,
                 source_file: source_file.to_owned(),
+                fields: Vec::new(),
             }
         }
         ParquetSchemaKind::Traces => {
@@ -4863,14 +7993,11 @@ fn build_hit_from_batch(
             let sid_hex = hex_id_col_at(batch, "span_id", row);
             let duration_ns = duration_col_at(batch, "duration_ns", row);
             let status_code = status_col_at(batch, "status_code", row);
-            let attrs = batch
-                .column_by_name("raw_otlp_span")
-                .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
-                .filter(|c| !c.is_null(row))
-                .map_or_else(
-                    || "{}".to_owned(),
-                    |c| extract_otlp_attrs_json(c.value(row), 9),
-                );
+            let attrs = extract_otlp_attrs_with_resource_json(
+                binary_col_at(batch, "raw_otlp_span", row),
+                9,
+                binary_col_at(batch, "raw_resource", row),
+            );
             SearchHit {
                 signal: "traces".to_owned(),
                 timestamp_ns: ts_ns,
@@ -4887,6 +8014,7 @@ fn build_hit_from_batch(
                 metric_value: None,
                 attributes_json: attrs,
                 source_file: source_file.to_owned(),
+                fields: Vec::new(),
             }
         }
         ParquetSchemaKind::Metrics => {
@@ -4922,43 +8050,89 @@ fn build_hit_from_batch(
                 metric_value: value,
                 attributes_json: labels_json,
                 source_file: source_file.to_owned(),
+                fields: Vec::new(),
             }
         }
     }
 }
 
-#[derive(Clone)]
-enum SortKeyValue {
-    U64(u64),
-    F64(f64),
-    Str(String),
-    None,
-}
-
-impl SortKeyValue {
-    fn cmp_val(&self, other: &Self) -> std::cmp::Ordering {
-        match (self, other) {
-            (Self::U64(a), Self::U64(b)) => a.cmp(b),
-            (Self::F64(a), Self::F64(b)) => a.total_cmp(b),
-            (Self::Str(a), Self::Str(b)) => a.cmp(b),
-            _ => std::cmp::Ordering::Equal,
+fn extract_row_sort_key(
+    row: &MatchedRowRef<'_>,
+    sort_text: Option<&str>,
+    source_file: &str,
+    field: &str,
+) -> DynSortKey {
+    match field.to_ascii_lowercase().as_str() {
+        "time" | "timestamp" | "timestamp_ns" => DynSortKey::from_u64(row.timestamp_ns),
+        "duration_ms" => {
+            if row.signal == "traces" || row.duration_ns > 0 {
+                #[allow(clippy::cast_precision_loss)]
+                DynSortKey::Float(row.duration_ns as f64 / 1_000_000.0)
+            } else {
+                row.dyn_field("duration_ms")
+                    .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key)
+            }
         }
-    }
-}
-
-fn extract_sort_key(row: &MatchedRowRef<'_>, field: &str) -> SortKeyValue {
-    match field {
-        "timestamp" | "timestamp_ns" => SortKeyValue::U64(row.timestamp_ns),
-        "duration_ms" | "duration_ns" => SortKeyValue::U64(row.duration_ns),
-        "metric_value" => SortKeyValue::F64(row.metric_value.unwrap_or(f64::NEG_INFINITY)),
-        "service" | "service_name" => SortKeyValue::Str(row.service_name.to_owned()),
-        "severity" | "severity_number" => SortKeyValue::U64(u64::from(row.severity_number)),
-        "span_name" => SortKeyValue::Str(row.span_name.to_owned()),
-        "status" | "status_code" => SortKeyValue::U64(u64::from(row.status_code)),
-        "metric" | "metric_name" => SortKeyValue::Str(row.metric_name.to_owned()),
-        "signal" => SortKeyValue::Str(row.signal.to_owned()),
-        "body_bytes" => SortKeyValue::U64(row.body_bytes as u64),
-        _ => SortKeyValue::None,
+        "duration_ns" => {
+            if row.signal == "traces" || row.duration_ns > 0 {
+                DynSortKey::from_u64(row.duration_ns)
+            } else {
+                row.dyn_field("duration_ns")
+                    .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key)
+            }
+        }
+        "metric_value" => row.metric_value.filter(|v| v.is_finite()).map_or_else(
+            || {
+                row.dyn_field("metric_value")
+                    .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key)
+            },
+            |v| {
+                let norm = if v.to_bits() == (-0.0_f64).to_bits() {
+                    0.0
+                } else {
+                    v
+                };
+                DynSortKey::Float(norm)
+            },
+        ),
+        "service" | "service_name" => DynSortKey::Str(row.service_name.to_owned()),
+        "severity" | "severity_number" => DynSortKey::Int(i64::from(row.severity_number)),
+        "severity_text" => {
+            if row.signal == "logs" {
+                DynSortKey::Str(row.severity_text.to_owned())
+            } else {
+                row.dyn_field(field)
+                    .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key)
+            }
+        }
+        "span_name" => DynSortKey::Str(row.span_name.to_owned()),
+        "status" | "status_code" => {
+            if row.signal == "traces" {
+                DynSortKey::Int(i64::from(row.status_code))
+            } else {
+                row.dyn_field(field)
+                    .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key)
+            }
+        }
+        "metric" | "metric_name" => DynSortKey::Str(row.metric_name.to_owned()),
+        "metric_type" => {
+            if row.signal == "metrics" {
+                DynSortKey::Str(row.severity_text.to_owned())
+            } else {
+                row.dyn_field(field)
+                    .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key)
+            }
+        }
+        "signal" => DynSortKey::Str(row.signal.to_owned()),
+        "body_bytes" => DynSortKey::from_u64(row.body_bytes as u64),
+        "body" | "trace_id" | "trace_id_hex" | "span_id" => {
+            DynSortKey::Str(sort_text.unwrap_or("").to_owned())
+        }
+        "source_file" => DynSortKey::Str(source_file.to_owned()),
+        "count" => DynSortKey::Int(0),
+        _ => row
+            .dyn_field(field)
+            .map_or(DynSortKey::Missing, SearchFieldValue::to_sort_key),
     }
 }
 
@@ -4972,7 +8146,7 @@ enum PendingHitPayload {
 }
 
 struct SortedHitCandidate {
-    sort_key: SortKeyValue,
+    sort_key: DynSortKey,
     timestamp_ns: u64,
     source_file: String,
     service_name: String,
@@ -4987,7 +8161,8 @@ struct DeferredParquetFile {
 }
 
 impl DeferredParquetFile {
-    /// Read whole rows, in order. An error goes into the report.
+    /// Read whole rows (or only projected `| fields ...` columns), in order. An error goes into the report.
+    #[allow(clippy::too_many_lines)]
     async fn read_hits(
         &mut self,
         ctx: &SearchExecCtx,
@@ -4995,16 +8170,181 @@ impl DeferredParquetFile {
         rows: &[usize],
         acc: &mut SearchAccumulator,
     ) -> Vec<SearchHit> {
-        let mut hits = Vec::with_capacity(rows.len());
-        let names = hit_payload_cols(self.schema_kind);
-        let read = self.file.read_columns(ctx, rg_idx, names, Some(rows)).await;
-        let read = read.and_then(|reader| {
-            reader.for_each_batch(|batch| {
-                hits.extend((0..batch.num_rows()).map(|row| {
-                    build_hit_from_batch(batch, row, self.schema_kind, &self.source_file)
-                }));
+        let selected = &ctx.filter.pipe.fields;
+        if selected.is_empty() {
+            let mut hits = Vec::with_capacity(rows.len());
+            let names = hit_payload_cols(self.schema_kind);
+            let read = self.file.read_columns(ctx, rg_idx, names, Some(rows)).await;
+            let read = read.and_then(|reader| {
+                reader.for_each_batch(|batch| {
+                    hits.extend((0..batch.num_rows()).map(|row| {
+                        build_hit_from_batch(batch, row, self.schema_kind, &self.source_file)
+                    }));
+                })
+            });
+            let bytes = std::mem::take(&mut self.file.bytes_read);
+            acc.report.bytes_read = acc.report.bytes_read.saturating_add(bytes);
+            self.file.held = HeldMemory::default();
+            if let Err(e) = read {
+                acc.record_file_error(&self.source_file, &e);
+                return Vec::new();
+            }
+            return hits;
+        }
+
+        let rg = self.file.meta.row_group(rg_idx);
+        let (names, dyn_fields, lazy_body) =
+            hit_payload_cols_for_query(self.schema_kind, selected, rg);
+        let signal_str = schema_signal_name(self.schema_kind);
+        let mut hits: Vec<SearchHit> = Vec::with_capacity(rows.len());
+        let mut dyn_per_hit: Vec<Vec<Option<SearchFieldValue>>> = Vec::with_capacity(rows.len());
+
+        let read = if names.is_empty() {
+            for _ in rows {
+                let dummy = SearchHit {
+                    signal: signal_str.to_owned(),
+                    source_file: self.source_file.clone(),
+                    ..Default::default()
+                };
+                let fields: Vec<(String, SearchFieldValue)> = selected
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.clone(),
+                            selected_field_value_from_hit(&dummy, f, self.schema_kind, &[], &[]),
+                        )
+                    })
+                    .collect();
+                hits.push(finalize_projected_hit(
+                    signal_str,
+                    &self.source_file,
+                    fields,
+                ));
+            }
+            Ok(())
+        } else {
+            let read = self
+                .file
+                .read_columns(ctx, rg_idx, &names, Some(rows))
+                .await;
+            read.and_then(|reader| {
+                if reader.has_no_columns() {
+                    for _ in rows {
+                        let dummy = SearchHit {
+                            signal: signal_str.to_owned(),
+                            source_file: self.source_file.clone(),
+                            ..Default::default()
+                        };
+                        let fields: Vec<(String, SearchFieldValue)> = selected
+                            .iter()
+                            .map(|f| {
+                                (
+                                    f.clone(),
+                                    selected_field_value_from_hit(
+                                        &dummy,
+                                        f,
+                                        self.schema_kind,
+                                        &[],
+                                        &[],
+                                    ),
+                                )
+                            })
+                            .collect();
+                        hits.push(finalize_projected_hit(
+                            signal_str,
+                            &self.source_file,
+                            fields,
+                        ));
+                    }
+                    return Ok(());
+                }
+                reader.for_each_batch(|batch| {
+                    let res_cache = ResourceFieldCache::of(batch, &dyn_fields);
+                    for r in 0..batch.num_rows() {
+                        let raw_hit =
+                            build_hit_from_batch(batch, r, self.schema_kind, &self.source_file);
+                        let mut slots = vec![None; dyn_fields.len()];
+                        if !dyn_fields.is_empty() {
+                            fill_batch_row_dyn_fields(
+                                batch,
+                                r,
+                                self.schema_kind,
+                                &dyn_fields,
+                                res_cache.as_ref(),
+                                !lazy_body,
+                                &mut slots,
+                            );
+                        }
+                        let fields: Vec<(String, SearchFieldValue)> = selected
+                            .iter()
+                            .map(|f| {
+                                (
+                                    f.clone(),
+                                    selected_field_value_from_hit(
+                                        &raw_hit,
+                                        f,
+                                        self.schema_kind,
+                                        &dyn_fields,
+                                        &slots,
+                                    ),
+                                )
+                            })
+                            .collect();
+                        hits.push(finalize_projected_hit(
+                            signal_str,
+                            &self.source_file,
+                            fields,
+                        ));
+                        if lazy_body {
+                            dyn_per_hit.push(slots);
+                        }
+                    }
+                })
             })
-        });
+        };
+
+        let read = if read.is_ok() && lazy_body {
+            let unresolved: Vec<(usize, usize)> = dyn_per_hit
+                .iter()
+                .enumerate()
+                .filter(|(_, slots)| slots.iter().any(Option::is_none))
+                .filter_map(|(hit_idx, _)| rows.get(hit_idx).map(|&orig_row| (hit_idx, orig_row)))
+                .collect();
+            if unresolved.is_empty() {
+                Ok(())
+            } else {
+                let row_indices: Vec<usize> = unresolved.iter().map(|&(_, r)| r).collect();
+                let body_read = self
+                    .file
+                    .read_columns(ctx, rg_idx, &["body"], Some(&row_indices))
+                    .await;
+                body_read.and_then(|reader| {
+                    let mut pos = 0usize;
+                    reader.for_each_batch(|batch| {
+                        let body_col = TextColumn::of(batch, "body");
+                        for r in 0..batch.num_rows() {
+                            if let Some(&(hit_idx, _)) = unresolved.get(pos)
+                                && let Some(body) = body_col.as_ref().and_then(|c| c.get(r))
+                            {
+                                let slots = &mut dyn_per_hit[hit_idx];
+                                fill_fields_from_json(body.as_bytes(), &dyn_fields, slots);
+                                for (k, val) in &mut hits[hit_idx].fields {
+                                    if let Some(slot_idx) = dyn_fields.iter().position(|f| f == k)
+                                        && let Some(resolved) = &slots[slot_idx]
+                                    {
+                                        *val = resolved.clone();
+                                    }
+                                }
+                            }
+                            pos += 1;
+                        }
+                    })
+                })
+            }
+        } else {
+            read
+        };
+
         let bytes = std::mem::take(&mut self.file.bytes_read);
         acc.report.bytes_read = acc.report.bytes_read.saturating_add(bytes);
         self.file.held = HeldMemory::default();
@@ -5016,15 +8356,64 @@ impl DeferredParquetFile {
     }
 }
 
+fn fill_batch_row_dyn_fields(
+    batch: &RecordBatch,
+    row: usize,
+    schema_kind: ParquetSchemaKind,
+    dyn_fields: &[String],
+    res_cache: Option<&ResourceFieldCache<'_>>,
+    include_body_json: bool,
+    slots: &mut [Option<SearchFieldValue>],
+) {
+    if dyn_fields.is_empty() {
+        return;
+    }
+    match schema_kind {
+        ParquetSchemaKind::Logs => {
+            if let Some(raw_col) = batch
+                .column_by_name("raw_otlp_log")
+                .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
+                && !raw_col.is_null(row)
+            {
+                fill_fields_from_otlp(raw_col.value(row), 6, dyn_fields, slots);
+            }
+            if let Some(rc) = res_cache {
+                rc.fill_row(row, dyn_fields, slots);
+            }
+            if include_body_json
+                && slots.iter().any(Option::is_none)
+                && let Some(body_col) = TextColumn::of(batch, "body")
+                && let Some(body) = body_col.get(row)
+            {
+                fill_fields_from_json(body.as_bytes(), dyn_fields, slots);
+            }
+        }
+        ParquetSchemaKind::Traces => {
+            if let Some(raw_col) = batch
+                .column_by_name("raw_otlp_span")
+                .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
+                && !raw_col.is_null(row)
+            {
+                fill_fields_from_otlp(raw_col.value(row), 9, dyn_fields, slots);
+            }
+            if let Some(rc) = res_cache {
+                rc.fill_row(row, dyn_fields, slots);
+            }
+        }
+        ParquetSchemaKind::Metrics => {
+            if let Some(labels_col) = TextColumn::of(batch, "labels_json")
+                && let Some(labels) = labels_col.get(row)
+            {
+                fill_fields_from_json(labels.as_bytes(), dyn_fields, slots);
+            }
+        }
+    }
+}
+
 fn sort_candidates(cands: &mut [SortedHitCandidate], sort: &SortStage) {
     cands.sort_by(|a, b| {
-        let primary = a.sort_key.cmp_val(&b.sort_key);
-        let ordered = if sort.descending {
-            primary.reverse()
-        } else {
-            primary
-        };
-        ordered
+        a.sort_key
+            .cmp_directed(&b.sort_key, sort.descending)
             .then_with(|| b.timestamp_ns.cmp(&a.timestamp_ns))
             .then_with(|| a.source_file.cmp(&b.source_file))
             .then_with(|| a.service_name.cmp(&b.service_name))
@@ -5082,8 +8471,489 @@ async fn keep_rows(
     kept.await?.map(Some)
 }
 
+#[allow(clippy::too_many_lines)]
+fn eval_builtin_cond_on_batch_row(
+    batch: &RecordBatch,
+    row: usize,
+    schema_kind: ParquetSchemaKind,
+    col_kind: BuiltinCondCol,
+    cond: &CompiledFieldCondition,
+) -> bool {
+    match col_kind {
+        BuiltinCondCol::Signal => cond.matches(Some(&SearchFieldValue::Str(
+            schema_signal_name(schema_kind).to_owned(),
+        ))),
+        BuiltinCondCol::TimestampNs => {
+            let ts = match schema_kind {
+                ParquetSchemaKind::Logs => extract_log_ts_at(batch, row),
+                ParquetSchemaKind::Traces => {
+                    extract_single_ts_at(batch, "start_time_unix_nano", row)
+                }
+                ParquetSchemaKind::Metrics => extract_single_ts_at(batch, "time_unix_nano", row),
+            };
+            cond.matches(Some(&SearchFieldValue::Int(
+                i64::try_from(ts).unwrap_or(i64::MAX),
+            )))
+        }
+        BuiltinCondCol::Service => {
+            let svc = str_col_at(batch, "service_name", row).unwrap_or_default();
+            cond.matches(Some(&SearchFieldValue::Str(svc)))
+        }
+        BuiltinCondCol::SeverityNumber => {
+            let sev = batch
+                .column_by_name("severity_number")
+                .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
+                .filter(|c| !c.is_null(row))
+                .map_or(0, |c| c.value(row));
+            cond.matches_severity_num(sev)
+        }
+        BuiltinCondCol::SeverityText => {
+            let sev_num = batch
+                .column_by_name("severity_number")
+                .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
+                .filter(|c| !c.is_null(row))
+                .map_or(0, |c| c.value(row));
+            let raw_text = str_col_at(batch, "severity_text", row).unwrap_or_default();
+            let text = if raw_text.is_empty() && sev_num > 0 {
+                severity_num_to_text(sev_num).to_owned()
+            } else {
+                raw_text
+            };
+            cond.matches(Some(&SearchFieldValue::Str(text)))
+        }
+        BuiltinCondCol::TraceId => {
+            let tid = hex_id_col_at(batch, "trace_id", row);
+            let val = (!tid.is_empty()).then_some(SearchFieldValue::Str(tid));
+            cond.matches(val.as_ref())
+        }
+        BuiltinCondCol::SpanId => {
+            let sid = hex_id_col_at(batch, "span_id", row);
+            let val = (!sid.is_empty()).then_some(SearchFieldValue::Str(sid));
+            cond.matches(val.as_ref())
+        }
+        BuiltinCondCol::SpanName => {
+            let sn = str_col_at(batch, "span_name", row).unwrap_or_default();
+            cond.matches(Some(&SearchFieldValue::Str(sn)))
+        }
+        BuiltinCondCol::DurationMs => {
+            let dur = duration_col_at(batch, "duration_ns", row);
+            #[allow(clippy::cast_precision_loss)]
+            let ms = dur as f64 / 1_000_000.0;
+            cond.matches(Some(&SearchFieldValue::Float(ms)))
+        }
+        BuiltinCondCol::DurationNs => {
+            let dur = duration_col_at(batch, "duration_ns", row);
+            cond.matches(Some(&SearchFieldValue::Int(
+                i64::try_from(dur).unwrap_or(i64::MAX),
+            )))
+        }
+        BuiltinCondCol::Status => {
+            let st = status_col_at(batch, "status_code", row);
+            if cond.int_val.is_some() {
+                cond.matches(Some(&SearchFieldValue::Int(i64::from(st))))
+            } else {
+                cond.matches(Some(&SearchFieldValue::Str(
+                    status_code_label(st).to_owned(),
+                )))
+            }
+        }
+        BuiltinCondCol::Body => {
+            let body = str_col_at(batch, "body", row).unwrap_or_default();
+            cond.matches(Some(&SearchFieldValue::Str(body)))
+        }
+        BuiltinCondCol::BodyBytes => {
+            let len = match schema_kind {
+                ParquetSchemaKind::Logs => str_col_at(batch, "body", row).map_or(0, |s| s.len()),
+                ParquetSchemaKind::Traces => {
+                    str_col_at(batch, "span_name", row).map_or(0, |s| s.len())
+                }
+                ParquetSchemaKind::Metrics => {
+                    let mn = str_col_at(batch, "metric_name", row).unwrap_or_default();
+                    let val = batch
+                        .column_by_name("value")
+                        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+                        .filter(|c| !c.is_null(row))
+                        .map(|c| c.value(row));
+                    let labels = str_col_at(batch, "labels_json", row)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "{}".to_owned());
+                    match val {
+                        Some(v) => format!("{mn}={v} {labels}").len(),
+                        None => format!("{mn} {labels}").len(),
+                    }
+                }
+            };
+            cond.matches(Some(&SearchFieldValue::Int(
+                i64::try_from(len).unwrap_or(i64::MAX),
+            )))
+        }
+        BuiltinCondCol::MetricName => {
+            let mn = str_col_at(batch, "metric_name", row).unwrap_or_default();
+            cond.matches(Some(&SearchFieldValue::Str(mn)))
+        }
+        BuiltinCondCol::MetricValue => {
+            let val = batch
+                .column_by_name("value")
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+                .filter(|c| !c.is_null(row))
+                .map(|c| SearchFieldValue::Float(c.value(row)));
+            cond.matches(val.as_ref())
+        }
+        BuiltinCondCol::MetricType => {
+            let mt = str_col_at(batch, "metric_type", row).unwrap_or_default();
+            cond.matches(Some(&SearchFieldValue::Str(mt)))
+        }
+    }
+}
+
+fn cols_for_builtin_cond(
+    col_kind: BuiltinCondCol,
+    schema_kind: ParquetSchemaKind,
+) -> &'static [&'static str] {
+    match col_kind {
+        BuiltinCondCol::Signal => &[],
+        BuiltinCondCol::TimestampNs => match schema_kind {
+            ParquetSchemaKind::Logs => &["time_unix_nano", "observed_time_unix_nano"],
+            ParquetSchemaKind::Traces => &["start_time_unix_nano"],
+            ParquetSchemaKind::Metrics => &["time_unix_nano"],
+        },
+        BuiltinCondCol::Service => &["service_name"],
+        BuiltinCondCol::SeverityNumber => &["severity_number"],
+        BuiltinCondCol::SeverityText => &["severity_number", "severity_text"],
+        BuiltinCondCol::TraceId => &["trace_id"],
+        BuiltinCondCol::SpanId => &["span_id"],
+        BuiltinCondCol::SpanName => &["span_name"],
+        BuiltinCondCol::DurationMs | BuiltinCondCol::DurationNs => &["duration_ns"],
+        BuiltinCondCol::Status => &["status_code"],
+        BuiltinCondCol::Body => &["body"],
+        BuiltinCondCol::BodyBytes => match schema_kind {
+            ParquetSchemaKind::Logs => &["body"],
+            ParquetSchemaKind::Traces => &["span_name"],
+            ParquetSchemaKind::Metrics => &["metric_name", "value", "labels_json"],
+        },
+        BuiltinCondCol::MetricName => &["metric_name"],
+        BuiltinCondCol::MetricValue => &["value"],
+        BuiltinCondCol::MetricType => &["metric_type"],
+    }
+}
+
+async fn filter_builtin_conds(
+    ctx: &SearchExecCtx,
+    file: &mut ParquetFile,
+    rg_idx: usize,
+    schema_kind: ParquetSchemaKind,
+    mut rows: Option<Vec<usize>>,
+    body_phase: bool,
+) -> Result<Option<Vec<usize>>, String> {
+    let filter = &ctx.filter;
+    for (cond_idx, cond) in filter.compiled_conditions.iter().enumerate() {
+        if rows.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(rows);
+        }
+        let Some(col_kind) = builtin_cond_col(&cond.field, schema_kind, cond.op, &cond.value)
+        else {
+            continue;
+        };
+        let is_body_col = matches!(col_kind, BuiltinCondCol::Body | BuiltinCondCol::BodyBytes);
+        if is_body_col != body_phase {
+            continue;
+        }
+        if col_kind == BuiltinCondCol::Signal {
+            if !cond.matches(Some(&SearchFieldValue::Str(
+                schema_signal_name(schema_kind).to_owned(),
+            ))) {
+                return Ok(Some(Vec::new()));
+            }
+            continue;
+        }
+        let names = cols_for_builtin_cond(col_kind, schema_kind);
+        let missing = match col_kind {
+            BuiltinCondCol::TimestampNs
+            | BuiltinCondCol::SeverityNumber
+            | BuiltinCondCol::DurationMs
+            | BuiltinCondCol::DurationNs
+            | BuiltinCondCol::BodyBytes => cond.matches(Some(&SearchFieldValue::Int(0))),
+            BuiltinCondCol::Status => {
+                cond.matches(Some(&SearchFieldValue::Str("UNSET".to_owned())))
+            }
+            BuiltinCondCol::MetricValue | BuiltinCondCol::TraceId | BuiltinCondCol::SpanId => {
+                cond.matches(None)
+            }
+            _ => cond.matches(Some(&SearchFieldValue::Str(String::new()))),
+        };
+        let f = Arc::clone(filter);
+        rows =
+            keep_rows(
+                ctx,
+                file,
+                rg_idx,
+                names,
+                rows,
+                missing,
+                move |batch, out| {
+                    let c = &f.compiled_conditions[cond_idx];
+                    out.extend((0..batch.num_rows()).map(|r| {
+                        eval_builtin_cond_on_batch_row(batch, r, schema_kind, col_kind, c)
+                    }));
+                },
+            )
+            .await?;
+    }
+    Ok(rows)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn filter_dynamic_conds(
+    ctx: &SearchExecCtx,
+    file: &mut ParquetFile,
+    rg_idx: usize,
+    schema_kind: ParquetSchemaKind,
+    rows: Option<Vec<usize>>,
+) -> Result<Option<Vec<usize>>, String> {
+    if rows.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(rows);
+    }
+    let filter = &ctx.filter;
+    let mut dyn_fields: Vec<String> = Vec::new();
+    let mut cond_slots: Vec<(usize, usize)> = Vec::new();
+    for (cond_idx, cond) in filter.compiled_conditions.iter().enumerate() {
+        if builtin_cond_col(&cond.field, schema_kind, cond.op, &cond.value).is_some() {
+            continue;
+        }
+        let slot = if let Some(pos) = dyn_fields.iter().position(|f| f == &cond.field) {
+            pos
+        } else {
+            let pos = dyn_fields.len();
+            dyn_fields.push(cond.field.clone());
+            pos
+        };
+        cond_slots.push((cond_idx, slot));
+    }
+    if cond_slots.is_empty() {
+        return Ok(rows);
+    }
+
+    let missing_ok = cond_slots
+        .iter()
+        .all(|&(ci, _)| filter.compiled_conditions[ci].matches(None));
+
+    match schema_kind {
+        ParquetSchemaKind::Metrics => {
+            let f = Arc::clone(filter);
+            keep_rows(
+                ctx,
+                file,
+                rg_idx,
+                &["labels_json"],
+                rows,
+                missing_ok,
+                move |batch, out| {
+                    let labels = TextColumn::of(batch, "labels_json");
+                    let mut slots = vec![None; dyn_fields.len()];
+                    for r in 0..batch.num_rows() {
+                        slots.fill(None);
+                        if let Some(txt) = labels.as_ref().and_then(|c| c.get(r)) {
+                            fill_fields_from_json(txt.as_bytes(), &dyn_fields, &mut slots);
+                        }
+                        let ok = cond_slots
+                            .iter()
+                            .all(|&(ci, si)| f.compiled_conditions[ci].matches(slots[si].as_ref()));
+                        out.push(ok);
+                    }
+                },
+            )
+            .await
+        }
+        ParquetSchemaKind::Traces => {
+            let rg = file.meta.row_group(rg_idx);
+            let span_empty = col_is_empty_binary(rg, "raw_otlp_span");
+            let res_empty = col_is_empty_binary(rg, "raw_resource");
+            if span_empty && res_empty {
+                return Ok(if missing_ok { rows } else { Some(Vec::new()) });
+            }
+            let mut cols: Vec<&str> = Vec::new();
+            if !span_empty {
+                cols.push("raw_otlp_span");
+            }
+            if !res_empty {
+                cols.push("raw_resource");
+            }
+            let f = Arc::clone(filter);
+            keep_rows(
+                ctx,
+                file,
+                rg_idx,
+                &cols,
+                rows,
+                missing_ok,
+                move |batch, out| {
+                    let span_col = batch
+                        .column_by_name("raw_otlp_span")
+                        .and_then(|c| c.as_any().downcast_ref::<BinaryArray>());
+                    let res_cache = ResourceFieldCache::of(batch, &dyn_fields);
+                    let mut slots = vec![None; dyn_fields.len()];
+                    for r in 0..batch.num_rows() {
+                        slots.fill(None);
+                        if let Some(sc) = span_col
+                            && !sc.is_null(r)
+                        {
+                            fill_fields_from_otlp(sc.value(r), 9, &dyn_fields, &mut slots);
+                        }
+                        if let Some(ref rc) = res_cache {
+                            rc.fill_row(r, &dyn_fields, &mut slots);
+                        }
+                        let ok = cond_slots
+                            .iter()
+                            .all(|&(ci, si)| f.compiled_conditions[ci].matches(slots[si].as_ref()));
+                        out.push(ok);
+                    }
+                },
+            )
+            .await
+        }
+        ParquetSchemaKind::Logs => {
+            let rg = file.meta.row_group(rg_idx);
+            let log_empty = col_is_empty_binary(rg, "raw_otlp_log");
+            let res_empty = col_is_empty_binary(rg, "raw_resource");
+            if log_empty && res_empty {
+                let f = Arc::clone(filter);
+                return keep_rows(
+                    ctx,
+                    file,
+                    rg_idx,
+                    &["body"],
+                    rows,
+                    missing_ok,
+                    move |batch, out| {
+                        let body_col = TextColumn::of(batch, "body");
+                        let mut slots = vec![None; dyn_fields.len()];
+                        for r in 0..batch.num_rows() {
+                            slots.fill(None);
+                            if let Some(body) = body_col.as_ref().and_then(|c| c.get(r)) {
+                                fill_fields_from_json(body.as_bytes(), &dyn_fields, &mut slots);
+                            }
+                            let ok = cond_slots.iter().all(|&(ci, si)| {
+                                f.compiled_conditions[ci].matches(slots[si].as_ref())
+                            });
+                            out.push(ok);
+                        }
+                    },
+                )
+                .await;
+            }
+
+            // Phase A: check attributes first so rows ruled out or decided by attributes never parse JSON body.
+            let mut attr_cols: Vec<&str> = Vec::new();
+            if !log_empty {
+                attr_cols.push("raw_otlp_log");
+            }
+            if !res_empty {
+                attr_cols.push("raw_resource");
+            }
+            let attr_reader = file
+                .read_columns(ctx, rg_idx, &attr_cols, rows.as_deref())
+                .await?;
+            let f_a = Arc::clone(filter);
+            let dyn_fields_a = dyn_fields.clone();
+            let cond_slots_a = cond_slots.clone();
+            let (mut accepted, undecided) = ctx
+                .run_cpu(move || {
+                    let mut accepted: Vec<usize> = Vec::new();
+                    let mut undecided: Vec<(usize, Vec<Option<SearchFieldValue>>)> = Vec::new();
+                    let mut pos = 0usize;
+                    attr_reader.for_each_batch(|batch| {
+                        let raw_col = batch
+                            .column_by_name("raw_otlp_log")
+                            .and_then(|c| c.as_any().downcast_ref::<BinaryArray>());
+                        let res_cache = ResourceFieldCache::of(batch, &dyn_fields_a);
+                        for r in 0..batch.num_rows() {
+                            let orig_row = rows.as_ref().map_or(pos + r, |v| v[pos + r]);
+                            let mut slots = vec![None; dyn_fields_a.len()];
+                            if let Some(rc) = raw_col
+                                && !rc.is_null(r)
+                            {
+                                fill_fields_from_otlp(rc.value(r), 6, &dyn_fields_a, &mut slots);
+                            }
+                            if let Some(ref rc) = res_cache {
+                                rc.fill_row(r, &dyn_fields_a, &mut slots);
+                            }
+                            let mut rejected = false;
+                            let mut all_resolved = true;
+                            for &(ci, si) in &cond_slots_a {
+                                if slots[si].is_some() {
+                                    if !f_a.compiled_conditions[ci].matches(slots[si].as_ref()) {
+                                        rejected = true;
+                                        break;
+                                    }
+                                } else {
+                                    all_resolved = false;
+                                }
+                            }
+                            if rejected {
+                                continue;
+                            }
+                            if all_resolved {
+                                accepted.push(orig_row);
+                            } else {
+                                undecided.push((orig_row, slots));
+                            }
+                        }
+                        pos += batch.num_rows();
+                    })?;
+                    Ok::<_, String>((accepted, undecided))
+                })
+                .await??;
+
+            if !undecided.is_empty() {
+                let undecided_rows: Vec<usize> = undecided.iter().map(|(r, _)| *r).collect();
+                let body_reader = file
+                    .read_columns(ctx, rg_idx, &["body"], Some(&undecided_rows))
+                    .await?;
+                let f_b = Arc::clone(filter);
+                let phase_b_hits = ctx
+                    .run_cpu(move || {
+                        let mut hits_b = Vec::new();
+                        let mut iter = undecided.into_iter();
+                        if body_reader.has_no_columns() {
+                            for (orig_row, slots) in iter {
+                                if cond_slots.iter().all(|&(ci, si)| {
+                                    f_b.compiled_conditions[ci].matches(slots[si].as_ref())
+                                }) {
+                                    hits_b.push(orig_row);
+                                }
+                            }
+                            return Ok::<_, String>(hits_b);
+                        }
+                        body_reader.for_each_batch(|batch| {
+                            let body_col = TextColumn::of(batch, "body");
+                            for r in 0..batch.num_rows() {
+                                let Some((orig_row, mut slots)) = iter.next() else {
+                                    break;
+                                };
+                                if let Some(body) = body_col.as_ref().and_then(|c| c.get(r)) {
+                                    fill_fields_from_json(body.as_bytes(), &dyn_fields, &mut slots);
+                                }
+                                if cond_slots.iter().all(|&(ci, si)| {
+                                    f_b.compiled_conditions[ci].matches(slots[si].as_ref())
+                                }) {
+                                    hits_b.push(orig_row);
+                                }
+                            }
+                        })?;
+                        Ok::<_, String>(hits_b)
+                    })
+                    .await??;
+                accepted.extend(phase_b_hits);
+            }
+            accepted.sort_unstable();
+            Ok(Some(accepted))
+        }
+    }
+}
+
 /// The matching rows of a row group out of `rows`, or out of all when that is `None`. The result
 /// is `None` when every row matches. The cheap columns go first.
+#[allow(clippy::too_many_lines)]
 async fn filter_rg_surviving_rows(
     ctx: &SearchExecCtx,
     file: &mut ParquetFile,
@@ -5148,6 +9018,9 @@ async fn filter_rg_surviving_rows(
         )
         .await?;
     }
+    if !filter.compiled_conditions.is_empty() {
+        rows = filter_builtin_conds(ctx, file, rg_idx, schema_kind, rows, false).await?;
+    }
     if !filter.trace_id_hex.is_empty() && schema_kind != ParquetSchemaKind::Metrics {
         let f = Arc::clone(filter);
         rows = keep_rows(
@@ -5183,6 +9056,10 @@ async fn filter_rg_surviving_rows(
             },
         )
         .await?;
+    }
+    if !filter.compiled_conditions.is_empty() {
+        rows = filter_builtin_conds(ctx, file, rg_idx, schema_kind, rows, true).await?;
+        rows = filter_dynamic_conds(ctx, file, rg_idx, schema_kind, rows).await?;
     }
     Ok(rows)
 }
@@ -5220,13 +9097,15 @@ struct CompactRowData {
     body_bytes: usize,
     metric_name: String,
     metric_value: Option<f64>,
+    dyn_values: Vec<Option<SearchFieldValue>>,
+    sort_text: Option<String>,
     group_key: Option<String>,
     rg_idx: usize,
     row_in_rg: usize,
 }
 
 impl CompactRowData {
-    fn as_ref(&self) -> MatchedRowRef<'_> {
+    fn as_ref<'a>(&'a self, dyn_fields: &'a [String]) -> MatchedRowRef<'a> {
         MatchedRowRef {
             signal: self.signal,
             timestamp_ns: self.timestamp_ns,
@@ -5239,6 +9118,8 @@ impl CompactRowData {
             body_bytes: self.body_bytes,
             metric_name: &self.metric_name,
             metric_value: self.metric_value,
+            dyn_fields,
+            dyn_values: &self.dyn_values,
         }
     }
 }
@@ -5375,16 +9256,66 @@ impl FileScanOutcome {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn extract_compact_row_from_batch(
     batch: Option<&RecordBatch>,
     r: usize,
     schema_kind: ParquetSchemaKind,
     filter: &CompiledSearchFilter,
     needs_metric_body_bytes: bool,
+    sort_text_field: Option<&str>,
+    res_cache: Option<&ResourceFieldCache<'_>>,
+    include_body_json: bool,
     rg_idx: usize,
     orig_row: usize,
 ) -> CompactRowData {
+    let mut dyn_values = if filter.agg_dyn_fields.is_empty() {
+        Vec::new()
+    } else {
+        vec![None; filter.agg_dyn_fields.len()]
+    };
+    if let Some(b) = batch
+        && !filter.agg_dyn_fields.is_empty()
+    {
+        fill_batch_row_dyn_fields(
+            b,
+            r,
+            schema_kind,
+            &filter.agg_dyn_fields,
+            res_cache,
+            include_body_json,
+            &mut dyn_values,
+        );
+    }
+    let sort_text = sort_text_field.and_then(|sf| {
+        let b = batch?;
+        match sf {
+            "body" => match schema_kind {
+                ParquetSchemaKind::Logs => Some(str_col_at(b, "body", r).unwrap_or_default()),
+                ParquetSchemaKind::Traces => {
+                    Some(str_col_at(b, "span_name", r).unwrap_or_default())
+                }
+                ParquetSchemaKind::Metrics => {
+                    let mn = str_col_at(b, "metric_name", r).unwrap_or_default();
+                    let mv = b
+                        .column_by_name("value")
+                        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+                        .filter(|c| !c.is_null(r))
+                        .map(|c| c.value(r));
+                    let labels = str_col_at(b, "labels_json", r)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "{}".to_owned());
+                    Some(match mv {
+                        Some(v) => format!("{mn}={v} {labels}"),
+                        None => format!("{mn} {labels}"),
+                    })
+                }
+            },
+            "trace_id" | "trace_id_hex" => Some(hex_id_col_at(b, "trace_id", r)),
+            "span_id" => Some(hex_id_col_at(b, "span_id", r)),
+            _ => None,
+        }
+    });
     match schema_kind {
         ParquetSchemaKind::Logs => {
             let ts = batch.map_or(0, |b| extract_log_ts_at(b, r));
@@ -5420,6 +9351,8 @@ fn extract_compact_row_from_batch(
                 body_bytes: b_len,
                 metric_name: String::new(),
                 metric_value: None,
+                dyn_values,
+                sort_text,
                 group_key: gk,
                 rg_idx,
                 row_in_rg: orig_row,
@@ -5449,6 +9382,8 @@ fn extract_compact_row_from_batch(
                 body_bytes: b_len,
                 metric_name: String::new(),
                 metric_value: None,
+                dyn_values,
+                sort_text,
                 group_key: gk,
                 rg_idx,
                 row_in_rg: orig_row,
@@ -5479,19 +9414,24 @@ fn extract_compact_row_from_batch(
             } else {
                 0
             };
+            let mt = batch
+                .and_then(|b| str_col_at(b, "metric_type", r))
+                .unwrap_or_default();
             let gk = filter.group_by.key_for_metric(ts, &sv, &mn);
             CompactRowData {
                 signal: "metrics",
                 timestamp_ns: ts,
                 service_name: sv,
                 severity_number: 0,
-                severity_text: String::new(),
+                severity_text: mt,
                 span_name: String::new(),
                 duration_ns: 0,
                 status_code: 0,
                 body_bytes: b_len,
                 metric_name: mn,
                 metric_value: mv,
+                dyn_values,
+                sort_text,
                 group_key: gk,
                 rg_idx,
                 row_in_rg: orig_row,
@@ -5503,6 +9443,7 @@ fn extract_compact_row_from_batch(
 type RgAggOutput = (OrderedFileBuckets, Vec<CompactRowData>);
 
 /// The groups or the compact rows of the matching rows of one row group.
+#[allow(clippy::too_many_lines)]
 async fn read_aggregates(
     ctx: &SearchExecCtx,
     file: &mut ParquetFile,
@@ -5513,63 +9454,155 @@ async fn read_aggregates(
 ) -> Result<RgAggOutput, String> {
     let filter = Arc::clone(&ctx.filter);
     let count = rows.as_ref().map_or(file.row_group_rows(rg_idx), Vec::len);
-    let names = needed_agg_sort_cols(schema_kind, &filter, ctx.hit_sort.as_ref());
+    let mut names = needed_agg_sort_cols(schema_kind, &filter, ctx.hit_sort.as_ref());
+    let mut lazy_body = false;
+    if !buckets_only && !filter.agg_dyn_fields.is_empty() {
+        let rg = file.meta.row_group(rg_idx);
+        match schema_kind {
+            ParquetSchemaKind::Logs => {
+                let log_empty = col_is_empty_binary(rg, "raw_otlp_log");
+                let res_empty = col_is_empty_binary(rg, "raw_resource");
+                if !log_empty {
+                    push_col(&mut names, "raw_otlp_log");
+                }
+                if !res_empty {
+                    push_col(&mut names, "raw_resource");
+                }
+                if !names.contains(&"body") {
+                    if log_empty && res_empty {
+                        push_col(&mut names, "body");
+                    } else {
+                        lazy_body = true;
+                    }
+                }
+            }
+            ParquetSchemaKind::Traces => {
+                if !col_is_empty_binary(rg, "raw_otlp_span") {
+                    push_col(&mut names, "raw_otlp_span");
+                }
+                if !col_is_empty_binary(rg, "raw_resource") {
+                    push_col(&mut names, "raw_resource");
+                }
+            }
+            ParquetSchemaKind::Metrics => push_col(&mut names, "labels_json"),
+        }
+    }
+
     let reader = file
         .read_columns(ctx, rg_idx, &names, rows.as_deref())
         .await?;
-    let is_body_bytes = |func: AggFunc| func.field() == Some(MetricField::BodyBytes);
+    let is_body_bytes = |func: &AggFunc| func.field() == Some(&MetricField::BodyBytes);
+    let sort_text_field = ctx.hit_sort.as_ref().and_then(|s| {
+        let low = s.field.to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "body" | "trace_id" | "trace_id_hex" | "span_id"
+        )
+        .then_some(low)
+    });
     let needs_metric_body_bytes = ctx
         .hit_sort
         .as_ref()
-        .is_some_and(|s| s.field == "body_bytes")
+        .is_some_and(|s| s.field.eq_ignore_ascii_case("body_bytes"))
         || filter
             .pipe
             .stats
             .as_ref()
-            .is_some_and(|s| s.aggs.iter().any(|a| is_body_bytes(a.func)))
+            .is_some_and(|s| s.aggs.iter().any(|a| is_body_bytes(&a.func)))
         || filter
             .pipe
             .timechart
             .as_ref()
-            .is_some_and(|t| is_body_bytes(t.agg.func));
-    let output = ctx.run_cpu(move || {
-        let mut buckets = OrderedFileBuckets::new();
-        let mut rows_out = Vec::with_capacity(if buckets_only { 0 } else { count });
-        let mut pos = 0;
-        let mut add = |batch: Option<&RecordBatch>, len: usize| {
-            if buckets_only
-                && let Some(batch) = batch
-                && buckets.count_by_dictionary(batch, schema_kind, filter.group_by)
-            {
-                pos += len;
-                return;
-            }
-            for row in 0..len {
-                let row = extract_compact_row_from_batch(
-                    batch,
-                    row,
-                    schema_kind,
-                    &filter,
-                    needs_metric_body_bytes,
-                    rg_idx,
-                    rows.as_ref().map_or(pos + row, |rows| rows[pos + row]),
-                );
-                if !buckets_only {
-                    rows_out.push(row);
-                } else if let Some(key) = row.group_key {
-                    buckets.record(key, row.timestamp_ns);
+            .is_some_and(|t| is_body_bytes(&t.agg.func));
+    let include_body_json = !lazy_body;
+    let f_pass1 = Arc::clone(&filter);
+    let (buckets, mut rows_out) = ctx
+        .run_cpu(move || {
+            let mut buckets = OrderedFileBuckets::new();
+            let mut rows_out = Vec::with_capacity(if buckets_only { 0 } else { count });
+            let mut pos = 0;
+            let mut add = |batch: Option<&RecordBatch>, len: usize| {
+                if buckets_only
+                    && let Some(batch) = batch
+                    && buckets.count_by_dictionary(batch, schema_kind, f_pass1.group_by)
+                {
+                    pos += len;
+                    return;
                 }
+                let res_cache = batch.and_then(|b| {
+                    (!buckets_only)
+                        .then(|| ResourceFieldCache::of(b, &f_pass1.agg_dyn_fields))
+                        .flatten()
+                });
+                for row in 0..len {
+                    let row = extract_compact_row_from_batch(
+                        batch,
+                        row,
+                        schema_kind,
+                        &f_pass1,
+                        needs_metric_body_bytes,
+                        sort_text_field.as_deref(),
+                        res_cache.as_ref(),
+                        include_body_json,
+                        rg_idx,
+                        rows.as_ref().map_or(pos + row, |rows| rows[pos + row]),
+                    );
+                    if !buckets_only {
+                        rows_out.push(row);
+                    } else if let Some(key) = row.group_key {
+                        buckets.record(key, row.timestamp_ns);
+                    }
+                }
+                pos += len;
+            };
+            if reader.has_no_columns() {
+                add(None, count);
+            } else {
+                reader.for_each_batch(|batch| add(Some(batch), batch.num_rows()))?;
             }
-            pos += len;
-        };
-        if reader.has_no_columns() {
-            add(None, count);
-        } else {
-            reader.for_each_batch(|batch| add(Some(batch), batch.num_rows()))?;
+            Ok::<_, String>((buckets, rows_out))
+        })
+        .await??;
+
+    // Pass 2 (Logs only): read `body` ONLY for rows that still have unresolved dynamic fields.
+    if lazy_body && !rows_out.is_empty() {
+        let unresolved: Vec<(usize, usize)> = rows_out
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.dyn_values.iter().any(Option::is_none))
+            .map(|(idx, r)| (idx, r.row_in_rg))
+            .collect();
+        if !unresolved.is_empty() {
+            let row_indices: Vec<usize> = unresolved.iter().map(|&(_, r)| r).collect();
+            let body_reader = file
+                .read_columns(ctx, rg_idx, &["body"], Some(&row_indices))
+                .await?;
+            let f_pass2 = Arc::clone(&filter);
+            rows_out = ctx
+                .run_cpu(move || {
+                    let mut pos = 0usize;
+                    body_reader.for_each_batch(|batch| {
+                        let body_col = TextColumn::of(batch, "body");
+                        for r in 0..batch.num_rows() {
+                            if let Some(&(row_idx, _)) = unresolved.get(pos)
+                                && let Some(body) = body_col.as_ref().and_then(|c| c.get(r))
+                            {
+                                fill_fields_from_json(
+                                    body.as_bytes(),
+                                    &f_pass2.agg_dyn_fields,
+                                    &mut rows_out[row_idx].dyn_values,
+                                );
+                            }
+                            pos += 1;
+                        }
+                    })?;
+                    Ok::<_, String>(rows_out)
+                })
+                .await??;
         }
-        Ok((buckets, rows_out))
-    });
-    output.await?
+    }
+
+    Ok((buckets, rows_out))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -5839,6 +9872,187 @@ struct NdjsonLocalCollector {
     hits: Vec<SearchHit>,
 }
 
+fn fill_ndjson_dyn_fields(
+    trimmed: &[u8],
+    attrs_json: &str,
+    body: &str,
+    names: &[String],
+    slots: &mut [Option<SearchFieldValue>],
+) {
+    if names.is_empty() {
+        return;
+    }
+    if !attrs_json.is_empty() && attrs_json != "{}" {
+        fill_fields_from_json(attrs_json.as_bytes(), names, slots);
+    }
+    if slots.iter().any(Option::is_none) && !body.is_empty() {
+        fill_fields_from_json(body.as_bytes(), names, slots);
+    }
+    if slots.iter().any(Option::is_none) {
+        fill_fields_from_json(trimmed, names, slots);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn ndjson_matches_conditions(
+    trimmed: &[u8],
+    row: &ParsedNdjsonRow,
+    is_trace: bool,
+    sev_num: u8,
+    filter: &CompiledSearchFilter,
+) -> bool {
+    if filter.compiled_conditions.is_empty() {
+        return true;
+    }
+    let schema_kind = if is_trace {
+        ParquetSchemaKind::Traces
+    } else {
+        ParquetSchemaKind::Logs
+    };
+    let mut dyn_conds: Vec<(usize, usize)> = Vec::new();
+    let mut dyn_fields: Vec<String> = Vec::new();
+    for (ci, cond) in filter.compiled_conditions.iter().enumerate() {
+        if let Some(col) = builtin_cond_col(&cond.field, schema_kind, cond.op, &cond.value) {
+            let ok = match col {
+                BuiltinCondCol::Signal => cond.matches(Some(&SearchFieldValue::Str(
+                    schema_signal_name(schema_kind).to_owned(),
+                ))),
+                BuiltinCondCol::TimestampNs => cond.matches(Some(&SearchFieldValue::Int(
+                    i64::try_from(row.ts_ns).unwrap_or(i64::MAX),
+                ))),
+                BuiltinCondCol::Service => {
+                    cond.matches(Some(&SearchFieldValue::Str(row.service.clone())))
+                }
+                BuiltinCondCol::SeverityNumber => cond.matches_severity_num(sev_num),
+                BuiltinCondCol::SeverityText => {
+                    cond.matches(Some(&SearchFieldValue::Str(row.sev_text.clone())))
+                }
+                BuiltinCondCol::TraceId => cond.matches(
+                    (!row.trace_hex.is_empty())
+                        .then(|| SearchFieldValue::Str(row.trace_hex.clone()))
+                        .as_ref(),
+                ),
+                BuiltinCondCol::SpanId => cond.matches(
+                    (!row.span_hex.is_empty())
+                        .then(|| SearchFieldValue::Str(row.span_hex.clone()))
+                        .as_ref(),
+                ),
+                BuiltinCondCol::SpanName => {
+                    cond.matches(Some(&SearchFieldValue::Str(row.span_name.clone())))
+                }
+                BuiltinCondCol::DurationMs => {
+                    #[allow(clippy::cast_precision_loss)]
+                    let ms = row.duration_ns as f64 / 1_000_000.0;
+                    cond.matches(Some(&SearchFieldValue::Float(ms)))
+                }
+                BuiltinCondCol::DurationNs => cond.matches(Some(&SearchFieldValue::Int(
+                    i64::try_from(row.duration_ns).unwrap_or(i64::MAX),
+                ))),
+                BuiltinCondCol::Status => {
+                    if cond.int_val.is_some() {
+                        cond.matches(Some(&SearchFieldValue::Int(i64::from(row.status_code))))
+                    } else {
+                        cond.matches(Some(&SearchFieldValue::Str(
+                            status_code_label(row.status_code).to_owned(),
+                        )))
+                    }
+                }
+                BuiltinCondCol::Body => {
+                    cond.matches(Some(&SearchFieldValue::Str(row.body.clone())))
+                }
+                BuiltinCondCol::BodyBytes => {
+                    let len = if is_trace {
+                        row.span_name.len()
+                    } else {
+                        row.body.len()
+                    };
+                    cond.matches(Some(&SearchFieldValue::Int(
+                        i64::try_from(len).unwrap_or(i64::MAX),
+                    )))
+                }
+                BuiltinCondCol::MetricName
+                | BuiltinCondCol::MetricValue
+                | BuiltinCondCol::MetricType => cond.matches(None),
+            };
+            if !ok {
+                return false;
+            }
+        } else {
+            let slot = if let Some(pos) = dyn_fields.iter().position(|f| f == &cond.field) {
+                pos
+            } else {
+                let pos = dyn_fields.len();
+                dyn_fields.push(cond.field.clone());
+                pos
+            };
+            dyn_conds.push((ci, slot));
+        }
+    }
+    if dyn_conds.is_empty() {
+        return true;
+    }
+    let mut slots = vec![None; dyn_fields.len()];
+    fill_ndjson_dyn_fields(trimmed, &row.attrs_json, &row.body, &dyn_fields, &mut slots);
+    dyn_conds
+        .iter()
+        .all(|&(ci, si)| filter.compiled_conditions[ci].matches(slots[si].as_ref()))
+}
+
+fn project_ndjson_hit(
+    hit: SearchHit,
+    trimmed: &[u8],
+    is_trace: bool,
+    filter: &CompiledSearchFilter,
+    keep_sort_meta: bool,
+) -> SearchHit {
+    if filter.pipe.fields.is_empty() {
+        return hit;
+    }
+    let mut proj = filter.pipe.fields.clone();
+    let active_sort = keep_sort_meta
+        .then(|| effective_hit_sort(&filter.pipe))
+        .flatten();
+    if let Some(ref sort) = active_sort
+        && !proj.iter().any(|e| e == &sort.field)
+    {
+        proj.push(sort.field.clone());
+    }
+    let schema_kind = if is_trace {
+        ParquetSchemaKind::Traces
+    } else {
+        ParquetSchemaKind::Logs
+    };
+    let mut dyn_fields = Vec::new();
+    for f in &proj {
+        if is_selected_field_dynamic(f, schema_kind) && !dyn_fields.iter().any(|e| e == f) {
+            dyn_fields.push(f.clone());
+        }
+    }
+    let mut slots = vec![None; dyn_fields.len()];
+    fill_ndjson_dyn_fields(
+        trimmed,
+        &hit.attributes_json,
+        &hit.body,
+        &dyn_fields,
+        &mut slots,
+    );
+    let fields: Vec<(String, SearchFieldValue)> = proj
+        .iter()
+        .map(|f| {
+            (
+                f.clone(),
+                selected_field_value_from_hit(&hit, f, schema_kind, &dyn_fields, &slots),
+            )
+        })
+        .collect();
+    let mut out = finalize_projected_hit(&hit.signal, &hit.source_file, fields);
+    if active_sort.is_some() {
+        out.timestamp_ns = hit.timestamp_ns;
+        out.service_name = hit.service_name;
+    }
+    out
+}
+
 #[allow(clippy::too_many_lines)]
 fn scan_ndjson_file_local(
     lower_path: &str,
@@ -5849,6 +10063,14 @@ fn scan_ndjson_file_local(
 ) -> Result<(), String> {
     let data = decompress_bounded(lower_path, raw)?;
     let path_is_traces = path_has_segment(source_file, "traces");
+    let sort_text_field = out.hit_sort.as_ref().and_then(|s| {
+        let low = s.field.to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "body" | "trace_id" | "trace_id_hex" | "span_id"
+        )
+        .then_some(low)
+    });
 
     for line in data.split(|&b| b == b'\n') {
         let trimmed = line.trim_ascii();
@@ -5881,7 +10103,9 @@ fn scan_ndjson_file_local(
             continue;
         }
         let hit = if is_trace {
-            if !filter.matches_text(&row.span_name) {
+            if !filter.matches_text(&row.span_name)
+                || !ndjson_matches_conditions(trimmed, &row, true, 0, filter)
+            {
                 continue;
             }
             let gk = filter.group_by.key_for_trace(
@@ -5896,6 +10120,20 @@ fn scan_ndjson_file_local(
                     out.buckets.record(k, row.ts_ns);
                 }
             } else if out.needs_rows {
+                let mut dyn_values = vec![None; filter.agg_dyn_fields.len()];
+                fill_ndjson_dyn_fields(
+                    trimmed,
+                    &row.attrs_json,
+                    "",
+                    &filter.agg_dyn_fields,
+                    &mut dyn_values,
+                );
+                let sort_text = sort_text_field.as_deref().map(|sf| match sf {
+                    "body" => row.span_name.clone(),
+                    "trace_id" | "trace_id_hex" => row.trace_hex.clone(),
+                    "span_id" => row.span_hex.clone(),
+                    _ => String::new(),
+                });
                 out.rows.push(CompactRowData {
                     signal: "traces",
                     timestamp_ns: row.ts_ns,
@@ -5908,32 +10146,38 @@ fn scan_ndjson_file_local(
                     body_bytes: row.span_name.len(),
                     metric_name: String::new(),
                     metric_value: None,
+                    dyn_values,
+                    sort_text,
                     group_key: gk,
                     rg_idx: 0,
                     row_in_rg: 0,
                 });
             }
             let want_hit = out.hit_sort.is_some() || out.hits.len() < out.keep_hits;
-            want_hit.then(|| SearchHit {
-                signal: "traces".to_owned(),
-                timestamp_ns: row.ts_ns,
-                service_name: row.service,
-                severity_number: 0,
-                severity_text: String::new(),
-                trace_id: row.trace_hex,
-                span_id: row.span_hex,
-                span_name: row.span_name,
-                duration_ns: row.duration_ns,
-                status_code: row.status_code,
-                body: String::new(),
-                metric_name: String::new(),
-                metric_value: None,
-                attributes_json: if row.attrs_json.is_empty() {
-                    "{}".to_owned()
-                } else {
-                    row.attrs_json
-                },
-                source_file: source_file.to_owned(),
+            want_hit.then(|| {
+                let raw_hit = SearchHit {
+                    signal: "traces".to_owned(),
+                    timestamp_ns: row.ts_ns,
+                    service_name: row.service,
+                    severity_number: 0,
+                    severity_text: String::new(),
+                    trace_id: row.trace_hex,
+                    span_id: row.span_hex,
+                    span_name: row.span_name,
+                    duration_ns: row.duration_ns,
+                    status_code: row.status_code,
+                    body: String::new(),
+                    metric_name: String::new(),
+                    metric_value: None,
+                    attributes_json: if row.attrs_json.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        row.attrs_json
+                    },
+                    source_file: source_file.to_owned(),
+                    fields: Vec::new(),
+                };
+                project_ndjson_hit(raw_hit, trimmed, true, filter, false)
             })
         } else {
             let sev_num = row.explicit_sev_num.unwrap_or_else(|| {
@@ -5955,6 +10199,9 @@ fn scan_ndjson_file_local(
             if row.sev_text.is_empty() && sev_num > 0 {
                 severity_num_to_text(sev_num).clone_into(&mut row.sev_text);
             }
+            if !ndjson_matches_conditions(trimmed, &row, false, sev_num, filter) {
+                continue;
+            }
             let gk = filter
                 .group_by
                 .key_for_log(row.ts_ns, &row.service, sev_num, &row.sev_text);
@@ -5964,6 +10211,20 @@ fn scan_ndjson_file_local(
                     out.buckets.record(k, row.ts_ns);
                 }
             } else if out.needs_rows {
+                let mut dyn_values = vec![None; filter.agg_dyn_fields.len()];
+                fill_ndjson_dyn_fields(
+                    trimmed,
+                    &row.attrs_json,
+                    &row.body,
+                    &filter.agg_dyn_fields,
+                    &mut dyn_values,
+                );
+                let sort_text = sort_text_field.as_deref().map(|sf| match sf {
+                    "body" => row.body.clone(),
+                    "trace_id" | "trace_id_hex" => row.trace_hex.clone(),
+                    "span_id" => row.span_hex.clone(),
+                    _ => String::new(),
+                });
                 out.rows.push(CompactRowData {
                     signal: "logs",
                     timestamp_ns: row.ts_ns,
@@ -5976,32 +10237,38 @@ fn scan_ndjson_file_local(
                     body_bytes: row.body.len(),
                     metric_name: String::new(),
                     metric_value: None,
+                    dyn_values,
+                    sort_text,
                     group_key: gk,
                     rg_idx: 0,
                     row_in_rg: 0,
                 });
             }
             let want_hit = out.hit_sort.is_some() || out.hits.len() < out.keep_hits;
-            want_hit.then(|| SearchHit {
-                signal: "logs".to_owned(),
-                timestamp_ns: row.ts_ns,
-                service_name: row.service,
-                severity_number: sev_num,
-                severity_text: row.sev_text,
-                trace_id: row.trace_hex,
-                span_id: row.span_hex,
-                span_name: String::new(),
-                duration_ns: 0,
-                status_code: 0,
-                body: row.body,
-                metric_name: String::new(),
-                metric_value: None,
-                attributes_json: if row.attrs_json.is_empty() {
-                    "{}".to_owned()
-                } else {
-                    row.attrs_json
-                },
-                source_file: source_file.to_owned(),
+            want_hit.then(|| {
+                let raw_hit = SearchHit {
+                    signal: "logs".to_owned(),
+                    timestamp_ns: row.ts_ns,
+                    service_name: row.service,
+                    severity_number: sev_num,
+                    severity_text: row.sev_text,
+                    trace_id: row.trace_hex,
+                    span_id: row.span_hex,
+                    span_name: String::new(),
+                    duration_ns: 0,
+                    status_code: 0,
+                    body: row.body,
+                    metric_name: String::new(),
+                    metric_value: None,
+                    attributes_json: if row.attrs_json.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        row.attrs_json
+                    },
+                    source_file: source_file.to_owned(),
+                    fields: Vec::new(),
+                };
+                project_ndjson_hit(raw_hit, trimmed, false, filter, false)
             })
         };
         if let Some(h) = hit {
@@ -6080,7 +10347,10 @@ async fn fold_file_outcome(
                 acc.report.truncated = true;
             }
             for (k, c, lo, hi) in entries {
-                acc.agg.merge_entry(&k, c, lo, hi);
+                acc.agg.merge_entry(&k, c, lo, hi, &mut acc.agg_budget);
+                if acc.agg_budget.is_exhausted() {
+                    return;
+                }
             }
         }
         FileAggPayload::Rows(rows) => {
@@ -6096,8 +10366,11 @@ async fn fold_file_outcome(
             let mut ndjson_hit_iter = deferred_holder.1.take().map(Vec::into_iter);
 
             for row in rows {
-                let row_ref = row.as_ref();
+                let row_ref = row.as_ref(&ctx.filter.agg_dyn_fields);
                 let need_hit = acc.record_match(&row_ref, row.group_key.clone());
+                if acc.agg_budget.is_exhausted() {
+                    return;
+                }
                 let nd_hit = ndjson_hit_iter.as_mut().and_then(Iterator::next);
                 if need_hit {
                     if let Some(ref sort) = acc.hit_sort {
@@ -6120,7 +10393,12 @@ async fn fold_file_outcome(
                         let seq = *sort_seq;
                         *sort_seq = sort_seq.saturating_add(1);
                         sorted_candidates.push(SortedHitCandidate {
-                            sort_key: extract_sort_key(&row_ref, &sort.field),
+                            sort_key: extract_row_sort_key(
+                                &row_ref,
+                                row.sort_text.as_deref(),
+                                &outcome.source_file,
+                                &sort.field,
+                            ),
                             timestamp_ns: row.timestamp_ns,
                             source_file: outcome.source_file.clone(),
                             service_name: row.service_name,
@@ -6376,6 +10654,7 @@ impl Drop for StopScans {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_concurrent_search_over_objects(
     store: Arc<dyn ObjectStore>,
     objects: Vec<CandidateObject>,
@@ -6424,6 +10703,9 @@ async fn run_concurrent_search_over_objects(
                 &mut sort_seq,
             )
             .await;
+            if acc.agg_budget.is_exhausted() {
+                return;
+            }
         }
         if let Some(sort) = acc.hit_sort.clone() {
             resolve_sorted_candidates(&ctx, &mut deferred_files, sorted_candidates, &sort, acc)
@@ -6433,6 +10715,7 @@ async fn run_concurrent_search_over_objects(
     }
 
     let mut join_set: JoinSet<FileScanOutcome> = JoinSet::new();
+    let mut in_flight: HashMap<usize, tokio::task::Id> = HashMap::new();
     let mut ready: BTreeMap<usize, FileScanOutcome> = BTreeMap::new();
     let mut next_spawn = 0usize;
     let mut next_fold = 0usize;
@@ -6444,7 +10727,9 @@ async fn run_concurrent_search_over_objects(
             next_spawn += 1;
             let obj = objects[file_idx].clone();
             let task_ctx = Arc::clone(&ctx);
-            join_set.spawn(async move { scan_object_concurrent(task_ctx, file_idx, obj).await });
+            let handle = join_set
+                .spawn(async move { scan_object_concurrent(task_ctx, file_idx, obj).await });
+            in_flight.insert(file_idx, handle.id());
         }
 
         let Some(joined) = join_set.join_next().await else {
@@ -6452,11 +10737,28 @@ async fn run_concurrent_search_over_objects(
         };
         match joined {
             Ok(outcome) => {
+                in_flight.remove(&outcome.file_idx);
                 ready.insert(outcome.file_idx, outcome);
             }
             Err(e) => {
-                acc.record_file_error("<worker>", &format!("search worker failed: {e}"));
-                next_fold += 1;
+                let tid = e.id();
+                let panicked_idx = in_flight
+                    .iter()
+                    .find_map(|(&idx, &id)| (id == tid).then_some(idx));
+                if let Some(file_idx) = panicked_idx {
+                    in_flight.remove(&file_idx);
+                    ready.insert(
+                        file_idx,
+                        FileScanOutcome::not_scanned(
+                            file_idx,
+                            objects[file_idx].location.as_ref().to_owned(),
+                            0,
+                            vec![format!("search worker failed: {e}")],
+                        ),
+                    );
+                } else {
+                    acc.record_file_error("<worker>", &format!("search worker failed: {e}"));
+                }
             }
         }
 
@@ -6471,6 +10773,9 @@ async fn run_concurrent_search_over_objects(
             )
             .await;
             next_fold += 1;
+            if acc.agg_budget.is_exhausted() {
+                return;
+            }
         }
     }
 
@@ -6489,7 +10794,7 @@ async fn execute_search_with_store_and_config(
 ) -> Result<SearchReport, String> {
     let filter = Arc::new(CompiledSearchFilter::from_req(req)?);
     let started = Instant::now();
-    let mut acc = SearchAccumulator::new(&filter);
+    let mut acc = SearchAccumulator::new_with_budget(&filter, cfg.memory_budget.as_u64());
 
     let mut objects = if req.files.is_empty() {
         let listing =
@@ -6525,6 +10830,9 @@ async fn execute_search_with_store_and_config(
 
     run_concurrent_search_over_objects(store, objects, Arc::clone(&filter), cfg, cache, &mut acc)
         .await;
+    if acc.agg_budget.is_exhausted() {
+        return Err(acc.agg_budget.exhausted_error());
+    }
     Ok(acc.finish(filter.top_k, started))
 }
 
@@ -6565,10 +10873,10 @@ async fn search_source(
 ) -> Result<SearchReport, String> {
     let filter = Arc::new(CompiledSearchFilter::from_req(req)?);
     let started = Instant::now();
-    let mut acc = SearchAccumulator::new(&filter);
+    let mut acc = SearchAccumulator::new_with_budget(&filter, cfg.memory_budget.as_u64());
 
     let dest = req.source.trim();
-    if let Some(raw_path) = dest.strip_prefix("file://") {
+    if let Some(raw_path) = crate::config::local_path(dest) {
         let fs_path = Path::new(raw_path);
         if !fs_path.exists() {
             return Err(format!("search source path does not exist: {raw_path}"));
@@ -6614,12 +10922,18 @@ async fn search_source(
                     &mut acc,
                 )
                 .await;
+                if acc.agg_budget.is_exhausted() {
+                    return Err(acc.agg_budget.exhausted_error());
+                }
             } else {
                 let raw = std::fs::read(fs_path)
                     .map_err(|e| format!("failed reading search file '{raw_path}': {e}"))?;
                 acc.report.bytes_read = acc.report.bytes_read.saturating_add(raw.len() as u64);
                 match scan_ndjson_file(&lower, &raw, &source_name, &filter, &mut acc) {
                     Ok(()) => acc.report.files_scanned += 1,
+                    Err(_) if acc.agg_budget.is_exhausted() => {
+                        return Err(acc.agg_budget.exhausted_error());
+                    }
                     Err(e) => acc.record_file_error(&source_name, &e),
                 }
             }
@@ -6638,7 +10952,7 @@ async fn execute_search_sequential_ref(req: &SearchRequest) -> Result<SearchRepo
     let mut acc = SearchAccumulator::new(&filter);
 
     let dest = req.source.trim();
-    if let Some(raw_path) = dest.strip_prefix("file://") {
+    if let Some(raw_path) = crate::config::local_path(dest) {
         let fs_path = Path::new(raw_path);
         if !fs_path.exists() {
             return Err(format!("search source path does not exist: {raw_path}"));
@@ -6665,6 +10979,9 @@ async fn execute_search_sequential_ref(req: &SearchRequest) -> Result<SearchRepo
                 .map_err(|e| format!("failed reading search file '{raw_path}': {e}"))?;
             acc.report.bytes_read = acc.report.bytes_read.saturating_add(raw.len() as u64);
             scan_raw_object_ref(Bytes::from(raw), &source_name, &filter, &mut acc);
+            if acc.agg_budget.is_exhausted() {
+                return Err(acc.agg_budget.exhausted_error());
+            }
             return Ok(acc.finish(filter.top_k, started));
         }
     }
@@ -6710,6 +11027,9 @@ async fn execute_search_sequential_ref(req: &SearchRequest) -> Result<SearchRepo
         };
         acc.report.bytes_read = acc.report.bytes_read.saturating_add(raw.len() as u64);
         scan_raw_object_ref(raw, source_file, &filter, &mut acc);
+        if acc.agg_budget.is_exhausted() {
+            return Err(acc.agg_budget.exhausted_error());
+        }
     }
 
     Ok(acc.finish(filter.top_k, started))
@@ -6728,6 +11048,7 @@ fn scan_raw_object_ref(
     } else {
         match scan_ndjson_file(&lower, &raw, source_file, filter, acc) {
             Ok(()) => acc.report.files_scanned += 1,
+            Err(_) if acc.agg_budget.is_exhausted() => {}
             Err(e) => acc.record_file_error(source_file, &e),
         }
     }
@@ -7003,7 +11324,142 @@ fn scan_parquet_file_ref(
 }
 
 #[cfg(test)]
-#[allow(clippy::cast_sign_loss)]
+fn ref_batch_row_matches_conditions(
+    batch: &RecordBatch,
+    row: usize,
+    schema_kind: ParquetSchemaKind,
+    filter: &CompiledSearchFilter,
+    res_cache: Option<&ResourceFieldCache<'_>>,
+    dyn_cond_fields: &[String],
+) -> bool {
+    if filter.compiled_conditions.is_empty() {
+        return true;
+    }
+    let mut has_dyn = false;
+    for cond in &filter.compiled_conditions {
+        if let Some(col_kind) = builtin_cond_col(&cond.field, schema_kind, cond.op, &cond.value) {
+            if !eval_builtin_cond_on_batch_row(batch, row, schema_kind, col_kind, cond) {
+                return false;
+            }
+        } else {
+            has_dyn = true;
+        }
+    }
+    if !has_dyn {
+        return true;
+    }
+    let mut slots = vec![None; dyn_cond_fields.len()];
+    fill_batch_row_dyn_fields(
+        batch,
+        row,
+        schema_kind,
+        dyn_cond_fields,
+        res_cache,
+        true,
+        &mut slots,
+    );
+    for cond in &filter.compiled_conditions {
+        if builtin_cond_col(&cond.field, schema_kind, cond.op, &cond.value).is_some() {
+            continue;
+        }
+        let val = dyn_cond_fields
+            .iter()
+            .position(|f| f == &cond.field)
+            .and_then(|idx| slots[idx].as_ref());
+        if !cond.matches(val) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn ref_projection_fields(filter: &CompiledSearchFilter) -> Vec<String> {
+    if filter.pipe.fields.is_empty() {
+        return Vec::new();
+    }
+    let mut out = filter.pipe.fields.clone();
+    if let Some(sort) = effective_hit_sort(&filter.pipe)
+        && !out.iter().any(|e| e == &sort.field)
+    {
+        out.push(sort.field);
+    }
+    out
+}
+
+#[cfg(test)]
+fn ref_project_batch_hit(
+    hit: SearchHit,
+    batch: &RecordBatch,
+    row: usize,
+    schema_kind: ParquetSchemaKind,
+    filter: &CompiledSearchFilter,
+    res_cache: Option<&ResourceFieldCache<'_>>,
+    sel_dyn_fields: &[String],
+) -> SearchHit {
+    let proj = ref_projection_fields(filter);
+    if proj.is_empty() {
+        return hit;
+    }
+    let mut slots = vec![None; sel_dyn_fields.len()];
+    fill_batch_row_dyn_fields(
+        batch,
+        row,
+        schema_kind,
+        sel_dyn_fields,
+        res_cache,
+        true,
+        &mut slots,
+    );
+    let fields: Vec<(String, SearchFieldValue)> = proj
+        .iter()
+        .map(|f| {
+            (
+                f.clone(),
+                selected_field_value_from_hit(&hit, f, schema_kind, sel_dyn_fields, &slots),
+            )
+        })
+        .collect();
+    let mut out = finalize_projected_hit(&hit.signal, &hit.source_file, fields);
+    if effective_hit_sort(&filter.pipe).is_some() {
+        out.timestamp_ns = hit.timestamp_ns;
+        out.service_name = hit.service_name;
+    }
+    out
+}
+
+#[cfg(test)]
+fn ref_dyn_cond_fields(
+    filter: &CompiledSearchFilter,
+    schema_kind: ParquetSchemaKind,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for cond in &filter.compiled_conditions {
+        if builtin_cond_col(&cond.field, schema_kind, cond.op, &cond.value).is_none()
+            && !out.iter().any(|e| e == &cond.field)
+        {
+            out.push(cond.field.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn ref_sel_dyn_fields(
+    filter: &CompiledSearchFilter,
+    schema_kind: ParquetSchemaKind,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in ref_projection_fields(filter) {
+        if is_selected_field_dynamic(&f, schema_kind) && !out.iter().any(|e| e == &f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::cast_sign_loss, clippy::too_many_lines)]
 fn scan_parquet_log_batch(
     batch: &RecordBatch,
     source_file: &str,
@@ -7020,9 +11476,11 @@ fn scan_parquet_log_batch(
     let sev_col = batch
         .column_by_name("severity_number")
         .and_then(|c| c.as_any().downcast_ref::<UInt8Array>());
-    let raw_col = batch
-        .column_by_name("raw_otlp_log")
-        .and_then(|c| c.as_any().downcast_ref::<BinaryArray>());
+    let dyn_cond_fields = ref_dyn_cond_fields(filter, ParquetSchemaKind::Logs);
+    let cond_res_cache = ResourceFieldCache::of(batch, &dyn_cond_fields);
+    let agg_res_cache = ResourceFieldCache::of(batch, &filter.agg_dyn_fields);
+    let sel_dyn_fields = ref_sel_dyn_fields(filter, ParquetSchemaKind::Logs);
+    let sel_res_cache = ResourceFieldCache::of(batch, &sel_dyn_fields);
 
     for row in 0..rows {
         acc.report.rows_scanned += 1;
@@ -7057,6 +11515,16 @@ fn scan_parquet_log_batch(
         if !filter.matches_text(&body) {
             continue;
         }
+        if !ref_batch_row_matches_conditions(
+            batch,
+            row,
+            ParquetSchemaKind::Logs,
+            filter,
+            cond_res_cache.as_ref(),
+            &dyn_cond_fields,
+        ) {
+            continue;
+        }
 
         let raw_sev_text = str_col_at(batch, "severity_text", row).unwrap_or_default();
         let sev_text = if raw_sev_text.is_empty() && sev_num > 0 {
@@ -7065,6 +11533,16 @@ fn scan_parquet_log_batch(
             raw_sev_text
         };
         let group_key = filter.group_by.key_for_log(ts_ns, &svc, sev_num, &sev_text);
+        let mut dyn_values = vec![None; filter.agg_dyn_fields.len()];
+        fill_batch_row_dyn_fields(
+            batch,
+            row,
+            ParquetSchemaKind::Logs,
+            &filter.agg_dyn_fields,
+            agg_res_cache.as_ref(),
+            true,
+            &mut dyn_values,
+        );
         let row_ref = MatchedRowRef {
             signal: "logs",
             timestamp_ns: ts_ns,
@@ -7077,14 +11555,17 @@ fn scan_parquet_log_batch(
             body_bytes: body.len(),
             metric_name: "",
             metric_value: None,
+            dyn_fields: &filter.agg_dyn_fields,
+            dyn_values: &dyn_values,
         };
         if acc.record_match(&row_ref, group_key) {
             let sid_hex = hex_id_col_at(batch, "span_id", row);
-            let attrs = raw_col.filter(|c| !c.is_null(row)).map_or_else(
-                || "{}".to_owned(),
-                |c| extract_otlp_attrs_json(c.value(row), 6),
+            let attrs = extract_otlp_attrs_with_resource_json(
+                binary_col_at(batch, "raw_otlp_log", row),
+                6,
+                binary_col_at(batch, "raw_resource", row),
             );
-            acc.push_hit(SearchHit {
+            let raw_hit = SearchHit {
                 signal: "logs".to_owned(),
                 timestamp_ns: ts_ns,
                 service_name: svc,
@@ -7100,13 +11581,23 @@ fn scan_parquet_log_batch(
                 metric_value: None,
                 attributes_json: attrs,
                 source_file: source_file.to_owned(),
-            });
+                fields: Vec::new(),
+            };
+            acc.push_hit(ref_project_batch_hit(
+                raw_hit,
+                batch,
+                row,
+                ParquetSchemaKind::Logs,
+                filter,
+                sel_res_cache.as_ref(),
+                &sel_dyn_fields,
+            ));
         }
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::cast_sign_loss)]
+#[allow(clippy::cast_sign_loss, clippy::too_many_lines)]
 fn scan_parquet_trace_batch(
     batch: &RecordBatch,
     source_file: &str,
@@ -7117,9 +11608,11 @@ fn scan_parquet_trace_batch(
     let ts_col = batch
         .column_by_name("start_time_unix_nano")
         .and_then(|c| c.as_primitive_opt::<TimestampNanosecondType>());
-    let raw_span_col = batch
-        .column_by_name("raw_otlp_span")
-        .and_then(|c| c.as_any().downcast_ref::<BinaryArray>());
+    let dyn_cond_fields = ref_dyn_cond_fields(filter, ParquetSchemaKind::Traces);
+    let cond_res_cache = ResourceFieldCache::of(batch, &dyn_cond_fields);
+    let agg_res_cache = ResourceFieldCache::of(batch, &filter.agg_dyn_fields);
+    let sel_dyn_fields = ref_sel_dyn_fields(filter, ParquetSchemaKind::Traces);
+    let sel_res_cache = ResourceFieldCache::of(batch, &sel_dyn_fields);
 
     for row in 0..rows {
         acc.report.rows_scanned += 1;
@@ -7141,11 +11634,31 @@ fn scan_parquet_trace_batch(
         if !filter.matches_trace_id_hex(&tid_hex) {
             continue;
         }
+        if !ref_batch_row_matches_conditions(
+            batch,
+            row,
+            ParquetSchemaKind::Traces,
+            filter,
+            cond_res_cache.as_ref(),
+            &dyn_cond_fields,
+        ) {
+            continue;
+        }
         let status_code = status_col_at(batch, "status_code", row);
         let duration_ns = duration_col_at(batch, "duration_ns", row);
         let group_key = filter
             .group_by
             .key_for_trace(ts_ns, &svc, &span_name, status_code);
+        let mut dyn_values = vec![None; filter.agg_dyn_fields.len()];
+        fill_batch_row_dyn_fields(
+            batch,
+            row,
+            ParquetSchemaKind::Traces,
+            &filter.agg_dyn_fields,
+            agg_res_cache.as_ref(),
+            true,
+            &mut dyn_values,
+        );
         let row_ref = MatchedRowRef {
             signal: "traces",
             timestamp_ns: ts_ns,
@@ -7158,14 +11671,17 @@ fn scan_parquet_trace_batch(
             body_bytes: span_name.len(),
             metric_name: "",
             metric_value: None,
+            dyn_fields: &filter.agg_dyn_fields,
+            dyn_values: &dyn_values,
         };
         if acc.record_match(&row_ref, group_key) {
             let sid_hex = hex_id_col_at(batch, "span_id", row);
-            let attrs = raw_span_col.filter(|c| !c.is_null(row)).map_or_else(
-                || "{}".to_owned(),
-                |c| extract_otlp_attrs_json(c.value(row), 9),
+            let attrs = extract_otlp_attrs_with_resource_json(
+                binary_col_at(batch, "raw_otlp_span", row),
+                9,
+                binary_col_at(batch, "raw_resource", row),
             );
-            acc.push_hit(SearchHit {
+            let raw_hit = SearchHit {
                 signal: "traces".to_owned(),
                 timestamp_ns: ts_ns,
                 service_name: svc,
@@ -7181,13 +11697,23 @@ fn scan_parquet_trace_batch(
                 metric_value: None,
                 attributes_json: attrs,
                 source_file: source_file.to_owned(),
-            });
+                fields: Vec::new(),
+            };
+            acc.push_hit(ref_project_batch_hit(
+                raw_hit,
+                batch,
+                row,
+                ParquetSchemaKind::Traces,
+                filter,
+                sel_res_cache.as_ref(),
+                &sel_dyn_fields,
+            ));
         }
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::cast_sign_loss)]
+#[allow(clippy::cast_sign_loss, clippy::too_many_lines)]
 fn scan_parquet_metric_batch(
     batch: &RecordBatch,
     source_file: &str,
@@ -7201,6 +11727,8 @@ fn scan_parquet_metric_batch(
     let val_col = batch
         .column_by_name("value")
         .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    let dyn_cond_fields = ref_dyn_cond_fields(filter, ParquetSchemaKind::Metrics);
+    let sel_dyn_fields = ref_sel_dyn_fields(filter, ParquetSchemaKind::Metrics);
 
     for row in 0..rows {
         acc.report.rows_scanned += 1;
@@ -7229,23 +11757,45 @@ fn scan_parquet_metric_batch(
         if !filter.matches_text(&metric_name) && !filter.matches_text(&formatted) {
             continue;
         }
+        if !ref_batch_row_matches_conditions(
+            batch,
+            row,
+            ParquetSchemaKind::Metrics,
+            filter,
+            None,
+            &dyn_cond_fields,
+        ) {
+            continue;
+        }
         let group_key = filter.group_by.key_for_metric(ts_ns, &svc, &metric_name);
+        let mut dyn_values = vec![None; filter.agg_dyn_fields.len()];
+        fill_batch_row_dyn_fields(
+            batch,
+            row,
+            ParquetSchemaKind::Metrics,
+            &filter.agg_dyn_fields,
+            None,
+            true,
+            &mut dyn_values,
+        );
+        let metric_type = str_col_at(batch, "metric_type", row).unwrap_or_default();
         let row_ref = MatchedRowRef {
             signal: "metrics",
             timestamp_ns: ts_ns,
             service_name: &svc,
             severity_number: 0,
-            severity_text: "",
+            severity_text: &metric_type,
             span_name: "",
             duration_ns: 0,
             status_code: 0,
             body_bytes: formatted.len(),
             metric_name: &metric_name,
             metric_value: value,
+            dyn_fields: &filter.agg_dyn_fields,
+            dyn_values: &dyn_values,
         };
         if acc.record_match(&row_ref, group_key) {
-            let metric_type = str_col_at(batch, "metric_type", row).unwrap_or_default();
-            acc.push_hit(SearchHit {
+            let raw_hit = SearchHit {
                 signal: "metrics".to_owned(),
                 timestamp_ns: ts_ns,
                 service_name: svc,
@@ -7261,7 +11811,17 @@ fn scan_parquet_metric_batch(
                 metric_value: value,
                 attributes_json: labels_json,
                 source_file: source_file.to_owned(),
-            });
+                fields: Vec::new(),
+            };
+            acc.push_hit(ref_project_batch_hit(
+                raw_hit,
+                batch,
+                row,
+                ParquetSchemaKind::Metrics,
+                filter,
+                None,
+                &sel_dyn_fields,
+            ));
         }
     }
 }
@@ -7283,6 +11843,26 @@ fn str_col_at(batch: &RecordBatch, col_name: &str, row: usize) -> Option<String>
         return Some(arr.value(row).to_owned());
     }
     None
+}
+
+fn binary_col_at<'a>(batch: &'a RecordBatch, col_name: &str, row: usize) -> Option<&'a [u8]> {
+    let col = batch.column_by_name(col_name)?;
+    if let Some(dict) = col.as_dictionary_opt::<Int32Type>() {
+        if dict.is_null(row) {
+            return None;
+        }
+        let key = usize::try_from(dict.keys().value(row)).ok()?;
+        let vals = dict.values().as_binary_opt::<i32>()?;
+        if vals.is_null(key) {
+            return None;
+        }
+        return Some(vals.value(key));
+    }
+    let arr = col.as_binary_opt::<i32>()?;
+    if arr.is_null(row) {
+        return None;
+    }
+    Some(arr.value(row))
 }
 
 fn hex_id_col_at(batch: &RecordBatch, col_name: &str, row: usize) -> String {
@@ -7394,6 +11974,9 @@ fn scan_ndjson_file(
         }
         acc.report.rows_scanned += 1;
         scan_ndjson_row(trimmed, path_is_traces, source_file, filter, acc);
+        if acc.agg_budget.is_exhausted() {
+            return Err(acc.agg_budget.exhausted_error());
+        }
     }
     Ok(())
 }
@@ -7474,18 +12057,29 @@ impl ParsedNdjsonRow {
 }
 
 fn scan_ndjson_trace_row(
+    trimmed: &[u8],
     row: ParsedNdjsonRow,
     source_file: &str,
     filter: &CompiledSearchFilter,
     acc: &mut SearchAccumulator,
 ) {
-    if !filter.matches_text(&row.span_name) {
+    if !filter.matches_text(&row.span_name)
+        || !ndjson_matches_conditions(trimmed, &row, true, 0, filter)
+    {
         return;
     }
     let group_key =
         filter
             .group_by
             .key_for_trace(row.ts_ns, &row.service, &row.span_name, row.status_code);
+    let mut dyn_values = vec![None; filter.agg_dyn_fields.len()];
+    fill_ndjson_dyn_fields(
+        trimmed,
+        &row.attrs_json,
+        "",
+        &filter.agg_dyn_fields,
+        &mut dyn_values,
+    );
     let row_ref = MatchedRowRef {
         signal: "traces",
         timestamp_ns: row.ts_ns,
@@ -7498,9 +12092,11 @@ fn scan_ndjson_trace_row(
         body_bytes: row.span_name.len(),
         metric_name: "",
         metric_value: None,
+        dyn_fields: &filter.agg_dyn_fields,
+        dyn_values: &dyn_values,
     };
     if acc.record_match(&row_ref, group_key) {
-        acc.push_hit(SearchHit {
+        let raw_hit = SearchHit {
             signal: "traces".to_owned(),
             timestamp_ns: row.ts_ns,
             service_name: row.service,
@@ -7520,10 +12116,13 @@ fn scan_ndjson_trace_row(
                 row.attrs_json
             },
             source_file: source_file.to_owned(),
-        });
+            fields: Vec::new(),
+        };
+        acc.push_hit(project_ndjson_hit(raw_hit, trimmed, true, filter, true));
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn scan_ndjson_row(
     trimmed: &[u8],
     path_is_traces: bool,
@@ -7560,7 +12159,7 @@ fn scan_ndjson_row(
     }
 
     if is_trace {
-        scan_ndjson_trace_row(row, source_file, filter, acc);
+        scan_ndjson_trace_row(trimmed, row, source_file, filter, acc);
         return;
     }
 
@@ -7583,9 +12182,20 @@ fn scan_ndjson_row(
     if row.sev_text.is_empty() && sev_num > 0 {
         severity_num_to_text(sev_num).clone_into(&mut row.sev_text);
     }
+    if !ndjson_matches_conditions(trimmed, &row, false, sev_num, filter) {
+        return;
+    }
     let group_key = filter
         .group_by
         .key_for_log(row.ts_ns, &row.service, sev_num, &row.sev_text);
+    let mut dyn_values = vec![None; filter.agg_dyn_fields.len()];
+    fill_ndjson_dyn_fields(
+        trimmed,
+        &row.attrs_json,
+        &row.body,
+        &filter.agg_dyn_fields,
+        &mut dyn_values,
+    );
     let row_ref = MatchedRowRef {
         signal: "logs",
         timestamp_ns: row.ts_ns,
@@ -7598,9 +12208,11 @@ fn scan_ndjson_row(
         body_bytes: row.body.len(),
         metric_name: "",
         metric_value: None,
+        dyn_fields: &filter.agg_dyn_fields,
+        dyn_values: &dyn_values,
     };
     if acc.record_match(&row_ref, group_key) {
-        acc.push_hit(SearchHit {
+        let raw_hit = SearchHit {
             signal: "logs".to_owned(),
             timestamp_ns: row.ts_ns,
             service_name: row.service,
@@ -7620,13 +12232,18 @@ fn scan_ndjson_row(
                 row.attrs_json
             },
             source_file: source_file.to_owned(),
-        });
+            fields: Vec::new(),
+        };
+        acc.push_hit(project_ndjson_hit(raw_hit, trimmed, false, filter, true));
     }
 }
 
-fn extract_otlp_attrs_json(raw_proto: &[u8], attr_field_num: u32) -> String {
-    let mut out = String::from("{");
-    let mut count = 0usize;
+fn append_otlp_attrs_json(
+    out: &mut String,
+    raw_proto: &[u8],
+    attr_field_num: u32,
+    seen: &mut Vec<String>,
+) {
     let mut pos = 0usize;
     while pos < raw_proto.len() {
         let Ok((fnum, wt)) = read_tag(raw_proto, &mut pos) else {
@@ -7637,20 +12254,43 @@ fn extract_otlp_attrs_json(raw_proto: &[u8], attr_field_num: u32) -> String {
                 break;
             };
             if let Some((k, v_json)) = decode_otlp_kv_json(kv) {
-                if count > 0 {
+                if seen.iter().any(|existing| existing == &k) {
+                    continue;
+                }
+                if !seen.is_empty() {
                     out.push(',');
                 }
-                push_json_str(&mut out, &k);
+                push_json_str(out, &k);
                 out.push(':');
                 out.push_str(&v_json);
-                count += 1;
+                seen.push(k);
             }
         } else if skip_field(raw_proto, &mut pos, wt).is_err() {
             break;
         }
     }
+}
+
+fn extract_otlp_attrs_with_resource_json(
+    raw_record: Option<&[u8]>,
+    attr_field_num: u32,
+    raw_resource: Option<&[u8]>,
+) -> String {
+    let mut out = String::from("{");
+    let mut seen = Vec::new();
+    if let Some(raw) = raw_record {
+        append_otlp_attrs_json(&mut out, raw, attr_field_num, &mut seen);
+    }
+    if let Some(res) = raw_resource {
+        append_otlp_attrs_json(&mut out, res, 1, &mut seen);
+    }
     out.push('}');
     out
+}
+
+#[cfg(test)]
+fn extract_otlp_attrs_json(raw_proto: &[u8], attr_field_num: u32) -> String {
+    extract_otlp_attrs_with_resource_json(Some(raw_proto), attr_field_num, None)
 }
 
 fn decode_otlp_kv_json(kv: &[u8]) -> Option<(String, String)> {
@@ -7715,6 +12355,10 @@ fn decode_any_value_json(av: &[u8]) -> String {
                     };
                 }
                 break;
+            }
+            (5 | 6, WIRE_LEN) => {
+                let text = crate::destinations::fields::value_text(av);
+                return String::from_utf8_lossy(&text).into_owned();
             }
             (7, WIRE_LEN) => {
                 if let Ok(b) = read_len_delimited(av, &mut pos) {
@@ -8559,8 +13203,9 @@ mod tests {
 
         // Bucket overflow cap guarantees bounded memory
         let mut agg = BucketAggregator::default();
+        let mut mem = QueryMemoryBudget::new(DEFAULT_AGG_MEMORY_BUDGET);
         for i in 0..=MAX_AGG_BUCKETS + 5 {
-            agg.record(&format!("k-{i}"), i as u64);
+            agg.record(&format!("k-{i}"), i as u64, &mut mem);
         }
         let top = agg.into_top_k(5);
         assert_eq!(top[0].key, OVERFLOW_BUCKET_KEY);
@@ -9666,6 +14311,8 @@ mod tests {
             body_bytes: 0,
             metric_name: "",
             metric_value: value,
+            dyn_fields: &[],
+            dyn_values: &[],
         };
         let shards = [
             vec![row("up", Some(5.0)), row("down", Some(-5.0))],
@@ -9686,13 +14333,14 @@ mod tests {
             let report = |shards: &[Vec<MatchedRowRef<'_>>]| {
                 let mut stats = StatsAggregator::new(pipe.stats.clone().unwrap());
                 let mut timechart = TimechartAggregator::new(pipe.timechart.clone().unwrap());
+                let mut mem = QueryMemoryBudget::new(DEFAULT_AGG_MEMORY_BUDGET);
                 for row in shards.iter().flatten() {
-                    stats.record(row);
-                    timechart.record(row);
+                    stats.record(row, &mut mem);
+                    timechart.record(row, &mut mem);
                 }
                 SearchReport {
-                    stats_rows: stats.finish(None, None),
-                    timeline: timechart.finish(),
+                    stats_rows: stats.finish(None, None, &[]).0,
+                    timeline: timechart.finish(None, None).0,
                     ..SearchReport::default()
                 }
             };
@@ -9903,11 +14551,18 @@ mod tests {
         // Empty query returns default
         assert_eq!(parse_pipe_query("   ").unwrap(), ParsedPipeQuery::default());
 
-        // Quoted pipe, single quotes, escapes, all spans, all dimensions, all fields
+        // Quoted pipe, single quotes, escapes, all spans, all dimensions (<= 3 per query), all fields
         let complex = parse_pipe_query(
-            r#"service='api-*' signal=all min_severity=WARN body~"foo|bar\t\n\d+\"\\\\" | stats count(), sum(duration_ns), avg(metric_value), min(severity_number), max(body_bytes), p50(timestamp_ns) by service, severity, hour, span_name, status, metric, signal | timechart span=1d p99(duration_ms) by status | sort +service | limit 25"#,
+            r#"service='api-*' signal=all min_severity=WARN body~"foo|bar\t\n\d+\"\\\\" | stats count(), sum(duration_ns), avg(metric_value), min(severity_number), max(body_bytes), p50(timestamp_ns) by service, severity, hour | timechart span=1d p99(duration_ms) by status | sort +service | limit 25"#,
         )
         .unwrap();
+        assert!(parse_pipe_query("| stats count() by span_name, status, metric").is_ok());
+        assert!(
+            parse_pipe_query("| stats count(), distinct(user.id) by signal, country, host").is_ok()
+        );
+        assert!(
+            parse_pipe_query("| timechart span=5m count() by service, metric, country").is_ok()
+        );
         assert_eq!(complex.filter.service.as_deref(), Some("api-*"));
         assert_eq!(complex.filter.min_severity, Some(13));
         assert_eq!(
@@ -9965,35 +14620,51 @@ mod tests {
             "service=api || stats count()",
             "| unknown_stage foo",
             "| stats count() | stats count()",
+            "| top 5 country | stats count()",
             "| timechart | timechart",
+            "| fields a | fields b",
             "| sort -count | sort +count",
             "| limit 5 | limit 10",
-            "unknown_key=val",
+            "=val",
+            "123bad=val",
+            "country=",
             "service=",
             "trace_id=",
             "signal=profiles",
             "severity>=BOGUS",
             "severity>=",
             r#"body~"[unclosed""#,
+            r#"country~"[unclosed""#,
             "| stats",
             "| stats by service",
             "| stats count() by",
             "| stats median(duration_ms)",
             "| stats count(duration_ms)",
-            "| stats avg(no_such_field)",
-            "| stats count() by bad_dim",
+            "| stats avg()",
+            "| stats avg(123bad)",
+            "| stats distinct()",
+            "| stats count() by 123bad",
+            "| stats count() by a, b, c, d",
             "| stats avg",
             "| stats avg(duration_ms) nope",
             "| stats avg(duration_ms) as bad-name",
+            "| top",
+            "| top 0 country",
+            "| top 10 a, b, c, d",
+            "| rare",
+            "| rare 0 user_agent",
+            "| fields",
+            "| fields 123bad",
+            "| stats count() by country | fields bogus_col",
             "| timechart span=7m count()",
             "| timechart by",
-            "| timechart by service, metric",
+            "| timechart by a, b, c, d",
             "| timechart badfn()",
             "| sort",
             "| sort -",
             "| sort a b c",
             "| sort count sideways",
-            "| sort -bogus_hit_field",
+            "| sort -123bad",
             "| stats count() by service | sort -bogus_col",
             "| limit",
             "| limit 0",
@@ -10007,14 +14678,15 @@ mod tests {
 
         // Deterministic bounded reservoir sampling (> MAX_RESERVOIR_SAMPLES)
         let mut n_agg = NumericAggState::new(true);
+        let mut mem = QueryMemoryBudget::new(DEFAULT_AGG_MEMORY_BUDGET);
         for i in 0u32..u32::try_from(MAX_RESERVOIR_SAMPLES + 500).unwrap_or(5000) {
-            n_agg.push(f64::from(i));
+            n_agg.push(f64::from(i), &mut mem);
         }
-        n_agg.push(f64::NAN);
+        n_agg.push(f64::NAN, &mut mem);
         assert_eq!(n_agg.samples.len(), MAX_RESERVOIR_SAMPLES);
-        let p50 = n_agg.eval(AggFunc::P50(MetricField::DurationMs), n_agg.sample_count);
-        let p95 = n_agg.eval(AggFunc::P95(MetricField::DurationMs), n_agg.sample_count);
-        let p99 = n_agg.eval(AggFunc::P99(MetricField::DurationMs), n_agg.sample_count);
+        let p50 = n_agg.eval(&AggFunc::P50(MetricField::DurationMs), n_agg.sample_count);
+        let p95 = n_agg.eval(&AggFunc::P95(MetricField::DurationMs), n_agg.sample_count);
+        let p99 = n_agg.eval(&AggFunc::P99(MetricField::DurationMs), n_agg.sample_count);
         assert!(p50 < p95 && p95 <= p99);
 
         // Empty NumericAggState returns 0.0 safely for all functions
@@ -10026,11 +14698,11 @@ mod tests {
             AggFunc::Max(MetricField::DurationMs),
             AggFunc::P50(MetricField::DurationMs),
         ] {
-            assert!((empty_agg.eval(func, 0)).abs() < 1e-9);
+            assert!((empty_agg.eval(&func, 0)).abs() < 1e-9);
         }
         let mut one_agg = NumericAggState::new(true);
-        one_agg.push(42.0);
-        assert!((one_agg.eval(AggFunc::P95(MetricField::DurationMs), 1) - 42.0).abs() < 1e-9);
+        one_agg.push(42.0, &mut mem);
+        assert!((one_agg.eval(&AggFunc::P95(MetricField::DurationMs), 1) - 42.0).abs() < 1e-9);
 
         // Sort hits across every supported sort field + compaction overflow
         let mut hits = vec![
@@ -10108,7 +14780,7 @@ mod tests {
         assert!(
             (merge_timeline_buckets(
                 vec![tb_a.clone(), tb_b.clone()],
-                Some(AggFunc::Sum(MetricField::MetricValue))
+                Some(&AggFunc::Sum(MetricField::MetricValue))
             )[0]
             .value
                 - 30.0)
@@ -10118,7 +14790,7 @@ mod tests {
         assert!(
             (merge_timeline_buckets(
                 vec![tb_a.clone(), tb_b.clone()],
-                Some(AggFunc::Min(MetricField::MetricValue))
+                Some(&AggFunc::Min(MetricField::MetricValue))
             )[0]
             .value
                 - 10.0)
@@ -10128,7 +14800,7 @@ mod tests {
         assert!(
             (merge_timeline_buckets(
                 vec![tb_a.clone(), tb_b.clone()],
-                Some(AggFunc::Max(MetricField::MetricValue))
+                Some(&AggFunc::Max(MetricField::MetricValue))
             )[0]
             .value
                 - 20.0)
@@ -10138,7 +14810,7 @@ mod tests {
         assert!(
             (merge_timeline_buckets(
                 vec![tb_a, tb_b],
-                Some(AggFunc::Avg(MetricField::MetricValue))
+                Some(&AggFunc::Avg(MetricField::MetricValue))
             )[0]
             .value
                 - 16.0)
@@ -10221,6 +14893,8 @@ mod tests {
             body_bytes: 0,
             metric_name: "",
             metric_value: None,
+            dyn_fields: &[],
+            dyn_values: &[],
         };
         assert_eq!(PipeDimension::Service.extract(&empty_row), "unknown");
         assert_eq!(PipeDimension::Severity.extract(&empty_row), "UNSET");
@@ -10283,6 +14957,8 @@ mod tests {
                 body_bytes: 2,
                 metric_name: "",
                 metric_value: None,
+                dyn_fields: &[],
+                dyn_values: &[],
             };
             if compact_acc.record_match(&r, None) {
                 compact_acc.push_hit(SearchHit {
@@ -10669,7 +15345,12 @@ mod tests {
             // Verify corrupt/truncated files were counted and surfaced in errors.
             assert_eq!(fast.file_errors, 4, "expected 4 corrupt file errors");
             assert_eq!(fast.errors.len(), 4);
-            assert!(fast.bytes_read <= seq.bytes_read);
+            assert!(
+                fast.bytes_read <= seq.bytes_read,
+                "read {} of {} bytes for {req:?}",
+                fast.bytes_read,
+                seq.bytes_read
+            );
         }
 
         // Verify substantial byte reduction on selective & group_by queries!
@@ -11765,5 +16446,3038 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn any_field_conditions_stats_timechart_top_rare_distinct_fields_sort_and_merge() {
+        let dir = fresh_temp_dir("any-field-e2e");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let min_ns: u64 = 60_000_000_000;
+
+        let tap_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 2,
+            node_id: "anyfield".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(tap_cfg).unwrap();
+        let tid = [0x42; 16];
+        let sid = [0x12; 8];
+
+        // 1. Attribute wins over JSON body (`status=200` in attr vs `500` in JSON body).
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+            b"web-api",
+            base_ns + 1_000_000_000,
+            9,
+            b"INFO",
+            br#"{"status":500,"country":"US","host":"web-01","duration_ms":250,"bytes":1000,"user":{"id":"42"},"user_agent":"chrome"}"#,
+            &tid,
+            &sid,
+            &[(b"status", b"200"), (b"country", b"US")],
+        )));
+        // 2. JSON-only fields with nested `user.id`, `status=500`, `host=web-02`.
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+            b"web-api",
+            base_ns + 2_000_000_000,
+            17,
+            b"ERROR",
+            br#"{"status":500,"country":"US","host":"web-02","duration_ms":350,"bytes":2000,"user":{"id":"42"},"user_agent":"chrome"}"#,
+            &tid,
+            &sid,
+            &[],
+        )));
+        // 3. `country=CA`, `host=app-01`, `duration_ms=100`, rare `user_agent`.
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+            b"web-api",
+            base_ns + 5 * min_ns + 1_000_000_000,
+            17,
+            b"ERROR",
+            br#"{"status":500,"country":"CA","host":"app-01","duration_ms":100,"bytes":500,"user":{"id":"99"},"user_agent":"curl-rare"}"#,
+            &tid,
+            &sid,
+            &[(b"country", b"CA")],
+        )));
+        // 4. `country=DE`, `host=web-03`, `duration_ms=450`, `user.id="77"`.
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+            b"edge-gw",
+            base_ns + 5 * min_ns + 2_000_000_000,
+            17,
+            b"ERROR",
+            br#"{"status":502,"country":"DE","host":"web-03","duration_ms":450,"bytes":4000,"user":{"id":"77"},"user_agent":"firefox"}"#,
+            &tid,
+            &sid,
+            &[(b"user.id", b"77")],
+        )));
+        // 5. Plain non-JSON log line (no country/status/user.id).
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+            b"edge-gw",
+            base_ns + 5 * min_ns + 3_000_000_000,
+            9,
+            b"INFO",
+            b"plain text startup message",
+            &tid,
+            &sid,
+            &[],
+        )));
+
+        drop(handle);
+        worker.await.unwrap();
+
+        let source = format!("file://{}", dir.display());
+
+        // Conditions on any field + differential parity vs sequential reference.
+        // Row 1 has attr status=200 (must NOT match status=500 despite JSON body having 500).
+        let (r_status, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query: "status=500".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(r_status.rows_matched, 2);
+
+        let (r_uid, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query: r#"user.id="42""#.to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(r_uid.rows_matched, 2);
+
+        let (r_dur, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query: "duration_ms>200".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(r_dur.rows_matched, 3);
+
+        let (r_ne, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query: "country!=CA".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(r_ne.rows_matched, 3); // US, US, DE (excludes CA and plain-text row without country)
+
+        let (r_glob, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query: "host=web-*".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(r_glob.rows_matched, 3);
+
+        // Multi-field stats & numeric math on arbitrary fields.
+        let (r_stats, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query:
+                "country!=null | stats count(), distinct(user.id) by country, status | sort -count"
+                    .to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(r_stats.stats_rows.len(), 4);
+        assert_eq!(
+            r_stats.stats_rows[0].distinct_modes,
+            vec![("distinct_user.id".to_owned(), DistinctMode::Exact)]
+        );
+        assert!(
+            r_stats
+                .to_json()
+                .contains(r#""distinct_modes":{"distinct_user.id":"exact"}"#)
+        );
+        assert!(r_stats.to_table().contains("(exact)"));
+
+        let (r_math, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query: "host=web-* | stats avg(duration_ms), p95(bytes), distinct(user.id) by host | sort -avg_duration_ms"
+                .to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(r_math.stats_rows.len(), 3);
+        assert_eq!(r_math.stats_rows[0].group_keys[0].1, "web-03");
+        assert!((stat_val(&r_math.stats_rows[0], "avg_duration_ms") - 450.0).abs() < 1e-6);
+        assert!((stat_val(&r_math.stats_rows[0], "p95_bytes") - 4000.0).abs() < 1e-6);
+
+        // Timechart with dynamic fields (1 and 2 fields) + distinct + sort.
+        let (r_tc, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query: "country!=null | timechart span=5m count() by country".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(r_tc.timeline.len(), 3);
+
+        let (r_tc_dist, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query: "country!=null | timechart span=5m distinct(user.id) by country, status | sort -value"
+                .to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert!(!r_tc_dist.timeline.is_empty());
+        assert_eq!(
+            r_tc_dist.timeline[0].distinct_mode,
+            Some(DistinctMode::Exact)
+        );
+
+        // top & rare stages.
+        let (r_top, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query: "country!=null | top 2 country".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(r_top.stats_rows.len(), 2);
+        assert_eq!(r_top.stats_rows[0].group_keys[0].1, "US");
+        assert_eq!(r_top.stats_rows[0].count, 2);
+
+        let (r_rare, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query: "user_agent!=null | rare 1 user_agent".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(r_rare.stats_rows.len(), 1);
+        assert_eq!(r_rare.stats_rows[0].count, 1);
+
+        // fields selection + dynamic sort (including ascending & descending, plus byte projection savings).
+        let (r_fields, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query: "country!=null | fields time, service, country | sort -bytes".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(r_fields.selected_fields, vec!["time", "service", "country"]);
+        assert_eq!(r_fields.hits.len(), 4);
+        assert_eq!(
+            r_fields.hits[0].fields[2],
+            ("country".to_owned(), SearchFieldValue::Str("DE".to_owned()))
+        );
+        assert!(
+            r_fields
+                .to_json()
+                .contains(r#""fields":["time","service","country"]"#)
+        );
+        assert!(r_fields.to_table().contains("COUNTRY"));
+
+        // Legacy query must NOT emit any new JSON keys (byte-for-byte compatibility).
+        let r_legacy = execute_search(&SearchRequest {
+            source: source.clone(),
+            service: "web-api".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let legacy_json = r_legacy.to_json();
+        assert!(!legacy_json.contains(r#""fields":"#));
+        assert!(!legacy_json.contains(r#""notes":"#));
+        assert!(!legacy_json.contains(r#""distinct_modes":"#));
+        assert!(!legacy_json.contains(r#""distinct_sketches":"#));
+        assert!(!legacy_json.contains(r#""distinct_mode":"#));
+        assert!(!legacy_json.contains(r#""distinct_sketch":"#));
+
+        // Distributed shard merge parity for stats + distinct, top/rare, timechart, and fields+sort.
+        let (all_files, pruned) = list_matching_files(&SearchRequest {
+            source: source.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(all_files.len() >= 2);
+        let mid = all_files.len() / 2;
+        let shards = [all_files[..mid].to_vec(), all_files[mid..].to_vec()];
+        for query in [
+            "country!=null | stats count(), avg(duration_ms), distinct(user.id) by country | sort -count",
+            "country!=null | top 2 country",
+            "user_agent!=null | rare 2 user_agent",
+            "country!=null | timechart span=5m distinct(user.id) by country",
+            "country!=null | fields time, service, country | sort -bytes | limit 3",
+        ] {
+            let full_req = SearchRequest {
+                source: source.clone(),
+                query: query.to_owned(),
+                ..Default::default()
+            };
+            let single = execute_search(&full_req).await.unwrap();
+            let shard_q = strip_pipe_limit_for_shard(query);
+            let mut shard_reps = Vec::new();
+            for sf in &shards {
+                let rep = execute_search(&SearchRequest {
+                    source: source.clone(),
+                    query: shard_q.clone(),
+                    files: sf.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+                let rt = SearchReport::from_json(rep.to_json().as_bytes()).unwrap();
+                assert_eq!(rt, rep);
+                shard_reps.push(rt);
+            }
+            let merged = merge_search_reports(shard_reps, &full_req, 2, pruned);
+            assert_eq!(merged.rows_matched, single.rows_matched, "{query}");
+            assert_eq!(merged.stats_rows.len(), single.stats_rows.len(), "{query}");
+            for (mr, sr) in merged.stats_rows.iter().zip(&single.stats_rows) {
+                assert_eq!(mr.group_keys, sr.group_keys, "{query}");
+                assert_eq!(mr.count, sr.count, "{query}");
+                assert_eq!(mr.distinct_modes, sr.distinct_modes, "{query}");
+                for ((mk, mv), (sk, sv)) in mr.values.iter().zip(&sr.values) {
+                    assert_eq!(mk, sk, "{query}");
+                    assert!((mv - sv).abs() < 1e-6, "{query} {mk}: {mv} vs {sv}");
+                }
+            }
+            assert_eq!(merged.timeline.len(), single.timeline.len(), "{query}");
+            for (mt, st) in merged.timeline.iter().zip(&single.timeline) {
+                assert_eq!(mt.bucket_start_ns, st.bucket_start_ns, "{query}");
+                assert_eq!(mt.series, st.series, "{query}");
+                assert_eq!(mt.count, st.count, "{query}");
+                assert_eq!(mt.distinct_mode, st.distinct_mode, "{query}");
+                assert!((mt.value - st.value).abs() < 1e-6, "{query}");
+            }
+            if !single.selected_fields.is_empty() {
+                assert_eq!(merged.selected_fields, single.selected_fields, "{query}");
+                assert_eq!(merged.hits.len(), single.hits.len(), "{query}");
+                for (mh, sh) in merged.hits.iter().zip(&single.hits) {
+                    assert_eq!(mh.fields, sh.fields, "{query}");
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn word_index_prunes_dynamic_equalities_and_distinct_sketch_and_group_limit_work() {
+        // 1. Word index prunes files for dynamic field equalities (attributes + JSON + glob).
+        let dir = fresh_temp_dir("dyn-word-prune");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let tap_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 10,
+            node_id: "dwp".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(tap_cfg).unwrap();
+        let tid = [0x11; 16];
+        let sid = [0x22; 8];
+        for f in 0..10usize {
+            for r in 0..10usize {
+                let country: &[u8] = if f == 4 && r == 3 { b"JP" } else { b"US" };
+                let host = if f == 7 && r == 2 {
+                    "canary-01"
+                } else {
+                    "app-01"
+                };
+                let status = if f == 2 && r == 5 { 503 } else { 200 };
+                let body = format!(r#"{{"host":"{host}","status":{status}}}"#);
+                assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+                    b"api",
+                    base_ns + (f * 100 + r) as u64 * 1_000_000,
+                    9,
+                    b"INFO",
+                    body.as_bytes(),
+                    &tid,
+                    &sid,
+                    &[(b"country", country)],
+                )));
+            }
+        }
+        drop(handle);
+        worker.await.unwrap();
+
+        let source = format!("file://{}", dir.display());
+        for query in ["country=JP", "host=canary-*", "host=canary-01"] {
+            let (rep, _) = assert_parity_with_sequential_ref(&SearchRequest {
+                source: source.clone(),
+                query: query.to_owned(),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(rep.rows_matched, 1, "{query}");
+            assert!(
+                rep.files_pruned >= 8,
+                "expected word index to prune >= 8 files for '{query}', pruned={}",
+                rep.files_pruned
+            );
+        }
+        let (rep_num, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            query: "status=503".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(rep_num.rows_matched, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Distinct exact-to-sketch transition & distributed merge across exact + sketch shards.
+        let pipe_dist = parse_pipe_query("| stats distinct(user.id) by country").unwrap();
+        let dyn_fields = vec!["country".to_owned(), "user.id".to_owned()];
+        let mut s1 = StatsAggregator::new(pipe_dist.stats.clone().unwrap());
+        let mut s2 = StatsAggregator::new(pipe_dist.stats.clone().unwrap());
+        let mut mem1 = QueryMemoryBudget::new(DEFAULT_AGG_MEMORY_BUDGET);
+        let mut mem2 = QueryMemoryBudget::new(DEFAULT_AGG_MEMORY_BUDGET);
+        for i in 0..3_000u64 {
+            let vals = vec![
+                Some(SearchFieldValue::Str("US".to_owned())),
+                Some(SearchFieldValue::Str(format!("u-{i}"))),
+            ];
+            let r = MatchedRowRef {
+                signal: "logs",
+                timestamp_ns: base_ns,
+                service_name: "api",
+                severity_number: 9,
+                severity_text: "INFO",
+                span_name: "",
+                duration_ns: 0,
+                status_code: 0,
+                body_bytes: 0,
+                metric_name: "",
+                metric_value: None,
+                dyn_fields: &dyn_fields,
+                dyn_values: &vals,
+            };
+            s1.record(&r, &mut mem1);
+        }
+        for i in 2_000..5_000u64 {
+            let vals = vec![
+                Some(SearchFieldValue::Str("US".to_owned())),
+                Some(SearchFieldValue::Str(format!("u-{i}"))),
+            ];
+            let r = MatchedRowRef {
+                signal: "logs",
+                timestamp_ns: base_ns,
+                service_name: "api",
+                severity_number: 9,
+                severity_text: "INFO",
+                span_name: "",
+                duration_ns: 0,
+                status_code: 0,
+                body_bytes: 0,
+                metric_name: "",
+                metric_value: None,
+                dyn_fields: &dyn_fields,
+                dyn_values: &vals,
+            };
+            s2.record(&r, &mut mem2);
+        }
+        // Each shard alone has 3000 <= 4096 -> exact; merged union has 5000 > 4096 -> sketch!
+        let rep1 = SearchReport {
+            stats_rows: s1.finish(None, None, &[]).0,
+            ..Default::default()
+        };
+        let rep2 = SearchReport {
+            stats_rows: s2.finish(None, None, &[]).0,
+            ..Default::default()
+        };
+        assert_eq!(rep1.stats_rows[0].distinct_modes[0].1, DistinctMode::Exact);
+        assert!((stat_val(&rep1.stats_rows[0], "distinct_user.id") - 3000.0).abs() < 1e-6);
+        let rt1 = SearchReport::from_json(rep1.to_json().as_bytes()).unwrap();
+        let rt2 = SearchReport::from_json(rep2.to_json().as_bytes()).unwrap();
+        let merged = merge_search_reports(
+            vec![rt1, rt2],
+            &SearchRequest {
+                query: "| stats distinct(user.id) by country".to_owned(),
+                ..Default::default()
+            },
+            2,
+            0,
+        );
+        assert_eq!(
+            merged.stats_rows[0].distinct_modes[0].1,
+            DistinctMode::Sketch
+        );
+        let est = stat_val(&merged.stats_rows[0], "distinct_user.id");
+        assert!(
+            (est - 5000.0).abs() < 800.0,
+            "expected HLL estimate near 5000, got {est}"
+        );
+
+        // 3. Group key cap (MAX_GROUP_KEYS = 100_000) folds overflow into one "other" row + note.
+        let pipe_cap = parse_pipe_query("| stats count() by k").unwrap();
+        let cap_fields = vec!["k".to_owned()];
+        let mut cap_agg = StatsAggregator::new(pipe_cap.stats.unwrap());
+        let mut cap_mem = QueryMemoryBudget::new(DEFAULT_AGG_MEMORY_BUDGET);
+        for i in 0..=MAX_GROUP_KEYS + 4 {
+            let vals = vec![Some(SearchFieldValue::Int(i64::try_from(i).unwrap()))];
+            let r = MatchedRowRef {
+                signal: "logs",
+                timestamp_ns: base_ns,
+                service_name: "api",
+                severity_number: 9,
+                severity_text: "INFO",
+                span_name: "",
+                duration_ns: 0,
+                status_code: 0,
+                body_bytes: 0,
+                metric_name: "",
+                metric_value: None,
+                dyn_fields: &cap_fields,
+                dyn_values: &vals,
+            };
+            cap_agg.record(&r, &mut cap_mem);
+        }
+        let (rows, overflowed) = cap_agg.finish(None, Some(5), &[]);
+        assert!(overflowed);
+        assert_eq!(rows[0].group_keys[0].1, OTHER_GROUP_KEY);
+        assert_eq!(rows[0].count, 5);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn word_index_pruning_matches_full_scan_on_numeric_equalities() {
+        type Row = (
+            &'static [u8],
+            &'static [u8],
+            &'static [(&'static [u8], &'static [u8])],
+        );
+
+        let dir = fresh_temp_dir("word-index-numeric-eq");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let tap_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 1,
+            node_id: "numeq".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(tap_cfg).unwrap();
+        let tid = [0x33; 16];
+        let sid = [0x44; 8];
+
+        let log_rows: [Row; 5] = [
+            (b"01", br#"{"code": 2e2}"#, &[]),
+            (b"1.0", br#"{"code": "0200"}"#, &[]),
+            (b"svc-c", br#"{"code": "200.0"}"#, &[]),
+            (b"svc-d", b"plain log", &[(b"code", b"0200")]),
+            (b"svc-e", br#"{"code": 200}"#, &[]),
+        ];
+        for (i, &(svc, body, attrs)) in log_rows.iter().enumerate() {
+            assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+                svc,
+                base_ns + (i as u64 + 1) * 1_000_000,
+                9,
+                b"INFO",
+                body,
+                &tid,
+                &sid,
+                attrs,
+            )));
+        }
+        for (i, span_name) in [b"200".as_slice(), b"0200".as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            let st = base_ns + (i as u64 + 10) * 1_000_000;
+            assert!(handle.try_enqueue(build_otlp_span_wire(
+                b"svc-t",
+                tid,
+                sid,
+                span_name,
+                st,
+                st + 1_000_000,
+                1,
+                &[],
+            )));
+        }
+        drop(handle);
+        worker.await.unwrap();
+
+        let source = format!("file://{}", dir.display());
+        for (signal, query, expected) in [
+            ("logs", "code=200", 5u64),
+            ("logs", "code=0200", 5),
+            ("logs", r#"code="200""#, 2),
+            ("logs", "service=* service_name=1", 2),
+            ("traces", "span_name=200.0", 2),
+            ("traces", "span_name=200", 2),
+        ] {
+            let (rep, _) = assert_parity_with_sequential_ref(&SearchRequest {
+                source: source.clone(),
+                signal: signal.to_owned(),
+                query: query.to_owned(),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(rep.rows_matched, expected, "signal={signal} query={query}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duration_ms_row_group_pruning_handles_float_rounding_boundaries() {
+        let dir = fresh_temp_dir("duration-ms-rounding");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let tap_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 1,
+            node_id: "durms".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(tap_cfg).unwrap();
+        let tid = [0x55; 16];
+        let sid = [0x66; 8];
+
+        // 1.015 * 1e6 rounds below 1_015_000; 16.35 * 1e6 rounds above 16_350_000.
+        assert!(handle.try_enqueue(build_otlp_span_wire(
+            b"dur-svc",
+            tid,
+            sid,
+            b"low-edge",
+            base_ns,
+            base_ns + 1_015_000,
+            1,
+            &[],
+        )));
+        assert!(handle.try_enqueue(build_otlp_span_wire(
+            b"dur-svc",
+            tid,
+            sid,
+            b"high-edge",
+            base_ns + 50_000_000,
+            base_ns + 50_000_000 + 16_350_000,
+            1,
+            &[],
+        )));
+        drop(handle);
+        worker.await.unwrap();
+
+        let source = format!("file://{}", dir.display());
+        for query in [
+            "duration_ms=1.015",
+            "duration_ms<=1.015",
+            "duration_ms=16.35",
+            "duration_ms>=16.35",
+        ] {
+            let (rep, _) = assert_parity_with_sequential_ref(&SearchRequest {
+                source: source.clone(),
+                signal: "traces".to_owned(),
+                query: query.to_owned(),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(rep.rows_matched, 1, "query={query}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Debug)]
+    struct PanicOnFileStore {
+        inner: Arc<dyn ObjectStore>,
+        slow_path: &'static str,
+        panic_path: &'static str,
+    }
+
+    impl std::fmt::Display for PanicOnFileStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PanicOnFileStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for PanicOnFileStore {
+        async fn put_opts(
+            &self,
+            location: &ObjPath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjPath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjPath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if location.as_ref() == self.slow_path {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            assert!(
+                location.as_ref() != self.panic_path,
+                "injected worker panic"
+            );
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &ObjPath,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            self.inner.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjPath,
+            to: &ObjPath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_worker_panic_records_error_without_dropping_other_files() {
+        let dir = fresh_temp_dir("worker-panic");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        for i in 0..8usize {
+            let line = format!(
+                "{{\"timestamp_ns\":{},\"service\":\"svc\",\"body\":\"file-{i:02}\"}}\n",
+                base_ns + (i as u64) * 1_000
+            );
+            std::fs::write(dir.join(format!("{i:02}.ndjson")), line.as_bytes()).unwrap();
+        }
+        let inner: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&dir).unwrap());
+        let store: Arc<dyn ObjectStore> = Arc::new(PanicOnFileStore {
+            inner,
+            slow_path: "00.ndjson",
+            panic_path: "02.ndjson",
+        });
+        let req = SearchRequest {
+            source: format!("file://{}", dir.display()),
+            ..Default::default()
+        };
+        let cfg = SearchConfig {
+            max_concurrent_requests: 3,
+            ..Default::default()
+        };
+        let rep = execute_search_with_store_and_config(&req, store, "", &cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(rep.rows_matched, 7);
+        assert_eq!(rep.files_scanned, 7);
+        assert_eq!(rep.file_errors, 1);
+        assert_eq!(rep.errors.len(), 1);
+        assert!(rep.errors[0].contains("02.ndjson"), "{:?}", rep.errors);
+        for i in [0usize, 1, 3, 4, 5, 6, 7] {
+            let want = format!("file-{i:02}");
+            assert!(
+                rep.hits.iter().any(|h| h.body == want),
+                "missing healthy file {want}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_otlp_log_wire_with_resource(
+        service: &[u8],
+        res_attrs: &[(&[u8], &[u8])],
+        ts_ns: u64,
+        sev_num: u8,
+        sev_text: &[u8],
+        body: &[u8],
+        attrs: &[(&[u8], &[u8])],
+    ) -> Bytes {
+        let mut rec = Vec::new();
+        encode_varint((1u64 << 3) | 1, &mut rec);
+        rec.extend_from_slice(&ts_ns.to_le_bytes());
+        encode_varint(2u64 << 3, &mut rec);
+        encode_varint(u64::from(sev_num), &mut rec);
+        if !sev_text.is_empty() {
+            append_len_field(3, sev_text, &mut rec);
+        }
+        let mut body_any = Vec::new();
+        append_len_field(1, body, &mut body_any);
+        append_len_field(5, &body_any, &mut rec);
+        for &(k, v) in attrs {
+            let mut any = Vec::new();
+            append_len_field(1, v, &mut any);
+            let mut kv = Vec::new();
+            append_len_field(1, k, &mut kv);
+            append_len_field(2, &any, &mut kv);
+            append_len_field(6, &kv, &mut rec);
+        }
+
+        let mut res = Vec::new();
+        let mut push_res_kv = |k: &[u8], v: &[u8]| {
+            let mut any = Vec::new();
+            append_len_field(1, v, &mut any);
+            let mut kv = Vec::new();
+            append_len_field(1, k, &mut kv);
+            append_len_field(2, &any, &mut kv);
+            append_len_field(1, &kv, &mut res);
+        };
+        push_res_kv(b"service.name", service);
+        for &(k, v) in res_attrs {
+            push_res_kv(k, v);
+        }
+        let mut sl = Vec::new();
+        append_len_field(2, &rec, &mut sl);
+        let mut rl = Vec::new();
+        append_len_field(1, &res, &mut rl);
+        append_len_field(2, &sl, &mut rl);
+        let mut req = Vec::new();
+        append_len_field(1, &rl, &mut req);
+        Bytes::from(req)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn sort_and_distributed_merge_consistency_across_signals_resources_fields_and_builtins() {
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, metric, number_data_point,
+        };
+        use opentelemetry_proto::tonic::resource::v1::Resource;
+        use prost::Message as _;
+
+        let dir = fresh_temp_dir("sort-dist-consistency");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let tap_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 1,
+            node_id: "srt".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(tap_cfg).unwrap();
+
+        // 4 logs with resource attrs, mixed status/status_code/duration_ms, distinct severities/timestamps.
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_resource(
+            b"svc-a",
+            &[(b"host.name", b"host-b")],
+            base_ns + 1_000_000_000,
+            9,
+            b"INFO",
+            br#"{"duration_ms":50,"status":200,"status_code":401,"tag":"l1"}"#,
+            &[],
+        )));
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_resource(
+            b"svc-b",
+            &[(b"host.name", b"host-d")],
+            base_ns + 2_000_000_000,
+            17,
+            b"ERROR",
+            br#"{"duration_ms":5000,"status":500,"status_code":201,"tag":"l2"}"#,
+            &[],
+        )));
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_resource(
+            b"svc-c",
+            &[(b"host.name", b"host-a")],
+            base_ns + 3_000_000_000,
+            13,
+            b"WARN",
+            br#"{"tag":"l3"}"#,
+            &[],
+        )));
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_resource(
+            b"svc-d",
+            &[(b"host.name", b"host-c")],
+            base_ns + 4_000_000_000,
+            5,
+            b"DEBUG",
+            br#"{"status":300,"tag":"l4"}"#,
+            &[],
+        )));
+
+        // 2 traces: 1ms ("short", tid 0xbb..) and 2ms ("much_longer_span_name", tid 0xaa..).
+        let sid = [0x11; 8];
+        assert!(handle.try_enqueue(build_otlp_span_wire(
+            b"svc-t1",
+            [0xBB; 16],
+            sid,
+            b"short",
+            base_ns + 5_000_000_000,
+            base_ns + 5_001_000_000,
+            1,
+            &[],
+        )));
+        assert!(handle.try_enqueue(build_otlp_span_wire(
+            b"svc-t2",
+            [0xAA; 16],
+            sid,
+            b"much_longer_span_name",
+            base_ns + 6_000_000_000,
+            base_ns + 6_002_000_000,
+            2,
+            &[],
+        )));
+
+        // 2 metrics: a gauge and a sum.
+        assert!(handle.try_enqueue_metrics(make_test_metric_wire(
+            "svc-m1",
+            "m_gauge",
+            base_ns + 7_000_000_000,
+            1.5,
+        )));
+        let sum_req = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![KeyValue {
+                        key: "service.name".to_owned(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue("svc-m2".to_owned())),
+                        }),
+                        ..Default::default()
+                    }],
+                    dropped_attributes_count: 0,
+                    entity_refs: vec![],
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: None,
+                    metrics: vec![Metric {
+                        name: "m_sum".to_owned(),
+                        description: String::new(),
+                        unit: "1".to_owned(),
+                        metadata: vec![],
+                        data: Some(metric::Data::Sum(Sum {
+                            data_points: vec![NumberDataPoint {
+                                attributes: vec![],
+                                start_time_unix_nano: base_ns + 8_000_000_000,
+                                time_unix_nano: base_ns + 8_000_000_000,
+                                exemplars: vec![],
+                                flags: 0,
+                                value: Some(number_data_point::Value::AsInt(7)),
+                            }],
+                            aggregation_temporality: 2,
+                            is_monotonic: true,
+                        })),
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+        assert!(handle.try_enqueue_metrics(Bytes::from(sum_req.encode_to_vec())));
+        drop(handle);
+        worker.await.unwrap();
+
+        let source = format!("file://{}", dir.display());
+        let run_dist = |signal: &str, query: &str| {
+            let source = source.clone();
+            let signal = signal.to_owned();
+            let query = query.to_owned();
+            async move {
+                let full_req = SearchRequest {
+                    source: source.clone(),
+                    signal: signal.clone(),
+                    query: query.clone(),
+                    ..Default::default()
+                };
+                let (single, _) = assert_parity_with_sequential_ref(&full_req).await;
+                let (all_files, pruned) = list_matching_files(&full_req).await.unwrap();
+                let mut shard0 = Vec::new();
+                let mut shard1 = Vec::new();
+                for (idx, f) in all_files.into_iter().enumerate() {
+                    if idx.is_multiple_of(2) {
+                        shard0.push(f);
+                    } else {
+                        shard1.push(f);
+                    }
+                }
+                let shard_q = strip_pipe_limit_for_shard(&query);
+                let mut shard_reps = Vec::new();
+                for sf in [shard0, shard1] {
+                    if sf.is_empty() {
+                        continue;
+                    }
+                    let rep = execute_search(&SearchRequest {
+                        source: source.clone(),
+                        signal: signal.clone(),
+                        query: shard_q.clone(),
+                        files: sf,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                    shard_reps.push(SearchReport::from_json(rep.to_json().as_bytes()).unwrap());
+                }
+                let workers = shard_reps.len();
+                let merged = merge_search_reports(shard_reps, &full_req, workers, pruned);
+                // (as somebody gets it: in JSON, 2.0 is 2)
+                let as_read = |report: &SearchReport| {
+                    SearchReport::from_json(report.to_json().as_bytes()).unwrap()
+                };
+                (as_read(&single), as_read(&merged))
+            }
+        };
+
+        // 1. Cross-signal `| sort -duration_ms` uses ms consistently (5000ms log > 50ms log > 2ms trace > 1ms trace).
+        let (s_dur, m_dur) = run_dist("all", "| sort -duration_ms").await;
+        assert_eq!(m_dur.hits, s_dur.hits);
+        let top4_svcs: Vec<&str> = s_dur.hits[..4]
+            .iter()
+            .map(|h| h.service_name.as_str())
+            .collect();
+        assert_eq!(top4_svcs, vec!["svc-b", "svc-a", "svc-t2", "svc-t1"]);
+        let (s_dur_proj, m_dur_proj) =
+            run_dist("all", "| fields service, duration_ms | sort -duration_ms").await;
+        assert_eq!(m_dur_proj.hits, s_dur_proj.hits);
+        let proj_svcs: Vec<&str> = m_dur_proj.hits[..4]
+            .iter()
+            .map(|h| h.service_name.as_str())
+            .collect();
+        assert_eq!(proj_svcs, vec!["svc-b", "svc-a", "svc-t2", "svc-t1"]);
+
+        // 2. Distributed `| sort -host.name` (resource attribute) without `| fields`.
+        let (s_res, m_res) = run_dist("logs", "| sort -host.name").await;
+        assert_eq!(m_res.hits, s_res.hits);
+        let host_svcs: Vec<&str> = m_res.hits.iter().map(|h| h.service_name.as_str()).collect();
+        assert_eq!(host_svcs, vec!["svc-b", "svc-d", "svc-a", "svc-c"]);
+
+        // 3. Distributed `| fields body` without `time`/`service` preserves newest-first timestamp order.
+        let (_, m_proj) = run_dist("logs", "| fields body").await;
+        assert_eq!(m_proj.selected_fields, vec!["body"]);
+        assert_eq!(m_proj.hits.len(), 4);
+        let proj_bodies: Vec<&str> = m_proj
+            .hits
+            .iter()
+            .map(|h| {
+                assert_eq!(h.fields.len(), 1);
+                assert_eq!(h.fields[0].0, "body");
+                match &h.fields[0].1 {
+                    SearchFieldValue::Str(s) => s.as_str(),
+                    other => {
+                        assert_eq!(other, &SearchFieldValue::Str(String::new()));
+                        ""
+                    }
+                }
+            })
+            .collect();
+        assert!(proj_bodies[0].contains("\"l4\""), "{proj_bodies:?}");
+        assert!(proj_bodies[1].contains("\"l3\""), "{proj_bodies:?}");
+        assert!(proj_bodies[2].contains("\"l2\""), "{proj_bodies:?}");
+        assert!(proj_bodies[3].contains("\"l1\""), "{proj_bodies:?}");
+
+        // 4. `| sort +status` and `| sort +status_code` on logs keep missing values last and read distinct fields.
+        let (s_st, m_st) = run_dist("logs", "| sort +status").await;
+        assert_eq!(m_st.hits, s_st.hits);
+        let st_svcs: Vec<&str> = m_st.hits.iter().map(|h| h.service_name.as_str()).collect();
+        assert_eq!(st_svcs, vec!["svc-a", "svc-d", "svc-b", "svc-c"]);
+
+        let (s_sc, m_sc) = run_dist("logs", "| sort +status_code").await;
+        assert_eq!(m_sc.hits, s_sc.hits);
+        let sc_svcs: Vec<&str> = m_sc.hits.iter().map(|h| h.service_name.as_str()).collect();
+        assert_eq!(&sc_svcs[..2], &["svc-b", "svc-a"]);
+
+        // 5. Built-in sort fields: trace_id_hex, trace body_bytes, severity_text, metric_type.
+        let (s_tid, m_tid) = run_dist("traces", "| sort +trace_id_hex").await;
+        assert_eq!(m_tid.hits, s_tid.hits);
+        assert_eq!(m_tid.hits[0].service_name, "svc-t2");
+        assert_eq!(m_tid.hits[1].service_name, "svc-t1");
+
+        let (s_bb, m_bb) = run_dist("traces", "| sort -body_bytes").await;
+        assert_eq!(m_bb.hits, s_bb.hits);
+        assert_eq!(m_bb.hits[0].service_name, "svc-t2");
+        assert_eq!(m_bb.hits[1].service_name, "svc-t1");
+
+        let (s_sev, m_sev) = run_dist("logs", "| sort +severity_text").await;
+        assert_eq!(m_sev.hits, s_sev.hits);
+        let sev_order: Vec<&str> = m_sev
+            .hits
+            .iter()
+            .map(|h| h.severity_text.as_str())
+            .collect();
+        assert_eq!(sev_order, vec!["DEBUG", "ERROR", "INFO", "WARN"]);
+
+        let (s_mt, m_mt) = run_dist("metrics", "| sort +metric_type").await;
+        assert_eq!(m_mt.hits, s_mt.hits);
+        assert_eq!(m_mt.hits[0].metric_name, "m_gauge");
+        assert_eq!(m_mt.hits[1].metric_name, "m_sum");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pagination_refuses_offset_plus_limit_above_max_limit() {
+        for bad in [
+            SearchRequest {
+                source: "file:///tmp".to_owned(),
+                offset: MAX_LIMIT,
+                limit: 100,
+                ..Default::default()
+            },
+            SearchRequest {
+                source: "file:///tmp".to_owned(),
+                offset: MAX_LIMIT - 50,
+                limit: 100,
+                ..Default::default()
+            },
+            SearchRequest {
+                source: "file:///tmp".to_owned(),
+                offset: MAX_LIMIT - 50,
+                limit: 10,
+                query: "| limit 100".to_owned(),
+                ..Default::default()
+            },
+            SearchRequest {
+                source: "file:///tmp".to_owned(),
+                offset: usize::MAX,
+                limit: 1,
+                ..Default::default()
+            },
+        ] {
+            let err = bad.validate().unwrap_err();
+            assert!(err.contains("offset + limit"), "unexpected error: {err}");
+            assert!(
+                err.contains(&MAX_LIMIT.to_string()),
+                "expected cap in error: {err}"
+            );
+            let exec_err = execute_search(&bad).await.unwrap_err();
+            assert!(exec_err.contains("offset + limit"), "{exec_err}");
+        }
+
+        for ok in [
+            SearchRequest {
+                source: "file:///tmp".to_owned(),
+                offset: MAX_LIMIT - 100,
+                limit: 100,
+                ..Default::default()
+            },
+            SearchRequest {
+                source: "file:///tmp".to_owned(),
+                offset: MAX_LIMIT - 50,
+                limit: 100,
+                query: "| limit 50".to_owned(),
+                ..Default::default()
+            },
+        ] {
+            ok.validate().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn aggregation_memory_budget_bounds_percentiles_and_distincts_with_clear_error() {
+        // 1. One shared budget bounds StatsAggregator + TimechartAggregator together.
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let pipe = parse_pipe_query(
+            "| stats p95(val), p99(val), distinct(u) by k | timechart span=1m p95(val) by k",
+        )
+        .unwrap();
+        let mut stats = StatsAggregator::new(pipe.stats.unwrap());
+        let mut tc = TimechartAggregator::new(pipe.timechart.unwrap());
+        let mut budget = QueryMemoryBudget::new(32 * 1024);
+        let dyn_fields = vec!["k".to_owned(), "val".to_owned(), "u".to_owned()];
+        for g in 0..200u64 {
+            for r in 0..40u64 {
+                let vals = vec![
+                    Some(SearchFieldValue::Str(format!("g-{g:03}"))),
+                    Some(SearchFieldValue::Int(i64::try_from(r).unwrap())),
+                    Some(SearchFieldValue::Str(format!("u-{g}-{r}"))),
+                ];
+                let row = MatchedRowRef {
+                    signal: "logs",
+                    timestamp_ns: base_ns + r * 1_000_000,
+                    service_name: "svc",
+                    severity_number: 9,
+                    severity_text: "INFO",
+                    span_name: "",
+                    duration_ns: 0,
+                    status_code: 0,
+                    body_bytes: 0,
+                    metric_name: "",
+                    metric_value: None,
+                    dyn_fields: &dyn_fields,
+                    dyn_values: &vals,
+                };
+                stats.record(&row, &mut budget);
+                tc.record(&row, &mut budget);
+                if budget.is_exhausted() {
+                    break;
+                }
+            }
+            if budget.is_exhausted() {
+                break;
+            }
+        }
+        assert!(budget.is_exhausted());
+        assert!(budget.used <= budget.limit);
+        assert!(budget.exhausted_error().contains("search memory budget"));
+
+        // 2. End-to-end Parquet search fails with a clear error when the query exceeds memory_budget
+        //    and succeeds cleanly when the budget is large enough.
+        let dir = fresh_temp_dir("agg-mem-budget");
+        let total_rows = 250 * 40;
+        let mut batcher =
+            LogArrowBatcher::new(total_rows + 8, 16 * 1024 * 1024, Duration::from_mins(1));
+        let now = Instant::now();
+        for g in 0..250usize {
+            for r in 0..40usize {
+                let ts = base_ns + ((g * 40 + r) as u64) * 1_000;
+                let body = format!(r#"{{"k":"g-{g:03}","val":{r},"u":"u-{g}-{r}"}}"#);
+                batcher.push_log(
+                    &crate::wire::LogRecordView {
+                        time_unix_nano: ts,
+                        observed_time_unix_nano: ts,
+                        severity_number: 9,
+                        severity_text: b"INFO",
+                        service_name: b"budget-svc",
+                        body: body.as_bytes(),
+                        trace_id: b"",
+                        span_id: b"",
+                        raw_resource: b"",
+                        raw_scope: b"",
+                        raw_log_record: b"",
+                        raw_attributes: b"",
+                    },
+                    now,
+                );
+            }
+        }
+        let batch = batcher.finish_batch(base_ns).unwrap().unwrap().batch;
+        let pq = crate::cold::encode_parquet_zstd(&batch, 1).unwrap();
+        let logs_dir = dir.join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(logs_dir.join("high_card.parquet"), &pq).unwrap();
+
+        let req = SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "logs".to_owned(),
+            query: "| stats p95(val), p99(val), distinct(u) by k".to_owned(),
+            ..Default::default()
+        };
+        let tight_cfg = SearchConfig {
+            memory_budget: crate::config::ByteSize::bytes(64 * 1024),
+            ..Default::default()
+        };
+        let err = execute_search_with_config(&req, &tight_cfg, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("search memory budget"), "{err}");
+        assert!(err.contains("65536"), "{err}");
+
+        let ample_cfg = SearchConfig {
+            memory_budget: crate::config::ByteSize::bytes(16 * 1024 * 1024),
+            ..Default::default()
+        };
+        let ok = execute_search_with_config(&req, &ample_cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(ok.rows_matched, total_rows as u64);
+        assert_eq!(ok.stats_rows.len(), 250);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_typed_kv(key: &[u8], any_val: &[u8]) -> Vec<u8> {
+        let mut kv = Vec::new();
+        append_len_field(1, key, &mut kv);
+        append_len_field(2, any_val, &mut kv);
+        kv
+    }
+
+    fn any_str(s: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        append_len_field(1, s, &mut out);
+        out
+    }
+
+    fn any_bool(b: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_varint(2u64 << 3, &mut out);
+        encode_varint(u64::from(b), &mut out);
+        out
+    }
+
+    fn any_int(v: i64) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_varint(3u64 << 3, &mut out);
+        encode_varint(v.cast_unsigned(), &mut out);
+        out
+    }
+
+    fn any_f64(v: f64) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_varint((4u64 << 3) | 1, &mut out);
+        out.extend_from_slice(&v.to_le_bytes());
+        out
+    }
+
+    fn any_array(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut arr = Vec::new();
+        for item in items {
+            append_len_field(1, item, &mut arr);
+        }
+        let mut out = Vec::new();
+        append_len_field(5, &arr, &mut out);
+        out
+    }
+
+    fn any_kvlist(kvs: &[Vec<u8>]) -> Vec<u8> {
+        let mut list = Vec::new();
+        for kv in kvs {
+            append_len_field(1, kv, &mut list);
+        }
+        let mut out = Vec::new();
+        append_len_field(6, &list, &mut out);
+        out
+    }
+
+    fn any_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        append_len_field(7, raw, &mut out);
+        out
+    }
+
+    fn build_typed_otlp_log_wire(
+        service: &[u8],
+        res_kvs: &[Vec<u8>],
+        ts_ns: u64,
+        sev_num: u8,
+        sev_text: &[u8],
+        body: &[u8],
+        trace_id: &[u8],
+        span_id: &[u8],
+        log_kvs: &[Vec<u8>],
+    ) -> Bytes {
+        let mut rec = Vec::new();
+        encode_varint((1u64 << 3) | 1, &mut rec);
+        rec.extend_from_slice(&ts_ns.to_le_bytes());
+        encode_varint(2u64 << 3, &mut rec);
+        encode_varint(u64::from(sev_num), &mut rec);
+        if !sev_text.is_empty() {
+            append_len_field(3, sev_text, &mut rec);
+        }
+        append_len_field(5, &any_str(body), &mut rec);
+        for kv in log_kvs {
+            append_len_field(6, kv, &mut rec);
+        }
+        if !trace_id.is_empty() {
+            append_len_field(9, trace_id, &mut rec);
+        }
+        if !span_id.is_empty() {
+            append_len_field(10, span_id, &mut rec);
+        }
+
+        let mut res = Vec::new();
+        append_len_field(
+            1,
+            &make_typed_kv(b"service.name", &any_str(service)),
+            &mut res,
+        );
+        for kv in res_kvs {
+            append_len_field(1, kv, &mut res);
+        }
+        let mut sl = Vec::new();
+        append_len_field(2, &rec, &mut sl);
+        let mut rl = Vec::new();
+        append_len_field(1, &res, &mut rl);
+        append_len_field(2, &sl, &mut rl);
+        let mut req = Vec::new();
+        append_len_field(1, &rl, &mut req);
+        Bytes::from(req)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn parquet_builtin_and_dynamic_conditions_and_row_group_pruning() {
+        use crate::cold::{MetricArrowBatcher, SpanArrowBatcher};
+        use crate::sources::OtlpMetricBatchEncoder;
+        use parquet::file::properties::EnabledStatistics;
+
+        let dir = fresh_temp_dir("pq-conds-pruning");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let now = Instant::now();
+
+        // 1. Multi-row-group Logs Parquet (RG0: DEBUG/INFO alpha-api; RG1: ERROR/FATAL zeta-api).
+        let deep_meta = any_kvlist(&[
+            make_typed_kv(b"env", &any_str(b"prod")),
+            make_typed_kv(b"tier", &any_int(2)),
+            make_typed_kv(b"flag", &any_bool(true)),
+            make_typed_kv(b"ratio", &any_f64(1.25)),
+            make_typed_kv(b"blob", &any_bytes(&[0x0F, 0xA0])),
+            make_typed_kv(
+                b"deep",
+                &any_kvlist(&[make_typed_kv(b"tag", &any_str(b"nested_val"))]),
+            ),
+        ]);
+        let res_cloud = make_typed_kv(
+            b"cloud",
+            &any_kvlist(&[make_typed_kv(b"zone", &any_str(b"az1"))]),
+        );
+        let rg0_log_wires = [
+            build_typed_otlp_log_wire(
+                b"alpha-api",
+                std::slice::from_ref(&res_cloud),
+                base_ns + 1_000_000,
+                5,
+                b"DEBUG",
+                br#"{"fallback_k":"from_body","active":false,"arr":[1,2],"obj":{"x":1}}"#,
+                &[0x10; 16],
+                &[0x01; 8],
+                &[
+                    make_typed_kv(b"ok", &any_bool(true)),
+                    make_typed_kv(b"retries", &any_int(3)),
+                    make_typed_kv(b"score", &any_f64(2.5)),
+                    make_typed_kv(b"raw_id", &any_bytes(&[0xAB, 0xCD])),
+                    make_typed_kv(b"tags", &any_array(&[any_str(b"a"), any_str(b"b")])),
+                    make_typed_kv(b"meta", &deep_meta),
+                ],
+            ),
+            build_typed_otlp_log_wire(
+                b"alpha-api",
+                std::slice::from_ref(&res_cloud),
+                base_ns + 2_000_000,
+                9,
+                b"INFO",
+                br#"{"fallback_k":"second_body","active":true}"#,
+                &[0x20; 16],
+                &[0x02; 8],
+                &[make_typed_kv(b"ok", &any_bool(false))],
+            ),
+        ];
+        let rg1_log_wires = [
+            build_typed_otlp_log_wire(
+                b"zeta-api",
+                &[],
+                base_ns + 3_000_000,
+                17,
+                b"ERROR",
+                br#"{"fallback_k":"rg1_err","cost":42.5}"#,
+                &[0xDD; 16],
+                &[0x03; 8],
+                &[],
+            ),
+            build_typed_otlp_log_wire(
+                b"zeta-api",
+                &[],
+                base_ns + 4_000_000,
+                21,
+                b"", // empty severity_text -> falls back to "FATAL"
+                br#"{"fallback_k":"rg1_fatal","cost":99.5}"#,
+                &[0xEE; 16],
+                &[0x04; 8],
+                &[],
+            ),
+        ];
+
+        let mut log_batches = Vec::new();
+        for wires in [&rg0_log_wires[..], &rg1_log_wires[..]] {
+            let mut b = LogArrowBatcher::new(8, 1024 * 1024, Duration::from_secs(10));
+            for w in wires {
+                let _ = crate::wire::scan_export_logs_request(w, |l| b.push_log(&l, now));
+            }
+            log_batches.push(b.finish_batch(base_ns).unwrap().unwrap().batch);
+        }
+        let mut pq_logs = Vec::new();
+        let props_2 = WriterProperties::builder()
+            .set_compression(PqCompression::UNCOMPRESSED)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let mut w_logs =
+            ArrowWriter::try_new(&mut pq_logs, log_batches[0].schema(), Some(props_2.clone()))
+                .unwrap();
+        for rb in &log_batches {
+            w_logs.write(rb).unwrap();
+        }
+        w_logs.close().unwrap();
+        let logs_key = format_signal_partition_key("", "logs", "conds", base_ns, 1, 1);
+        let logs_path = dir.join(&logs_key);
+        std::fs::create_dir_all(logs_path.parent().unwrap()).unwrap();
+        std::fs::write(&logs_path, &pq_logs).unwrap();
+
+        // 2. Logs Parquet with EMPTY raw_otlp_log and raw_resource (direct JSON-body dynamic scan).
+        let mut rawless_b = LogArrowBatcher::new(8, 1024 * 1024, Duration::from_secs(10));
+        for (i, body) in [
+            br#"{"json_only":"hit","level_tag":"blue"}"#.as_slice(),
+            br#"{"json_only":"miss","level_tag":"red"}"#.as_slice(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rawless_b.push_log(
+                &crate::wire::LogRecordView {
+                    time_unix_nano: base_ns + 5_000_000 + (i as u64) * 1_000,
+                    observed_time_unix_nano: base_ns + 5_000_000 + (i as u64) * 1_000,
+                    severity_number: 9,
+                    severity_text: b"INFO",
+                    service_name: b"rawless-svc",
+                    body,
+                    trace_id: b"",
+                    span_id: b"",
+                    raw_resource: b"",
+                    raw_scope: b"",
+                    raw_log_record: b"",
+                    raw_attributes: b"",
+                },
+                now,
+            );
+        }
+        let rawless_batch = rawless_b.finish_batch(base_ns).unwrap().unwrap().batch;
+        let rawless_pq = crate::cold::encode_parquet_zstd(&rawless_batch, 1).unwrap();
+        let rawless_key = format_signal_partition_key("", "logs", "rawless", base_ns, 2, 2);
+        std::fs::write(dir.join(&rawless_key), &rawless_pq).unwrap();
+
+        // 3. Multi-row-group Traces Parquet (RG0: 2ms/5ms OK with attrs; RG1: 50ms/120ms ERROR).
+        let mut trace_batches = Vec::new();
+        for group in [
+            [
+                (
+                    b"tr-a".as_slice(),
+                    [0xAA; 16],
+                    [0x11; 8],
+                    b"GET /items".as_slice(),
+                    2_000_000u64,
+                    1u8,
+                ),
+                (b"tr-a", [0xAA; 16], [0x12; 8], b"GET /cart", 5_000_000, 1),
+            ],
+            [
+                (
+                    b"tr-b",
+                    [0xBB; 16],
+                    [0x21; 8],
+                    b"POST /charge",
+                    50_000_000,
+                    2,
+                ),
+                (
+                    b"tr-b",
+                    [0xBB; 16],
+                    [0x22; 8],
+                    b"POST /refund",
+                    120_000_000,
+                    2,
+                ),
+            ],
+        ] {
+            let mut sb =
+                crate::cold::SpanArrowBatcher::new(8, 1024 * 1024, Duration::from_secs(10));
+            for (idx, (svc, tid, sid, name, dur, st)) in group.into_iter().enumerate() {
+                let start = base_ns + 10_000_000 + (idx as u64) * 1_000_000 + dur;
+                let wire = build_otlp_span_wire(
+                    svc,
+                    tid,
+                    sid,
+                    name,
+                    start,
+                    start + dur,
+                    st,
+                    &[(b"http.method", if st == 1 { b"GET" } else { b"POST" })],
+                );
+                let _ = crate::wire::scan_export_trace_request(&wire, |s| {
+                    sb.push_span(&s, now).unwrap();
+                });
+            }
+            trace_batches.push(sb.finish_batch(base_ns).unwrap().unwrap().batch);
+        }
+        let mut pq_traces = Vec::new();
+        let mut w_traces = ArrowWriter::try_new(
+            &mut pq_traces,
+            trace_batches[0].schema(),
+            Some(props_2.clone()),
+        )
+        .unwrap();
+        for rb in &trace_batches {
+            w_traces.write(rb).unwrap();
+        }
+        w_traces.close().unwrap();
+        let traces_key = format_signal_partition_key("", "traces", "conds", base_ns, 3, 3);
+        let traces_path = dir.join(&traces_key);
+        std::fs::create_dir_all(traces_path.parent().unwrap()).unwrap();
+        std::fs::write(&traces_path, &pq_traces).unwrap();
+
+        // 4. Bare Trace Parquet with empty raw_otlp_span & raw_resource (tests empty-binary fast path).
+        let mut bare_sb = SpanArrowBatcher::new(8, 1024 * 1024, Duration::from_secs(10));
+        bare_sb
+            .push_span(
+                &crate::wire::SpanView {
+                    trace_id: [0xCC; 16],
+                    span_id: [0x33; 8],
+                    parent_span_id: b"",
+                    service_name: b"bare-tr",
+                    span_name: b"HEAD /health",
+                    start_time_unix_nano: base_ns + 20_000_000,
+                    end_time_unix_nano: base_ns + 27_000_000,
+                    status_code: 0,
+                    kind: 2,
+                    http_status_code: None,
+                    raw_resource: b"",
+                    raw_scope: b"",
+                    raw_span: b"",
+                },
+                now,
+            )
+            .unwrap();
+        let bare_pq = crate::cold::encode_parquet_zstd(
+            &bare_sb.finish_batch(base_ns).unwrap().unwrap().batch,
+            1,
+        )
+        .unwrap();
+        let bare_key = format_signal_partition_key("", "traces", "bare", base_ns, 4, 4);
+        std::fs::write(dir.join(&bare_key), &bare_pq).unwrap();
+
+        // 5. Multi-row-group Metrics Parquet (RG0: gauge 10/20 prod; RG1: sum 80/100 staging).
+        let mut met_batches = Vec::new();
+        for (is_sum, mname, vals, env, code) in [
+            (
+                false,
+                b"req_latency".as_slice(),
+                [10.0, 20.0],
+                b"prod".as_slice(),
+                b"200".as_slice(),
+            ),
+            (
+                true,
+                b"err_total".as_slice(),
+                [80.0, 100.0],
+                b"staging".as_slice(),
+                b"500".as_slice(),
+            ),
+        ] {
+            let mut enc = OtlpMetricBatchEncoder::new("m", b"met-svc");
+            for (i, v) in vals.into_iter().enumerate() {
+                enc.push_gauge_or_sum(
+                    mname,
+                    is_sum,
+                    base_ns + 30_000_000 + (i as u64) * 1_000,
+                    v,
+                    &[(b"env", env), (b"code", code)],
+                );
+            }
+            let (mwire, _) = enc.finish().unwrap();
+            let mut mb = MetricArrowBatcher::new(8, 1024 * 1024, Duration::from_secs(10));
+            mb.push_otlp_metrics_wire(&mwire);
+            met_batches.push(mb.finish().unwrap().unwrap().0);
+        }
+        let mut pq_metrics = Vec::new();
+        let mut w_metrics =
+            ArrowWriter::try_new(&mut pq_metrics, met_batches[0].schema(), Some(props_2)).unwrap();
+        for rb in &met_batches {
+            w_metrics.write(rb).unwrap();
+        }
+        w_metrics.close().unwrap();
+        let metrics_key = format_signal_partition_key("", "metrics", "conds", base_ns, 5, 5);
+        let metrics_path = dir.join(&metrics_key);
+        std::fs::create_dir_all(metrics_path.parent().unwrap()).unwrap();
+        std::fs::write(&metrics_path, &pq_metrics).unwrap();
+
+        let source = format!("file://{}", dir.display());
+        let ts_gt = format!("timestamp_ns>{}", base_ns + 2_500_000);
+        let ts_le = format!("time<={}", base_ns + 2_000_000);
+        let cases: &[(&str, &str, u64)] = &[
+            // Signal & timestamp & service built-in conditions across all signals.
+            ("all", "signal!=traces signal!=metrics", 6),
+            ("all", "signal=traces", 5),
+            ("logs", ts_gt.as_str(), 4),
+            ("logs", ts_le.as_str(), 2),
+            ("logs", "service!=alpha-api service!=rawless-svc", 2),
+            ("logs", "service~^zeta", 2),
+            // Severity number pruning & all comparison ops + severity_text fallback.
+            ("logs", "severity_number>13", 2),
+            ("logs", "severity_number>=17", 2),
+            ("logs", "severity_number<9", 1),
+            ("logs", "severity_number<=5", 1),
+            ("logs", "severity_number=21", 1),
+            ("logs", "severity_number!=9", 3),
+            ("logs", "severity_text=FATAL", 1),
+            ("logs", "severity!=INFO", 3),
+            ("logs", r#"severity~"^(ERR|FAT)""#, 2),
+            // Trace/span ID & body/body_bytes built-in conditions on logs.
+            ("logs", "trace_id=1010*", 1),
+            ("logs", "trace_id!=eeee* trace_id!=null", 3),
+            ("logs", "span_id=0101*", 1),
+            ("logs", "body!=*rg1* body!~miss", 3),
+            ("logs", "body_bytes>40 body_bytes<=80", 2),
+            // Typed OTLP attrs, nested KeyValueList, resource attrs, JSON fallback, Phase A+B.
+            ("logs", "ok=TRUE", 1),
+            ("logs", "ok=FALSE", 1),
+            ("logs", "retries=3 score=2.5 raw_id=abcd", 1),
+            (
+                "logs",
+                "meta.env=prod meta.tier>=2 meta.flag=true meta.ratio>1.0 meta.blob=0fa0",
+                1,
+            ),
+            ("logs", "meta.deep.tag=nested_val cloud.zone=az1", 1),
+            ("logs", "meta.env=prod fallback_k=from_body", 1),
+            ("logs", "meta.env=nope fallback_k=from_body", 0),
+            ("logs", "active=FALSE ok!=FALSE", 1),
+            ("logs", "meta.env>a meta.env~^pr meta.env!~zz", 1),
+            ("logs", "json_only=hit level_tag=blue", 1),
+            // Trace duration_ns & duration_ms pruning (int & float RHS) + span/status/id/dynamic attrs.
+            ("traces", "duration_ns>10000000", 2),
+            ("traces", "duration_ns>=50000000", 2),
+            ("traces", "duration_ns<5000000", 1),
+            ("traces", "duration_ns<=2000000", 1),
+            ("traces", "duration_ns=5000000", 1),
+            ("traces", "duration_ns=5000000.5", 0),
+            ("traces", "duration_ms>10", 2),
+            ("traces", "duration_ms>=50", 2),
+            ("traces", "duration_ms<5", 1),
+            ("traces", "duration_ms<=2", 1),
+            ("traces", "duration_ms=50", 1),
+            ("traces", "duration_ms>49.5 duration_ms<100.5", 1),
+            ("traces", "span_name=POST* span_name!~refund", 1),
+            ("traces", "status=ERROR status=2", 2),
+            ("traces", "status!=OK status_code=1", 0),
+            ("traces", "status=UNSET", 1),
+            ("traces", "trace_id=aa* span_id=11*", 1),
+            ("traces", "body_bytes>=10", 4),
+            ("traces", "http.method=GET", 2),
+            ("traces", "http.method=null", 1),
+            // Metrics value pruning (all 5 ops), built-in cols, and labels_json dynamic conds.
+            ("metrics", "metric_value>50", 2),
+            ("metrics", "metric_value>=80", 2),
+            ("metrics", "metric_value<20", 1),
+            ("metrics", "metric_value<=10", 1),
+            ("metrics", "metric_value=20", 1),
+            ("metrics", "metric_value!=10", 3),
+            ("metrics", "metric_name=req_* metric!=err_total", 2),
+            ("metrics", "metric_type=gauge", 2),
+            ("metrics", "metric_type=sum", 2),
+            ("metrics", "body_bytes>10", 4),
+            ("metrics", "env=prod code!=500", 2),
+            ("metrics", "env~^stag", 2),
+        ];
+
+        for &(signal, query, expected) in cases {
+            let (rep, _) = assert_parity_with_sequential_ref(&SearchRequest {
+                source: source.clone(),
+                signal: signal.to_owned(),
+                query: query.to_owned(),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(rep.rows_matched, expected, "signal={signal} query={query}");
+        }
+
+        // Verify typed OTLP attributes decoded cleanly into attributes_json on hit 0.
+        let alpha_rep = execute_search(&SearchRequest {
+            source: source.clone(),
+            signal: "logs".to_owned(),
+            query: "meta.deep.tag=nested_val".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(alpha_rep.hits.len(), 1);
+        let aj = &alpha_rep.hits[0].attributes_json;
+        assert!(aj.contains("\"ok\":true"), "{aj}");
+        assert!(aj.contains("\"retries\":3"), "{aj}");
+        assert!(aj.contains("\"score\":2.5"), "{aj}");
+        assert!(aj.contains("\"raw_id\":\"abcd\""), "{aj}");
+        assert!(aj.contains("\"tags\":[\"a\",\"b\"]"), "{aj}");
+
+        // Exercise field projections (`| fields ...`), sort text columns, and table rendering.
+        let proj_cases: &[(&str, &str)] = &[
+            ("logs", "| fields signal, source_file"),
+            (
+                "logs",
+                "| fields signal, source_file, time, service, severity, severity_number, trace_id, span_id, body, body_bytes, attributes, meta.env, fallback_k",
+            ),
+            ("logs", "| fields service, fallback_k"),
+            ("logs", "json_only=hit | fields service, json_only"),
+            (
+                "traces",
+                "| fields signal, source_file, timestamp_ns, service_name, trace_id, span_id, span_name, duration_ms, duration_ns, status, body, body_bytes, attributes, http.method",
+            ),
+            (
+                "metrics",
+                "| fields signal, source_file, time, service, metric_name, metric_value, metric_type, body, body_bytes, attributes, env",
+            ),
+            ("logs", "| sort +body | limit 3"),
+            ("logs", "| sort -span_id | limit 3"),
+            ("logs", "| sort +trace_id | limit 3"),
+            ("logs", "| sort -source_file | limit 3"),
+            ("logs", "| sort +signal | limit 3"),
+            ("logs", "| sort -metric_type | limit 3"),
+            ("logs", "| sort +duration_ns | limit 3"),
+            ("traces", "| sort +body | limit 3"),
+            ("traces", "| sort -span_id | limit 3"),
+            ("traces", "| sort +duration_ns | limit 3"),
+            ("traces", "| sort -severity_text | limit 3"),
+            ("traces", "| sort +status | limit 3"),
+            ("metrics", "| sort +body | limit 3"),
+            ("metrics", "| sort -body_bytes | limit 3"),
+            ("metrics", "| sort -metric_value | limit 3"),
+            ("metrics", "| stats sum(body_bytes) by service"),
+            (
+                "logs",
+                "| stats count(), distinct(meta.env) by service | fields service, distinct_meta.env, count",
+            ),
+        ];
+        for &(signal, query) in proj_cases {
+            let (rep, _) = assert_parity_with_sequential_ref(&SearchRequest {
+                source: source.clone(),
+                signal: signal.to_owned(),
+                query: query.to_owned(),
+                ..Default::default()
+            })
+            .await;
+            assert!(rep.rows_matched > 0, "signal={signal} query={query}");
+            let tbl = rep.to_table();
+            assert!(tbl.contains("Cold Lake Search:"), "query={query}");
+        }
+
+        // 6. Minimal/legacy Parquet file containing only `time_unix_nano` and `body`:
+        //    projecting absent columns (`trace_id, span_id`) succeeds with empty values.
+        let min_dir = fresh_temp_dir("pq-minimal-schema");
+        let ts_arr: arrow_array::ArrayRef = Arc::new(
+            PrimitiveArray::<TimestampNanosecondType>::from(vec![
+                i64::try_from(base_ns + 1_000).unwrap(),
+                i64::try_from(base_ns + 2_000).unwrap(),
+            ])
+            .with_timezone("UTC"),
+        );
+        let body_arr: arrow_array::ArrayRef = Arc::new(StringArray::from(vec![
+            r#"{"tag":"old_one"}"#,
+            r#"{"tag":"old_two"}"#,
+        ]));
+        let min_batch =
+            RecordBatch::try_from_iter([("time_unix_nano", ts_arr), ("body", body_arr)]).unwrap();
+        let mut min_buf = Vec::new();
+        let mut min_writer = ArrowWriter::try_new(&mut min_buf, min_batch.schema(), None).unwrap();
+        min_writer.write(&min_batch).unwrap();
+        min_writer.close().unwrap();
+        std::fs::write(min_dir.join("minimal.parquet"), &min_buf).unwrap();
+
+        let min_src = format!("file://{}", min_dir.display());
+        for query in [
+            "| fields trace_id, span_id",
+            "trace_id=null | fields body, tag",
+            "severity_number>=0",
+        ] {
+            let (rep, _) = assert_parity_with_sequential_ref(&SearchRequest {
+                source: min_src.clone(),
+                signal: "logs".to_owned(),
+                query: query.to_owned(),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(rep.rows_matched, 2, "minimal query={query}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&min_dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn ndjson_pipe_conditions_projections_sorting_stats_and_single_file_search() {
+        let dir = fresh_temp_dir("ndjson-pipe-e2e");
+
+        let plain_lines = concat!(
+            r#"{"signal":"logs","timestamp_ns":1736935201000000000,"service":"web-api","severity_number":17,"body":"{\"nested\":{\"x\":42},\"from_body\":\"yes\"}","trace_id":"aaaa0000","span_id":"1111","attributes":{"env":"prod"},"top_k":"v1"}"#,
+            "\n",
+            r#"{"ts":1736935202,"level":"WARN","env":"staging","top_k":"v2"}"#,
+            "\n",
+            r#"{"signal":"traces","timestamp_ns":1736935203000000000,"service":"pay-api","span_name":"POST /charge","duration_ns":25000000,"status_code":"ERROR","trace_id":"bbbb0000","span_id":"2222","attributes":{"http.method":"POST"},"cluster":"eu"}"#,
+            "\n",
+            r#"{"ts":1736935204000,"service":"pay-worker","duration_ns":4000000,"status_code":1,"trace_id":"cccc0000","span_id":"3333","attributes":{"http.method":"GET"},"cluster":"us"}"#,
+            "\n",
+        );
+        let plain_path = dir.join("a_mixed.ndjson");
+        std::fs::write(&plain_path, plain_lines.as_bytes()).unwrap();
+
+        let gz_lines = concat!(
+            r#"{"timestamp_ns":1736935265000000000,"service":"web-api","severity":"ERROR","body":"timeout connecting","trace_id":"aaaa9999","span_id":"4444","attributes":{"env":"prod"}}"#,
+            "\n",
+            r#"{"timestamp_ns":1736935266000000000,"service":"pay-api","span_name":"GET /health","duration_ns":8000000,"status_code":"OK","trace_id":"dddd0000","span_id":"5555","attributes":{"http.method":"GET"},"cluster":"eu"}"#,
+            "\n",
+        );
+        let mut gz = GzEncoder::new(Vec::new(), GzCompression::fast());
+        gz.write_all(gz_lines.as_bytes()).unwrap();
+        std::fs::write(dir.join("b_more.ndjson.gz"), gz.finish().unwrap()).unwrap();
+
+        let source = format!("file://{}", dir.display());
+        let cases: &[(&str, &str, &str, u64)] = &[
+            ("logs", "", "signal=logs timestamp_ns>0 service!=unknown", 2),
+            ("logs", "", "severity_number>=17 severity_text=ERROR", 2),
+            ("logs", "", "trace_id=aaaa* span_id=1111", 1),
+            ("logs", "", "trace_id=aaaa", 2),
+            ("logs", "", "trace_id=aa*00", 1),
+            ("logs", "", "trace_id=*", 2),
+            ("logs", "", "body~timeout body_bytes>10", 1),
+            (
+                "logs",
+                "",
+                "metric_name=null env=prod nested.x=42 top_k=v1",
+                1,
+            ),
+            ("logs", "", "env=staging top_k=v2", 1),
+            (
+                "logs",
+                "",
+                "| fields signal, service, body, env, top_k | sort -timestamp_ns",
+                3,
+            ),
+            (
+                "logs",
+                "",
+                "| stats count(), distinct(env) by service | timechart span=1m count() by service",
+                3,
+            ),
+            (
+                "traces",
+                "",
+                "signal=traces timestamp_ns>0 service!=pay-worker",
+                2,
+            ),
+            (
+                "traces",
+                "",
+                "trace_id=bbbb* span_id=2222 span_name=POST*",
+                1,
+            ),
+            (
+                "traces",
+                "",
+                "duration_ms>10 duration_ns>=20000000 status=ERROR status=2",
+                1,
+            ),
+            (
+                "traces",
+                "",
+                "status=OK body_bytes>5 http.method=GET cluster=eu",
+                1,
+            ),
+            ("traces", "", "status_code=1 http.method=GET cluster=us", 1),
+            ("traces", "status", "", 3),
+            (
+                "traces",
+                "",
+                "| stats count(), avg(duration_ms), distinct(http.method) by service | sort -count",
+                3,
+            ),
+            ("traces", "", "| timechart span=1m count() by status", 3),
+            ("traces", "", "| sort +body", 3),
+            ("traces", "", "| sort -trace_id", 3),
+            ("traces", "", "| sort +span_id", 3),
+            ("traces", "", "| sort -duration_ms", 3),
+            (
+                "traces",
+                "",
+                "| fields signal, service, span_name, duration_ms, status, http.method, cluster | sort -duration_ms",
+                3,
+            ),
+        ];
+
+        for &(signal, group_by, query, expected) in cases {
+            let (rep, _) = assert_parity_with_sequential_ref(&SearchRequest {
+                source: source.clone(),
+                signal: signal.to_owned(),
+                group_by: group_by.to_owned(),
+                query: query.to_owned(),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(
+                rep.rows_matched, expected,
+                "ndjson signal={signal} group_by={group_by} query={query}"
+            );
+        }
+
+        // Single-file local NDJSON search (with logs + traces, fields, sort, stats, and allowlist).
+        let single_nd_src = format!("file://{}", plain_path.display());
+        let single_rep = execute_search(&SearchRequest {
+            source: single_nd_src.clone(),
+            signal: "all".to_owned(),
+            query: "| fields signal, service, env, cluster | sort -timestamp_ns".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(single_rep.files_scanned, 1);
+        assert_eq!(single_rep.rows_matched, 4);
+        assert_eq!(single_rep.hits.len(), 4);
+
+        let skipped_allowlist = execute_search(&SearchRequest {
+            source: single_nd_src.clone(),
+            files: vec!["other.ndjson".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(skipped_allowlist.files_scanned, 0);
+        assert_eq!(skipped_allowlist.rows_matched, 0);
+
+        let tight_cfg = SearchConfig {
+            memory_budget: crate::config::ByteSize::bytes(16),
+            ..Default::default()
+        };
+        let nd_budget_err = execute_search_with_config(
+            &SearchRequest {
+                source: single_nd_src,
+                signal: "all".to_owned(),
+                query: "| stats count() by service".to_owned(),
+                ..Default::default()
+            },
+            &tight_cfg,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            nd_budget_err.contains("search memory budget"),
+            "{nd_budget_err}"
+        );
+
+        // Single-file local Parquet search (normal + tight memory budget).
+        let ts = 1_736_935_201_000_000_000u64;
+        let mut lb = LogArrowBatcher::new(4, 65_536, Duration::from_secs(10));
+        let wire = build_otlp_log_wire_with_trace(
+            b"solo-pq",
+            ts,
+            17,
+            b"ERROR",
+            b"single parquet file hit",
+            &[0x11; 16],
+            &[0x22; 8],
+            &[],
+        );
+        let _ = crate::wire::scan_export_logs_request(&wire, |l| lb.push_log(&l, Instant::now()));
+        let pq_bytes =
+            crate::cold::encode_parquet_zstd(&lb.finish_batch(ts).unwrap().unwrap().batch, 1)
+                .unwrap();
+        let solo_pq_path = dir.join("solo.parquet");
+        std::fs::write(&solo_pq_path, &pq_bytes).unwrap();
+        let solo_pq_src = format!("file://{}", solo_pq_path.display());
+
+        let solo_ok = execute_search(&SearchRequest {
+            source: solo_pq_src.clone(),
+            signal: "logs".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(solo_ok.files_scanned, 1);
+        assert_eq!(solo_ok.rows_matched, 1);
+        assert_eq!(solo_ok.hits[0].body, "single parquet file hit");
+
+        let pq_budget_err = execute_search_with_config(
+            &SearchRequest {
+                source: solo_pq_src,
+                signal: "logs".to_owned(),
+                query: "| stats p95(body_bytes) by service".to_owned(),
+                ..Default::default()
+            },
+            &tight_cfg,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            pq_budget_err.contains("search memory budget"),
+            "{pq_budget_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pipe_query_error_messages_escapes_shard_rewriting_and_json_report_errors() {
+        // 1. SearchRequest::to_json round-trip with `word` populated.
+        let word_req = SearchRequest {
+            source: "file:///tmp/lake".to_owned(),
+            word: "kestrel_alert".to_owned(),
+            ..Default::default()
+        };
+        let rt_word = parse_search_request(&word_req.to_json()).unwrap();
+        assert_eq!(rt_word, word_req);
+
+        // 2. Quoted escape sequences, single quotes, ==, quote-before-op bare regex, rare limit=,
+        //    all timechart spans, sort directions, and fields deduplication.
+        let escaped = parse_pipe_query(
+            r#"msg="line1\n\r\t\\\"\q" alt='it\'s' host==web1 | rare limit=3 service | sort +service asc"#,
+        )
+        .unwrap();
+        assert_eq!(escaped.filter.field_conditions.len(), 3);
+        assert_eq!(
+            escaped.filter.field_conditions[0].value,
+            "line1\n\r\t\\\"\\q"
+        );
+        assert_eq!(escaped.filter.field_conditions[1].value, "it's");
+        assert_eq!(escaped.filter.field_conditions[2].op, CompareOp::Eq);
+        assert_eq!(escaped.limit, Some(3));
+        assert!(!escaped.sort.as_ref().unwrap().descending);
+
+        for (sev_label, want_num) in [
+            ("TRACE", 1u8),
+            ("DEBUG", 5),
+            ("INFO", 9),
+            ("WARNING", 13),
+            ("ERR", 17),
+            ("CRITICAL", 21),
+        ] {
+            let parsed = parse_pipe_query(&format!("severity>={sev_label}")).unwrap();
+            assert_eq!(parsed.filter.min_severity, Some(want_num), "{sev_label}");
+        }
+        for (span_str, want_ns) in [
+            ("10s", 10_000_000_000u64),
+            ("30s", 30_000_000_000),
+            ("1m", 60_000_000_000),
+            ("5m", 300_000_000_000),
+            ("15m", 900_000_000_000),
+            ("30m", 1_800_000_000_000),
+            ("1h", 3_600_000_000_000),
+            ("6h", 21_600_000_000_000),
+            ("1d", 86_400_000_000_000),
+        ] {
+            let parsed =
+                parse_pipe_query(&format!("| timechart SPAN={span_str} by service, severity"))
+                    .unwrap();
+            let tc = parsed.timechart.unwrap();
+            assert_eq!(tc.span_ns, want_ns, "{span_str}");
+            assert_eq!(tc.group_by.len(), 2);
+        }
+        let dedup_fields = parse_pipe_query("| fields body, body, service").unwrap();
+        assert_eq!(dedup_fields.fields, vec!["body", "service"]);
+
+        // 3. Shard query rewriting (`strip_pipe_limit_for_shard`).
+        assert_eq!(
+            strip_pipe_limit_for_shard(r#"service="unterminated"#),
+            r#"service="unterminated"#
+        );
+        assert_eq!(
+            strip_pipe_limit_for_shard("service=a | top 5 service"),
+            "service=a | stats count() by service"
+        );
+        assert_eq!(
+            strip_pipe_limit_for_shard("service=a | rare 3 service, severity"),
+            "service=a | stats count() by service, severity"
+        );
+        assert_eq!(
+            strip_pipe_limit_for_shard("service=a | stats count() by service | fields service"),
+            "service=a | stats count() by service"
+        );
+        assert_eq!(
+            strip_pipe_limit_for_shard("service=a | fields body | sort -host"),
+            "service=a | fields body, host, timestamp_ns, service_name | sort -host"
+        );
+        assert_eq!(
+            strip_pipe_limit_for_shard("service=a | fields time, service"),
+            "service=a | fields time, service"
+        );
+        assert_eq!(
+            strip_pipe_limit_for_shard("service=a | limit 10"),
+            "service=a"
+        );
+
+        // 4. Clear error messages for every invalid pipe query shape.
+        let invalid_queries: &[(&str, &str)] = &[
+            ("service=a | ", "empty pipe stage"),
+            ("| bogus", "unknown pipe stage"),
+            ("service=\"unterminated", "unterminated"),
+            ("| stats count() | stats count()", "duplicate"),
+            ("| stats count() | top 5 service", "duplicate"),
+            ("| stats count() | rare 5 service", "duplicate"),
+            ("| timechart count() | timechart count()", "duplicate"),
+            ("| fields body | fields service", "duplicate"),
+            ("| sort -time | sort +time", "duplicate"),
+            ("| limit 5 | limit 10", "duplicate"),
+            ("service=\"\"", "service filter"),
+            ("trace_id=\"\"", "trace_id filter"),
+            ("word=\"\"", "word filter"),
+            ("severity>=", "empty severity"),
+            ("severity>=BOGUS", "invalid severity"),
+            ("123bad=1", "invalid filter field"),
+            ("a..b=1", "invalid filter field"),
+            ("a.=1", "invalid filter field"),
+            ("a$b=1", "invalid filter field"),
+            ("host=", "empty filter value"),
+            ("host~[bad", "invalid filter regex"),
+            ("| stats ", "requires at least one"),
+            ("| stats , count()", "empty aggregation"),
+            ("| stats by service", "expected func"),
+            ("| stats count() by , a", "must not be empty"),
+            ("| stats count(x)", "does not accept"),
+            ("| stats count(", "expected func"),
+            ("| stats count)", "missing opening"),
+            ("| stats count() bad alias", "alias"),
+            ("| stats median(duration_ms)", "unsupported aggregation"),
+            ("| stats sum()", "must not be empty"),
+            ("| stats sum(123)", "invalid aggregation field"),
+            ("| stats count() by ", "requires at least one"),
+            ("| stats count() by 1bad", "invalid group_by"),
+            ("| stats count() by a, b, c, d", "at most"),
+            ("| top", "requires at least one"),
+            ("| rare", "requires at least one"),
+            ("| top 0 service", "at least 1"),
+            ("| top limit=0 service", "at least 1"),
+            ("| rare limit=abc service", "invalid rare limit"),
+            ("| top 5", "requires at least one"),
+            ("| fields ", "requires at least one"),
+            ("| fields 1bad", "invalid field name"),
+            ("| timechart span=2m count()", "unsupported timechart span"),
+            ("| sort ", "sort stage expects"),
+            ("| sort a b c", "sort stage expects"),
+            ("| sort a sideways", "invalid sort direction"),
+            ("| sort 1bad", "invalid sort field"),
+            ("| limit 0", "at least 1"),
+            ("| limit abc", "invalid limit"),
+            (
+                "| stats count() by service | sort nonexistent",
+                "unknown stats sort field",
+            ),
+            (
+                "| stats count() by service | fields nonexistent",
+                "unknown stats column",
+            ),
+        ];
+        for &(q, expected) in invalid_queries {
+            let err = parse_pipe_query(q).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "query={q:?}: expected '{expected}', got: {err}"
+            );
+        }
+
+        // Capacity caps on conditions, stats aggregations, fields, and field name length.
+        let too_many_conds = (0..=MAX_CONDITIONS)
+            .map(|i| format!("k{i}=1"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            parse_pipe_query(&too_many_conds)
+                .unwrap_err()
+                .contains("too many filter conditions")
+        );
+        let too_many_aggs = format!(
+            "| stats {}",
+            (0..=MAX_AGGS_PER_STATS)
+                .map(|i| format!("count() as c{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert!(
+            parse_pipe_query(&too_many_aggs)
+                .unwrap_err()
+                .contains("at most")
+        );
+        let too_many_fields = format!(
+            "| fields {}",
+            (0..=MAX_FIELDS_SELECTED)
+                .map(|i| format!("f{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert!(
+            parse_pipe_query(&too_many_fields)
+                .unwrap_err()
+                .contains("at most")
+        );
+        let long_field = format!("| fields {}", "a".repeat(129));
+        assert!(
+            parse_pipe_query(&long_field)
+                .unwrap_err()
+                .contains("invalid field name")
+        );
+
+        // 5. SearchReport::from_json error paths & typed SearchFieldValue round-trip.
+        let bad_reports: &[(&[u8], &str)] = &[
+            (br#"{"hits":[123]}"#, "invalid hit"),
+            (br#"{"hits":[{"fields":123}]}"#, "fields"),
+            (br#"{"hits":[{"severity_number":999}]}"#, "u8"),
+            (br#"{"buckets":[123]}"#, "invalid bucket"),
+            (br#"{"stats_rows":[123]}"#, "invalid stats_row"),
+            (br#"{"stats_rows":[{"group_keys":123}]}"#, "group_keys"),
+            (br#"{"stats_rows":[{"values":123}]}"#, "values"),
+            (br#"{"stats_rows":[{"value_counts":123}]}"#, "value_counts"),
+            (
+                br#"{"stats_rows":[{"distinct_modes":123}]}"#,
+                "distinct_modes",
+            ),
+            (
+                br#"{"stats_rows":[{"distinct_modes":{"d":"bogus"}}]}"#,
+                "distinct_mode",
+            ),
+            (
+                br#"{"stats_rows":[{"distinct_sketches":123}]}"#,
+                "distinct_sketches",
+            ),
+            (br#"{"timeline":[123]}"#, "invalid timechart"),
+            (
+                br#"{"timeline":[{"distinct_mode":"bogus"}]}"#,
+                "distinct_mode",
+            ),
+            (
+                br#"{"timeline":[{"distinct_sketch":123}]}"#,
+                "distinct_sketch",
+            ),
+            (br#"{"notes":[123]}"#, "array of strings"),
+        ];
+        for &(raw, expected) in bad_reports {
+            let err = SearchReport::from_json(raw).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "raw={}: expected '{expected}', got: {err}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        // Round-trip report with every SearchFieldValue variant, notes, and metric table rendering.
+        let rich = SearchReport {
+            rows_matched: 2,
+            total_hits_returned: 2,
+            selected_fields: vec![
+                "time".to_owned(),
+                "str_f".to_owned(),
+                "int_f".to_owned(),
+                "flt_f".to_owned(),
+                "bool_t".to_owned(),
+                "bool_f".to_owned(),
+                "null_f".to_owned(),
+            ],
+            hits: vec![
+                SearchHit {
+                    signal: "logs".to_owned(),
+                    timestamp_ns: 1_736_935_200_000_000_000,
+                    fields: vec![
+                        (
+                            "time".to_owned(),
+                            SearchFieldValue::Int(1_736_935_200_000_000_000),
+                        ),
+                        ("str_f".to_owned(), SearchFieldValue::Str("ok".to_owned())),
+                        ("int_f".to_owned(), SearchFieldValue::Int(-7)),
+                        ("flt_f".to_owned(), SearchFieldValue::Float(1.5)),
+                        ("bool_t".to_owned(), SearchFieldValue::Bool(true)),
+                        ("bool_f".to_owned(), SearchFieldValue::Bool(false)),
+                        ("null_f".to_owned(), SearchFieldValue::Null),
+                    ],
+                    ..Default::default()
+                },
+                SearchHit {
+                    signal: "metrics".to_owned(),
+                    timestamp_ns: 1_736_935_200_000_000_000,
+                    metric_name: "cpu".to_owned(),
+                    metric_value: Some(55.0),
+                    ..Default::default()
+                },
+            ],
+            notes: vec!["group key limit reached".to_owned()],
+            ..Default::default()
+        };
+        let rt_rich = SearchReport::from_json(rich.to_json().as_bytes()).unwrap();
+        assert_eq!(rt_rich, rich);
+        let rich_tbl = rt_rich.to_table();
+        assert!(rich_tbl.contains("Notes:"));
+        assert!(rich_tbl.contains("group key limit reached"));
+        assert!(rich_tbl.contains("2025-01-15T10:00:00Z"));
+
+        // Non-projected metric hit table rendering (empty severity_text -> METRIC, with & without attrs).
+        let metric_rep = SearchReport {
+            hits: vec![
+                SearchHit {
+                    signal: "metrics".to_owned(),
+                    metric_name: "disk_io".to_owned(),
+                    metric_value: Some(12.5),
+                    attributes_json: "{}".to_owned(),
+                    ..Default::default()
+                },
+                SearchHit {
+                    signal: "metrics".to_owned(),
+                    metric_name: "disk_io".to_owned(),
+                    metric_value: Some(15.0),
+                    attributes_json: r#"{"dev":"nvme0"}"#.to_owned(),
+                    ..Default::default()
+                },
+                SearchHit {
+                    signal: "metrics".to_owned(),
+                    metric_name: "empty_val".to_owned(),
+                    metric_value: None,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let met_tbl = metric_rep.to_table();
+        assert!(met_tbl.contains("METRIC"));
+        assert!(met_tbl.contains("disk_io=12.5"));
+        assert!(met_tbl.contains(r#"disk_io=15 {"dev":"nvme0"}"#));
+        assert!(met_tbl.contains("empty_val"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn distinct_sketch_promotion_merging_encoding_and_distributed_timeline_stats() {
+        // 1. SearchFieldValue & DynSortKey boundary semantics (NaN, -0.0, huge u64, cross-type order).
+        assert!(
+            (SearchFieldValue::Str(" 3.5 ".to_owned()).as_f64().unwrap() - 3.5).abs()
+                < f64::EPSILON
+        );
+        assert!(SearchFieldValue::Bool(true).as_f64().is_none());
+        assert!(SearchFieldValue::Float(f64::NAN).as_f64().is_none());
+        assert_eq!(
+            SearchFieldValue::Float(f64::NAN).as_display_string(),
+            "null"
+        );
+        assert_eq!(SearchFieldValue::Bool(false).as_display_string(), "false");
+        assert_eq!(SearchFieldValue::Null.as_display_string(), "null");
+        assert_eq!(
+            SearchFieldValue::Str(String::new()).as_group_key(),
+            "(none)"
+        );
+        assert_eq!(SearchFieldValue::from_json_slice(b""), None);
+        assert_eq!(
+            SearchFieldValue::from_json_slice(b"[1,2]"),
+            Some(SearchFieldValue::Str("[1,2]".to_owned()))
+        );
+        assert_eq!(
+            SearchFieldValue::from_json_slice(b"1e500"),
+            Some(SearchFieldValue::Null)
+        );
+
+        assert_eq!(cmp_i64_f64(0, -1e20), std::cmp::Ordering::Greater);
+        assert_eq!(cmp_i64_f64(0, 1e20), std::cmp::Ordering::Less);
+        assert_eq!(cmp_i64_f64(5, 5.5), std::cmp::Ordering::Less);
+        assert_eq!(cmp_i64_f64(6, 5.5), std::cmp::Ordering::Greater);
+
+        let k_max_u64 = DynSortKey::from_u64(u64::MAX);
+        let k_int = DynSortKey::Int(10);
+        let k_flt = SearchFieldValue::Float(-0.0).to_sort_key();
+        let k_str = SearchFieldValue::Bool(true).to_sort_key();
+        let k_miss = SearchFieldValue::Float(f64::NAN).to_sort_key();
+        assert_eq!(
+            k_int.cmp_directed(&k_max_u64, false),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(k_flt.cmp_directed(&k_int, false), std::cmp::Ordering::Less);
+        assert_eq!(k_int.cmp_directed(&k_str, false), std::cmp::Ordering::Less);
+        assert_eq!(
+            k_str.cmp_directed(&k_int, false),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            k_miss.cmp_directed(&k_int, true),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            k_miss.cmp_directed(&k_miss, false),
+            std::cmp::Ordering::Equal
+        );
+
+        // 2. Base64 encode/decode edge cases (remainder 1 & 2, padding, invalid char, length cap).
+        for sample in [&b""[..], b"a", b"ab", b"abc", b"abcd", b"abcde"] {
+            let enc = distinct_b64_encode(sample);
+            assert_eq!(distinct_b64_decode(&enc).as_deref(), Some(sample));
+        }
+        assert_eq!(
+            distinct_b64_decode("YQ==").as_deref(),
+            Some(b"a".as_slice())
+        );
+        assert_eq!(distinct_b64_decode("!!!"), None);
+        assert_eq!(
+            distinct_b64_decode(&"A".repeat(MAX_DISTINCT_B64_LEN + 1)),
+            None
+        );
+
+        // 3. DistinctState lifecycle: Small -> Exact -> Sketch, direct Small -> Sketch when
+        //    exact_budget saturated, promote_to_sketch, merges, encode/decode, corrupt decode.
+        let mut mem = QueryMemoryBudget::new(DEFAULT_AGG_MEMORY_BUDGET);
+        let mut exact_budget = 0usize;
+
+        let mut d_small = DistinctState::default();
+        for i in 0..10u32 {
+            d_small.observe_bytes(format!("u-{i}").as_bytes(), &mut exact_budget, &mut mem);
+        }
+        assert_eq!(d_small.mode(), DistinctMode::Exact);
+        assert_eq!(d_small.count(), 10);
+        let enc_small = d_small.encode();
+        assert!(enc_small.starts_with("er:"));
+        assert_eq!(DistinctState::decode(&enc_small).unwrap().count(), 10);
+
+        let mut d_exact = DistinctState::default();
+        for i in 0..200u32 {
+            d_exact.observe_bytes(format!("e-{i}").as_bytes(), &mut exact_budget, &mut mem);
+        }
+        assert_eq!(d_exact.mode(), DistinctMode::Exact);
+        assert_eq!(d_exact.count(), 200);
+        let enc_exact = d_exact.encode();
+        assert!(enc_exact.starts_with("ez:") || enc_exact.starts_with("er:"));
+        assert_eq!(DistinctState::decode(&enc_exact).unwrap().count(), 200);
+
+        // Exceeding EXACT_DISTINCT_LIMIT promotes Exact -> Sketch automatically.
+        let mut d_sketch = DistinctState::default();
+        for i in 0..4_200u32 {
+            d_sketch.observe_bytes(format!("s-{i}").as_bytes(), &mut exact_budget, &mut mem);
+        }
+        assert_eq!(d_sketch.mode(), DistinctMode::Sketch);
+        assert!(
+            (3_700..=4_700).contains(&d_sketch.count()),
+            "HLL estimate out of range: {}",
+            d_sketch.count()
+        );
+        let enc_sketch = d_sketch.encode();
+        assert!(enc_sketch.starts_with("sz:") || enc_sketch.starts_with("sr:"));
+        assert_eq!(
+            DistinctState::decode(&enc_sketch).unwrap().count(),
+            d_sketch.count()
+        );
+
+        // Direct Small -> Sketch promotion when global exact_budget is already at cap.
+        let mut capped_budget = MAX_TOTAL_EXACT_DISTINCT;
+        let mut d_direct = DistinctState::default();
+        for i in 0..20u32 {
+            d_direct.observe_bytes(format!("c-{i}").as_bytes(), &mut capped_budget, &mut mem);
+        }
+        assert_eq!(d_direct.mode(), DistinctMode::Sketch);
+
+        // promote_to_sketch across Small, small Exact, large Exact (releases memory), and Sketch.
+        let mut p_small = d_small.clone();
+        assert!(p_small.promote_to_sketch(&mut exact_budget, &mut mem));
+        assert_eq!(p_small.mode(), DistinctMode::Sketch);
+        assert!(p_small.promote_to_sketch(&mut exact_budget, &mut mem));
+
+        let mut p_exact_small = DistinctState::default();
+        for i in 0..20u32 {
+            p_exact_small.observe_bytes(format!("ps-{i}").as_bytes(), &mut exact_budget, &mut mem);
+        }
+        assert!(p_exact_small.promote_to_sketch(&mut exact_budget, &mut mem));
+        let mut p_exact_large = d_exact.clone();
+        assert!(p_exact_large.promote_to_sketch(&mut exact_budget, &mut mem));
+
+        // Cross-state merges: Small + Exact, Exact + Small, Small + Sketch, Exact + Sketch, Sketch + Sketch.
+        let mut m1 = d_small.clone();
+        m1.merge(d_exact.clone(), &mut exact_budget, &mut mem);
+        assert_eq!(m1.count(), 210);
+        let mut m2 = d_small.clone();
+        m2.merge(d_sketch.clone(), &mut exact_budget, &mut mem);
+        assert_eq!(m2.mode(), DistinctMode::Sketch);
+        let mut m3 = d_exact.clone();
+        m3.merge(d_sketch.clone(), &mut exact_budget, &mut mem);
+        assert_eq!(m3.mode(), DistinctMode::Sketch);
+
+        // Corrupt / malformed DistinctState encodings return None cleanly.
+        for bad in [
+            "missing_colon",
+            "xx:AAAA",
+            "er:!!!",
+            "er:AQ==",
+            "ez:AAAA",
+            "sr:AAAA",
+            "sz:AAAA",
+        ] {
+            assert!(
+                DistinctState::decode(bad).is_none(),
+                "expected None for {bad}"
+            );
+        }
+
+        // Tight memory budget halts observe/promote/merge without panicking.
+        let mut tiny_mem = QueryMemoryBudget::new(8);
+        let mut d_tiny = DistinctState::default();
+        d_tiny.observe_bytes(b"a", &mut exact_budget, &mut tiny_mem);
+        assert!(tiny_mem.is_exhausted());
+        assert!(!d_tiny.promote_to_sketch(&mut exact_budget, &mut tiny_mem));
+        d_tiny.merge(d_small.clone(), &mut exact_budget, &mut tiny_mem);
+
+        // 4. Distributed merge of stats + timechart with distinct (Exact + Sketch, fallback without
+        //    sketch, duplicate alias, sort, limit, fields projection, and table rendering).
+        let shard_a = SearchReport {
+            stats_rows: vec![StatsRow {
+                group_keys: vec![("service".to_owned(), "api".to_owned())],
+                values: vec![
+                    ("distinct_user".to_owned(), 10.0),
+                    ("distinct_user".to_owned(), 10.0), // duplicate alias ignored cleanly
+                ],
+                count: 10,
+                value_counts: Vec::new(),
+                distinct_modes: vec![("distinct_user".to_owned(), DistinctMode::Exact)],
+                distinct_sketches: vec![("distinct_user".to_owned(), enc_small)],
+            }],
+            timeline: vec![
+                TimechartBucket {
+                    bucket_start_ns: 60_000_000_000,
+                    series: "api".to_owned(),
+                    count: 10,
+                    value: 10.0,
+                    value_count: None,
+                    distinct_mode: Some(DistinctMode::Exact),
+                    distinct_sketch: Some(d_small.encode()),
+                },
+                TimechartBucket {
+                    bucket_start_ns: 120_000_000_000,
+                    series: "worker".to_owned(),
+                    count: 4,
+                    value: 4.0,
+                    value_count: None,
+                    distinct_mode: Some(DistinctMode::Exact),
+                    distinct_sketch: None, // fallback path without sketch
+                },
+            ],
+            notes: vec!["shard note".to_owned()],
+            ..Default::default()
+        };
+        let sketch_est_f64 = f64::from(u32::try_from(d_sketch.count()).unwrap());
+        let shard_b = SearchReport {
+            stats_rows: vec![StatsRow {
+                group_keys: vec![("service".to_owned(), "api".to_owned())],
+                values: vec![("distinct_user".to_owned(), sketch_est_f64)],
+                count: 4_200,
+                value_counts: Vec::new(),
+                distinct_modes: vec![("distinct_user".to_owned(), DistinctMode::Sketch)],
+                distinct_sketches: vec![("distinct_user".to_owned(), enc_sketch.clone())],
+            }],
+            timeline: vec![
+                TimechartBucket {
+                    bucket_start_ns: 60_000_000_000,
+                    series: "api".to_owned(),
+                    count: 4_200,
+                    value: sketch_est_f64,
+                    value_count: None,
+                    distinct_mode: Some(DistinctMode::Sketch),
+                    distinct_sketch: Some(enc_sketch),
+                },
+                TimechartBucket {
+                    bucket_start_ns: 120_000_000_000,
+                    series: "worker".to_owned(),
+                    count: 6,
+                    value: 7.0,
+                    value_count: None,
+                    distinct_mode: Some(DistinctMode::Exact),
+                    distinct_sketch: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let dist_req = SearchRequest {
+            source: "file:///tmp/lake".to_owned(),
+            query:
+                "| stats count(), distinct(user) by service | fields service, distinct_user, count"
+                    .to_owned(),
+            ..Default::default()
+        };
+        let merged = merge_search_reports(vec![shard_a.clone(), shard_b.clone()], &dist_req, 2, 0);
+        assert_eq!(merged.stats_rows.len(), 1);
+        assert_eq!(
+            merged.stats_rows[0].distinct_modes,
+            vec![("distinct_user".to_owned(), DistinctMode::Sketch)]
+        );
+        assert_eq!(merged.timeline.len(), 2);
+        assert_eq!(merged.timeline[0].distinct_mode, Some(DistinctMode::Sketch));
+        assert!((merged.timeline[1].value - 7.0).abs() < f64::EPSILON);
+        let merged_tbl = merged.to_table();
+        assert!(merged_tbl.contains("(sketch)"), "{merged_tbl}");
+        assert!(merged_tbl.contains("count=4210"), "{merged_tbl}");
+
+        // Timechart sorting by time, series, count, and value + limit.
+        let tc_req = SearchRequest {
+            source: "file:///tmp/lake".to_owned(),
+            query: "| timechart span=1m distinct(user) by service | sort -value | limit 1"
+                .to_owned(),
+            ..Default::default()
+        };
+        let merged_tc = merge_search_reports(vec![shard_a, shard_b], &tc_req, 2, 0);
+        assert_eq!(merged_tc.timeline.len(), 1);
+        assert_eq!(merged_tc.timeline[0].series, "api");
+
+        let mut tb_list = vec![
+            TimechartBucket {
+                bucket_start_ns: 120_000_000_000,
+                series: "b".to_owned(),
+                count: 1,
+                value: 20.0,
+                ..Default::default()
+            },
+            TimechartBucket {
+                bucket_start_ns: 60_000_000_000,
+                series: "a".to_owned(),
+                count: 5,
+                value: 10.0,
+                ..Default::default()
+            },
+        ];
+        for (field, desc, first_series) in [
+            ("time", false, "a"),
+            ("series", true, "b"),
+            ("count", true, "a"),
+            ("value", true, "b"),
+        ] {
+            sort_timeline_buckets(
+                &mut tb_list,
+                &SortStage {
+                    field: field.to_owned(),
+                    descending: desc,
+                },
+            );
+            assert_eq!(tb_list[0].series, first_series, "sort {field}");
+        }
+
+        // Inferred distinct merge kind when pipe.stats is absent + fallback without sketch.
+        let inferred_dist = merge_stats_rows(
+            vec![
+                StatsRow {
+                    group_keys: vec![("service".to_owned(), "s".to_owned())],
+                    values: vec![("distinct_u".to_owned(), 3.0)],
+                    count: 3,
+                    ..Default::default()
+                },
+                StatsRow {
+                    group_keys: vec![("service".to_owned(), "s".to_owned())],
+                    values: vec![("distinct_u".to_owned(), 9.0)],
+                    count: 9,
+                    ..Default::default()
+                },
+            ],
+            &ParsedPipeQuery::default(),
+        );
+        assert!((stat_val(&inferred_dist[0], "distinct_u") - 9.0).abs() < f64::EPSILON);
+        assert_eq!(
+            inferred_dist[0].distinct_modes,
+            vec![("distinct_u".to_owned(), DistinctMode::Sketch)]
+        );
+    }
+
+    #[derive(Debug)]
+    struct ListFallbackStore {
+        inner: Arc<dyn ObjectStore>,
+        not_found_dir: &'static str,
+    }
+
+    impl std::fmt::Display for ListFallbackStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ListFallbackStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for ListFallbackStore {
+        async fn put_opts(
+            &self,
+            location: &ObjPath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjPath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjPath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &ObjPath,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            self.inner.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let inner = Arc::clone(&self.inner);
+            let pref = prefix.cloned();
+            Box::pin(
+                futures_util::stream::once(async move {
+                    let first = inner.list(pref.as_ref()).next().await;
+                    let items: Vec<_> = match first {
+                        Some(Ok(meta)) => (0..1_005).map(|_| Ok(meta.clone())).collect(),
+                        Some(Err(e)) => vec![Err(e)],
+                        None => Vec::new(),
+                    };
+                    futures_util::stream::iter(items)
+                })
+                .flatten(),
+            )
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> object_store::Result<ListResult> {
+            if prefix.map_or("", |dir| dir.as_ref()) == self.not_found_dir {
+                let missing = ObjPath::from("__definitely_missing_object__");
+                return Err(self.inner.head(&missing).await.unwrap_err());
+            }
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjPath,
+            to: &ObjPath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn parquet_edge_cases_large_footer_cache_ranges_memory_budget_and_listing() {
+        let dir = fresh_temp_dir("pq-footer-cache-list");
+        let cache_dir = fresh_temp_dir("pq-footer-cache-store");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+
+        // 1. Healthy Parquet file with a >12 KiB footer (triggers two-step footer prefix fetch)
+        //    alongside corrupt footer files (0 length, oversized length, corrupt Thrift bytes).
+        let mut lb = LogArrowBatcher::new(8, 65_536, Duration::from_secs(10));
+        let wire = build_otlp_log_wire_with_trace(
+            b"big-footer-svc",
+            base_ns + 1_000,
+            17,
+            b"ERROR",
+            b"big_footer_hit_token",
+            &[0x55; 16],
+            &[0x66; 8],
+            &[(b"k", b"v")],
+        );
+        let _ = crate::wire::scan_export_logs_request(&wire, |l| lb.push_log(&l, Instant::now()));
+        let batch = lb.finish_batch(base_ns).unwrap().unwrap().batch;
+        let mut big_pq = Vec::new();
+        let mut w = ArrowWriter::try_new(&mut big_pq, batch.schema(), None).unwrap();
+        w.write(&batch).unwrap();
+        w.append_key_value_metadata(parquet::file::metadata::KeyValue::new(
+            "large_meta".to_owned(),
+            "m".repeat(20_000),
+        ));
+        w.close().unwrap();
+
+        let big_key = format_signal_partition_key("", "logs", "bigf", base_ns, 1, 1);
+        let big_path = dir.join(&big_key);
+        std::fs::create_dir_all(big_path.parent().unwrap()).unwrap();
+        std::fs::write(&big_path, &big_pq).unwrap();
+
+        // Corrupt Parquet footers must record errors without preventing healthy files from matching.
+        let mut zero_len = vec![0u8; 16];
+        zero_len[12..16].copy_from_slice(b"PAR1");
+        std::fs::write(dir.join("bad_zero_len.parquet"), &zero_len).unwrap();
+
+        let mut huge_len = vec![0u8; 16];
+        huge_len[8..12].copy_from_slice(&99_999u32.to_le_bytes());
+        huge_len[12..16].copy_from_slice(b"PAR1");
+        std::fs::write(dir.join("bad_huge_len.parquet"), &huge_len).unwrap();
+
+        let mut bad_thrift = vec![0xFFu8; 24];
+        bad_thrift[16..20].copy_from_slice(&8u32.to_le_bytes());
+        bad_thrift[20..24].copy_from_slice(b"PAR1");
+        std::fs::write(dir.join("bad_thrift.parquet"), &bad_thrift).unwrap();
+
+        let source = format!("file://{}", dir.display());
+        let (rep_big, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            signal: "logs".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(rep_big.rows_matched, 1);
+        assert_eq!(rep_big.hits[0].body, "big_footer_hit_token");
+        assert_eq!(rep_big.file_errors, 3);
+        assert!(
+            rep_big
+                .errors
+                .iter()
+                .any(|e| e.contains("bad_zero_len.parquet"))
+        );
+        assert!(
+            rep_big
+                .errors
+                .iter()
+                .any(|e| e.contains("bad_huge_len.parquet"))
+        );
+        assert!(
+            rep_big
+                .errors
+                .iter()
+                .any(|e| e.contains("bad_thrift.parquet"))
+        );
+
+        // 2. DiskRangeCache warm hit on NDJSON (`get_object_bytes`) and partial/full range hits on Parquet.
+        let cache_data_dir = fresh_temp_dir("pq-ndjson-cache-data");
+        std::fs::write(cache_data_dir.join("one.parquet"), &big_pq).unwrap();
+        std::fs::write(
+            cache_data_dir.join("two.ndjson"),
+            format!(
+                "{{\"timestamp_ns\":{},\"service\":\"nd-cache-svc\",\"severity\":17,\"body\":\"nd_cache_hit\"}}\n",
+                base_ns + 2_000
+            ),
+        )
+        .unwrap();
+        let cache_cfg = SearchConfig {
+            cache_dir: cache_dir.display().to_string(),
+            cache_max_bytes: crate::config::ByteSize::bytes(16 * 1024 * 1024),
+            ..Default::default()
+        };
+        let cache_src = format!("file://{}", cache_data_dir.display());
+        let cache_req = SearchRequest {
+            source: cache_src.clone(),
+            signal: "logs".to_owned(),
+            query: "| fields service, body".to_owned(),
+            ..Default::default()
+        };
+        let cold_rep = execute_search_with_config(&cache_req, &cache_cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(cold_rep.rows_matched, 2);
+        assert!(cold_rep.bytes_read > 0);
+
+        let warm_rep = execute_search_with_config(&cache_req, &cache_cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(warm_rep.rows_matched, 2);
+        assert_eq!(warm_rep.bytes_read, 0);
+
+        // Partial cache hit: add trace_id column (uncached) alongside cached body/service columns.
+        let partial_rep = execute_search_with_config(
+            &SearchRequest {
+                source: cache_src,
+                signal: "logs".to_owned(),
+                query: "| fields service, body, trace_id".to_owned(),
+                ..Default::default()
+            },
+            &cache_cfg,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial_rep.rows_matched, 2);
+
+        // 3. SparseRangeReader & coalesce_ranges edge cases.
+        let existing = vec![(10u64, Bytes::from_static(b"0123456789"))];
+        let srr = SparseRangeReader::new(100, existing.clone());
+        assert_eq!(srr.len(), 100);
+        assert_eq!(srr.get_bytes(10, 4).unwrap().as_ref(), b"0123");
+        let mut cur = srr.get_read(12).unwrap();
+        let mut tail = Vec::new();
+        cur.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail.as_slice(), b"23456789");
+        assert!(srr.get_bytes(50, 4).is_err());
+        assert!(srr.get_bytes(u64::MAX, 4).is_err());
+        assert!(srr.get_read(50).is_err());
+
+        assert!(coalesce_ranges(Vec::new(), 16, &[]).is_empty());
+        assert_eq!(coalesce_ranges(vec![0..5, 8..12], 4, &[]), vec![0..12]);
+        // Must not coalesce across an existing cached segment [10..20).
+        assert_eq!(
+            coalesce_ranges(vec![0..8, 22..30], 32, &existing),
+            vec![0..8, 22..30]
+        );
+
+        // 4. MemoryBudget deadlock-avoidance `over` permit path.
+        let budget = MemoryBudget::new(2048);
+        let mut held = HeldMemory::default();
+        budget.acquire(2048, &mut held).await;
+        assert!(held.over.is_none());
+        budget.acquire(2048, &mut held).await;
+        assert!(held.over.is_some());
+        budget.acquire(1024, &mut held).await;
+
+        // 5. list_matching_files edge cases (missing path, ignored ext, pruned file, single file, max_files).
+        assert!(
+            list_matching_files(&SearchRequest {
+                source: "file:///nonexistent-hallow-list-test-999999".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+        );
+        let ignored_txt = dir.join("ignore.txt");
+        std::fs::write(&ignored_txt, b"hello").unwrap();
+        assert_eq!(
+            list_matching_files(&SearchRequest {
+                source: format!("file://{}", ignored_txt.display()),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+            (Vec::new(), 0)
+        );
+        assert_eq!(
+            list_matching_files(&SearchRequest {
+                source: format!("file://{}", big_path.display()),
+                from_ns: Some(base_ns + 86_400_000_000_000),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+            (Vec::new(), 1)
+        );
+        let (single_listed, single_pruned) = list_matching_files(&SearchRequest {
+            source: format!("file://{}", big_path.display()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(single_listed.len(), 1);
+        assert_eq!(single_pruned, 0);
+
+        let (capped_files, _) = list_matching_files(&SearchRequest {
+            source: source.clone(),
+            max_files: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(capped_files.len(), 1);
+
+        // 6. list_candidate_objects_meta fallback when list() hits > 1,000 objects, plus NotFound dir skip.
+        let list_dir = fresh_temp_dir("pq-list-fallback");
+        std::fs::create_dir_all(list_dir.join("logs")).unwrap();
+        std::fs::create_dir_all(list_dir.join("gone_dir")).unwrap();
+        std::fs::write(list_dir.join("logs/ok.parquet"), &big_pq).unwrap();
+        std::fs::write(list_dir.join("gone_dir/x.parquet"), &big_pq).unwrap();
+        let fb_store: Arc<dyn ObjectStore> = Arc::new(ListFallbackStore {
+            inner: Arc::new(LocalFileSystem::new_with_prefix(&list_dir).unwrap()),
+            not_found_dir: "gone_dir",
+        });
+        let filter = CompiledSearchFilter::from_req(&SearchRequest {
+            source: format!("file://{}", list_dir.display()),
+            signal: "logs".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(list_in_one_request(&fb_store, "", &filter).await.is_none());
+        let listing = list_candidate_objects_meta(&fb_store, "", &filter, 4).await;
+        assert_eq!(listing.objects.len(), 1);
+        assert_eq!(listing.objects[0].location.as_ref(), "logs/ok.parquet");
+        assert!(listing.failed.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let _ = std::fs::remove_dir_all(&cache_data_dir);
+        let _ = std::fs::remove_dir_all(&list_dir);
     }
 }

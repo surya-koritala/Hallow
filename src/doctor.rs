@@ -497,7 +497,7 @@ fn check_storage_paths(cfg: &HallowConfig, env: &HostEnvironment) -> DoctorCheck
     let mut targets: Vec<(String, PathBuf)> = Vec::new();
 
     if cfg.cold_tap.enabled
-        && let Some(path) = cfg.cold_tap.destination.trim().strip_prefix("file://")
+        && let Some(path) = crate::config::local_path(cfg.cold_tap.destination.trim())
         && !path.is_empty()
     {
         targets.push(("cold_tap.destination".to_owned(), PathBuf::from(path)));
@@ -520,7 +520,7 @@ fn check_storage_paths(cfg: &HallowConfig, env: &HostEnvironment) -> DoctorCheck
                 let what = format!("destinations.{}.wal_dir", d.name);
                 targets.push((what, cfg.destinations.buffer_dir(d)));
             }
-            if let Some(dlq_path) = d.dlq_uri.trim().strip_prefix("file://")
+            if let Some(dlq_path) = crate::config::local_path(d.dlq_uri.trim())
                 && !dlq_path.is_empty()
             {
                 targets.push((
@@ -958,6 +958,12 @@ fn check_secret_references(cfg: &HallowConfig) -> DoctorCheck {
                 &format!("destinations.{}.password", d.name),
                 &d.password,
             );
+            ctx.check_pair(
+                &format!("destinations.{}.oauth_client_secret_env", d.name),
+                &d.oauth_client_secret_env,
+                &format!("destinations.{}.oauth_client_secret", d.name),
+                "",
+            );
         }
     }
 
@@ -1035,7 +1041,7 @@ fn check_uri_secret(label: &str, raw: &str, checked: &mut usize, failures: &mut 
                 "{label} references unset/empty env:// variable '{key}'"
             ));
         }
-    } else if let Some(path_str) = val.strip_prefix("file://") {
+    } else if let Some(path_str) = crate::config::local_path(val) {
         *checked += 1;
         let path_str = path_str.trim();
         if path_str.is_empty() {

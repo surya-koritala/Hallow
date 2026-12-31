@@ -17,6 +17,7 @@
 
 use crate::destinations::answers::{self, NotTaken};
 use crate::destinations::fields::RECORD_ATTRIBUTES;
+use crate::destinations::router::count_otlp_batch_events;
 use crate::destinations::shape::{SPLUNK_SOURCE, SPLUNK_SOURCETYPE, Wanted, fill, logs_for};
 use crate::destinations::{
     DestSignal, DestinationConfig, DestinationKind, ExtractedLog, ExtractedMetric,
@@ -28,7 +29,7 @@ use crate::direct_path::append_attribute;
 use crate::logs::{EmittedLog, LogBatchFramer};
 use crate::sources::collectors::encode_base64;
 use crate::sources::{mini_json, resolve_secret};
-use crate::tls::{HallowHttpClient, RequestBody, full_error, read_body};
+use crate::tls::{HallowHttpClient, RequestBody, full_error, read_body, sumo_secret_range};
 use crate::wire::{LogRecordView, append_len_field, encode_varint, scan_export_logs_request};
 use arrow_array::builder::{MapBuilder, StringBuilder};
 use arrow_array::{Array as _, ArrayRef, RecordBatch, StringArray, UInt8Array, UInt64Array};
@@ -344,7 +345,7 @@ pub fn encode_http_destination_batch_from_items(
             return None;
         }
         let raw_encoded_bytes = raw.len();
-        let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+        let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
         return Some(EncodedHttpBatch {
             uri: append_path_if_missing(&cfg.endpoint, "/services/collector/event"),
             content_type: "application/json",
@@ -359,7 +360,7 @@ pub fn encode_http_destination_batch_from_items(
     let combined = combine_otlp_items(items);
     let otlp_payload = &combined;
     match cfg.kind {
-        DestinationKind::OtlpHttp => {
+        DestinationKind::OtlpHttp | DestinationKind::Databricks => {
             if otlp_payload.is_empty() {
                 return None;
             }
@@ -370,7 +371,9 @@ pub fn encode_http_destination_batch_from_items(
             };
             let uri = append_path_if_missing(&cfg.endpoint, suffix);
             let raw_encoded_bytes = otlp_payload.len();
-            let (body, enc) = compress_outbound(&cfg.compression, otlp_payload.clone());
+            let event_count = usize::try_from(count_otlp_batch_events(signal, otlp_payload))
+                .unwrap_or(usize::MAX);
+            let (body, enc) = compress_outbound(cfg.effective_compression(), otlp_payload.clone());
             Some(EncodedHttpBatch {
                 uri,
                 content_type: "application/x-protobuf",
@@ -378,7 +381,7 @@ pub fn encode_http_destination_batch_from_items(
                 extra_header: None,
                 body,
                 raw_encoded_bytes,
-                event_count: 1,
+                event_count,
             })
         }
         DestinationKind::OtlpGrpc => {
@@ -394,8 +397,10 @@ pub fn encode_http_destination_batch_from_items(
             };
             let uri = append_path_if_missing(&cfg.endpoint, suffix);
             let raw_encoded_bytes = 5usize.saturating_add(otlp_payload.len());
+            let event_count = usize::try_from(count_otlp_batch_events(signal, otlp_payload))
+                .unwrap_or(usize::MAX);
             let (body, grpc_enc) =
-                encode_grpc_frame_with_compression(otlp_payload, &cfg.compression);
+                encode_grpc_frame_with_compression(otlp_payload, cfg.effective_compression());
             Some(EncodedHttpBatch {
                 uri,
                 content_type: "application/grpc",
@@ -403,7 +408,7 @@ pub fn encode_http_destination_batch_from_items(
                 extra_header: grpc_enc.map(|enc| ("grpc-encoding", enc)),
                 body,
                 raw_encoded_bytes,
-                event_count: 1,
+                event_count,
             })
         }
         DestinationKind::SplunkHec => unreachable!("handled above"),
@@ -414,7 +419,7 @@ pub fn encode_http_destination_batch_from_items(
             }
             let raw = encode_documents(&logs);
             let raw_encoded_bytes = raw.len();
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: append_path_if_missing(&cfg.endpoint, "/api/v2/logs"),
                 content_type: "application/json",
@@ -432,7 +437,7 @@ pub fn encode_http_destination_batch_from_items(
             }
             let raw = encode_datadog_series_json(&mets);
             let raw_encoded_bytes = raw.len();
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: append_path_if_missing(&cfg.endpoint, "/api/v2/series"),
                 content_type: "application/json",
@@ -450,7 +455,7 @@ pub fn encode_http_destination_batch_from_items(
             }
             let raw = encode_bulk_ndjson(&logs, &cfg.index, cfg.is_data_stream.is_so());
             let raw_encoded_bytes = raw.len();
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: append_path_if_missing(&cfg.endpoint, "/_bulk"),
                 content_type: "application/x-ndjson",
@@ -468,7 +473,7 @@ pub fn encode_http_destination_batch_from_items(
             }
             let raw = encode_loki_push_json(&logs, &cfg.labels);
             let raw_encoded_bytes = raw.len();
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: append_path_if_missing(&cfg.endpoint, "/loki/api/v1/push"),
                 content_type: "application/json",
@@ -504,7 +509,8 @@ pub fn encode_http_destination_batch_from_items(
                     (raw.into_bytes(), "JSONEachRow", "application/x-ndjson")
                 };
             let raw_encoded_bytes = raw_bytes.len();
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw_bytes));
+            let (body, enc) =
+                compress_outbound(cfg.effective_compression(), Bytes::from(raw_bytes));
             let base = cfg.endpoint.trim_end_matches('/');
             let uri = if base.contains("query=") {
                 base.to_owned()
@@ -619,7 +625,7 @@ pub fn encode_http_destination_batch_from_items(
             }
             let raw = crate::sources::cloud_streams::encode_pubsub_publish_json(&logs);
             let raw_encoded_bytes = raw.len();
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: cfg.endpoint.clone(),
                 content_type: "application/json",
@@ -637,7 +643,7 @@ pub fn encode_http_destination_batch_from_items(
             }
             let raw = crate::sources::cloud_streams::encode_event_hubs_batch_json(&logs);
             let raw_encoded_bytes = raw.len();
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: cfg.endpoint.clone(),
                 content_type: "application/vnd.microsoft.servicebus.json",
@@ -685,7 +691,7 @@ pub fn encode_http_destination_batch_from_items(
             let log_name = resolve_gcp_log_name(cfg);
             let raw = encode_gcp_logging_entries_json(&log_name, &logs);
             let raw_encoded_bytes = raw.len();
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
             let uri = if cfg.endpoint.trim().is_empty() {
                 "https://logging.googleapis.com/v2/entries:write".to_owned()
             } else {
@@ -707,7 +713,7 @@ pub fn encode_http_destination_batch_from_items(
                 return None;
             }
             let raw_encoded_bytes = raw.len();
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: cfg.endpoint.trim().to_owned(),
                 content_type: "application/json",
@@ -732,10 +738,31 @@ pub fn encode_http_destination_batch_from_items(
             }
             let raw = encode_cloud_or_alert_json(cfg.kind, &logs, &cfg.index);
             let raw_encoded_bytes = raw.len();
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: cfg.endpoint.clone(),
                 content_type: "application/json",
+                content_encoding: enc,
+                extra_header: None,
+                body,
+                raw_encoded_bytes,
+                event_count: logs.len(),
+            })
+        }
+        DestinationKind::SumoLogic => {
+            if signal != DestSignal::Logs {
+                return None;
+            }
+            let logs = logs_for(cfg, otlp_payload);
+            if logs.is_empty() {
+                return None;
+            }
+            let raw = encode_sumo_logic_ndjson(&logs);
+            let raw_encoded_bytes = raw.len();
+            let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
+            Some(EncodedHttpBatch {
+                uri: cfg.endpoint.clone(),
+                content_type: "application/x-ndjson",
                 content_encoding: enc,
                 extra_header: None,
                 body,
@@ -1755,6 +1782,16 @@ pub fn encode_cloud_or_alert_json(
     out
 }
 
+/// Encode logs as NDJSON for Sumo Logic HTTP Source: one webhook JSON object per line.
+pub fn encode_sumo_logic_ndjson(logs: &[ExtractedLog]) -> String {
+    let mut out = String::with_capacity(logs.len() * 140);
+    for l in logs {
+        push_row(&mut out, l);
+        out.push('\n');
+    }
+    out
+}
+
 /// A log as a row of a table: what the settings make of it, or the usual columns.
 fn push_row(out: &mut String, log: &ExtractedLog) {
     if !log.document.is_empty() {
@@ -2291,7 +2328,7 @@ async fn send_http_destination_batch_with_env(
     send_http_destination_batch_with_auth(client, cfg, batch, parts, aws_env, None, None).await
 }
 
-fn retry_after_delay(status: StatusCode, headers: &http::HeaderMap) -> Option<Duration> {
+pub(super) fn retry_after_delay(status: StatusCode, headers: &http::HeaderMap) -> Option<Duration> {
     if !matches!(
         status,
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
@@ -2348,6 +2385,10 @@ async fn send_http_destination_batch_with_auth(
         resolve_secret(&cfg.token_env, &cfg.token).or_else(|| cloud_bearer.map(str::to_owned));
     let password = resolve_secret(&cfg.password_env, &cfg.password);
     let is_grpc = cfg.kind == DestinationKind::OtlpGrpc;
+    let is_databricks = cfg.kind == DestinationKind::Databricks;
+    let mut databricks_auth: Option<(String, String)> = None;
+    let mut databricks_failed_token: Option<String> = None;
+    let mut databricks_refreshed_401 = false;
     let splunk_ack_active = cfg.kind == DestinationKind::SplunkHec && cfg.splunk_hec_ack_enabled;
     let splunk_channel = if splunk_ack_active {
         let ch = cfg.splunk_hec_channel.trim();
@@ -2368,6 +2409,38 @@ async fn send_http_destination_batch_with_auth(
     let mut attempt = 0u32;
     let mut ack_timeouts = 0u32;
     loop {
+        if is_databricks && databricks_auth.is_none() {
+            match crate::destinations::databricks::prepare_request(
+                client,
+                cfg,
+                &batch.uri,
+                databricks_failed_token.as_deref(),
+            )
+            .await
+            {
+                Ok(auth) => {
+                    databricks_auth = Some(auth);
+                    databricks_failed_token = None;
+                }
+                Err(err) => {
+                    if err.class != HttpFailureClass::Retryable || attempt >= max_retries {
+                        return HttpDeliverOutcome::Failed {
+                            reason: err.reason,
+                            retries: attempt,
+                            class: err.class,
+                            ack_timeouts,
+                            status_code: err.status_code,
+                        };
+                    }
+                    attempt += 1;
+                    let backoff_ms = 25u64.saturating_mul(1u64 << attempt.min(5)).min(1_000);
+                    let delay = Duration::from_millis(backoff_ms);
+                    sleep_retry(delay, err.retry_after, shutdown).await;
+                    continue;
+                }
+            }
+        }
+
         let mut rb = Request::builder()
             .method(Method::POST)
             .uri(&batch.uri)
@@ -2391,15 +2464,35 @@ async fn send_http_destination_batch_with_auth(
             }
         }
 
-        // Apply configured or connector-default authentication header (including AWS SigV4 for Kinesis & OpenSearch)
-        rb = apply_dest_auth_or_sigv4(
-            rb,
-            cfg,
-            batch,
-            token.as_deref(),
-            password.as_deref(),
-            aws_env,
-        );
+        if let Some((ref table_name, ref dbx_token)) = databricks_auth {
+            let Ok(mut auth_val) = http::HeaderValue::from_str(&format!("Bearer {dbx_token}"))
+            else {
+                return HttpDeliverOutcome::Failed {
+                    reason: "Databricks OAuth token contains invalid header characters".to_owned(),
+                    retries: attempt,
+                    class: HttpFailureClass::Auth,
+                    ack_timeouts,
+                    status_code: None,
+                };
+            };
+            auth_val.set_sensitive(true);
+            rb = rb
+                .header(
+                    crate::destinations::databricks::DATABRICKS_TABLE_HEADER,
+                    table_name.as_str(),
+                )
+                .header(AUTHORIZATION, auth_val);
+        } else {
+            // Apply configured or connector-default authentication header (including AWS SigV4 for Kinesis & OpenSearch)
+            rb = apply_dest_auth_or_sigv4(
+                rb,
+                cfg,
+                batch,
+                token.as_deref(),
+                password.as_deref(),
+                aws_env,
+            );
+        }
 
         let Ok(req) = rb.body(RequestBody::from(parts)) else {
             return HttpDeliverOutcome::Failed {
@@ -2667,6 +2760,16 @@ async fn send_http_destination_batch_with_auth(
                     };
                 }
             }
+            Ok(Ok(resp))
+                if is_databricks
+                    && resp.status() == StatusCode::UNAUTHORIZED
+                    && !databricks_refreshed_401 =>
+            {
+                let _ = read_body(resp, MAX_ANSWER_BYTES, timeout).await;
+                databricks_refreshed_401 = true;
+                databricks_failed_token = databricks_auth.take().map(|(_, tok)| tok);
+                continue;
+            }
             Ok(Ok(resp)) => {
                 let status = resp.status();
                 retry_after = retry_after_delay(status, resp.headers());
@@ -2674,7 +2777,11 @@ async fn send_http_destination_batch_with_auth(
                 let class = answers::class_of(cfg.kind, status, answer.as_deref());
                 if class != HttpFailureClass::Retryable || attempt >= max_retries {
                     return HttpDeliverOutcome::Failed {
-                        reason: answers::refusal(status, answer.as_deref().unwrap_or_default()),
+                        reason: answers::refusal(
+                            status,
+                            answer.as_deref().unwrap_or_default(),
+                            |text| scrub_endpoint_secret(cfg, text),
+                        ),
                         retries: attempt,
                         class,
                         ack_timeouts,
@@ -2685,7 +2792,10 @@ async fn send_http_destination_batch_with_auth(
             Ok(Err(e)) => {
                 if attempt >= max_retries {
                     return HttpDeliverOutcome::Failed {
-                        reason: format!("transport error: {}", full_error(&e)),
+                        reason: scrub_endpoint_secret(
+                            cfg,
+                            format!("transport error: {}", full_error(&e)),
+                        ),
                         retries: attempt,
                         class: HttpFailureClass::Retryable,
                         ack_timeouts,
@@ -2708,6 +2818,56 @@ async fn send_http_destination_batch_with_auth(
         attempt += 1;
         let backoff_ms = 25u64.saturating_mul(1u64 << attempt.min(5)).min(1_000);
         sleep_retry(Duration::from_millis(backoff_ms), retry_after, shutdown).await;
+    }
+}
+
+/// Hide the secret code of a Sumo Logic HTTP Source address if an error echoes it back.
+fn scrub_endpoint_secret(cfg: &DestinationConfig, text: String) -> String {
+    if cfg.kind != DestinationKind::SumoLogic {
+        return text;
+    }
+    let mut text = redact_sumo_paths(&text);
+    let Some(range) = sumo_secret_range(&cfg.endpoint) else {
+        return text;
+    };
+    let code = &cfg.endpoint[range];
+    if code.len() >= 4 {
+        if text.contains(code) {
+            text = text.replace(code, "***");
+        }
+        hide_truncated_tail(&mut text, code);
+    }
+    text
+}
+
+fn redact_sumo_paths(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(range) = sumo_secret_range(rest) {
+        out.push_str(&rest[..range.start]);
+        out.push_str("***");
+        rest = &rest[range.end..];
+    }
+    if out.is_empty() {
+        text.to_owned()
+    } else {
+        out.push_str(rest);
+        out
+    }
+}
+
+fn hide_truncated_tail(text: &mut String, secret: &str) {
+    const MIN_PREFIX: usize = 4;
+    let max = secret.len().min(text.len());
+    for len in (MIN_PREFIX..=max).rev() {
+        if secret.is_char_boundary(len)
+            && text.is_char_boundary(text.len() - len)
+            && text.ends_with(&secret[..len])
+        {
+            text.truncate(text.len() - len);
+            text.push_str("***");
+            return;
+        }
     }
 }
 
@@ -2834,7 +2994,9 @@ fn apply_dest_auth(
     token: Option<&str>,
     password: Option<&str>,
 ) -> http::request::Builder {
-    let mode = if cfg.auth_mode.eq_ignore_ascii_case("auto") || cfg.auth_mode.is_empty() {
+    let trimmed = cfg.auth_mode.trim();
+    let owned_mode;
+    let mode = if trimmed.eq_ignore_ascii_case("auto") || trimmed.is_empty() {
         match cfg.kind {
             DestinationKind::SplunkHec => "splunk",
             DestinationKind::DatadogLogs | DestinationKind::DatadogSeries => "datadog",
@@ -2863,7 +3025,8 @@ fn apply_dest_auth(
             _ => "none",
         }
     } else {
-        cfg.auth_mode.as_str()
+        owned_mode = trimmed.to_ascii_lowercase();
+        owned_mode.as_str()
     };
 
     match mode {
@@ -5644,8 +5807,11 @@ mod tests {
                     let items: Vec<(u64, Bytes)> = (0..4u64)
                         .map(|u| make_log_item(300 + u, per_item_recs, body_len))
                         .collect();
-                    // Enable gzip on DatadogLogs/Cloudwatch/etc. to prove uncompressed cap is STILL enforced!
-                    let comp = if kind == DestinationKind::DatadogLogs {
+                    // Enable gzip on DatadogLogs/SumoLogic to prove uncompressed cap is STILL enforced!
+                    let comp = if matches!(
+                        kind,
+                        DestinationKind::DatadogLogs | DestinationKind::SumoLogic
+                    ) {
                         "gzip"
                     } else {
                         "none"
@@ -5688,23 +5854,26 @@ mod tests {
                             cap
                         );
                     }
+                    let total_ev: usize = split.iter().map(|b| b.event_count).sum();
+                    assert_eq!(
+                        total_ev,
+                        4 * per_item_recs,
+                        "{}: event count conserved",
+                        kind.as_str()
+                    );
                     if kind == DestinationKind::OtlpGrpc {
-                        let total_ev: usize = split
+                        let wire_ev: usize = split
                             .iter()
                             .map(|b| extract_otlp_logs(&b.body[5..]).len())
                             .sum();
+                        assert_eq!(wire_ev, 4 * per_item_recs, "otlp_grpc wire count conserved");
+                    } else if kind == DestinationKind::Databricks {
+                        let wire_ev: usize =
+                            split.iter().map(|b| extract_otlp_logs(&b.body).len()).sum();
                         assert_eq!(
-                            total_ev,
+                            wire_ev,
                             4 * per_item_recs,
-                            "otlp_grpc event count conserved"
-                        );
-                    } else {
-                        let total_ev: usize = split.iter().map(|b| b.event_count).sum();
-                        assert_eq!(
-                            total_ev,
-                            4 * per_item_recs,
-                            "{}: event count conserved",
-                            kind.as_str()
+                            "databricks wire count conserved"
                         );
                     }
                     // For SplunkHec, also verify every single hallow_event_id is identical after splitting!
@@ -5736,8 +5905,8 @@ mod tests {
             }
         }
         assert_eq!(
-            tested_capped, 25,
-            "expected all 25 capped DestinationKind variants to be tested"
+            tested_capped, 27,
+            "expected all 27 capped DestinationKind variants to be tested"
         );
     }
 
@@ -5874,6 +6043,434 @@ mod tests {
             HttpDeliverOutcome::Failed { retries: 1, .. }
         ));
         assert!(t1.elapsed() < Duration::from_secs(2));
+        srv.abort();
+    }
+
+    #[test]
+    fn sumo_logic_ndjson_matches_webhook_objects_defaults_gzip_and_caps_at_1mb() {
+        let ep = "https://collectors.us2.sumologic.com/receiver/v1/http/ZaVnC4_secret_code";
+        let wh_cfg = DestinationConfig {
+            name: "wh".to_owned(),
+            kind: DestinationKind::Webhook,
+            endpoint: ep.to_owned(),
+            compression: "none".to_owned(),
+            ..Default::default()
+        };
+        let sumo_plain = DestinationConfig {
+            name: "sumo".to_owned(),
+            kind: DestinationKind::SumoLogic,
+            endpoint: ep.to_owned(),
+            compression: "none".to_owned(),
+            ..Default::default()
+        };
+        let sumo_gz = DestinationConfig {
+            name: "sumo_gz".to_owned(),
+            kind: DestinationKind::SumoLogic,
+            endpoint: ep.to_owned(),
+            ..Default::default()
+        };
+
+        let logs = three_logs();
+        let wh = encode_http_destination_batch(&wh_cfg, DestSignal::Logs, &logs).unwrap();
+        let plain = encode_http_destination_batch(&sumo_plain, DestSignal::Logs, &logs).unwrap();
+        let gz = encode_http_destination_batch(&sumo_gz, DestSignal::Logs, &logs).unwrap();
+
+        assert_eq!(plain.uri, ep);
+        assert_eq!(plain.content_type, "application/x-ndjson");
+        assert_eq!(plain.content_encoding, None);
+        assert_eq!(plain.event_count, 3);
+        let ndjson = std::str::from_utf8(&plain.body).unwrap();
+        assert!(!ndjson.starts_with('[') && ndjson.ends_with('\n'));
+        let lines: Vec<serde_json::Value> = ndjson
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let wh_arr: Vec<serde_json::Value> = serde_json::from_slice(&wh.body).unwrap();
+        assert_eq!(lines, wh_arr);
+
+        // Default compression is gzip and decompresses to the exact same NDJSON bytes.
+        assert_eq!(gz.content_type, "application/x-ndjson");
+        assert_eq!(gz.content_encoding, Some("gzip"));
+        assert!(gz.body.starts_with(&[0x1F, 0x8B]));
+        assert_eq!(gz.raw_encoded_bytes, plain.body.len());
+        let mut decoded = Vec::new();
+        let mut dec = flate2::read::GzDecoder::new(gz.body.as_ref());
+        std::io::Read::read_to_end(&mut dec, &mut decoded).unwrap();
+        assert_eq!(decoded, plain.body.as_ref());
+
+        // Metrics and traces are not supported: logs only.
+        assert!(encode_http_destination_batch(&sumo_gz, DestSignal::Metrics, &logs).is_none());
+        assert!(encode_http_destination_batch(&sumo_gz, DestSignal::Traces, &logs).is_none());
+
+        // Hard 1 MB (1,000,000 bytes) cap before compression splits oversized batches cleanly.
+        let mut big = OtlpLogBatchEncoder::new("sumo-cap");
+        let payload = "x".repeat(40_000);
+        for i in 0..30u64 {
+            big.push_record(
+                b"svc",
+                1_798_520_400_000_000_000 + i,
+                9,
+                b"INFO",
+                payload.as_bytes(),
+                &[],
+            );
+        }
+        let wire = big.finish().unwrap().0;
+        let items = [(1, wire)];
+        let parts = encode_http_batches_within_vendor_cap(&sumo_gz, DestSignal::Logs, &items);
+        assert!(parts.len() >= 2);
+        assert_eq!(parts.iter().map(|b| b.event_count).sum::<usize>(), 30);
+        for part in &parts {
+            assert!(part.raw_encoded_bytes <= 1_000_000);
+            assert_eq!(part.content_encoding, Some("gzip"));
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn sumo_logic_headers_retries_and_secret_redaction_work() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::<(String, http::HeaderMap, Bytes)>::new()));
+        let hits_srv = Arc::clone(&hits);
+        let seen_srv = Arc::clone(&seen);
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits_srv);
+                let seen = Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let hdrs = req.headers().clone();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            seen.lock().unwrap().push((path.clone(), hdrs, body));
+                            let resp = if path.ends_with("/bad-secret-code") {
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::from(format!(
+                                        "unknown source {path} (bad-secret-code)"
+                                    ))))
+                                    .unwrap()
+                            } else {
+                                match hits.fetch_add(1, Ordering::Relaxed) {
+                                    0 => Response::builder()
+                                        .status(StatusCode::REQUEST_TIMEOUT)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                    1 => Response::builder()
+                                        .status(StatusCode::TOO_MANY_REQUESTS)
+                                        .header("retry-after", "0")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                    2 => Response::builder()
+                                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                    _ => Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                }
+                            };
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let client =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+                .unwrap();
+        let mut extra = BTreeMap::new();
+        extra.insert("X-Sumo-Category".to_owned(), "prod/checkout".to_owned());
+        extra.insert("X-Sumo-Name".to_owned(), "hallow-edge".to_owned());
+        extra.insert("X-Sumo-Host".to_owned(), "web-01".to_owned());
+        let cfg = DestinationConfig {
+            name: "sumo".to_owned(),
+            kind: DestinationKind::SumoLogic,
+            endpoint: format!("http://{addr}/receiver/v1/http/ZaVnC4_secret_99"),
+            max_retries: 4,
+            extra_headers: extra,
+            ..Default::default()
+        };
+        let batch = encode_http_destination_batch(&cfg, DestSignal::Logs, &three_logs()).unwrap();
+        let outcome = send_http_destination_batch(&client, &cfg, &batch).await;
+        let HttpDeliverOutcome::Delivered {
+            events, retries, ..
+        } = outcome
+        else {
+            panic!("expected delivery: {outcome:?}");
+        };
+        assert_eq!((events, retries), (3, 3));
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 4);
+        let (path, hdrs, body) = recorded.last().unwrap();
+        assert_eq!(path, "/receiver/v1/http/ZaVnC4_secret_99");
+        assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/x-ndjson");
+        assert_eq!(hdrs.get(CONTENT_ENCODING).unwrap(), "gzip");
+        assert_eq!(hdrs.get("x-sumo-category").unwrap(), "prod/checkout");
+        assert_eq!(hdrs.get("x-sumo-name").unwrap(), "hallow-edge");
+        assert_eq!(hdrs.get("x-sumo-host").unwrap(), "web-01");
+        assert!(hdrs.get(AUTHORIZATION).is_none());
+        let mut decoded = Vec::new();
+        let mut dec = flate2::read::GzDecoder::new(body.as_ref());
+        std::io::Read::read_to_end(&mut dec, &mut decoded).unwrap();
+        assert_eq!(std::str::from_utf8(&decoded).unwrap().lines().count(), 3);
+
+        // An upstream error echoing the source code must never surface the secret.
+        let bad_cfg = DestinationConfig {
+            name: "sumo_bad".to_owned(),
+            kind: DestinationKind::SumoLogic,
+            endpoint: format!("http://{addr}/receiver/v1/http/bad-secret-code"),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let bad_batch =
+            encode_http_destination_batch(&bad_cfg, DestSignal::Logs, &three_logs()).unwrap();
+        let HttpDeliverOutcome::Failed { reason, class, .. } =
+            send_http_destination_batch(&client, &bad_cfg, &bad_batch).await
+        else {
+            panic!("expected 404 failure");
+        };
+        assert_eq!(class, HttpFailureClass::NotFound);
+        assert!(!reason.contains("bad-secret-code"), "{reason}");
+        assert!(reason.contains("***"), "{reason}");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sentinelone_uses_splunk_hec_with_bearer_auth_and_keeps_path() {
+        for region in ["us1", "ca1", "eu1", "ap1", "aps1", "apse2"] {
+            let url = format!("https://ingest.{region}.sentinelone.net/services/collector/event");
+            let got = append_path_if_missing(&url, "/services/collector/event");
+            assert_eq!(got, url);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, http::HeaderMap, Bytes)>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen_srv);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let hdrs = req.headers().clone();
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        seen.lock().unwrap().push((path, hdrs, body));
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                            br#"{"text":"Success","code":0}"#,
+                        ))))
+                    }
+                });
+                let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            }
+        });
+
+        let endpoint = format!("http://{addr}/services/collector/event");
+        let cfg = DestinationConfig {
+            name: "sentinelone".to_owned(),
+            kind: DestinationKind::SplunkHec,
+            endpoint: endpoint.clone(),
+            auth_mode: "bearer".to_owned(),
+            token: "s1-api-key-123".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.validate(), Ok(()));
+        let batch = encode_http_destination_batch(&cfg, DestSignal::Logs, &three_logs()).unwrap();
+        assert_eq!(batch.uri, endpoint);
+
+        let client =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+                .unwrap();
+        let outcome = send_http_destination_batch(&client, &cfg, &batch).await;
+        let HttpDeliverOutcome::Delivered { events, .. } = outcome else {
+            panic!("expected delivery: {outcome:?}");
+        };
+        assert_eq!(events, 3);
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "/services/collector/event");
+        assert_eq!(
+            recorded[0].1.get(AUTHORIZATION).unwrap(),
+            "Bearer s1-api-key-123"
+        );
+        assert_eq!(
+            std::str::from_utf8(&recorded[0].2).unwrap().lines().count(),
+            3
+        );
+        srv.abort();
+    }
+
+    #[test]
+    fn otlp_event_counts_match_records_across_all_otlp_kinds_and_signals() {
+        let logs = three_logs();
+
+        let mut span = Vec::new();
+        append_len_field(1, &[1u8; 16], &mut span);
+        append_len_field(2, &[2u8; 8], &mut span);
+        append_len_field(5, b"op", &mut span);
+        let mut scope_spans = Vec::new();
+        append_len_field(2, &span, &mut scope_spans);
+        append_len_field(2, &span, &mut scope_spans);
+        let mut res_spans = Vec::new();
+        append_len_field(2, &scope_spans, &mut res_spans);
+        let mut traces_buf = Vec::new();
+        append_len_field(1, &res_spans, &mut traces_buf);
+        let traces = Bytes::from(traces_buf);
+
+        let mut scope_metrics = Vec::new();
+        for field in [5u32, 7, 9, 10, 11] {
+            let mut container = Vec::new();
+            append_len_field(1, b"", &mut container);
+            let mut metric = Vec::new();
+            append_len_field(1, b"m", &mut metric);
+            append_len_field(field, &container, &mut metric);
+            append_len_field(2, &metric, &mut scope_metrics);
+        }
+        let mut res_metrics = Vec::new();
+        append_len_field(2, &scope_metrics, &mut res_metrics);
+        let mut metrics_buf = Vec::new();
+        append_len_field(1, &res_metrics, &mut metrics_buf);
+        let metrics = Bytes::from(metrics_buf);
+
+        for kind in [
+            DestinationKind::OtlpHttp,
+            DestinationKind::OtlpGrpc,
+            DestinationKind::Databricks,
+        ] {
+            let cfg = DestinationConfig {
+                name: kind.as_str().to_owned(),
+                kind,
+                endpoint: "http://127.0.0.1:4318".to_owned(),
+                ..Default::default()
+            };
+            assert_eq!(
+                encode_http_destination_batch(&cfg, DestSignal::Logs, &logs)
+                    .unwrap()
+                    .event_count,
+                3,
+                "{kind:?} logs"
+            );
+            assert_eq!(
+                encode_http_destination_batch(&cfg, DestSignal::Traces, &traces)
+                    .unwrap()
+                    .event_count,
+                2,
+                "{kind:?} traces"
+            );
+            assert_eq!(
+                encode_http_destination_batch(&cfg, DestSignal::Metrics, &metrics)
+                    .unwrap()
+                    .event_count,
+                5,
+                "{kind:?} metrics"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sumo_secret_is_hidden_before_truncation_with_case_variants_and_cut_tails() {
+        let long_code = "ZaVnC4dhaV1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_sumo_secret_end==";
+        assert!(long_code.len() >= 96);
+        let prefix = "rejected by upstream gateway while routing request for tenant prod-edge-us2: invalid collector address or disabled token -> ";
+        assert!((110..=140).contains(&prefix.len()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_url = format!(
+            "{prefix}https://collectors.us2.sumologic.com/Receiver/v1/HTTP/{long_code} not found"
+        );
+        let body_bare = format!("{prefix}{long_code} rejected");
+        let body_cut_tail = format!("upstream cut response mid-token: {}", &long_code[..24]);
+        let responses = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            body_url,
+            body_bare,
+            body_cut_tail,
+        ])));
+        let resps_srv = Arc::clone(&responses);
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let resps = Arc::clone(&resps_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let resps = Arc::clone(&resps);
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            let body = resps.lock().unwrap().pop_front().unwrap_or_default();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let client =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+                .unwrap();
+        let cfg = DestinationConfig {
+            name: "sumo_case".to_owned(),
+            kind: DestinationKind::SumoLogic,
+            endpoint: format!("http://{addr}/Receiver/v1/HTTP/{long_code}"),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let batch = encode_http_destination_batch(&cfg, DestSignal::Logs, &three_logs()).unwrap();
+
+        for case in [
+            "echoed url past 200 chars",
+            "echoed bare code past 200 chars",
+            "server cut tail mid-code",
+        ] {
+            let HttpDeliverOutcome::Failed { reason, .. } =
+                send_http_destination_batch(&client, &cfg, &batch).await
+            else {
+                panic!("expected 404 failure for {case}");
+            };
+            assert!(
+                !reason.contains(&long_code[..8]),
+                "{case}: secret prefix leaked in reason: {reason}"
+            );
+            assert!(
+                reason.contains("***"),
+                "{case}: missing redaction marker: {reason}"
+            );
+        }
+
+        // Direct unit check on already-truncated strings (e.g., transport errors or cut tails).
+        let cut_path = scrub_endpoint_secret(
+            &cfg,
+            format!(
+                "transport error: http://{addr}/Receiver/V1/http/{}",
+                &long_code[..12]
+            ),
+        );
+        assert!(!cut_path.contains(&long_code[..4]), "{cut_path}");
+        assert!(cut_path.ends_with("/Receiver/V1/http/***"), "{cut_path}");
+
+        let cut_bare = scrub_endpoint_secret(&cfg, format!("bad code {}", &long_code[..10]));
+        assert_eq!(cut_bare, "bad code ***");
+
         srv.abort();
     }
 }

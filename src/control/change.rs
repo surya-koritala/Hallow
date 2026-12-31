@@ -467,8 +467,15 @@ pub fn is_secret_name(key: &str) -> bool {
 /// Headers can carry keys under any name, so only the harmless ones are shown.
 fn is_secret(parent: Option<&str>, key: &str) -> bool {
     if parent == Some("extra_headers") {
-        return !["accept", "content-type", "user-agent"]
-            .contains(&key.to_ascii_lowercase().as_str());
+        return ![
+            "accept",
+            "content-type",
+            "user-agent",
+            "x-sumo-category",
+            "x-sumo-name",
+            "x-sumo-host",
+        ]
+        .contains(&key.to_ascii_lowercase().as_str());
     }
     is_secret_name(key)
 }
@@ -498,7 +505,21 @@ fn hidden(parent: Option<&str>, key: &str, value: &str) -> Option<String> {
         let _ = write!(shown, "{host}/services/{HIDDEN}");
         return Some(shown);
     }
-    if let Some((path, query)) = rest.split_once('?') {
+    let (path, query) = rest
+        .split_once('?')
+        .map_or((rest, None), |(p, q)| (p, Some(q)));
+    // The code in a Sumo Logic HTTP Source address is its secret.
+    if let Some(secret) = crate::tls::sumo_secret_range(path) {
+        let _ = write!(
+            shown,
+            "{}{HIDDEN}{}",
+            &path[..secret.start],
+            &path[secret.end..]
+        );
+    } else {
+        shown.push_str(path);
+    }
+    if let Some(query) = query {
         let query: Vec<String> = query
             .split('&')
             .map(|pair| match pair.split_once('=') {
@@ -508,9 +529,7 @@ fn hidden(parent: Option<&str>, key: &str, value: &str) -> Option<String> {
                 _ => pair.to_owned(),
             })
             .collect();
-        let _ = write!(shown, "{path}?{}", query.join("&"));
-    } else {
-        shown.push_str(rest);
+        let _ = write!(shown, "?{}", query.join("&"));
     }
     (shown != value).then_some(shown)
 }
@@ -1438,8 +1457,10 @@ endpoint = "https://me:pass@files/in?sig=xyz&day=1"
         let text = "a = [{ name = \"x\", token = \"t1\" }, { password = \"p\" }]\n\
                     b = [\n  { a = 1 }, # one\n  { a = 2 },\n]\n\
                     token = \"env://A\"\n\
-                    [extra_headers]\nX-Scope = \"s\"\nAccept = \"json\"\n\
-                    [slack]\nurl = \"https://hooks.slack.com/services/T0/B0/zz\"\n";
+                    [extra_headers]\nX-Scope = \"s\"\nAccept = \"json\"\nX-Sumo-Category = \"prod/app\"\n\
+                    [slack]\nurl = \"https://hooks.slack.com/services/T0/B0/zz\"\n\
+                    [sumo]\nendpoint = \"https://collectors.us2.sumologic.com/receiver/v1/http/ZaVnC4_secret\"\n\
+                    upper = \"https://collectors.us2.sumologic.com/Receiver/v1/HTTP/ZaVnC4_mixed==\"\n";
         let shown = hide_secrets(text);
         for part in [
             "{ name = \"x\", token = \"(hidden)\" }",
@@ -1448,11 +1469,30 @@ endpoint = "https://me:pass@files/in?sig=xyz&day=1"
             "token = \"env://A\"",
             "X-Scope = \"(hidden)\"",
             "Accept = \"json\"",
+            "X-Sumo-Category = \"prod/app\"",
             "https://hooks.slack.com/services/(hidden)",
+            "https://collectors.us2.sumologic.com/receiver/v1/http/(hidden)",
+            "https://collectors.us2.sumologic.com/Receiver/v1/HTTP/(hidden)",
         ] {
             assert!(shown.contains(part), "{part}\n---\n{shown}");
         }
+        assert!(!shown.contains("ZaVnC4_secret"));
+        assert!(!shown.contains("ZaVnC4_mixed"));
         assert_eq!(restore_secrets(&shown, text).unwrap(), text);
+        let sumo_before = "[destinations]\nenabled = true\n[[destinations.destinations]]\nname = \"s\"\nkind = \"sumo_logic\"\nendpoint = \"https://collectors.us2.sumologic.com/Receiver/v1/http/OldSecretCode==\"\n";
+        let sumo_after = "[destinations]\nenabled = true\n[[destinations.destinations]]\nname = \"s\"\nkind = \"sumo_logic\"\nendpoint = \"https://collectors.eu.sumologic.com/Receiver/v1/http/NewSecretCode==\"\n";
+        let sumo_plan = Plan::between(sumo_before, sumo_after).unwrap();
+        let sumo_diff = sumo_plan.diff();
+        assert!(!sumo_diff.contains("OldSecretCode"), "{sumo_diff}");
+        assert!(!sumo_diff.contains("NewSecretCode"), "{sumo_diff}");
+        assert!(
+            sumo_diff.contains("collectors.us2.sumologic.com/Receiver/v1/http/(hidden)"),
+            "{sumo_diff}"
+        );
+        assert!(
+            sumo_diff.contains("collectors.eu.sumologic.com/Receiver/v1/http/(hidden)"),
+            "{sumo_diff}"
+        );
         assert_eq!(hide_secrets("not toml ["), "");
     }
 

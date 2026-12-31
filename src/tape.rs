@@ -54,6 +54,11 @@ pub enum FieldValue {
     Null,
 }
 
+/// `TapeField` key bytes are plain JSON ASCII (no control chars, quotes, backslashes, or non-ASCII).
+pub(crate) const PLAIN_KEY: u8 = 1;
+/// `TapeField` value bytes (when `Str`) are plain JSON ASCII.
+pub(crate) const PLAIN_VAL: u8 = 2;
+
 /// One flat key-value field belonging to a [`TapeEvent`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TapeField {
@@ -116,14 +121,38 @@ fn say_field_is_left_out(name: &[u8]) {
 const MAX_KEPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_KEPT_FIELDS: usize = 64 * 1024;
 
+static NEXT_TAPE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_tape_id() -> u64 {
+    NEXT_TAPE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Reusable struct-of-arrays flat event arena (zero heap allocations after warmup).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct EventTape {
+    id: u64,
+    generation: u64,
     bytes: Vec<u8>,
     fields: Vec<TapeField>,
+    /// Per-field plain-JSON ASCII bitmask (`PLAIN_KEY`, `PLAIN_VAL`), parallel to `fields`.
+    field_plain: Vec<u8>,
     events: Vec<TapeEvent>,
     /// Bytes that every event has besides those on the tape.
     off_tape: usize,
+}
+
+impl Clone for EventTape {
+    fn clone(&self) -> Self {
+        Self {
+            id: next_tape_id(),
+            generation: 0,
+            bytes: self.bytes.clone(),
+            fields: self.fields.clone(),
+            field_plain: self.field_plain.clone(),
+            events: self.events.clone(),
+            off_tape: self.off_tape,
+        }
+    }
 }
 
 impl Default for EventTape {
@@ -136,11 +165,20 @@ impl EventTape {
     /// Pre-allocate flat byte, field, and event buffers.
     pub fn with_capacity(bytes_cap: usize, fields_cap: usize, events_cap: usize) -> Self {
         Self {
+            id: next_tape_id(),
+            generation: 0,
             bytes: Vec::with_capacity(bytes_cap),
             fields: Vec::with_capacity(fields_cap),
+            field_plain: Vec::with_capacity(fields_cap),
             events: Vec::with_capacity(events_cap),
             off_tape: 0,
         }
+    }
+
+    /// Unique `(tape_id, clear_generation)` identifying the current append-only byte slab.
+    #[inline]
+    pub(crate) const fn batch_stamp(&self) -> (u64, u64) {
+        (self.id, self.generation)
     }
 
     /// Set how much text every event has besides what is on the tape.
@@ -152,13 +190,16 @@ impl EventTape {
     /// large event needed is given back.
     #[inline]
     pub fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.bytes.clear();
         self.fields.clear();
+        self.field_plain.clear();
         self.events.clear();
         self.off_tape = 0;
         if self.bytes.capacity() > MAX_KEPT_BYTES || self.fields.capacity() > MAX_KEPT_FIELDS {
             self.bytes.shrink_to(MAX_KEPT_BYTES);
             self.fields.shrink_to(MAX_KEPT_FIELDS);
+            self.field_plain.shrink_to(MAX_KEPT_FIELDS);
         }
     }
 
@@ -167,6 +208,7 @@ impl EventTape {
     pub(crate) fn capacity_bytes(&self) -> usize {
         self.bytes.capacity()
             + self.fields.capacity() * size_of::<TapeField>()
+            + self.field_plain.capacity()
             + self.events.capacity() * size_of::<TapeEvent>()
     }
 
@@ -260,6 +302,7 @@ impl EventTape {
             let field = self.fields[idx];
             if field.active {
                 self.fields.push(field);
+                self.field_plain.push(self.field_plain[idx]);
                 field_len += 1;
             }
         }
@@ -323,6 +366,71 @@ impl EventTape {
         &self.fields[start..end]
     }
 
+    /// Plain-JSON flags parallel to [`Self::raw_fields`] for `event_idx`.
+    #[inline]
+    pub(crate) fn raw_plain(&self, event_idx: usize) -> &[u8] {
+        let Some(ev) = self.events.get(event_idx) else {
+            return &[];
+        };
+        let start = ev.field_start as usize;
+        let end = start
+            .saturating_add(ev.field_len as usize)
+            .min(self.field_plain.len());
+        &self.field_plain[start..end]
+    }
+
+    /// Begin a batched tail-append for `event_idx`: relocates an earlier event and reserves
+    /// capacity for `additional` fields once, updating `TapeEvent::field_len` once on drop.
+    pub(crate) fn begin_field_batch(
+        &mut self,
+        event_idx: usize,
+        additional: usize,
+    ) -> Option<TapeFieldBatch<'_>> {
+        let ev = *self.events.get(event_idx)?;
+        let mut start = ev.field_start as usize;
+        let end = start
+            .saturating_add(ev.field_len as usize)
+            .min(self.fields.len());
+        let mut initial_len = end.saturating_sub(start);
+        let mut has_tombstones = initial_len > 0;
+
+        if end == self.fields.len() {
+            self.fields.reserve(additional);
+            self.field_plain.reserve(additional);
+        } else {
+            self.fields.reserve(initial_len + additional);
+            self.field_plain.reserve(initial_len + additional);
+            let new_start = self.fields.len();
+            let mut moved = 0usize;
+            for idx in start..end {
+                let f = self.fields[idx];
+                if f.active {
+                    self.fields.push(f);
+                    self.field_plain.push(self.field_plain[idx]);
+                    moved += 1;
+                }
+            }
+            start = new_start;
+            initial_len = moved;
+            has_tombstones = false;
+            if let Some(ev_mut) = self.events.get_mut(event_idx) {
+                ev_mut.field_start = u32::try_from(new_start).unwrap_or(u32::MAX);
+                ev_mut.field_len = u32::try_from(moved).unwrap_or(u32::MAX);
+            }
+        }
+
+        let remaining = MAX_FIELDS_PER_EVENT.saturating_sub(initial_len);
+        Some(TapeFieldBatch {
+            tape: self,
+            event_idx,
+            start,
+            initial_len,
+            added: 0,
+            remaining,
+            has_tombstones,
+        })
+    }
+
     /// Iterate over active `(key_bytes, FieldValue)` entries of `event_idx`.
     pub fn iter_fields(&self, event_idx: usize) -> impl Iterator<Item = (&[u8], FieldValue)> {
         let bytes = &self.bytes;
@@ -353,6 +461,17 @@ impl EventTape {
     /// Append a new field or overwrite an existing active field on `event_idx`.
     /// Enforces `MAX_FIELDS_PER_EVENT` and `MAX_KEY_BYTES`.
     pub fn set_field(&mut self, event_idx: usize, key: &[u8], value: FieldValue) -> bool {
+        self.set_field_plain(event_idx, key, value, 0)
+    }
+
+    /// [`Self::set_field`] with known plain-JSON flags (`PLAIN_KEY`, `PLAIN_VAL`).
+    pub(crate) fn set_field_plain(
+        &mut self,
+        event_idx: usize,
+        key: &[u8],
+        value: FieldValue,
+        plain: u8,
+    ) -> bool {
         if key.is_empty() {
             return false;
         }
@@ -369,19 +488,32 @@ impl EventTape {
             .min(self.fields.len());
 
         // Fast in-place overwrite if key already exists.
-        for f in &mut self.fields[start..end] {
-            if f.active && f.key.as_slice(&self.bytes) == key {
-                f.value = value;
+        for idx in start..end {
+            if self.fields[idx].active && self.fields[idx].key.as_slice(&self.bytes) == key {
+                self.fields[idx].value = value;
+                self.field_plain[idx] = (self.field_plain[idx] & PLAIN_KEY) | plain;
                 return true;
             }
         }
 
-        self.append_field(event_idx, start, end, key, value)
+        let key_r = self.push_bytes(key);
+        self.append_field_range(event_idx, start, end, key_r, value, plain)
     }
 
     /// Append a field whose key is known not to exist on `event_idx`.
     /// Enforces `MAX_FIELDS_PER_EVENT` and `MAX_KEY_BYTES`.
     pub fn push_new_field(&mut self, event_idx: usize, key: &[u8], value: FieldValue) -> bool {
+        self.push_new_field_plain(event_idx, key, value, 0)
+    }
+
+    /// [`Self::push_new_field`] with known plain-JSON flags (`PLAIN_KEY`, `PLAIN_VAL`).
+    pub(crate) fn push_new_field_plain(
+        &mut self,
+        event_idx: usize,
+        key: &[u8],
+        value: FieldValue,
+        plain: u8,
+    ) -> bool {
         if key.is_empty() {
             return false;
         }
@@ -396,26 +528,27 @@ impl EventTape {
         let end = start
             .saturating_add(ev.field_len as usize)
             .min(self.fields.len());
-        self.append_field(event_idx, start, end, key, value)
+        let key_r = self.push_bytes(key);
+        self.append_field_range(event_idx, start, end, key_r, value, plain)
     }
 
-    fn append_field(
+    fn append_field_range(
         &mut self,
         event_idx: usize,
         start: usize,
         end: usize,
-        key: &[u8],
+        key_r: ByteRange,
         value: FieldValue,
+        plain: u8,
     ) -> bool {
         // Active fields cannot exceed the raw slot span, so only count once the span reaches the cap.
         if end.saturating_sub(start) >= MAX_FIELDS_PER_EVENT
             && self.fields[start..end].iter().filter(|f| f.active).count() >= MAX_FIELDS_PER_EVENT
         {
-            say_field_is_left_out(key);
+            say_field_is_left_out(key_r.as_slice(&self.bytes));
             return false;
         }
 
-        let key_r = self.push_bytes(key);
         let new_field = TapeField {
             key: key_r,
             value,
@@ -425,6 +558,7 @@ impl EventTape {
         // O(1) tail-append fast path (always hit for single-event streaming or newest event).
         if end == self.fields.len() {
             self.fields.push(new_field);
+            self.field_plain.push(plain);
             if let Some(ev_mut) = self.events.get_mut(event_idx) {
                 ev_mut.field_len = ev_mut.field_len.saturating_add(1);
             }
@@ -438,10 +572,12 @@ impl EventTape {
             let f = self.fields[idx];
             if f.active {
                 self.fields.push(f);
+                self.field_plain.push(self.field_plain[idx]);
                 moved += 1;
             }
         }
         self.fields.push(new_field);
+        self.field_plain.push(plain);
         moved += 1;
         if let Some(ev_mut) = self.events.get_mut(event_idx) {
             ev_mut.field_start = new_start;
@@ -595,10 +731,10 @@ impl EventTape {
         let end = start
             .saturating_add(ev.field_len as usize)
             .min(self.fields.len());
-        for f in &mut self.fields[start..end] {
-            if f.active
-                && f.key.as_slice(&self.bytes) == key
-                && let FieldValue::Str(mut r) | FieldValue::Json(mut r) = f.value
+        for idx in start..end {
+            if self.fields[idx].active
+                && self.fields[idx].key.as_slice(&self.bytes) == key
+                && let FieldValue::Str(mut r) | FieldValue::Json(mut r) = self.fields[idx].value
                 && (r.len as usize) > max_bytes
             {
                 let raw = r.as_slice(&self.bytes);
@@ -610,7 +746,8 @@ impl EventTape {
                 {
                     r.len = cut as u32;
                 }
-                f.value = FieldValue::Str(r);
+                self.fields[idx].value = FieldValue::Str(r);
+                self.field_plain[idx] &= PLAIN_KEY;
                 return true;
             }
         }
@@ -696,6 +833,178 @@ impl EventTape {
 
 struct ByteFmt<'a>(&'a mut Vec<u8>);
 
+/// Batched field appender returned by [`EventTape::begin_field_batch`].
+#[derive(Debug)]
+pub(crate) struct TapeFieldBatch<'a> {
+    tape: &'a mut EventTape,
+    event_idx: usize,
+    start: usize,
+    initial_len: usize,
+    added: usize,
+    remaining: usize,
+    has_tombstones: bool,
+}
+
+impl TapeFieldBatch<'_> {
+    #[inline]
+    pub(crate) const fn cur_len(&self) -> usize {
+        self.initial_len + self.added
+    }
+
+    #[inline]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.tape.bytes
+    }
+
+    #[inline]
+    pub(crate) fn push_bytes(&mut self, data: &[u8]) -> ByteRange {
+        self.tape.push_bytes(data)
+    }
+
+    #[inline]
+    pub(crate) fn extend_template_start(
+        &mut self,
+        template_fields: &[TapeField],
+        template_plain: &[u8],
+    ) -> Option<usize> {
+        let count = template_fields.len();
+        if count != template_plain.len() {
+            return None;
+        }
+        if count > self.remaining {
+            let _ = self.recount_remaining();
+            if count > self.remaining {
+                return None;
+            }
+        }
+        let dst_start = self.tape.fields.len();
+        self.tape.fields.extend_from_slice(template_fields);
+        self.tape.field_plain.extend_from_slice(template_plain);
+        self.remaining -= count;
+        self.added += count;
+        Some(dst_start)
+    }
+
+    #[inline]
+    pub(crate) fn split_for_fill(
+        &mut self,
+        dst_start: usize,
+        count: usize,
+    ) -> (&[u8], &mut [TapeField], &mut [u8]) {
+        let end = dst_start + count;
+        (
+            &self.tape.bytes,
+            &mut self.tape.fields[dst_start..end],
+            &mut self.tape.field_plain[dst_start..end],
+        )
+    }
+
+    #[inline]
+    pub(crate) fn set_slot(&mut self, abs_idx: usize, value: FieldValue, plain: u8) {
+        self.tape.fields[abs_idx].value = value;
+        self.tape.field_plain[abs_idx] = plain;
+    }
+
+    #[inline]
+    pub(crate) fn deactivate_slot(&mut self, abs_idx: usize) {
+        if self.tape.fields[abs_idx].active {
+            self.tape.fields[abs_idx].active = false;
+            self.remaining += 1;
+            self.has_tombstones = true;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_field_in(&self, limit: usize, key: &[u8]) -> bool {
+        let end = self.start + limit.min(self.initial_len + self.added);
+        let bytes = &self.tape.bytes;
+        self.tape.fields[self.start..end]
+            .iter()
+            .any(|f| f.active && f.key.as_slice(bytes) == key)
+    }
+
+    #[cold]
+    fn recount_remaining(&mut self) -> bool {
+        if !self.has_tombstones {
+            return false;
+        }
+        self.has_tombstones = false;
+        let end = self.start + self.initial_len + self.added;
+        let active = self.tape.fields[self.start..end]
+            .iter()
+            .filter(|f| f.active)
+            .count();
+        self.remaining = MAX_FIELDS_PER_EVENT.saturating_sub(active);
+        self.remaining > 0
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn push_range_plain(
+        &mut self,
+        key: ByteRange,
+        value: FieldValue,
+        plain: u8,
+    ) -> bool {
+        if key.len == 0 {
+            return false;
+        }
+        if (key.len as usize) > MAX_KEY_BYTES {
+            say_field_is_left_out(key.as_slice(&self.tape.bytes));
+            return false;
+        }
+        if self.remaining == 0 && !self.recount_remaining() {
+            say_field_is_left_out(key.as_slice(&self.tape.bytes));
+            return false;
+        }
+        self.tape.fields.push(TapeField {
+            key,
+            value,
+            active: true,
+        });
+        self.tape.field_plain.push(plain);
+        self.remaining -= 1;
+        self.added += 1;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn push_new_plain(&mut self, key: &[u8], value: FieldValue, plain: u8) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        if key.len() > MAX_KEY_BYTES {
+            say_field_is_left_out(key);
+            return false;
+        }
+        if self.remaining == 0 && !self.recount_remaining() {
+            say_field_is_left_out(key);
+            return false;
+        }
+        let key_r = self.tape.push_bytes(key);
+        self.tape.fields.push(TapeField {
+            key: key_r,
+            value,
+            active: true,
+        });
+        self.tape.field_plain.push(plain);
+        self.remaining -= 1;
+        self.added += 1;
+        true
+    }
+}
+
+impl Drop for TapeFieldBatch<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.added > 0
+            && let Some(ev) = self.tape.events.get_mut(self.event_idx)
+        {
+            ev.field_len = u32::try_from(self.initial_len + self.added).unwrap_or(u32::MAX);
+        }
+    }
+}
+
 impl std::fmt::Write for ByteFmt<'_> {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         self.0.extend_from_slice(s.as_bytes());
@@ -703,7 +1012,7 @@ impl std::fmt::Write for ByteFmt<'_> {
     }
 }
 
-fn fmt_i64_buf(mut n: i64, buf: &mut [u8; 32]) -> &[u8] {
+pub(crate) fn fmt_i64_buf(mut n: i64, buf: &mut [u8; 32]) -> &[u8] {
     if n == 0 {
         buf[31] = b'0';
         return &buf[31..];

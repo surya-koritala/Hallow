@@ -143,16 +143,19 @@ pub(crate) async fn try_out(
     let sent = tokio::time::timeout(TIMEOUT, sending).await;
     sent.unwrap_or_else(|_| Err("no answer in 20 seconds".to_owned()))
         .map_err(|reason| match unset_variable(&cfg) {
-            Some(name) => format!("{reason}. The variable {name} is not set on this machine."),
-            None => reason,
+            Some(name) if !reason.contains(name) => {
+                format!("{reason}. The variable {name} is not set on this machine.")
+            }
+            _ => reason,
         })
 }
 
 /// A variable that should have the token or password and does not exist.
 fn unset_variable(cfg: &DestinationConfig) -> Option<&str> {
     [
-        (cfg.token_env.trim(), &cfg.token),
-        (cfg.password_env.trim(), &cfg.password),
+        (cfg.token_env.trim(), cfg.token.as_str()),
+        (cfg.password_env.trim(), cfg.password.as_str()),
+        (cfg.oauth_client_secret_env.trim(), ""),
     ]
     .into_iter()
     .find(|(name, value)| !name.is_empty() && value.is_empty() && std::env::var_os(name).is_none())

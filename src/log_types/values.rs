@@ -121,28 +121,30 @@ pub(super) fn parse_value_to_epoch_ms(v: &Value, received_ms: i64) -> Option<i64
             })?;
             Some(raw)
         }
-        Value::String(s) => {
-            let t = s.trim();
-            if let Ok(i) = t.parse::<i64>() {
-                return Some(i);
-            }
-            if t.contains('.')
-                && let Ok(f) = t.parse::<f64>()
-                && f.is_finite()
-                && f > 1e8
-            {
-                #[allow(clippy::cast_possible_truncation)]
-                return Some((f * 1_000.0) as i64);
-            }
-            // Handle yearless BSD syslog strings around `received_ms` directly.
-            if let Some(ms) = parse_bsd_syslog_ms(t, received_ms) {
-                return Some(ms);
-            }
-            let (recv_year, _, _) = civil_from_days(received_ms.div_euclid(86_400_000));
-            parse_timestamp_ns(t.as_bytes(), recv_year).map(|ns| (ns / 1_000_000).cast_signed())
-        }
+        Value::String(s) => parse_str_to_epoch_ms(s, received_ms),
         _ => None,
     }
+}
+
+pub(super) fn parse_str_to_epoch_ms(s: &str, received_ms: i64) -> Option<i64> {
+    let t = s.trim();
+    if let Ok(i) = t.parse::<i64>() {
+        return Some(i);
+    }
+    if t.contains('.')
+        && let Ok(f) = t.parse::<f64>()
+        && f.is_finite()
+        && f > 1e8
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        return Some((f * 1_000.0) as i64);
+    }
+    // Handle yearless BSD syslog strings around `received_ms` directly.
+    if let Some(ms) = parse_bsd_syslog_ms(t, received_ms) {
+        return Some(ms);
+    }
+    let (recv_year, _, _) = civil_from_days(received_ms.div_euclid(86_400_000));
+    parse_timestamp_ns(t.as_bytes(), recv_year).map(|ns| (ns / 1_000_000).cast_signed())
 }
 
 pub(super) fn parse_bsd_syslog_ms(s: &str, received_ms: i64) -> Option<i64> {
@@ -172,7 +174,7 @@ pub(super) fn parse_bsd_syslog_ms(s: &str, received_ms: i64) -> Option<i64> {
     resolve_yearless_date_ms(month, day, hour, minute, second, 0, 0, received_ms)
 }
 
-pub(super) const fn epoch_to_unix_ns(raw: i64) -> u64 {
+pub(crate) const fn epoch_to_unix_ns(raw: i64) -> u64 {
     let u = raw.cast_unsigned();
     if u > 100_000_000_000_000_000 {
         // Already nanoseconds
@@ -221,43 +223,55 @@ pub(super) fn value_to_status(v: &Value) -> Option<String> {
 }
 
 pub(super) fn normalize_status_str(raw: &str) -> String {
-    let s = raw.trim().to_ascii_lowercase();
-    match s.as_str() {
-        "emerg" | "emergency" | "fatal" | "panic" | "f" | "0" => "emergency".to_owned(),
-        "alert" | "a" | "1" => "alert".to_owned(),
-        "crit" | "critical" | "severe" | "c" | "2" => "critical".to_owned(),
-        "err" | "error" | "e" | "3" => "error".to_owned(),
-        "warn" | "warning" | "w" | "4" => "warn".to_owned(),
-        "notice" | "note" | "n" | "5" => "notice".to_owned(),
-        "info" | "information" | "informational" | "log" | "i" | "6" => "info".to_owned(),
-        "debug" | "trace" | "verbose" | "d" | "7" => "debug".to_owned(),
-        "ok" | "success" | "o" | "s" => "ok".to_owned(),
-        _ => {
-            if s.starts_with("err") {
-                "error".to_owned()
-            } else if s.starts_with("warn") {
-                "warn".to_owned()
-            } else if s.starts_with("crit") || s.starts_with("sev") {
-                "critical".to_owned()
-            } else if s.starts_with("emerg") || s.starts_with("fatal") {
-                "emergency".to_owned()
-            } else if s.starts_with("alert") || s.starts_with("audit") {
-                "alert".to_owned()
-            } else if s.starts_with("info") {
-                "info".to_owned()
-            } else if s.starts_with("debug")
-                || s.starts_with("dbg")
-                || s.starts_with("diag")
-                || s.starts_with("trac")
-            {
-                "debug".to_owned()
-            } else if s.starts_with("ok") || s.starts_with("sec") || s.starts_with("sys") {
-                "ok".to_owned()
-            } else {
-                // Datadog status-remapper falls back to "info" for unrecognized status values.
-                "info".to_owned()
-            }
+    normalize_status_static(raw).to_owned()
+}
+
+pub(super) fn normalize_status_static(raw: &str) -> &'static str {
+    let trimmed = raw.trim().as_bytes();
+    let mut stack = [0u8; 16];
+    let len = trimmed.len().min(stack.len());
+    for (dst, &src) in stack[..len].iter_mut().zip(&trimmed[..len]) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let prefix = &stack[..len];
+    if trimmed.len() <= stack.len() {
+        match prefix {
+            b"emerg" | b"emergency" | b"fatal" | b"panic" | b"f" | b"0" => return "emergency",
+            b"alert" | b"a" | b"1" => return "alert",
+            b"crit" | b"critical" | b"severe" | b"c" | b"2" => return "critical",
+            b"err" | b"error" | b"e" | b"3" => return "error",
+            b"warn" | b"warning" | b"w" | b"4" => return "warn",
+            b"notice" | b"note" | b"n" | b"5" => return "notice",
+            b"info" | b"information" | b"informational" | b"log" | b"i" | b"6" => return "info",
+            b"debug" | b"trace" | b"verbose" | b"d" | b"7" => return "debug",
+            b"ok" | b"success" | b"o" | b"s" => return "ok",
+            _ => {}
         }
+    }
+    if prefix.starts_with(b"err") {
+        "error"
+    } else if prefix.starts_with(b"warn") {
+        "warn"
+    } else if prefix.starts_with(b"crit") || prefix.starts_with(b"sev") {
+        "critical"
+    } else if prefix.starts_with(b"emerg") || prefix.starts_with(b"fatal") {
+        "emergency"
+    } else if prefix.starts_with(b"alert") || prefix.starts_with(b"audit") {
+        "alert"
+    } else if prefix.starts_with(b"info") {
+        "info"
+    } else if prefix.starts_with(b"debug")
+        || prefix.starts_with(b"dbg")
+        || prefix.starts_with(b"diag")
+        || prefix.starts_with(b"trac")
+    {
+        "debug"
+    } else if prefix.starts_with(b"ok") || prefix.starts_with(b"sec") || prefix.starts_with(b"sys")
+    {
+        "ok"
+    } else {
+        // Datadog status-remapper falls back to "info" for unrecognized status values.
+        "info"
     }
 }
 

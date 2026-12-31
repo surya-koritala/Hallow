@@ -5,7 +5,8 @@
 //! - Two logs have the same pattern if their words are the same. Numbers, ids, addresses and times do
 //!   not count. The service, the level, a status, an outcome and the names of the fields do.
 //! - Another word makes another pattern, until there are [`MAX_VARIANTS`] of them that are alike.
-//!   After that the word is one that changes all the time, like the name of a user.
+//!   After that the word is one that changes, like the name of a user. It is still news where a word
+//!   is seldom new: a log with it is sent.
 //! - Each process decides by itself, and only while the archive takes what it gets.
 
 use crate::cold::ArchiveProof;
@@ -21,11 +22,17 @@ use crate::pipeline::utf8_floor_boundary;
 use crate::wire::LogRecordView;
 use std::borrow::Cow;
 use std::collections::{HashMap, hash_map};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 /// So many patterns may be alike before a word in which they differ no longer counts.
 const MAX_VARIANTS: usize = 16;
+/// A pattern remembers the words of so many places that change, and so many words for each.
+const MAX_PLACES: usize = 16;
+const MAX_WORDS: u32 = 96;
+/// A word is news where fewer than one of so many logs had a new one.
+const SELDOM: u64 = 32;
 /// Longer logs are always new.
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// The console shows this much of a log.
@@ -537,6 +544,84 @@ impl Run {
     }
 }
 
+/// The words that came at one place of a pattern, where they change.
+#[derive(Debug)]
+struct Place {
+    at: usize,
+    count: AtomicU32,
+    /// Parts of their hashes, each at the first free place from where it belongs. 0 is free.
+    words: [AtomicU32; 128],
+}
+
+impl Place {
+    fn new(at: usize) -> Self {
+        Self {
+            at,
+            count: AtomicU32::new(0),
+            words: [const { AtomicU32::new(0) }; 128],
+        }
+    }
+
+    /// Whether there are so many that another one says nothing.
+    fn is_full(&self) -> bool {
+        self.count.load(Relaxed) >= MAX_WORDS
+    }
+
+    /// Where a word is, or where it can be put.
+    #[allow(clippy::cast_possible_truncation)]
+    fn find(&self, word: u64) -> Result<(), (&AtomicU32, u32)> {
+        let part = (word >> 32) as u32 | 1;
+        let mut at = word as usize % self.words.len();
+        loop {
+            match self.words[at].load(Relaxed) {
+                0 => return Err((&self.words[at], part)),
+                same if same == part => return Ok(()),
+                _ => at = (at + 1) % self.words.len(),
+            }
+        }
+    }
+
+    /// Returns whether the word is one more.
+    fn add(&self, word: u64) -> bool {
+        let Err((free, part)) = self.find(word) else {
+            return false;
+        };
+        free.store(part, Relaxed);
+        self.count.fetch_add(1, Relaxed);
+        true
+    }
+}
+
+/// The places of a pattern whose words change. Sessions look at them without a lock, and only change
+/// them with the lock of the table.
+#[derive(Debug, Default)]
+struct Places(Vec<Place>);
+
+impl Places {
+    /// Whether all words of a log came before, or are at places where that says nothing.
+    #[inline]
+    fn know(&self, words: &[u64]) -> bool {
+        let mut places = self.0.iter();
+        places.all(|place| place.is_full() || place.find(words[place.at]).is_ok())
+    }
+
+    /// Remember the words of a log. Returns whether one is news, after `logs` of the pattern.
+    fn learn(&self, words: &[u64], logs: u64) -> bool {
+        let mut news = false;
+        for place in self.0.iter().filter(|place| !place.is_full()) {
+            let before = u64::from(place.count.load(Relaxed));
+            news |= place.add(words[place.at]) && logs >= SELDOM * before;
+        }
+        news
+    }
+
+    /// The same places without their words, and then those in `more`.
+    fn and(&self, more: impl Iterator<Item = usize>) -> Self {
+        let places = self.0.iter().map(|place| place.at).chain(more);
+        Self(places.take(MAX_PLACES).map(Place::new).collect())
+    }
+}
+
 /// A pattern and its place in the table.
 #[derive(Debug)]
 struct Slot {
@@ -546,6 +631,7 @@ struct Slot {
     pattern: u64,
     head: Head,
     words: [u64; MAX_LOG_TOKENS],
+    changing: Option<Arc<Places>>,
     run: Run,
     /// All logs of this pattern so far, and those of them that were sent.
     total: u64,
@@ -575,6 +661,7 @@ impl Slot {
                 first: [0; 3],
             },
             words: [0; MAX_LOG_TOKENS],
+            changing: None,
             run: Run {
                 count: 0,
                 due: 0,
@@ -766,11 +853,27 @@ impl PatternTable {
             && let Some(at) = best
         {
             let slot = &mut self.slots[at as usize];
-            for (pattern, word) in slot.words.iter_mut().zip(words) {
+            let mut changing = Vec::new();
+            for (at, (pattern, word)) in slot.words.iter_mut().zip(words).enumerate() {
                 if pattern != word {
+                    changing.push((at, *pattern));
                     *pattern = WILDCARD_HASH;
                 }
             }
+            let known = slot.changing.take().unwrap_or_default();
+            let places = known.and(changing.iter().map(|(at, _)| *at));
+            for (old, new) in known.0.iter().zip(&places.0) {
+                for (from, to) in old.words.iter().zip(&new.words) {
+                    to.store(from.load(Relaxed), Relaxed);
+                }
+                new.count.store(old.count.load(Relaxed), Relaxed);
+            }
+            for (at, word) in changing {
+                if let Some(place) = places.0.iter().find(|place| place.at == at) {
+                    place.add(word);
+                }
+            }
+            slot.changing = Some(Arc::new(places));
             // (this log has a word that none before it had)
             slot.run.due = slot.run.count + 1;
             self.touch(at);
@@ -966,6 +1069,7 @@ const NOWHERE: usize = usize::MAX;
 struct Entry {
     head: Head,
     words: Vec<u64>,
+    changing: Option<Arc<Places>>,
     slot: u32,
     id: u64,
     /// The pattern lost its place.
@@ -979,6 +1083,8 @@ struct Entry {
     more: u64,
     counted: u64,
     was_sent: bool,
+    /// One was sent for a word in it.
+    had_news: bool,
     hash: u64,
     /// The next entry with the same place in `Known::first`.
     next: usize,
@@ -1023,12 +1129,14 @@ impl Known {
             });
             if let Some(at) = known {
                 self.entries[at].words.copy_from_slice(pattern.words());
+                self.entries[at].changing.clone_from(&pattern.changing);
                 continue;
             }
             let at = self.entries.len();
             self.entries.push(Entry {
                 head: pattern.head,
                 words: pattern.words().to_vec(),
+                changing: pattern.changing.clone(),
                 slot,
                 id: pattern.id,
                 is_gone: false,
@@ -1038,6 +1146,7 @@ impl Known {
                 more: 0,
                 counted: 0,
                 was_sent: false,
+                had_news: false,
                 hash,
                 next: NOWHERE,
             });
@@ -1150,6 +1259,7 @@ impl Session {
         if let Some(at) = found
             && let entry = &mut known.entries[at]
             && entry.left > 0
+            && (entry.is_bad || entry.changing.as_ref().is_none_or(|all| all.know(words)))
         {
             entry.left -= 1;
             entry.more += 1;
@@ -1206,7 +1316,18 @@ impl Session {
             entry.left = u64::MAX;
             return Seen::New;
         }
+        let mut is_news = false;
+        if let Some(all) = &slot.changing {
+            is_news = all.learn(known.key.words(), slot.total);
+            entry.had_news |= is_news;
+            let is_same = |own: &Arc<Places>| Arc::ptr_eq(own, all);
+            if !entry.changing.as_ref().is_some_and(is_same) {
+                entry.changing = Some(Arc::clone(all));
+                entry.words.copy_from_slice(slot.words());
+            }
+        }
         let seen = match slot.run.look(self.now_ns, quiet_ns) {
+            None if is_news => Seen::New,
             None => Seen::Repeat,
             Some((1, _)) => Seen::New,
             Some((count, jump)) => Seen::Again(Again {
@@ -1241,12 +1362,16 @@ impl Drop for Session {
                     slot.run.due = slot.run.count + 1;
                     slot.sent = slot.sent.saturating_sub(1);
                 }
+                if entry.had_news {
+                    let all = slot.changing.as_ref();
+                    slot.changing = all.map(|all| Arc::new(all.and(std::iter::empty())));
+                }
             } else {
                 slot.run.add(more, self.now_ns);
                 slot.total += more;
                 slot.sent += if entry.is_bad { more } else { 0 };
             }
-            (entry.is_held, entry.was_sent) = (false, false);
+            (entry.is_held, entry.was_sent, entry.had_news) = (false, false, false);
             (entry.left, entry.more, entry.counted) = (0, 0, 0);
         }
         let mut idle = lock(&self.patterns.idle);
@@ -1336,6 +1461,52 @@ mod tests {
         ] {
             assert!(alike(text_of(one, &none), text_of(other, &none)), "{other}");
         }
+    }
+
+    /// Another word without digits for each number.
+    fn name(number: u32) -> String {
+        let letter = |digit: u8| char::from(digit - b'0' + b'g');
+        number.to_string().bytes().map(letter).collect()
+    }
+
+    #[test]
+    fn a_word_is_news_where_words_are_seldom_new() {
+        let patterns = patterns(&LogsConfig::default(), 1);
+        let mut look = Look::new(&patterns);
+        let module = |name: &str| format!("kernel: loaded the module {name} on this node");
+        for i in 0..2_000 {
+            look.see(9, &module(&name(i % 20)));
+        }
+        assert_eq!(look.see(9, &module(&name(19))), Seen::Repeat);
+        assert_eq!(look.see(9, &module("broken")), Seen::New);
+        assert_eq!(look.see(9, &module("broken")), Seen::Repeat);
+
+        // Each of these users comes for the first time, and that is not news.
+        let login = |user: u32| format!("the front door let in {} at night", name(user));
+        for user in 0..2_000 {
+            look.see(9, &login(user));
+        }
+        let sent = |user: &u32| look.see(9, &login(*user)) != Seen::Repeat;
+        assert_eq!((2_000..3_000).filter(sent).count(), 0);
+    }
+
+    #[test]
+    fn a_new_word_in_a_refused_request_is_news_again() {
+        let patterns = patterns(&LogsConfig::default(), 1);
+        let module = |name: &str| format!("kernel: loaded the module {name} on this node");
+        let mut look = Look::new(&patterns);
+        for i in 0..2_000 {
+            look.see(9, &module(&name(i % 20)));
+        }
+        drop(look);
+        let mut refused = Look(Session::new(&patterns, 13, true));
+        assert_eq!(refused.see(9, &module("broken")), Seen::New);
+        assert_eq!(refused.see(9, &module("broken")), Seen::Repeat);
+        drop(refused);
+        let mut again = Look::new(&patterns);
+        assert_ne!(again.see(9, &module(&name(19))), Seen::Repeat);
+        assert_eq!(again.see(9, &module("broken")), Seen::New);
+        assert_eq!(again.see(9, &module("broken")), Seen::Repeat);
     }
 
     #[test]

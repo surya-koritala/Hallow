@@ -17,20 +17,24 @@ mod event;
 mod gate;
 pub mod grok;
 mod kind;
+mod plan;
 mod query;
 mod report;
 mod steps;
 mod values;
 mod web;
 
-use crate::destinations::fields::LogFields;
+use crate::destinations::fields::{LogFields, SyslogHeader};
+use crate::direct_path::FastOut;
 use crate::logs::{hash_bytes, mix64, tokenize_log_body};
-use crate::tape::{EventTape, FieldValue};
+use crate::tape::{EventTape, FieldValue, TapeEvent};
 pub use definition::*;
 use detect::{Detector, Found, MAX_HITS, Scratch};
 pub use event::ParsedLogEvent;
 use kind::{LogType, Marks};
 use memchr::memmem;
+pub(crate) use plan::{DirectFormMode, DirectLogMeta, DirectPii};
+use plan::{DirectReadyPlan, DirectRouteOutcome, ExecOpts, PlanCache, PlanExec};
 pub use report::LogTypesReport;
 pub(crate) use report::log_types_json;
 use serde::Deserialize;
@@ -41,7 +45,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use steps::ExecTrack;
-use values::epoch_to_unix_ns;
+pub(crate) use values::epoch_to_unix_ns;
 
 /// How many shapes of logs one worker remembers.
 const SHAPES: usize = 4_096;
@@ -58,6 +62,13 @@ const MAX_KEPT_MSG_BYTES: usize = 64 * 1024;
 /// How many names one worker remembers, and how long they can be.
 const NAMES: usize = 256;
 const MAX_NAME_BYTES: usize = 256;
+
+/// Largest file path or attribute record cached in [`LogShapeCache`].
+const MAX_FILE_PATH_BYTES: usize = 1024;
+const MAX_RECORD_CACHE_BYTES: usize = 4096;
+
+/// Monotonic id for each compiled [`LogTypeRegistry`] so reused caches detect settings reloads.
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Fields that say what type a log is of. Its steps must still fit.
 const NAMED_IN: [&[u8]; 5] = [
@@ -155,6 +166,8 @@ struct RecentType {
 /// What one worker remembers from log to log.
 #[derive(Debug)]
 pub struct LogShapeCache {
+    /// Registry id this cache was populated for (`0` until bound).
+    registry_id: u64,
     cap: usize,
     entries: HashMap<u64, Known>,
     order: VecDeque<u64>,
@@ -165,8 +178,11 @@ pub struct LogShapeCache {
     is_skipped: bool,
     /// The file of the last log, and the type that its name says.
     file: (Vec<u8>, Option<usize>),
-    /// Names of services and programs, and whether each is also that of a type.
-    names: Vec<(Vec<u8>, bool)>,
+    /// Last two names looked up in `type_named_cached` (e.g. `app_name` and `service`).
+    last_type_names: [(Vec<u8>, Option<usize>); 2],
+    last_type_next: u8,
+    /// Names of services and programs, and the type number each names (if any).
+    names: Vec<(Vec<u8>, Option<usize>)>,
     /// The attributes of the last log, and whether they name a type.
     record: (Vec<u8>, bool),
     scratch: Scratch,
@@ -176,6 +192,8 @@ pub struct LogShapeCache {
     start: ParsedLogEvent,
     /// Reusable dot-joined field path buffer for `apply_to_tape`.
     path: String,
+    /// Per-layout compiled plans and fast layout routes.
+    plans: PlanCache,
     counts: Counts,
 }
 
@@ -190,6 +208,7 @@ impl LogShapeCache {
     #[must_use]
     pub fn with_capacity(cap: usize) -> Self {
         Self {
+            registry_id: 0,
             cap: cap.max(1),
             entries: HashMap::new(),
             order: VecDeque::new(),
@@ -197,15 +216,28 @@ impl LogShapeCache {
             no_type: HashMap::new(),
             is_skipped: false,
             file: (Vec::new(), None),
-            names: vec![(Vec::new(), false); NAMES],
+            last_type_names: [(Vec::new(), None), (Vec::new(), None)],
+            last_type_next: 0,
+            names: vec![(Vec::new(), None); NAMES],
             record: (Vec::new(), false),
             scratch: Scratch::default(),
             event: empty_event(),
             trial: empty_event(),
             start: empty_event(),
             path: String::new(),
+            plans: PlanCache::default(),
             counts: Counts::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_plans_disabled(&mut self, disabled: bool) {
+        self.plans.disabled = disabled;
+    }
+
+    #[cfg(test)]
+    pub(super) const fn plan_hits(&self) -> u64 {
+        self.plans.plan_hits
     }
 
     fn insert(&mut self, shape: u64, known: Known) {
@@ -228,7 +260,7 @@ impl LogShapeCache {
         texts: [u32; MAX_HITS],
         texts_len: u8,
     ) {
-        if texts_len == 0 {
+        if texts_len == 0 || service.len() > MAX_NAME_BYTES {
             return;
         }
         let slice = &texts[..usize::from(texts_len)];
@@ -266,6 +298,95 @@ impl LogShapeCache {
     pub fn clear(&mut self) {
         *self = Self::with_capacity(self.cap);
     }
+
+    /// Ensures this cache was populated for `id`; clears stale plans and type indices on reload.
+    #[inline]
+    fn sync_registry(&mut self, id: u64) {
+        if self.registry_id != id {
+            self.reset_for_registry(id);
+        }
+    }
+
+    #[cold]
+    fn reset_for_registry(&mut self, id: u64) {
+        if self.registry_id != 0 {
+            #[cfg(test)]
+            let disabled = self.plans.disabled;
+            self.clear();
+            #[cfg(test)]
+            {
+                self.plans.disabled = disabled;
+            }
+        }
+        self.registry_id = id;
+    }
+
+    #[inline]
+    pub(crate) fn prepare_direct(
+        &mut self,
+        dp: &DirectReadyPlan,
+        orig_body: &[u8],
+        orig_service: &[u8],
+        incoming_count: usize,
+    ) -> Option<DirectLogMeta> {
+        self.plans
+            .prepare_direct(dp, orig_body, orig_service, incoming_count)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_direct_fields(
+        &mut self,
+        dp: &DirectReadyPlan,
+        form: DirectFormMode,
+        orig_body: &[u8],
+        orig_service: &[u8],
+        incoming_syslog: Option<&SyslogHeader<'_>>,
+        incoming_list: &[(&[u8], &[u8])],
+        pii: Option<&mut DirectPii<'_>>,
+        out: &mut FastOut<'_>,
+        splunk_host: &mut Vec<u8>,
+    ) {
+        self.plans.write_direct_fields(
+            dp,
+            form,
+            orig_body,
+            orig_service,
+            incoming_syslog,
+            incoming_list,
+            pii,
+            out,
+            splunk_host,
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DirectHitKind {
+    Named,
+    Route,
+    Remembered,
+    Recent {
+        recent_idx: usize,
+        shape: u64,
+        marker: usize,
+    },
+}
+
+/// Phase-1 result from [`LogTypeRegistry::eval_direct`], ready for direct zero-tape emission.
+pub(crate) struct DirectMatched {
+    pub(crate) plan: DirectReadyPlan,
+    hit: DirectHitKind,
+}
+
+/// Outcome of trying to evaluate log types directly without loading an [`EventTape`].
+pub(crate) enum DirectEval {
+    /// Matched a compiled plan on a plain body; commit via [`LogTypeRegistry::commit_direct`].
+    Matched(DirectMatched),
+    /// Definitively not a known type (or unclear); counters already updated.
+    NotMatched,
+    /// Needs the tape path (non-plain body, unseen shape needing `compare`, or fallback plan).
+    Fallback,
 }
 
 /// How many logs of each kind there were.
@@ -382,6 +503,7 @@ fn text_score(found: &Found) -> u32 {
 /// All log types that are looked for.
 #[derive(Debug, Default)]
 pub struct LogTypeRegistry {
+    id: u64,
     settings: LogTypesConfig,
     enabled: bool,
     replace_body: bool,
@@ -481,6 +603,7 @@ impl LogTypeRegistry {
             }
         }
         Ok(Self {
+            id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
             settings: LogTypesConfig::default(),
             enabled: true,
             replace_body: false,
@@ -497,6 +620,12 @@ impl LogTypeRegistry {
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Whether a matched log's body is replaced with its parsed message.
+    #[inline]
+    pub(crate) const fn replace_body(&self) -> bool {
+        self.replace_body
     }
 
     /// How many types are looked for.
@@ -611,6 +740,7 @@ impl LogTypeRegistry {
         received_ms: i64,
         cache: &mut LogShapeCache,
     ) -> Option<(&str, ParsedLogEvent)> {
+        cache.sync_registry(self.id);
         let named = hint.and_then(|name| self.type_named(name));
         let found = self.detect(named, [None; 4], service, text, received_ms, cache);
         self.flush_counts(cache);
@@ -633,6 +763,9 @@ impl LogTypeRegistry {
 
     /// Adds what a worker counted to the counts of all.
     pub(crate) fn flush_counts(&self, cache: &mut LogShapeCache) {
+        if cache.registry_id != self.id {
+            return;
+        }
         let counts = &mut cache.counts;
         let all = &self.counters;
         let add = |total: &AtomicU64, count: &mut u64| {
@@ -660,6 +793,7 @@ impl LogTypeRegistry {
         text: &[u8],
         cache: &mut LogShapeCache,
     ) -> bool {
+        cache.sync_registry(self.id);
         let may = self.is_name(service, cache)
             || self.has_name(fields, cache)
             || self.detector.may_find(text);
@@ -667,26 +801,58 @@ impl LogTypeRegistry {
         may
     }
 
-    /// Whether a type has this name.
-    fn is_name(&self, name: &[u8], cache: &mut LogShapeCache) -> bool {
-        let is_name =
-            |name| std::str::from_utf8(name).is_ok_and(|name| self.type_named(name).is_some());
-        if name.is_empty() || name.len() > MAX_NAME_BYTES {
-            return is_name(name);
+    /// Cached lookup of a type name from raw bytes (avoids per-log `HashMap` `SipHash` lookup).
+    #[inline]
+    fn type_named_cached(&self, name: &[u8], cache: &mut LogShapeCache) -> Option<usize> {
+        if name.is_empty() {
+            return None;
+        }
+        if cache.last_type_names[0].0.as_slice() == name {
+            return cache.last_type_names[0].1;
+        }
+        if cache.last_type_names[1].0.as_slice() == name {
+            return cache.last_type_names[1].1;
+        }
+        self.type_named_cached_slow(name, cache)
+    }
+
+    #[cold]
+    fn type_named_cached_slow(&self, name: &[u8], cache: &mut LogShapeCache) -> Option<usize> {
+        let lookup = |raw: &[u8]| {
+            std::str::from_utf8(raw)
+                .ok()
+                .and_then(|s| self.type_named(s))
+        };
+        if name.len() > MAX_NAME_BYTES {
+            return lookup(name);
         }
         let place = usize::try_from(hash_bytes(name) % NAMES as u64).unwrap_or(0);
-        let (known, known_is) = &mut cache.names[place];
-        if known != name {
-            *known_is = is_name(name);
+        let (known, known_idx) = &mut cache.names[place];
+        if known.as_slice() != name {
+            *known_idx = lookup(name);
             known.clear();
             known.extend_from_slice(name);
         }
-        *known_is
+        let ans = *known_idx;
+        let slot = usize::from(cache.last_type_next & 1);
+        cache.last_type_next = cache.last_type_next.wrapping_add(1);
+        cache.last_type_names[slot].0.clear();
+        cache.last_type_names[slot].0.extend_from_slice(name);
+        cache.last_type_names[slot].1 = ans;
+        ans
+    }
+
+    /// Whether a type has this name.
+    #[inline]
+    fn is_name(&self, name: &[u8], cache: &mut LogShapeCache) -> bool {
+        self.type_named_cached(name, cache).is_some()
     }
 
     /// Whether a field may name the type of a log or what wrote it.
     fn has_name(&self, fields: &LogFields<'_>, cache: &mut LogShapeCache) -> bool {
-        let is_record = fields.list.is_empty() && fields.syslog.is_none();
+        let is_record = fields.list.is_empty()
+            && fields.syslog.is_none()
+            && fields.record.len() <= MAX_RECORD_CACHE_BYTES;
         if is_record && cache.record.0 == fields.record {
             return cache.record.1;
         }
@@ -960,8 +1126,310 @@ impl LogTypeRegistry {
         }
     }
 
+    fn record_seen(&self, cache: &mut LogShapeCache, number: usize) {
+        cache.counts.seen.resize(self.seen.len(), 0);
+        cache.counts.seen[number] += 1;
+    }
+
+    /// Evaluate log types directly on raw body bytes without loading an [`EventTape`].
+    /// On [`DirectEval::Fallback`] or [`DirectEval::Matched`], no metrics counters are mutated yet
+    /// so falling back to the tape path has zero side effects.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) fn eval_direct(
+        &self,
+        service: &[u8],
+        body: &[u8],
+        syslog: Option<&SyslogHeader<'_>>,
+        list: &[(&[u8], &[u8])],
+        received_ms: i64,
+        cache: &mut LogShapeCache,
+    ) -> DirectEval {
+        cache.sync_registry(self.id);
+        let (named, written_by, of_service) = if list.is_empty() {
+            let app = syslog.and_then(|h| h.app);
+            if app == Some(service) {
+                let idx = self.type_named_cached(service, cache);
+                (None, [None, idx, None, None], None)
+            } else {
+                let app_idx = app.and_then(|a| self.type_named_cached(a, cache));
+                let svc_idx = self.type_named_cached(service, cache);
+                (None, [None, app_idx, None, None], svc_idx)
+            }
+        } else {
+            let named_val = NAMED_IN.iter().find_map(|wanted| {
+                list.iter()
+                    .find(|&&(k, _)| k == *wanted)
+                    .map(|&(_, v)| v)
+                    .filter(|v| std::str::from_utf8(v).is_ok())
+            });
+            let named = named_val.and_then(|v| self.type_named_cached(v, cache));
+            let mut written_by = [None; 4];
+            for (slot, wanted) in written_by.iter_mut().zip(WRITTEN_BY) {
+                let val = list
+                    .iter()
+                    .find(|&&(k, _)| k == wanted)
+                    .map(|&(_, v)| v)
+                    .or_else(|| {
+                        if wanted == b"app_name" {
+                            syslog.and_then(|h| h.app)
+                        } else {
+                            None
+                        }
+                    });
+                *slot = val.and_then(|v| self.type_named_cached(v, cache));
+            }
+            if let Some(path) = list
+                .iter()
+                .find(|&&(k, _)| k == b"log.file.path")
+                .and_then(|&(_, v)| std::str::from_utf8(v).ok())
+            {
+                written_by[3] = if path.len() <= MAX_FILE_PATH_BYTES {
+                    if cache.file.0 != path.as_bytes() {
+                        cache.file.0.clear();
+                        cache.file.0.extend_from_slice(path.as_bytes());
+                        cache.file.1 = self.type_of_file(path);
+                    }
+                    cache.file.1
+                } else {
+                    self.type_of_file(path)
+                };
+            }
+            let of_service = self.type_named_cached(service, cache);
+            (named, written_by, of_service)
+        };
+
+        if let Some(number) = named {
+            let opts = ExecOpts {
+                allow_unmatched_json: true,
+                require_specific: false,
+                require_recent_form: false,
+                replace_body: false,
+            };
+            match cache.plans.try_eval_for_type_direct(
+                number,
+                &self.types[number],
+                false,
+                None,
+                opts,
+                body,
+                service,
+                received_ms,
+            ) {
+                Ok(plan) => {
+                    return DirectEval::Matched(DirectMatched {
+                        plan,
+                        hit: DirectHitKind::Named,
+                    });
+                }
+                Err(PlanExec::NotMatched) => {}
+                Err(PlanExec::Fallback | PlanExec::Applied) => return DirectEval::Fallback,
+            }
+        }
+
+        for number in written_by.into_iter().chain([of_service]).flatten() {
+            let opts = ExecOpts {
+                allow_unmatched_json: false,
+                require_specific: true,
+                require_recent_form: false,
+                replace_body: false,
+            };
+            match cache.plans.try_eval_for_type_direct(
+                number,
+                &self.types[number],
+                true,
+                None,
+                opts,
+                body,
+                service,
+                received_ms,
+            ) {
+                Ok(plan) => {
+                    return DirectEval::Matched(DirectMatched {
+                        plan,
+                        hit: DirectHitKind::Named,
+                    });
+                }
+                Err(PlanExec::NotMatched) => {}
+                Err(PlanExec::Fallback | PlanExec::Applied) => return DirectEval::Fallback,
+            }
+        }
+
+        // Try compiled layout routes before calling `detector.may_find`: every route requires
+        // a positive-weight unique marker present in `body`, so a hit guarantees `may_find`.
+        match cache.plans.try_eval_route_direct(
+            &self.types,
+            &self.detector,
+            body,
+            service,
+            received_ms,
+        ) {
+            DirectRouteOutcome::Hit(plan) => {
+                return DirectEval::Matched(DirectMatched {
+                    plan,
+                    hit: DirectHitKind::Route,
+                });
+            }
+            DirectRouteOutcome::Fallback => return DirectEval::Fallback,
+            DirectRouteOutcome::Miss => {}
+        }
+
+        if !self.detector.may_find(body) {
+            cache.counts.unknown += 1;
+            return DirectEval::NotMatched;
+        }
+
+        let shape = log_shape_id(service, body);
+        match cache.entries.get(&shape).copied() {
+            Some(Known::Unknown) => {
+                cache.counts.unknown += 1;
+                return DirectEval::NotMatched;
+            }
+            Some(Known::Unclear) => {
+                if std::str::from_utf8(body).is_err() {
+                    return DirectEval::Fallback;
+                }
+                cache.counts.unclear += 1;
+                return DirectEval::NotMatched;
+            }
+            Some(Known::Type(number, marker)) => {
+                let marker_ok = marker
+                    .and_then(|m| self.detector.text(m))
+                    .is_none_or(|m| memmem::find(body, m.as_bytes()).is_some());
+                if marker_ok {
+                    let opts = ExecOpts {
+                        allow_unmatched_json: false,
+                        require_specific: false,
+                        require_recent_form: false,
+                        replace_body: false,
+                    };
+                    if let Ok(plan) = cache.plans.try_eval_for_type_direct(
+                        number,
+                        &self.types[number],
+                        false,
+                        None,
+                        opts,
+                        body,
+                        service,
+                        received_ms,
+                    ) {
+                        return DirectEval::Matched(DirectMatched {
+                            plan,
+                            hit: DirectHitKind::Remembered,
+                        });
+                    }
+                }
+                return DirectEval::Fallback;
+            }
+            None => {}
+        }
+
+        let Some(is_json) = plan::first_non_ws_is_brace(body) else {
+            return DirectEval::Fallback;
+        };
+        for idx in 0..cache.recent.len() {
+            let (type_idx, texts, texts_len) = {
+                let recent = &cache.recent[idx];
+                if recent.is_json != is_json || recent.service.as_slice() != service {
+                    continue;
+                }
+                (recent.type_idx, recent.texts, recent.texts_len)
+            };
+            let slice = &texts[..usize::from(texts_len)];
+            if slice.is_empty()
+                || !slice.iter().all(|&id| {
+                    self.detector
+                        .text(id as usize)
+                        .is_some_and(|needle| memmem::find(body, needle.as_bytes()).is_some())
+                })
+            {
+                continue;
+            }
+            let unique_marker = slice
+                .iter()
+                .map(|&id| id as usize)
+                .find(|&id| self.detector.is_unique(id));
+            let opts = ExecOpts {
+                allow_unmatched_json: false,
+                require_specific: false,
+                require_recent_form: true,
+                replace_body: false,
+            };
+            match cache.plans.try_eval_for_type_direct(
+                type_idx,
+                &self.types[type_idx],
+                false,
+                unique_marker.map(|m| (m, texts, texts_len)),
+                opts,
+                body,
+                service,
+                received_ms,
+            ) {
+                Ok(plan) => {
+                    return DirectEval::Matched(DirectMatched {
+                        plan,
+                        hit: DirectHitKind::Recent {
+                            recent_idx: idx,
+                            shape,
+                            marker: texts[0] as usize,
+                        },
+                    });
+                }
+                Err(PlanExec::NotMatched) => {}
+                Err(PlanExec::Fallback | PlanExec::Applied) => return DirectEval::Fallback,
+            }
+        }
+        DirectEval::Fallback
+    }
+
+    /// Commit caches and counters for an accepted [`DirectMatched`] result.
+    pub(crate) fn commit_direct(
+        &self,
+        matched: &DirectMatched,
+        service: &[u8],
+        body: &[u8],
+        cache: &mut LogShapeCache,
+    ) {
+        if cache.registry_id != self.id {
+            cache.sync_registry(self.id);
+            return;
+        }
+        let number = matched.plan.type_idx;
+        cache.plans.commit_direct_plan(
+            &matched.plan,
+            &self.types[number],
+            &self.detector,
+            service,
+            body,
+        );
+        match matched.hit {
+            DirectHitKind::Named => cache.counts.named += 1,
+            DirectHitKind::Route => {
+                if cache.recent.first().is_some_and(|r| r.type_idx != number)
+                    && let Some(pos) = cache.recent.iter().position(|r| r.type_idx == number)
+                {
+                    cache.recent[..=pos].rotate_right(1);
+                }
+                cache.counts.remembered += 1;
+            }
+            DirectHitKind::Remembered => cache.counts.remembered += 1,
+            DirectHitKind::Recent {
+                recent_idx,
+                shape,
+                marker,
+            } => {
+                if recent_idx < cache.recent.len() {
+                    cache.recent[..=recent_idx].rotate_right(1);
+                }
+                cache.insert(shape, Known::Type(number, Some(marker)));
+                cache.counts.remembered += 1;
+            }
+        }
+        self.record_seen(cache, number);
+    }
+
     /// Finds the type of a log and adds the fields that its text has. Fields that the log came
     /// with stay as they are, and so does a log of no known type.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_to_tape(
         &self,
         tape: &mut EventTape,
@@ -969,36 +1437,393 @@ impl LogTypeRegistry {
         received_ms: i64,
         cache: &mut LogShapeCache,
     ) -> bool {
+        cache.sync_registry(self.id);
         let Some(meta) = tape.event(event).copied() else {
             return false;
         };
-        let Some(text) = tape.str_slice(meta.body) else {
-            cache.counts.unknown += 1;
-            return false;
-        };
-        let field = |name: &[u8]| std::str::from_utf8(tape.get_str(event, name)?).ok();
-        let (mut named, mut written_by) = (None, [None; 4]);
-        if !tape.raw_fields(event).is_empty() {
-            named = NAMED_IN.iter().find_map(|name| field(name));
-            for (number, name) in written_by.iter_mut().zip(WRITTEN_BY) {
-                *number = field(name).and_then(|name| self.type_named(name));
-            }
-            if let Some(path) = field(b"log.file.path") {
-                if cache.file.0 != path.as_bytes() {
-                    cache.file = (path.as_bytes().to_vec(), self.type_of_file(path));
+        let (named, written_by, of_service) = {
+            let mut named_bytes = None;
+            let mut written_by = [None; 4];
+            if !tape.raw_fields(event).is_empty() {
+                named_bytes = NAMED_IN.iter().find_map(|name| {
+                    tape.get_str(event, name)
+                        .filter(|val| std::str::from_utf8(val).is_ok())
+                });
+                for (number, name) in written_by.iter_mut().zip(WRITTEN_BY) {
+                    *number = tape
+                        .get_str(event, name)
+                        .and_then(|val| self.type_named_cached(val, cache));
                 }
-                written_by[3] = cache.file.1;
+                if let Some(path) = tape
+                    .get_str(event, b"log.file.path")
+                    .and_then(|val| std::str::from_utf8(val).ok())
+                {
+                    written_by[3] = if path.len() <= MAX_FILE_PATH_BYTES {
+                        if cache.file.0 != path.as_bytes() {
+                            cache.file.0.clear();
+                            cache.file.0.extend_from_slice(path.as_bytes());
+                            cache.file.1 = self.type_of_file(path);
+                        }
+                        cache.file.1
+                    } else {
+                        self.type_of_file(path)
+                    };
+                }
             }
-        }
-        let named = named.and_then(|name| self.type_named(name));
-        let service = tape.slice(meta.service);
-        let Some(number) = self.detect(named, written_by, service, text, received_ms, cache) else {
-            return false;
+            let named = named_bytes.and_then(|val| self.type_named_cached(val, cache));
+            let of_service = self.type_named_cached(tape.slice(meta.service), cache);
+            (named, written_by, of_service)
         };
 
+        if let Some(number) = named {
+            let opts = ExecOpts {
+                allow_unmatched_json: true,
+                require_specific: false,
+                require_recent_form: false,
+                replace_body: self.replace_body,
+            };
+            match cache.plans.try_apply_for_type(
+                number,
+                &self.types[number],
+                false,
+                None,
+                opts,
+                meta,
+                received_ms,
+                tape,
+                event,
+            ) {
+                PlanExec::Applied => {
+                    cache.counts.named += 1;
+                    self.record_seen(cache, number);
+                    return true;
+                }
+                PlanExec::NotMatched => {}
+                PlanExec::Fallback => {
+                    let matched = {
+                        let Some(text) = tape.str_slice(meta.body) else {
+                            cache.counts.unknown += 1;
+                            return false;
+                        };
+                        let _ = reset_event(&mut cache.event, text, received_ms);
+                        let is_json = !cache.event.custom.is_empty();
+                        let ran = self.types[number].run(&mut cache.event, None, received_ms);
+                        ran.is_some() && (cache.event.matched || is_json)
+                    };
+                    if matched {
+                        cache.counts.named += 1;
+                        self.record_seen(cache, number);
+                        self.apply_parsed_to_tape(number, meta, tape, event, cache);
+                        return true;
+                    }
+                }
+            }
+        }
+
+        for number in written_by.into_iter().chain([of_service]).flatten() {
+            let opts = ExecOpts {
+                allow_unmatched_json: false,
+                require_specific: true,
+                require_recent_form: false,
+                replace_body: self.replace_body,
+            };
+            match cache.plans.try_apply_for_type(
+                number,
+                &self.types[number],
+                true,
+                None,
+                opts,
+                meta,
+                received_ms,
+                tape,
+                event,
+            ) {
+                PlanExec::Applied => {
+                    cache.counts.named += 1;
+                    self.record_seen(cache, number);
+                    return true;
+                }
+                PlanExec::NotMatched => {}
+                PlanExec::Fallback => {
+                    let matched = {
+                        let Some(text) = tape.str_slice(meta.body) else {
+                            cache.counts.unknown += 1;
+                            return false;
+                        };
+                        let service_name = tape.str_slice(meta.service).filter(|s| !s.is_empty());
+                        self.read(number, text, service_name, received_ms, &mut cache.event)
+                            .is_some_and(|track| {
+                                track.matched_non_catchall_grok || track.specific_changes > 0
+                            })
+                    };
+                    if matched {
+                        cache.counts.named += 1;
+                        self.record_seen(cache, number);
+                        self.apply_parsed_to_tape(number, meta, tape, event, cache);
+                        return true;
+                    }
+                }
+            }
+        }
+
+        if let Some(number) = cache.plans.try_apply_route(
+            &self.types,
+            &self.detector,
+            self.replace_body,
+            meta,
+            received_ms,
+            tape,
+            event,
+        ) {
+            if cache.recent.first().is_some_and(|r| r.type_idx != number)
+                && let Some(pos) = cache.recent.iter().position(|r| r.type_idx == number)
+            {
+                cache.recent[..=pos].rotate_right(1);
+            }
+            cache.counts.remembered += 1;
+            self.record_seen(cache, number);
+            return true;
+        }
+
+        if !self.detector.may_find(tape.slice(meta.body)) {
+            cache.counts.unknown += 1;
+            return false;
+        }
+
+        if tape.str_slice(meta.body).is_none() {
+            cache.counts.unknown += 1;
+            return false;
+        }
+
+        let shape = log_shape_id(tape.slice(meta.service), tape.slice(meta.body));
+        match cache.entries.get(&shape).copied() {
+            Some(Known::Type(number, marker)) => {
+                let marker_ok = marker
+                    .and_then(|m| self.detector.text(m))
+                    .is_none_or(|m| memmem::find(tape.slice(meta.body), m.as_bytes()).is_some());
+                if marker_ok {
+                    let opts = ExecOpts {
+                        allow_unmatched_json: false,
+                        require_specific: false,
+                        require_recent_form: false,
+                        replace_body: self.replace_body,
+                    };
+                    match cache.plans.try_apply_for_type(
+                        number,
+                        &self.types[number],
+                        false,
+                        None,
+                        opts,
+                        meta,
+                        received_ms,
+                        tape,
+                        event,
+                    ) {
+                        PlanExec::Applied => {
+                            cache.counts.remembered += 1;
+                            self.record_seen(cache, number);
+                            return true;
+                        }
+                        PlanExec::NotMatched => {}
+                        PlanExec::Fallback => {
+                            let matched = {
+                                let text = tape.str_slice(meta.body).unwrap_or("");
+                                self.read(number, text, None, received_ms, &mut cache.event)
+                                    .is_some()
+                            };
+                            if matched {
+                                cache.counts.remembered += 1;
+                                self.record_seen(cache, number);
+                                self.apply_parsed_to_tape(number, meta, tape, event, cache);
+                                return true;
+                            }
+                        }
+                    }
+                }
+                cache.counts.checked_again += 1;
+            }
+            Some(Known::Unknown) => {
+                cache.counts.unknown += 1;
+                return false;
+            }
+            Some(Known::Unclear) => {
+                cache.counts.unclear += 1;
+                return false;
+            }
+            None => {
+                let is_json = tape
+                    .str_slice(meta.body)
+                    .is_some_and(|t| t.trim_start().starts_with('{'));
+                if let Some((number, marker, applied_by_plan)) =
+                    self.try_recent_tape(is_json, meta, received_ms, tape, event, cache)
+                {
+                    cache.insert(shape, Known::Type(number, Some(marker)));
+                    cache.counts.remembered += 1;
+                    self.record_seen(cache, number);
+                    if !applied_by_plan {
+                        self.apply_parsed_to_tape(number, meta, tape, event, cache);
+                    }
+                    return true;
+                }
+            }
+        }
+
+        let (result, is_json) = {
+            let text = tape.str_slice(meta.body).unwrap_or("");
+            let is_json = text.trim_start().starts_with('{');
+            let res = self.compare(text, is_json, received_ms, cache);
+            (res, is_json)
+        };
+        let (known, route_texts) = match &result {
+            Ok(fit) => {
+                let has_form = fit.structural || self.types[fit.found.type_idx].json_hint;
+                let route_texts = if fit.found.unique_hits >= if has_form { 1 } else { 3 } {
+                    let (texts, texts_len) = fit.found.top_texts();
+                    cache.remember_recent(
+                        fit.found.type_idx,
+                        tape.slice(meta.service),
+                        is_json,
+                        texts,
+                        texts_len,
+                    );
+                    Some((texts, texts_len))
+                } else {
+                    None
+                };
+                (
+                    Known::Type(fit.found.type_idx, fit.found.marker.map(|(_, text)| text)),
+                    route_texts,
+                )
+            }
+            Err(known) => (*known, None),
+        };
+        if !std::mem::take(&mut cache.is_skipped) {
+            cache.insert(shape, known);
+        }
+        match result {
+            Ok(fit) => {
+                let number = fit.found.type_idx;
+                self.record_seen(cache, number);
+                if let Some((texts, texts_len)) = route_texts
+                    && let Some((_, marker_id)) = fit.found.marker
+                    && self.detector.is_unique(marker_id)
+                    && let Some(text) = tape.str_slice(meta.body)
+                {
+                    cache.plans.learn_from_match(
+                        number,
+                        &self.types[number],
+                        &self.detector,
+                        marker_id,
+                        &texts[..usize::from(texts_len)],
+                        tape.slice(meta.service),
+                        text,
+                    );
+                }
+                self.apply_parsed_to_tape(number, meta, tape, event, cache);
+                true
+            }
+            Err(Known::Unknown) => {
+                cache.counts.unknown += 1;
+                false
+            }
+            Err(Known::Unclear) => {
+                cache.counts.unclear += 1;
+                false
+            }
+            Err(Known::Type(..)) => false,
+        }
+    }
+
+    fn try_recent_tape(
+        &self,
+        is_json: bool,
+        meta: TapeEvent,
+        received_ms: i64,
+        tape: &mut EventTape,
+        event: usize,
+        cache: &mut LogShapeCache,
+    ) -> Option<(usize, usize, bool)> {
+        let mut hit = None;
+        for idx in 0..cache.recent.len() {
+            let (type_idx, texts, texts_len) = {
+                let recent = &cache.recent[idx];
+                if recent.is_json != is_json
+                    || recent.service.as_slice() != tape.slice(meta.service)
+                {
+                    continue;
+                }
+                (recent.type_idx, recent.texts, recent.texts_len)
+            };
+            let slice = &texts[..usize::from(texts_len)];
+            let body_bytes = tape.slice(meta.body);
+            if slice.is_empty()
+                || !slice.iter().all(|&id| {
+                    self.detector
+                        .text(id as usize)
+                        .is_some_and(|needle| memmem::find(body_bytes, needle.as_bytes()).is_some())
+                })
+            {
+                continue;
+            }
+            let unique_marker = slice
+                .iter()
+                .map(|&id| id as usize)
+                .find(|&id| self.detector.is_unique(id));
+            let opts = ExecOpts {
+                allow_unmatched_json: false,
+                require_specific: false,
+                require_recent_form: true,
+                replace_body: self.replace_body,
+            };
+            match cache.plans.try_apply_for_type(
+                type_idx,
+                &self.types[type_idx],
+                false,
+                unique_marker.map(|m| (&self.detector, m, slice)),
+                opts,
+                meta,
+                received_ms,
+                tape,
+                event,
+            ) {
+                PlanExec::Applied => {
+                    hit = Some((idx, type_idx, texts[0] as usize, true));
+                    break;
+                }
+                PlanExec::NotMatched => {}
+                PlanExec::Fallback => {
+                    let matched = {
+                        let text = tape.str_slice(meta.body).unwrap_or("");
+                        self.read(type_idx, text, None, received_ms, &mut cache.event)
+                            .is_some_and(|track| {
+                                track.matched_non_catchall_grok
+                                    || track.grok_extracted_fields > 0
+                                    || self.types[type_idx].json_hint
+                            })
+                    };
+                    if matched {
+                        hit = Some((idx, type_idx, texts[0] as usize, false));
+                        break;
+                    }
+                }
+            }
+        }
+        let (idx, number, marker, applied_by_plan) = hit?;
+        cache.recent[..=idx].rotate_right(1);
+        Some((number, marker, applied_by_plan))
+    }
+
+    fn apply_parsed_to_tape(
+        &self,
+        number: usize,
+        meta: TapeEvent,
+        tape: &mut EventTape,
+        event: usize,
+        cache: &mut LogShapeCache,
+    ) {
         let parsed = &cache.event;
-        let new_text = self.replace_body && parsed.message != text;
-        let new_service = parsed.service.as_ref().filter(|_| service.is_empty());
+        let new_text = self.replace_body && parsed.message.as_bytes() != tape.slice(meta.body);
+        let new_service = parsed.service.as_ref().filter(|_| meta.service.is_empty());
         if new_text {
             tape.set_body(event, parsed.message.as_bytes());
         }
@@ -1043,7 +1868,6 @@ impl LogTypeRegistry {
             path,
         };
         add_fields(tape, event, &mut state, &parsed.custom, false);
-        true
     }
 }
 
@@ -1871,5 +2695,138 @@ mod tests {
         assert_eq!(ua_java["browser"]["major"], Value::from("8"));
         assert_eq!(ua_java["browser"]["patch"], Value::from("181"));
         assert_eq!(ua_java["device"]["brand"], Value::from("Spider"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shared_layout_markers_and_hint_paths_match_with_plans_on_and_off() {
+        let make_json_type = |id: &str, marker: &str, target: &str| LogTypeDef {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            upstream_repo: "test".to_owned(),
+            upstream_commit: "0000".to_owned(),
+            upstream_path: format!("{id}.yaml"),
+            license: "BSD-3-Clause".to_owned(),
+            sources: vec![id.to_owned()],
+            detect_literals: vec![marker.to_owned()],
+            detect_least: 1,
+            json_hint: true,
+            processors: vec![
+                ProcessorDef::AttributeRemapper {
+                    name: "remap".to_owned(),
+                    enabled: true,
+                    sources: vec!["payload".to_owned()],
+                    source_type: "attribute".to_owned(),
+                    target: target.to_owned(),
+                    target_type: "attribute".to_owned(),
+                    preserve_source: false,
+                    override_on_conflict: false,
+                    target_format: None,
+                },
+                ProcessorDef::UrlParser {
+                    name: "url".to_owned(),
+                    enabled: true,
+                    sources: vec!["req_url".to_owned()],
+                    target: "http.url_details".to_owned(),
+                    normalize_ending_slashes: false,
+                },
+                ProcessorDef::UserAgentParser {
+                    name: "ua".to_owned(),
+                    enabled: true,
+                    sources: vec!["ua".to_owned()],
+                    target: "http.useragent_details".to_owned(),
+                    encoded: false,
+                },
+            ],
+            unsupported_processors: Vec::new(),
+        };
+
+        // Two types share the exact same JSON key layout; only the marker text distinguishes them.
+        let reg = LogTypeRegistry::from_defs(vec![
+            make_json_type("type_alpha", "ALPHA_UNIQUE_MARKER_TEXT", "alpha.val"),
+            make_json_type("type_beta", "BETA_UNIQUE_MARKER_TEXT", "beta.val"),
+        ])
+        .unwrap();
+
+        let alpha = r#"{"kind":"ALPHA_UNIQUE_MARKER_TEXT","payload":"p1","req_url":"http://example.com:8080/a?x=1","ua":"curl/8.0"}"#;
+        let beta = r#"{"kind":"BETA_UNIQUE_MARKER_TEXT","payload":"p2","req_url":"http://example.com:8080/a?x=1","ua":"curl/8.0"}"#;
+        let neither = r#"{"kind":"NEITHER_MARKER","payload":"p3","req_url":"http://example.com:8080/a?x=1","ua":"curl/8.0"}"#;
+
+        let mut cache_on = LogShapeCache::default();
+        let mut cache_off = LogShapeCache::default();
+        cache_off.set_plans_disabled(true);
+        let recv_ms = 1_767_225_600_000_i64;
+
+        let snapshot = |tape: &EventTape, ev: usize| {
+            let meta = *tape.event(ev).unwrap();
+            let fields: Vec<(Vec<u8>, String)> = tape
+                .iter_fields(ev)
+                .map(|(k, v)| {
+                    let s = match v {
+                        FieldValue::Str(r) => format!("S:{:?}", tape.slice(r)),
+                        FieldValue::Json(r) => format!("J:{:?}", tape.slice(r)),
+                        FieldValue::Int(i) => format!("I:{i}"),
+                        FieldValue::Float(f) => format!("F:{}", f.to_bits()),
+                        FieldValue::Bool(b) => format!("B:{b}"),
+                        FieldValue::Null => "N".to_owned(),
+                    };
+                    (k.to_vec(), s)
+                })
+                .collect();
+            (
+                tape.slice(meta.body).to_vec(),
+                meta.timestamp_ns,
+                meta.severity,
+                tape.slice(meta.service).to_vec(),
+                fields,
+            )
+        };
+
+        for (label, svc, body, pre) in [
+            ("alpha", b"".as_slice(), alpha, &[][..]),
+            ("beta", b"".as_slice(), beta, &[][..]),
+            ("neither", b"".as_slice(), neither, &[][..]),
+            (
+                "hint_beta",
+                b"".as_slice(),
+                neither,
+                &[(b"hallow.log_type".as_slice(), b"type_beta".as_slice())][..],
+            ),
+            ("service_alpha", b"type_alpha".as_slice(), neither, &[][..]),
+            (
+                "app_beta",
+                b"".as_slice(),
+                neither,
+                &[(b"app_name".as_slice(), b"type_beta".as_slice())][..],
+            ),
+        ] {
+            for run in 1..=3 {
+                let mut t_on = EventTape::default();
+                let e_on = t_on.push_event(crate::tape::EventKind::Log, 0, 9, svc, body.as_bytes());
+                for &(k, v) in pre {
+                    let _ = t_on.set_str(e_on, k, v);
+                }
+                let ok_on = reg.apply_to_tape(&mut t_on, e_on, recv_ms, &mut cache_on);
+
+                let mut t_off = EventTape::default();
+                let e_off =
+                    t_off.push_event(crate::tape::EventKind::Log, 0, 9, svc, body.as_bytes());
+                for &(k, v) in pre {
+                    let _ = t_off.set_str(e_off, k, v);
+                }
+                let ok_off = reg.apply_to_tape(&mut t_off, e_off, recv_ms, &mut cache_off);
+
+                assert_eq!(ok_on, ok_off, "{label} run {run}");
+                assert_eq!(
+                    snapshot(&t_on, e_on),
+                    snapshot(&t_off, e_off),
+                    "{label} run {run}"
+                );
+            }
+        }
+        assert!(
+            cache_on.plan_hits() >= 4,
+            "expected plan hits across shared layouts and hints"
+        );
     }
 }

@@ -1906,6 +1906,9 @@ impl HallowConfig {
         }
         let paths = s.files.paths.iter().filter(|_| s.files.enabled);
         errors.extend(paths.filter_map(|path| crate::sources::tail::pattern_error(path)));
+        if let Err(err) = s.windows_events.validate() {
+            errors.push(err);
+        }
         if let Err(err) = s.prometheus_scrape.validate() {
             errors.push(err);
         }
@@ -2001,6 +2004,13 @@ impl HallowConfig {
                     dest.format
                 ));
             }
+            if dest.kind == crate::destinations::DestinationKind::Databricks {
+                crate::destinations::databricks::validate_config_into(
+                    dest,
+                    !dest.brokers.is_empty(),
+                    errors,
+                );
+            }
             if !matches!(
                 dest.auth_mode.trim().to_ascii_lowercase().as_str(),
                 "" | "auto" | "none" | "bearer" | "splunk" | "api_key" | "basic" | "aws_sigv4"
@@ -2011,7 +2021,10 @@ impl HallowConfig {
                 ));
             }
             let dest_oauth_url = dest.oauth_token_url.trim();
-            if !dest_oauth_url.is_empty() && !is_valid_http_endpoint(dest_oauth_url) {
+            if dest.kind != crate::destinations::DestinationKind::Databricks
+                && !dest_oauth_url.is_empty()
+                && !is_valid_http_endpoint(dest_oauth_url)
+            {
                 errors.push(format!(
                     "destination '{name}' oauth_token_url ('{dest_oauth_url}') must be a valid http:// or https:// URL"
                 ));
@@ -2253,6 +2266,16 @@ fn validate_client_tls(prefix: &str, tls: &ClientTlsConfig, errors: &mut Vec<Str
     }
 }
 
+/// The path in a `file://` address. On Windows, `file:///C:/logs` is the folder `C:/logs`.
+pub fn local_path(address: &str) -> Option<&str> {
+    let path = address.strip_prefix("file://")?;
+    let drive = path.strip_prefix('/').filter(|rest| {
+        cfg!(windows)
+            && matches!(rest.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
+    });
+    Some(drive.unwrap_or(path))
+}
+
 fn is_valid_cold_destination(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.contains(char::is_whitespace) {
@@ -2323,6 +2346,14 @@ mod tests {
     use std::path::PathBuf;
 
     #[cfg(unix)]
+    #[test]
+    fn a_file_address_is_a_path() {
+        assert_eq!(local_path("file:///var/logs"), Some("/var/logs"));
+        assert_eq!(local_path("s3://logs"), None);
+        let drive = if cfg!(windows) { "C:/logs" } else { "/C:/logs" };
+        assert_eq!(local_path("file:///C:/logs"), Some(drive));
+    }
+
     #[test]
     fn state_is_kept_where_this_user_may_write() {
         let dir = std::env::temp_dir().join(format!("hallow-state-{}", std::process::id()));

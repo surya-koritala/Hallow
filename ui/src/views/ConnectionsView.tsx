@@ -86,7 +86,7 @@ const kindOf = (c: ConnectorInfo): string => c.kind ?? c.id;
 /** What one log is there. */
 const eachIn = (c: ConnectorInfo): string => {
   if (['object_storage', 'loki'].includes(c.id)) return 'Each line';
-  return ['splunk_hec', 'cloudwatch_logs'].includes(c.id) ? 'Each event' : 'Each message';
+  return ['splunk_hec', 'cloudwatch_logs'].includes(kindOf(c)) ? 'Each event' : 'Each message';
 };
 const databaseKey = (c: ConnectorInfo): string =>
   c.id === 'cloudwatch_logs' ? 'index' : 'database';
@@ -213,6 +213,9 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
   const [unixSocketMode, setUnixSocketMode] = createSignal<'stream' | 'dgram'>('stream');
   const [journaldMaxPriority, setJournaldMaxPriority] = createSignal(7);
   const [checkpointPath, setCheckpointPath] = createSignal('');
+  const [winReadExisting, setWinReadExisting] = createSignal(false);
+  const [winIncludeMessage, setWinIncludeMessage] = createSignal(true);
+  const [winIncludeXml, setWinIncludeXml] = createSignal(false);
   const [hmCpu, setHmCpu] = createSignal(true);
   const [hmMem, setHmMem] = createSignal(true);
   const [hmLoad, setHmLoad] = createSignal(true);
@@ -352,9 +355,9 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
     setTokenEnv(info.defaultTokenEnv);
     setSaslMechanism('');
     setSaslUsername('');
-    setOauthTokenUrl(info.defaultOAuthTokenUrl ?? '');
+    setOauthTokenUrl(info.id === 'databricks' ? '' : (info.defaultOAuthTokenUrl ?? ''));
     setOauthClientId('');
-    setOauthClientSecretEnv('');
+    setOauthClientSecretEnv(info.id === 'databricks' ? 'DATABRICKS_CLIENT_SECRET' : '');
     setOauthScope('');
     setOauthTokenEnv('');
     setAwsRoleArn('');
@@ -385,6 +388,9 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
     setUnixSocketMode('stream');
     setJournaldMaxPriority(7);
     setCheckpointPath(info.id === 'src_journald' ? '/var/lib/hallow/journald.cursor' : '');
+    setWinReadExisting(false);
+    setWinIncludeMessage(true);
+    setWinIncludeXml(false);
     setHmCpu(true);
     setHmMem(true);
     setHmLoad(true);
@@ -437,14 +443,21 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
       setOauthTokenEnv(str(e.oauth_token_env));
       setAwsRoleArn(str(e.aws_role_arn));
       setTlsProxyUrl(isTable(e.tls) ? str(e.tls.proxy_url) : '');
-      setCompression(str(e.compression) || 'none');
+      setCompression(str(e.compression) || (kindOf(info) === 'sumo_logic' ? 'gzip' : 'none'));
       setWireFormat((str(e.format) || 'json_each_row') as ClickHouseFormat);
       setMessages(str(e.format).toLowerCase() || (info.messages ?? ''));
       setTls(e.tls_enabled === true);
       setRedisType(str(e.redis_type) || 'list');
       setStorageEndpoint(str(e.storage_endpoint));
       const sent = isTable(e.extra_headers) ? e.extra_headers : {};
-      setHeaders(Object.fromEntries((info.headers ?? []).map((h) => [h.name, str(sent[h.name])])));
+      const byLower = Object.fromEntries(
+        Object.entries(sent).map(([k, v]) => [k.toLowerCase(), str(v)]),
+      );
+      setHeaders(
+        Object.fromEntries(
+          (info.headers ?? []).map((h) => [h.name, byLower[h.name.toLowerCase()] ?? '']),
+        ),
+      );
       setLook(lookOf(e));
       setSyslogProto(str(e.syslog_protocol) === 'udp' ? 'udp' : 'tcp');
       setDlqUri(str(e.dlq_uri));
@@ -628,17 +641,20 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
 
   /** The ways to sign in that this destination knows, and the one that it has now. */
   const signIn = () => {
-    if (activeConnector().isKafka) return [];
+    if (activeConnector().isKafka || activeConnector().id === 'databricks') return [];
     const known = activeConnector().signIn;
     return SIGN_IN.filter(([id]) => !known || known.includes(id) || id === authMode());
   };
   const hasUser = () =>
-    !activeConnector().isKafka && ['basic', 'aws_sigv4'].includes(authMode());
+    !activeConnector().isKafka &&
+    activeConnector().id !== 'databricks' &&
+    ['basic', 'aws_sigv4'].includes(authMode());
   /** Kafka without a way to sign in needs no name either. */
   const kafkaHasUser = () =>
     ['PLAIN', 'SCRAM-SHA-256', 'SCRAM-SHA-512'].includes(saslMechanism()) || saslUsername() !== '';
   const hasSecret = () => {
     const c = activeConnector();
+    if (c.id === 'databricks') return false;
     if (c.isKafka) return kafkaHasUser();
     // Some have nothing but a cloud role or the usual variables if it is automatic.
     return authMode() !== 'none' && !(authMode() === 'auto' && c.signIn);
@@ -994,6 +1010,30 @@ udp_addr = "${ep}"
 default_service = "${name}"
 `;
       }
+      if (c.id === 'src_windows_events') {
+        const escToml = (s: string) => s.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+        const channelsToml = (endpoint().trim() || c.defaultEndpoint)
+          .split(',')
+          .map((ch) => ch.trim())
+          .filter(Boolean)
+          .map((ch) => `"${escToml(ch)}"`)
+          .join(', ');
+        const lines = [
+          '# Live Windows Event Log Subscription',
+          '[sources.windows_events]',
+          'enabled = true',
+          `channels = [${channelsToml}]`,
+          `query = "${escToml(resource().trim() || '*')}"`,
+          `read_existing = ${winReadExisting()}`,
+          `include_message = ${winIncludeMessage()}`,
+          `include_xml = ${winIncludeXml()}`,
+          `service_name = "${escToml(name)}"`,
+        ];
+        if (checkpointPath().trim()) {
+          lines.push(`checkpoint_path = "${escToml(checkpointPath().trim())}"`);
+        }
+        return `${lines.join('\n')}\n`;
+      }
       if (c.id === 'src_wef') {
         return `# Windows Event Forwarding (HTTP /wef & WinRM SOAP)
 [sources.http]
@@ -1021,8 +1061,10 @@ default_service = "${name}"
       `kind = "${kindOf(c)}"`,
     ];
 
-    const isKafkaTokenAuth =
-      c.isKafka && (saslMechanism() === 'OAUTHBEARER' || saslMechanism() === 'AWS_MSK_IAM');
+    const isDatabricks = c.id === 'databricks';
+    const isTokenAuth =
+      isDatabricks ||
+      (c.isKafka && (saslMechanism() === 'OAUTHBEARER' || saslMechanism() === 'AWS_MSK_IAM'));
 
     if (c.isKafka) {
       const brokers = ep
@@ -1067,6 +1109,15 @@ default_service = "${name}"
     if (c.resourceLabel && resource().trim() && !c.isKafka) {
       lines.push(`${resourceKey(c)} = "${resource().trim()}"`);
     }
+    if (isDatabricks) {
+      const tokenUrl = oauthTokenUrl().trim() || (!editing() ? (c.defaultOAuthTokenUrl ?? '') : '');
+      if (tokenUrl) lines.push(`oauth_token_url = "${tokenUrl}"`);
+      if (oauthClientId().trim()) lines.push(`oauth_client_id = "${oauthClientId().trim()}"`);
+      if (oauthClientSecretEnv().trim()) {
+        lines.push(`oauth_client_secret_env = "${oauthClientSecretEnv().trim()}"`);
+      }
+      if (oauthScope().trim()) lines.push(`oauth_scope = "${oauthScope().trim()}"`);
+    }
 
     if (c.hasWireFormat && wireFormat() !== 'json_each_row') {
       lines.push(`format = "${wireFormat()}"`);
@@ -1083,7 +1134,7 @@ default_service = "${name}"
     if (c.hasTls && tls()) {
       lines.push('tls_enabled = true');
     }
-    if (!isKafkaTokenAuth && authMode() !== 'auto') {
+    if (!isTokenAuth && authMode() !== 'auto') {
       lines.push(`auth_mode = "${authMode()}"`);
     }
     if (authMode() === 'api_key' && c.authHeader) {
@@ -1092,12 +1143,12 @@ default_service = "${name}"
     if (hasUser() && saslUsername().trim()) {
       lines.push(`username = "${saslUsername().trim()}"`);
     }
-    if (!isKafkaTokenAuth && tok && hasSecret()) {
+    if (!isTokenAuth && tok && hasSecret()) {
       const key =
         authMode() === 'basic' || c.isKafka ? 'password_env' : 'token_env';
       lines.push(`${key} = "${tok}"`);
     }
-    if (comp && comp !== 'none') {
+    if (comp && (comp !== 'none' || kindOf(c) === 'sumo_logic')) {
       lines.push(`compression = "${comp}"`);
     }
     lines.push(...waitingLines(waiting(), space()));
@@ -1150,6 +1201,29 @@ default_service = "${name}"
       document.getElementById('cs-ep')?.focus();
       props.onNotify('Enter an address first', true);
       return;
+    }
+    if (c.id === 'databricks') {
+      const tableParts = resource().trim().split('.');
+      if (tableParts.length !== 3 || tableParts.some((p) => !p)) {
+        document.getElementById('cs-res')?.focus();
+        props.onNotify('Enter a table prefix with three parts: catalog.schema.prefix', true);
+        return;
+      }
+      if (!oauthTokenUrl().trim()) {
+        document.getElementById('cs-dbx-oauth-url')?.focus();
+        props.onNotify('Enter the workspace address first', true);
+        return;
+      }
+      if (!oauthClientId().trim()) {
+        document.getElementById('cs-dbx-oauth-cid')?.focus();
+        props.onNotify('Enter the OAuth client ID first', true);
+        return;
+      }
+      if (!oauthClientSecretEnv().trim()) {
+        document.getElementById('cs-dbx-oauth-sec')?.focus();
+        props.onNotify('Enter the environment variable with the client secret first', true);
+        return;
+      }
     }
     const logs = chosen();
     if ((logs.only === 'services' || logs.only === 'output') && !logs.names.trim()) {
@@ -1216,6 +1290,7 @@ default_service = "${name}"
     if (c.isKafka) return 'Brokers, separated by commas';
     if (c.isColdLake) return 'Storage address (s3, gs, az or file)';
     if (c.id === 'src_files') return 'File paths, separated by commas';
+    if (c.id === 'src_windows_events') return 'Channels, separated by commas';
     if (c.id === 'src_host_metrics') return 'Host root folder (optional), for example /hostfs';
     if (c.id === 'src_journald') return 'Journal folder (optional), for example /var/log/journal';
     if (c.id === 'src_unix_socket') return 'Socket path';
@@ -1224,6 +1299,7 @@ default_service = "${name}"
     if (c.id === 'src_cloudwatch_logs' || c.awsService) return 'Custom address (optional)';
     if (c.id === 'object_storage') return 'Bucket and folder (s3, gs, az or file)';
     if (c.id === 'sqs') return 'URL of the queue';
+    if (c.id === 'databricks') return 'Zerobus ingest address';
     return 'Address';
   };
 
@@ -1695,9 +1771,16 @@ default_service = "${name}"
                     onChange={(e) => setCompression(e.currentTarget.value)}
                   >
                     <option value="none">None</option>
-                    <option value="zstd">Zstd (recommended)</option>
+                    <Show when={activeConnector().id !== 'databricks'}>
+                      <option value="zstd">Zstd (recommended)</option>
+                    </Show>
                     <option value="gzip">Gzip</option>
-                    <Show when={activeConnector().id !== 'object_storage'}>
+                    <Show
+                      when={
+                        activeConnector().id !== 'object_storage' &&
+                        activeConnector().id !== 'databricks'
+                      }
+                    >
                       <option value="snappy">Snappy</option>
                     </Show>
                   </select>
@@ -1725,6 +1808,13 @@ default_service = "${name}"
                 value={endpoint()}
                 onInput={(e) => setEndpoint(e.currentTarget.value)}
               />
+              <Show when={activeConnector().id === 'sentinelone'}>
+                <p class="muted">
+                  Regions: <code>us1</code>, <code>ca1</code>, <code>eu1</code>, <code>ap1</code>,{' '}
+                  <code>aps1</code>, <code>apse2</code>. SentinelOne drops logs that have a field named{' '}
+                  <code>logfile</code>.
+                </p>
+              </Show>
             </div>
 
             <Show when={activeConnector().databaseLabel || activeConnector().resourceLabel}>
@@ -1854,7 +1944,7 @@ default_service = "${name}"
               </div>
             </Show>
 
-            <Show when={activeConnector().id === 'splunk_hec'}>
+            <Show when={kindOf(activeConnector()) === 'splunk_hec'}>
               <div class="two-col">
                 <div class="field">
                   <label for="cs-sourcetype">Source type (optional)</label>
@@ -1883,15 +1973,17 @@ default_service = "${name}"
                   />
                 </div>
               </div>
-              <label class="vb-toggle" for="cs-up-to-token">
-                <input
-                  id="cs-up-to-token"
-                  type="checkbox"
-                  checked={look().isUpToToken}
-                  onChange={(e) => changeLook('isUpToToken', e.currentTarget.checked)}
-                />
-                <span>If empty, use what is set for the token in Splunk</span>
-              </label>
+              <Show when={activeConnector().id === 'splunk_hec'}>
+                <label class="vb-toggle" for="cs-up-to-token">
+                  <input
+                    id="cs-up-to-token"
+                    type="checkbox"
+                    checked={look().isUpToToken}
+                    onChange={(e) => changeLook('isUpToToken', e.currentTarget.checked)}
+                  />
+                  <span>If empty, use what is set for the token in Splunk</span>
+                </label>
+              </Show>
             </Show>
 
             <Show when={activeConnector().id === 'loki'}>
@@ -2351,6 +2443,49 @@ default_service = "${name}"
               </div>
             </Show>
 
+            {/* Live Windows Event Log options */}
+            <Show when={activeConnector().id === 'src_windows_events'}>
+              <div class="field">
+                <label for="cs-win-ckpt">File that remembers the position</label>
+                <input
+                  id="cs-win-ckpt"
+                  class="input mono"
+                  placeholder="C:\ProgramData\Hallow\windows-events.json"
+                  value={checkpointPath()}
+                  onInput={(e) => setCheckpointPath(e.currentTarget.value)}
+                />
+              </div>
+              <div class="row" style="gap: 12px; flex-wrap: wrap">
+                <label class="vb-toggle" for="cs-win-existing">
+                  <input
+                    id="cs-win-existing"
+                    type="checkbox"
+                    checked={winReadExisting()}
+                    onChange={(e) => setWinReadExisting(e.currentTarget.checked)}
+                  />
+                  <span>Read existing events on first start</span>
+                </label>
+                <label class="vb-toggle" for="cs-win-msg">
+                  <input
+                    id="cs-win-msg"
+                    type="checkbox"
+                    checked={winIncludeMessage()}
+                    onChange={(e) => setWinIncludeMessage(e.currentTarget.checked)}
+                  />
+                  <span>Format event message</span>
+                </label>
+                <label class="vb-toggle" for="cs-win-xml">
+                  <input
+                    id="cs-win-xml"
+                    type="checkbox"
+                    checked={winIncludeXml()}
+                    onChange={(e) => setWinIncludeXml(e.currentTarget.checked)}
+                  />
+                  <span>Include raw XML</span>
+                </label>
+              </div>
+            </Show>
+
             {/* Unix Domain Socket type */}
             <Show when={activeConnector().id === 'src_unix_socket'}>
               <div class="field">
@@ -2533,10 +2668,85 @@ default_service = "${name}"
               </div>
             </Show>
 
+            {/* Databricks Service Principal OAuth */}
+            <Show when={activeConnector().id === 'databricks'}>
+              <div class="field">
+                <label for="cs-dbx-oauth-url">
+                  Workspace address <span aria-hidden="true">*</span>
+                </label>
+                <input
+                  id="cs-dbx-oauth-url"
+                  name="oauth_token_url"
+                  class="input mono"
+                  required
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck={false}
+                  placeholder={
+                    activeConnector().defaultOAuthTokenUrl ??
+                    'https://your-workspace.cloud.databricks.com'
+                  }
+                  value={oauthTokenUrl()}
+                  onInput={(e) => setOauthTokenUrl(e.currentTarget.value)}
+                />
+              </div>
+              <div class="two-col">
+                <div class="field">
+                  <label for="cs-dbx-oauth-cid">
+                    OAuth client ID <span aria-hidden="true">*</span>
+                  </label>
+                  <input
+                    id="cs-dbx-oauth-cid"
+                    name="oauth_client_id"
+                    class="input mono"
+                    required
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck={false}
+                    placeholder="service-principal-client-id"
+                    value={oauthClientId()}
+                    onInput={(e) => setOauthClientId(e.currentTarget.value)}
+                  />
+                </div>
+                <div class="field">
+                  <label for="cs-dbx-oauth-sec">
+                    Environment variable with the client secret <span aria-hidden="true">*</span>
+                  </label>
+                  <input
+                    id="cs-dbx-oauth-sec"
+                    name="oauth_client_secret_env"
+                    class="input mono"
+                    required
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck={false}
+                    placeholder="DATABRICKS_CLIENT_SECRET"
+                    value={oauthClientSecretEnv()}
+                    onInput={(e) => setOauthClientSecretEnv(e.currentTarget.value)}
+                  />
+                </div>
+              </div>
+              <div class="field">
+                <label for="cs-dbx-oauth-scope">OAuth scope (optional)</label>
+                <input
+                  id="cs-dbx-oauth-scope"
+                  name="oauth_scope"
+                  class="input mono"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck={false}
+                  placeholder="zerobus"
+                  value={oauthScope()}
+                  onInput={(e) => setOauthScope(e.currentTarget.value)}
+                />
+              </div>
+            </Show>
+
             {/* Destination Auth, Secret Env & DLQ */}
             <Show when={!activeConnector().isColdLake && activeConnector().category === 'destination'}>
               <Show
                 when={
+                  activeConnector().id !== 'databricks' &&
                   !(
                     activeConnector().isKafka &&
                     (saslMechanism() === 'OAUTHBEARER' || saslMechanism() === 'AWS_MSK_IAM')
