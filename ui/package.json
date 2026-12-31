@@ -10,7 +10,7 @@
     "build": "vite build"
   },
   "dependencies": {
-    "@decimalturn/toml-patch": "3.3.6",
+    "@decimalturn/toml-patch": "3.3.7",
     "solid-js": "^1.9.5"
   },
   "devDependencies": {
