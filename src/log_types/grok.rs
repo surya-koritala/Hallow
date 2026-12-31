@@ -177,11 +177,13 @@ struct CompiledGrokRule {
     is_catch_all: bool,
     /// Its only group starts here and has all of the rest, so it takes no regex.
     rest: Option<Rest>,
+    /// Compiled positional single-pass matcher when the rule is literals + simple matchers.
+    positional: Option<CompiledPositional>,
 }
 
 /// Where the text starts that a pattern for `key=value` pairs takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rest {
+pub(super) enum Rest {
     All,
     /// After the last space before the first `=`, if there is one, so without that key.
     AfterHeader,
@@ -200,17 +202,21 @@ impl Rest {
         }
     }
 
-    fn start(self, text: &str) -> usize {
+    #[inline]
+    pub(super) fn start_bytes(self, bytes: &[u8]) -> usize {
         let Self::AfterHeader = self else {
             return 0;
         };
-        let bytes = text.as_bytes();
         let end = memchr::memchr(b'=', bytes).unwrap_or(bytes.len());
         let is_space = |b: &u8| matches!(b, b'\t'..=b'\r' | b' ');
         bytes[..end]
             .iter()
             .rposition(is_space)
             .map_or(0, |at| at + 1)
+    }
+
+    pub(super) fn start(self, text: &str) -> usize {
+        self.start_bytes(text.as_bytes())
     }
 }
 
@@ -227,6 +233,15 @@ impl Groups<'_> {
             Self::Rest(span) => Some(*span),
         }
     }
+}
+
+/// Info about a direct `Rest` + root `KeyValue` rule in a [`CompiledGrokParser`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct KvRuleInfo<'a> {
+    pub(super) rule_idx: usize,
+    pub(super) rest: Rest,
+    pub(super) kv: &'a KeyValue,
+    pub(super) is_catch_all: bool,
 }
 
 /// Compiled linear-time Grok parser (Datadog or Logstash).
@@ -302,6 +317,102 @@ impl CompiledGrokParser {
     #[must_use]
     pub fn rule_count(&self) -> usize {
         self.rules.len()
+    }
+
+    /// Returns the first `Rest` + root `KeyValue` rule if no earlier `Rest` rule precedes it.
+    pub(super) fn kv_rule_info(&self) -> Option<KvRuleInfo<'_>> {
+        for (idx, rule) in self.rules.iter().enumerate() {
+            if let Some(rest) = rule.rest {
+                if rule.bindings.len() == 1
+                    && matches!(rule.bindings[0].kind, MatcherKind::Str)
+                    && rule.bindings[0].dest.as_deref().is_none_or(str::is_empty)
+                    && let Some(GrokFilter::KeyValue(kv)) = &rule.bindings[0].filter
+                {
+                    return Some(KvRuleInfo {
+                        rule_idx: idx,
+                        rest,
+                        kv,
+                        is_catch_all: rule.is_catch_all,
+                    });
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// True if any rule before `rule_idx` might match `trimmed` (anchored regex precheck).
+    pub(super) fn earlier_rule_may_match(&self, rule_idx: usize, trimmed: &[u8]) -> bool {
+        if rule_idx == 0 {
+            return false;
+        }
+        let search = Input::new(trimmed).anchored(Anchored::Yes);
+        self.rules[..rule_idx]
+            .iter()
+            .any(|rule| rule.rest.is_some() || rule.regex.search_half(&search).is_some())
+    }
+
+    /// True if this parser has at least one compiled positional rule and is not a direct KV rule.
+    pub(super) fn has_positional_rules(&self) -> bool {
+        self.kv_rule_info().is_none() && self.rules.iter().any(|r| r.positional.is_some())
+    }
+
+    /// Returns the compiled positional rule at `rule_idx`, if present.
+    pub(super) fn positional_rule(&self, rule_idx: usize) -> Option<&CompiledPositional> {
+        self.rules.get(rule_idx)?.positional.as_ref()
+    }
+
+    /// Walk rules in strict order using compiled positional matchers (and anchored `search_half`
+    /// fallback checks for non-positional rules) without heap allocations.
+    #[cfg(test)]
+    pub(super) fn match_positional(
+        &self,
+        input: &str,
+        spans: &mut Vec<PosSpan>,
+        unescape_buf: &mut Vec<u8>,
+    ) -> PosMatchOutcome {
+        self.match_positional_bytes(input.as_bytes(), spans, unescape_buf)
+    }
+
+    /// Byte-slice entry point for [`Self::match_positional`] that validates UTF-8 via the SIMD
+    /// plain-ASCII check instead of a separate `from_utf8` pass when the body is printable ASCII.
+    pub(super) fn match_positional_bytes(
+        &self,
+        input: &[u8],
+        spans: &mut Vec<PosSpan>,
+        unescape_buf: &mut Vec<u8>,
+    ) -> PosMatchOutcome {
+        if input.len() > u32::MAX as usize {
+            return PosMatchOutcome::Fallback;
+        }
+        let mut end = input.len();
+        while end > 0 && matches!(input[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
+            end -= 1;
+        }
+        let src = &input[..end];
+        let body_no_bs = crate::byte_marks::is_plain_ascii_no_bs(src);
+        if !body_no_bs && std::str::from_utf8(src).is_err() {
+            return PosMatchOutcome::Fallback;
+        }
+        let mut search: Option<Input<'_>> = None;
+
+        for (rule_idx, rule) in self.rules.iter().enumerate() {
+            if let Some(pos_rule) = &rule.positional {
+                if let Some(present_mask) = pos_rule.execute(src, body_no_bs, spans, unescape_buf) {
+                    return PosMatchOutcome::Matched {
+                        rule_idx,
+                        present_mask,
+                        is_catch_all: rule.is_catch_all,
+                    };
+                }
+            } else {
+                let inp = search.get_or_insert_with(|| Input::new(src).anchored(Anchored::Yes));
+                if rule.rest.is_some() || rule.regex.search_half(inp).is_some() {
+                    return PosMatchOutcome::Fallback;
+                }
+            }
+        }
+        PosMatchOutcome::NoMatch
     }
 
     /// Collect constant literal substrings from all compiled rules for multi-pattern detection.
@@ -820,6 +931,11 @@ fn compile_datadog_rule(
         let is_catch_all = probe_is_catch_all(&regex, &ctx.guards);
         let is_simple = ctx.guards.is_empty() && ctx.bindings.len() == 1;
         let rest = Rest::of(&expanded).filter(|_| is_simple);
+        let positional = if ctx.guards.is_empty() && rest.is_none() {
+            compile_positional_rule(&variant_body, table)
+        } else {
+            None
+        };
         results.push(CompiledGrokRule {
             name: name.to_owned(),
             regex,
@@ -828,6 +944,7 @@ fn compile_datadog_rule(
             literals: ctx.literals,
             is_catch_all,
             rest,
+            positional,
         });
     }
     Ok(results)
@@ -2274,25 +2391,25 @@ fn parse_arg_strings(args: &str, rule_name: &str) -> Result<Vec<String>, GrokErr
 /// How to read `key=value` pairs.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
-struct KeyValue {
-    delim: String,
-    finder: memchr::memmem::Finder<'static>,
-    pair_delim: String,
+pub(super) struct KeyValue {
+    pub(super) delim: String,
+    pub(super) finder: memchr::memmem::Finder<'static>,
+    pub(super) pair_delim: String,
     /// What opens and closes a value with quotes.
-    quotes: Vec<(char, char)>,
+    pub(super) quotes: Vec<(char, char)>,
     /// Characters that a value without quotes may have.
-    has_equals: bool,
-    has_brace: bool,
-    has_quote: bool,
-    has_comma: bool,
-    has_space: bool,
+    pub(super) has_equals: bool,
+    pub(super) has_brace: bool,
+    pub(super) has_quote: bool,
+    pub(super) has_comma: bool,
+    pub(super) has_space: bool,
     /// What stands between pairs.
-    splits_at_comma: bool,
-    splits_at_space: bool,
+    pub(super) splits_at_comma: bool,
+    pub(super) splits_at_space: bool,
     /// Bytes at which a value without quotes may end.
-    may_end: [bool; 256],
+    pub(super) may_end: [bool; 256],
     /// Numbers that start with a zero stay text.
-    keeps_zeros: bool,
+    pub(super) keeps_zeros: bool,
 }
 
 impl KeyValue {
@@ -2403,7 +2520,7 @@ impl KeyValue {
     /// - If `pair_delim` contains `,` (and `,` isn't explicitly allowed in values), stop at `,`.
     /// - Even when `,` is the primary delimiter, Datadog logs like PAN-OS occasionally omit a comma
     ///   between two `k=v k2=v2` pairs (e.g. `natsport=24855 natdport=443`); detect ` <ident>=`!
-    fn end_of_value(&self, s: &str) -> usize {
+    pub(super) fn end_of_value(&self, s: &str) -> usize {
         let bytes = s.as_bytes();
         let split = match self.pair_delim.as_bytes() {
             &[only] if !matches!(only, b' ' | b',') => Some(only),
@@ -2435,7 +2552,7 @@ impl KeyValue {
 }
 
 /// The text up to the quote that ends it, and what comes after it.
-fn quoted_value(inner: &str, close_ch: char) -> (Cow<'_, str>, bool, &str) {
+pub(super) fn quoted_value(inner: &str, close_ch: char) -> (Cow<'_, str>, bool, &str) {
     // (most have nothing that is escaped)
     let end = inner.find([close_ch, '\\']);
     match end {
@@ -2468,7 +2585,7 @@ fn quoted_value(inner: &str, close_ch: char) -> (Cow<'_, str>, bool, &str) {
     (Cow::Owned(val), true, "")
 }
 
-fn extract_kv_key(before_delim: &str) -> &str {
+pub(super) fn extract_kv_key(before_delim: &str) -> &str {
     // Handle quoted key ending right before delimiter (e.g. `"my key"`).
     if before_delim.ends_with('"')
         && before_delim.len() >= 2
@@ -2512,7 +2629,7 @@ fn parse_quote_pairs(spec: &str) -> Vec<(char, char)> {
     pairs
 }
 
-fn trim_leading_pair_delims<'a>(mut s: &'a str, pair_delim: &str) -> &'a str {
+pub(super) fn trim_leading_pair_delims<'a>(mut s: &'a str, pair_delim: &str) -> &'a str {
     loop {
         let before = s;
         s = s.trim_start_matches([' ', '\t', '\r', '\n']);
@@ -2527,7 +2644,7 @@ fn trim_leading_pair_delims<'a>(mut s: &'a str, pair_delim: &str) -> &'a str {
     }
 }
 
-fn looks_like_next_kv_pair(after_space: &str, delim: &str) -> bool {
+pub(super) fn looks_like_next_kv_pair(after_space: &str, delim: &str) -> bool {
     let trimmed = after_space.trim_start_matches([' ', '\t']).as_bytes();
     let is_key = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
     let len = trimmed.iter().take_while(|b| is_key(b)).count();
@@ -2576,7 +2693,7 @@ fn strip_matching_quotes(s: &str) -> &str {
     }
 }
 
-fn parse_querystring_map(raw: &str) -> Map<String, Value> {
+pub(super) fn parse_querystring_map(raw: &str) -> Map<String, Value> {
     let mut out = Map::new();
     let trimmed = raw.strip_prefix('?').unwrap_or(raw);
     for pair in trimmed.split('&') {
@@ -3352,7 +3469,1769 @@ fn compile_logstash_rule(
         literals: ctx.literals,
         is_catch_all,
         rest: None,
+        positional: None,
     })
+}
+
+// ============================================================================
+// Compiled Positional Grok Rules (Single-Pass `memchr` Matcher)
+// ============================================================================
+
+const MAX_POS_BINDINGS: usize = 64;
+const MAX_POS_GROUP_DEPTH: usize = 3;
+
+const POS_WORD_MASK: u128 = {
+    let mut m = 0u128;
+    let mut b = 0u8;
+    while b < 128 {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            m |= 1u128 << b;
+        }
+        b += 1;
+    }
+    m
+};
+
+const POS_DIGIT_MASK: u128 = {
+    let mut m = 0u128;
+    let mut b = b'0';
+    while b <= b'9' {
+        m |= 1u128 << b;
+        b += 1;
+    }
+    m
+};
+
+const POS_NUM_CONT_MASK: u128 = POS_DIGIT_MASK
+    | (1u128 << b'.')
+    | (1u128 << b'e')
+    | (1u128 << b'E')
+    | (1u128 << b'+')
+    | (1u128 << b'-');
+
+const POS_IPV4_MASK: u128 = POS_DIGIT_MASK | (1u128 << b'.');
+
+const POS_IP_MASK: u128 = {
+    let mut m = POS_IPV4_MASK | (1u128 << b':');
+    let mut b = b'a';
+    while b <= b'f' {
+        m |= (1u128 << b) | (1u128 << (b - 32));
+        b += 1;
+    }
+    m
+};
+
+const POS_HOST_MASK: u128 = POS_WORD_MASK | (1u128 << b'-') | (1u128 << b'.');
+const POS_IP_OR_HOST_MASK: u128 =
+    POS_HOST_MASK | (1u128 << b':') | (1u128 << b'[') | (1u128 << b']');
+
+const POS_SPACE_MASK: u128 = (1u128 << b' ')
+    | (1u128 << b'\t')
+    | (1u128 << b'\n')
+    | (1u128 << 0x0B)
+    | (1u128 << 0x0C)
+    | (1u128 << b'\r');
+
+#[inline]
+const fn is_ascii_grok_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PosMatchOutcome {
+    Matched {
+        rule_idx: usize,
+        present_mask: u64,
+        is_catch_all: bool,
+    },
+    NoMatch,
+    Fallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PosValKind {
+    Str,
+    Integer,
+    Number,
+    Date,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum PosFilter {
+    None,
+    NullIf(String),
+    Scale(f64),
+    Querystring,
+    Lowercase,
+    Uppercase,
+    Integer,
+    Number,
+    Boolean,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PosBinding {
+    pub(super) dest: String,
+    pub(super) kind: PosValKind,
+    pub(super) filter: PosFilter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum PosVal {
+    Str,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    QueryString,
+    UnescapedStr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PosSpan {
+    pub(super) present: bool,
+    pub(super) start: u32,
+    pub(super) len: u32,
+    pub(super) val: PosVal,
+    pub(super) plain_val: bool,
+}
+
+impl Default for PosSpan {
+    fn default() -> Self {
+        Self {
+            present: false,
+            start: 0,
+            len: 0,
+            val: PosVal::Str,
+            plain_val: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PosDate {
+    IsoSpaceSec,
+    SlashSpaceSec,
+    Clf,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PosAtom {
+    Word,
+    Integer,
+    Number,
+    NotSpace,
+    Ip,
+    Ipv4,
+    IpOrHost,
+    Hostname,
+    DigitsDotDigits,
+    NotByte { byte: u8, non_empty: bool },
+    Data { non_empty: bool },
+    Date(PosDate),
+}
+
+#[derive(Debug, Clone)]
+enum PosOp {
+    Lit(Vec<u8>),
+    OptLit(Vec<u8>),
+    Match {
+        atom: PosAtom,
+        binding: Option<u16>,
+        /// Next single stopping byte (or non-space stop byte for `NotSpace`), set at compile time.
+        delim: Option<u8>,
+        /// True when the immediately following op is a `Lit` starting with `delim`.
+        next_is_lit: bool,
+        /// Minimum mandatory `b' '` bytes in the remaining ops (for backwards `NotByte` jumps).
+        min_tail_spaces: usize,
+    },
+    Alt {
+        first: Vec<Self>,
+        second: Vec<Self>,
+    },
+    RestAny {
+        binding: Option<u16>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CompiledPositional {
+    ops: Vec<PosOp>,
+    pub(super) bindings: Vec<PosBinding>,
+}
+
+enum PosParseTok {
+    LitByte(u8),
+    GroupOpen,
+    Pipe,
+    GroupClose { optional: bool },
+    DotStar,
+    Matcher(MatcherInvocation),
+}
+
+fn compile_positional_rule(
+    pattern: &str,
+    table: &HashMap<String, String>,
+) -> Option<CompiledPositional> {
+    let mut toks = Vec::new();
+    parse_pos_tokens(pattern, table, 0, &mut toks)?;
+    let mut bindings = Vec::new();
+    let mut idx = 0usize;
+    let (mut ops, stop) = build_pos_ops(&toks, &mut idx, &mut bindings, 0)?;
+    if stop != StopTok::End || idx != toks.len() || bindings.is_empty() {
+        return None;
+    }
+    let end_bound = NextBound {
+        can_end: true,
+        only_byte: None,
+        all_lit: true,
+        ascii_first: 0,
+        next_is_lit: false,
+    };
+    let _ = finalize_pos_ops(&mut ops, end_bound, 0)?;
+    Some(CompiledPositional { ops, bindings })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_pos_tokens(
+    pattern: &str,
+    table: &HashMap<String, String>,
+    depth: usize,
+    out: &mut Vec<PosParseTok>,
+) -> Option<()> {
+    if depth > MAX_EXPANSION_DEPTH {
+        return None;
+    }
+    let tokens = tokenize_grok_pattern(pattern, "pos").ok()?;
+    for tok in tokens {
+        match tok {
+            GrokToken::Matcher(inv) => {
+                if inv.args.is_none()
+                    && let Some(sub) = table.get(&inv.name)
+                {
+                    if inv.dest.is_some() || inv.filter.is_some() {
+                        return None;
+                    }
+                    parse_pos_tokens(sub, table, depth + 1, out)?;
+                } else {
+                    out.push(PosParseTok::Matcher(inv));
+                }
+            }
+            GrokToken::Raw(raw) => {
+                let bytes = raw.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b == b'\\' {
+                        let next = *bytes.get(i + 1)?;
+                        let lit = match next {
+                            b'[' | b']' | b'(' | b')' | b'.' | b'/' | b'?' | b'-' | b'"'
+                            | b'\'' | b':' | b'\\' | b'+' | b'*' | b'|' | b'{' | b'}' | b'^'
+                            | b'$' | b'<' | b'>' | b'=' | b',' | b'#' | b'%' => next,
+                            b't' => b'\t',
+                            b'n' => b'\n',
+                            b'r' => b'\r',
+                            _ => return None,
+                        };
+                        out.push(PosParseTok::LitByte(lit));
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'(' {
+                        if raw[i..].starts_with("(?:") || raw[i..].starts_with("(?>") {
+                            out.push(PosParseTok::GroupOpen);
+                            i += 3;
+                            continue;
+                        }
+                        if bytes.get(i + 1) == Some(&b'?') {
+                            return None;
+                        }
+                        out.push(PosParseTok::GroupOpen);
+                        i += 1;
+                        continue;
+                    }
+                    if b == b')' {
+                        match bytes.get(i + 1) {
+                            Some(b'?') => {
+                                out.push(PosParseTok::GroupClose { optional: true });
+                                i += 2;
+                            }
+                            Some(b'*' | b'+' | b'{') => return None,
+                            _ => {
+                                out.push(PosParseTok::GroupClose { optional: false });
+                                i += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    if b == b'|' {
+                        out.push(PosParseTok::Pipe);
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'.' && bytes.get(i + 1) == Some(&b'*') {
+                        if bytes.get(i + 2) == Some(&b'?') {
+                            return None;
+                        }
+                        out.push(PosParseTok::DotStar);
+                        i += 2;
+                        continue;
+                    }
+                    if matches!(
+                        b,
+                        b'[' | b']' | b'.' | b'*' | b'+' | b'?' | b'{' | b'}' | b'^' | b'$'
+                    ) {
+                        return None;
+                    }
+                    out.push(PosParseTok::LitByte(b));
+                    i += 1;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopTok {
+    End,
+    Pipe,
+    Close { optional: bool },
+}
+
+fn push_lit_byte(ops: &mut Vec<PosOp>, b: u8) {
+    if let Some(PosOp::Lit(lit)) = ops.last_mut() {
+        lit.push(b);
+    } else {
+        ops.push(PosOp::Lit(vec![b]));
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_pos_ops(
+    toks: &[PosParseTok],
+    idx: &mut usize,
+    bindings: &mut Vec<PosBinding>,
+    group_depth: usize,
+) -> Option<(Vec<PosOp>, StopTok)> {
+    let mut ops = Vec::new();
+    while *idx < toks.len() {
+        match &toks[*idx] {
+            PosParseTok::LitByte(b) => {
+                push_lit_byte(&mut ops, *b);
+                *idx += 1;
+            }
+            PosParseTok::Pipe => {
+                *idx += 1;
+                return Some((ops, StopTok::Pipe));
+            }
+            PosParseTok::GroupClose { optional } => {
+                let opt = *optional;
+                *idx += 1;
+                return Some((ops, StopTok::Close { optional: opt }));
+            }
+            PosParseTok::GroupOpen => {
+                if group_depth >= MAX_POS_GROUP_DEPTH {
+                    return None;
+                }
+                *idx += 1;
+                let (first, first_stop) = build_pos_ops(toks, idx, bindings, group_depth + 1)?;
+                match first_stop {
+                    StopTok::End => return None,
+                    StopTok::Pipe => {
+                        let (second, second_stop) =
+                            build_pos_ops(toks, idx, bindings, group_depth + 1)?;
+                        if second_stop != (StopTok::Close { optional: false }) {
+                            return None;
+                        }
+                        if second.is_empty()
+                            && first.len() == 1
+                            && let PosOp::Lit(lit) = &first[0]
+                        {
+                            ops.push(PosOp::OptLit(lit.clone()));
+                        } else {
+                            ops.push(PosOp::Alt { first, second });
+                        }
+                    }
+                    StopTok::Close { optional: false } => {
+                        for op in first {
+                            if let PosOp::Lit(lit) = op {
+                                for b in lit {
+                                    push_lit_byte(&mut ops, b);
+                                }
+                            } else {
+                                ops.push(op);
+                            }
+                        }
+                    }
+                    StopTok::Close { optional: true } => {
+                        if first.len() == 1
+                            && let PosOp::Lit(lit) = &first[0]
+                        {
+                            ops.push(PosOp::OptLit(lit.clone()));
+                        } else {
+                            ops.push(PosOp::Alt {
+                                first,
+                                second: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            PosParseTok::DotStar => {
+                ops.push(PosOp::RestAny { binding: None });
+                *idx += 1;
+            }
+            PosParseTok::Matcher(inv) => {
+                let (atom_opt, val_kind) = compile_pos_matcher(inv)?;
+                let filter = match &inv.filter {
+                    Some(f) if !f.is_empty() => compile_pos_filter(f)?,
+                    _ => PosFilter::None,
+                };
+                let binding = match &inv.dest {
+                    Some(dest) if !dest.is_empty() => {
+                        if bindings.len() >= MAX_POS_BINDINGS {
+                            return None;
+                        }
+                        let b_idx = u16::try_from(bindings.len()).ok()?;
+                        bindings.push(PosBinding {
+                            dest: dest.clone(),
+                            kind: val_kind,
+                            filter,
+                        });
+                        Some(b_idx)
+                    }
+                    _ => {
+                        if !matches!(filter, PosFilter::None) || val_kind == PosValKind::Date {
+                            return None;
+                        }
+                        None
+                    }
+                };
+                match atom_opt {
+                    Some(atom) => ops.push(PosOp::Match {
+                        atom,
+                        binding,
+                        delim: None,
+                        next_is_lit: false,
+                        min_tail_spaces: 0,
+                    }),
+                    None => ops.push(PosOp::RestAny { binding }),
+                }
+                *idx += 1;
+            }
+        }
+    }
+    Some((ops, StopTok::End))
+}
+
+fn compile_pos_matcher(inv: &MatcherInvocation) -> Option<(Option<PosAtom>, PosValKind)> {
+    match inv.name.as_str() {
+        "word" if inv.args.is_none() => Some((Some(PosAtom::Word), PosValKind::Str)),
+        "integer" if inv.args.is_none() => Some((Some(PosAtom::Integer), PosValKind::Integer)),
+        "integerStr" if inv.args.is_none() => Some((Some(PosAtom::Integer), PosValKind::Str)),
+        "number" if inv.args.is_none() => Some((Some(PosAtom::Number), PosValKind::Number)),
+        "numberStr" if inv.args.is_none() => Some((Some(PosAtom::Number), PosValKind::Str)),
+        "notSpace" if inv.args.is_none() => Some((Some(PosAtom::NotSpace), PosValKind::Str)),
+        "ip" if inv.args.is_none() => Some((Some(PosAtom::Ip), PosValKind::Str)),
+        "ipv4" if inv.args.is_none() => Some((Some(PosAtom::Ipv4), PosValKind::Str)),
+        "ipOrHost" if inv.args.is_none() => Some((Some(PosAtom::IpOrHost), PosValKind::Str)),
+        "hostname" if inv.args.is_none() => Some((Some(PosAtom::Hostname), PosValKind::Str)),
+        "data" if inv.args.is_none() => {
+            Some((Some(PosAtom::Data { non_empty: false }), PosValKind::Str))
+        }
+        "notEmpty" if inv.args.is_none() => {
+            Some((Some(PosAtom::Data { non_empty: true }), PosValKind::Str))
+        }
+        "greedyData" if inv.args.is_none() => Some((None, PosValKind::Str)),
+        "regex" => {
+            let args = parse_arg_strings(inv.args.as_deref()?, "pos").ok()?;
+            let pat = args.first()?.as_str();
+            let atom = match_simple_regex_arg(pat)?;
+            Some((Some(atom), PosValKind::Str))
+        }
+        "date" => {
+            let args = parse_arg_strings(inv.args.as_deref()?, "pos").ok()?;
+            if args.len() != 1 {
+                return None;
+            }
+            let pd = match args[0].as_str() {
+                "yyyy-MM-dd HH:mm:ss" => PosDate::IsoSpaceSec,
+                "yyyy/MM/dd HH:mm:ss" => PosDate::SlashSpaceSec,
+                "dd/MMM/yyyy:HH:mm:ss Z" => PosDate::Clf,
+                _ => return None,
+            };
+            Some((Some(PosAtom::Date(pd)), PosValKind::Date))
+        }
+        _ => None,
+    }
+}
+
+fn match_simple_regex_arg(pat: &str) -> Option<PosAtom> {
+    if pat == r"\d+\.\d+" {
+        return Some(PosAtom::DigitsDotDigits);
+    }
+    let (inner, non_empty) =
+        if let Some(s) = pat.strip_prefix("[^").and_then(|s| s.strip_suffix("]*")) {
+            (s, false)
+        } else {
+            let s = pat.strip_prefix("[^").and_then(|s| s.strip_suffix("]+"))?;
+            (s, true)
+        };
+    let bytes = inner.as_bytes();
+    if bytes.len() == 1 && bytes[0].is_ascii() && !matches!(bytes[0], b'\\' | b']' | b'-' | b'^') {
+        return Some(PosAtom::NotByte {
+            byte: bytes[0],
+            non_empty,
+        });
+    }
+    if bytes.len() == 2
+        && bytes[0] == b'\\'
+        && matches!(
+            bytes[1],
+            b'"' | b'\'' | b']' | b'[' | b'-' | b'\\' | b'/' | b'.' | b'?' | b':' | b',' | b';'
+        )
+    {
+        return Some(PosAtom::NotByte {
+            byte: bytes[1],
+            non_empty,
+        });
+    }
+    None
+}
+
+fn compile_pos_filter(raw: &str) -> Option<PosFilter> {
+    match parse_datadog_filter(raw, "pos").ok()? {
+        GrokFilter::NullIf(s) => Some(PosFilter::NullIf(s)),
+        GrokFilter::Scale(f) => Some(PosFilter::Scale(f)),
+        GrokFilter::Querystring => Some(PosFilter::Querystring),
+        GrokFilter::Lowercase => Some(PosFilter::Lowercase),
+        GrokFilter::Uppercase => Some(PosFilter::Uppercase),
+        GrokFilter::Integer => Some(PosFilter::Integer),
+        GrokFilter::Number => Some(PosFilter::Number),
+        GrokFilter::Boolean => Some(PosFilter::Boolean),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NextBound {
+    can_end: bool,
+    only_byte: Option<u8>,
+    all_lit: bool,
+    ascii_first: u128,
+    next_is_lit: bool,
+}
+
+impl NextBound {
+    const UNKNOWN: Self = Self {
+        can_end: false,
+        only_byte: None,
+        all_lit: false,
+        ascii_first: 0,
+        next_is_lit: false,
+    };
+
+    fn union(a: Self, b: Self) -> Self {
+        let ascii_first = a.ascii_first | b.ascii_first;
+        let all_lit = a.all_lit && b.all_lit;
+        let only_byte = if all_lit && ascii_first.is_power_of_two() {
+            u8::try_from(ascii_first.trailing_zeros()).ok()
+        } else {
+            None
+        };
+        Self {
+            can_end: a.can_end || b.can_end,
+            only_byte,
+            all_lit,
+            ascii_first,
+            next_is_lit: false,
+        }
+    }
+}
+
+/// Verify boundary safety for every op from right to left and populate `delim` / `min_tail_spaces`.
+#[allow(clippy::too_many_lines)]
+fn finalize_pos_ops(
+    ops: &mut [PosOp],
+    mut after: NextBound,
+    mut min_spaces: usize,
+) -> Option<(NextBound, usize)> {
+    for op in ops.iter_mut().rev() {
+        match op {
+            PosOp::Lit(lit) => {
+                let &first_b = lit.first()?;
+                min_spaces += memchr::memchr_iter(b' ', lit).count();
+                after = if first_b.is_ascii() {
+                    NextBound {
+                        can_end: false,
+                        only_byte: Some(first_b),
+                        all_lit: true,
+                        ascii_first: 1u128 << first_b,
+                        next_is_lit: true,
+                    }
+                } else {
+                    NextBound::UNKNOWN
+                };
+            }
+            PosOp::OptLit(lit) => {
+                let &first_b = lit.first()?;
+                let with = if first_b.is_ascii() {
+                    NextBound {
+                        can_end: false,
+                        only_byte: Some(first_b),
+                        all_lit: true,
+                        ascii_first: 1u128 << first_b,
+                        next_is_lit: true,
+                    }
+                } else {
+                    NextBound::UNKNOWN
+                };
+                after = NextBound::union(with, after);
+            }
+            PosOp::RestAny { .. } => {
+                if !after.can_end || after.ascii_first != 0 || !after.all_lit {
+                    return None;
+                }
+                after = NextBound::UNKNOWN;
+            }
+            PosOp::Alt { first, second, .. } => {
+                let (b1, s1) = finalize_pos_ops(first, after, min_spaces)?;
+                let (b2, s2) = finalize_pos_ops(second, after, min_spaces)?;
+                min_spaces = s1.min(s2);
+                after = NextBound::union(b1, b2);
+            }
+            PosOp::Match {
+                atom,
+                delim,
+                next_is_lit,
+                min_tail_spaces,
+                ..
+            } => {
+                *next_is_lit = after.next_is_lit;
+                *min_tail_spaces = 0;
+                *delim = None;
+                match *atom {
+                    PosAtom::Word => {
+                        if !after.all_lit || (after.ascii_first & POS_WORD_MASK) != 0 {
+                            return None;
+                        }
+                    }
+                    PosAtom::Integer => {
+                        if !after.all_lit || (after.ascii_first & POS_DIGIT_MASK) != 0 {
+                            return None;
+                        }
+                    }
+                    PosAtom::Number => {
+                        if !after.all_lit || (after.ascii_first & POS_NUM_CONT_MASK) != 0 {
+                            return None;
+                        }
+                    }
+                    PosAtom::DigitsDotDigits => {
+                        if !after.all_lit
+                            || (after.ascii_first & (POS_DIGIT_MASK | (1u128 << b'.'))) != 0
+                        {
+                            return None;
+                        }
+                    }
+                    PosAtom::Ipv4 => {
+                        if !after.all_lit
+                            || (after.ascii_first & POS_IPV4_MASK) != 0
+                            || (after.ascii_first != 0 && after.only_byte.is_none())
+                        {
+                            return None;
+                        }
+                        *delim = after.only_byte;
+                    }
+                    PosAtom::Ip => {
+                        if !after.all_lit
+                            || (after.ascii_first & POS_IP_MASK) != 0
+                            || (after.ascii_first != 0 && after.only_byte.is_none())
+                        {
+                            return None;
+                        }
+                        *delim = after.only_byte;
+                    }
+                    PosAtom::Hostname => {
+                        if !after.all_lit
+                            || (after.ascii_first & POS_HOST_MASK) != 0
+                            || (after.ascii_first != 0 && after.only_byte.is_none())
+                        {
+                            return None;
+                        }
+                        *delim = after.only_byte;
+                    }
+                    PosAtom::IpOrHost => {
+                        if !after.all_lit
+                            || (after.ascii_first & POS_IP_OR_HOST_MASK) != 0
+                            || (after.ascii_first != 0 && after.only_byte.is_none())
+                        {
+                            return None;
+                        }
+                        *delim = after.only_byte;
+                    }
+                    PosAtom::Date(PosDate::IsoSpaceSec | PosDate::SlashSpaceSec) => {}
+                    PosAtom::Date(PosDate::Clf) => {
+                        if !after.all_lit
+                            || (after.ascii_first & (POS_DIGIT_MASK | (1u128 << b':'))) != 0
+                        {
+                            return None;
+                        }
+                    }
+                    PosAtom::NotSpace => {
+                        if after.can_end && after.ascii_first == 0 && after.all_lit {
+                            *delim = None;
+                        } else if after.only_byte.is_some_and(is_ascii_grok_space) {
+                            *delim = after.only_byte;
+                        } else if after.all_lit {
+                            let non_space = after.ascii_first & !POS_SPACE_MASK;
+                            if non_space.count_ones() != 1 {
+                                return None;
+                            }
+                            *delim = u8::try_from(non_space.trailing_zeros()).ok();
+                        } else {
+                            return None;
+                        }
+                    }
+                    PosAtom::NotByte { byte, .. } => {
+                        if after.next_is_lit && after.only_byte == Some(byte) {
+                            *delim = Some(byte);
+                        } else if after.next_is_lit && after.only_byte.is_some() {
+                            *delim = after.only_byte;
+                            if after.only_byte == Some(b' ') {
+                                *min_tail_spaces = min_spaces;
+                            }
+                        } else if after.can_end && after.ascii_first == 0 && after.all_lit {
+                            *delim = None;
+                        } else {
+                            return None;
+                        }
+                    }
+                    PosAtom::Data { .. } => {
+                        if after.can_end && after.ascii_first == 0 && after.all_lit {
+                            *delim = None;
+                        } else if after.next_is_lit && after.only_byte.is_some() {
+                            *delim = after.only_byte;
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+                after = NextBound::UNKNOWN;
+            }
+        }
+    }
+    Some((after, min_spaces))
+}
+
+#[derive(Clone, Copy)]
+struct PosCont<'a> {
+    frames: [&'a [PosOp]; 4],
+    len: usize,
+}
+
+impl<'a> PosCont<'a> {
+    const EMPTY: Self = Self {
+        frames: [&[]; 4],
+        len: 0,
+    };
+
+    #[inline]
+    fn push(mut self, slice: &'a [PosOp]) -> Option<Self> {
+        if slice.is_empty() {
+            return Some(self);
+        }
+        if self.len >= self.frames.len() {
+            return None;
+        }
+        self.frames[self.len] = slice;
+        self.len += 1;
+        Some(self)
+    }
+
+    #[inline]
+    fn pop(mut self) -> Option<(&'a [PosOp], Self)> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some((self.frames[self.len], self))
+    }
+}
+
+struct PosExecCtx<'a> {
+    src: &'a [u8],
+    bindings: &'a [PosBinding],
+    body_no_bs: bool,
+}
+
+struct PosMut<'a> {
+    spans: &'a mut [PosSpan],
+    unescape_buf: &'a mut Vec<u8>,
+    present_mask: u64,
+}
+
+impl PosMut<'_> {
+    #[inline]
+    fn restore(&mut self, saved_mask: u64, saved_unesc: usize) {
+        let mut diff = self.present_mask & !saved_mask;
+        while diff != 0 {
+            let idx = diff.trailing_zeros() as usize;
+            self.spans[idx].present = false;
+            diff &= diff - 1;
+        }
+        self.present_mask = saved_mask;
+        self.unescape_buf.truncate(saved_unesc);
+    }
+}
+
+impl CompiledPositional {
+    fn execute(
+        &self,
+        src: &[u8],
+        body_no_bs: bool,
+        spans: &mut Vec<PosSpan>,
+        unescape_buf: &mut Vec<u8>,
+    ) -> Option<u64> {
+        let saved_unesc = unescape_buf.len();
+        spans.clear();
+        spans.resize(self.bindings.len(), PosSpan::default());
+        let ctx = PosExecCtx {
+            src,
+            bindings: &self.bindings,
+            body_no_bs,
+        };
+        let mut st = PosMut {
+            spans: spans.as_mut_slice(),
+            unescape_buf,
+            present_mask: 0,
+        };
+        if !match_pos_ops(&ctx, &self.ops, 0, PosCont::EMPTY, &mut st) {
+            st.unescape_buf.truncate(saved_unesc);
+            return None;
+        }
+        Some(st.present_mask)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn match_pos_ops<'a>(
+    ctx: &PosExecCtx<'_>,
+    mut ops: &'a [PosOp],
+    mut pos: usize,
+    mut cont: PosCont<'a>,
+    st: &mut PosMut<'_>,
+) -> bool {
+    loop {
+        let Some((head, rest)) = ops.split_first() else {
+            let Some((next_ops, next_cont)) = cont.pop() else {
+                return pos == ctx.src.len();
+            };
+            ops = next_ops;
+            cont = next_cont;
+            continue;
+        };
+
+        match head {
+            PosOp::Lit(lit) => {
+                if lit.len() == 1 {
+                    if ctx.src.get(pos) != Some(&lit[0]) {
+                        return false;
+                    }
+                    pos += 1;
+                } else {
+                    if !ctx.src[pos..].starts_with(lit) {
+                        return false;
+                    }
+                    pos += lit.len();
+                }
+                ops = rest;
+            }
+            PosOp::OptLit(lit) => {
+                if ctx.src[pos..].starts_with(lit) {
+                    let saved_unesc = st.unescape_buf.len();
+                    let saved_mask = st.present_mask;
+                    if match_pos_ops(ctx, rest, pos + lit.len(), cont, st) {
+                        return true;
+                    }
+                    st.restore(saved_mask, saved_unesc);
+                }
+                ops = rest;
+            }
+            PosOp::RestAny { binding } => {
+                if let Some(b_idx) = *binding
+                    && !bind_pos_span(ctx, b_idx, pos, ctx.src.len(), None, false, st)
+                {
+                    return false;
+                }
+                return true;
+            }
+            PosOp::Alt { first, second } => {
+                let Some(next_cont) = cont.push(rest) else {
+                    return false;
+                };
+                let saved_unesc = st.unescape_buf.len();
+                let saved_mask = st.present_mask;
+                if match_pos_ops(ctx, first, pos, next_cont, st) {
+                    return true;
+                }
+                st.restore(saved_mask, saved_unesc);
+                if match_pos_ops(ctx, second, pos, next_cont, st) {
+                    return true;
+                }
+                st.restore(saved_mask, saved_unesc);
+                return false;
+            }
+            PosOp::Match {
+                atom,
+                binding,
+                delim,
+                next_is_lit,
+                min_tail_spaces,
+            } => match *atom {
+                PosAtom::Word => {
+                    let mut end = pos;
+                    while end < ctx.src.len()
+                        && (ctx.src[end].is_ascii_alphanumeric() || ctx.src[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    if end == pos {
+                        return false;
+                    }
+                    if let Some(b_idx) = *binding
+                        && !bind_pos_span(ctx, b_idx, pos, end, None, true, st)
+                    {
+                        return false;
+                    }
+                    pos = end;
+                    ops = rest;
+                }
+                PosAtom::Integer => {
+                    let Some((end, parsed)) = match_pos_integer(ctx.src, pos) else {
+                        return false;
+                    };
+                    if let Some(b_idx) = *binding {
+                        let pre =
+                            if matches!(ctx.bindings[usize::from(b_idx)].kind, PosValKind::Integer)
+                            {
+                                let Some(i) = parsed else {
+                                    return false;
+                                };
+                                Some(PosVal::Int(i))
+                            } else {
+                                None
+                            };
+                        if !bind_pos_span(ctx, b_idx, pos, end, pre, true, st) {
+                            return false;
+                        }
+                    }
+                    pos = end;
+                    ops = rest;
+                }
+                PosAtom::Number => {
+                    let Some(end) = match_number_end(ctx.src, pos) else {
+                        return false;
+                    };
+                    let parsed = std::str::from_utf8(&ctx.src[pos..end])
+                        .ok()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|f| f.is_finite());
+                    if let Some(b_idx) = *binding {
+                        let pre = if matches!(
+                            ctx.bindings[usize::from(b_idx)].kind,
+                            PosValKind::Number
+                        ) {
+                            let Some(f) = parsed else {
+                                return false;
+                            };
+                            Some(PosVal::Float(f))
+                        } else {
+                            None
+                        };
+                        if !bind_pos_span(ctx, b_idx, pos, end, pre, true, st) {
+                            return false;
+                        }
+                    }
+                    pos = end;
+                    ops = rest;
+                }
+                PosAtom::DigitsDotDigits => {
+                    let mut end = pos;
+                    while end < ctx.src.len() && ctx.src[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    if end == pos || ctx.src.get(end) != Some(&b'.') {
+                        return false;
+                    }
+                    end += 1;
+                    let frac_start = end;
+                    while end < ctx.src.len() && ctx.src[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    if end == frac_start {
+                        return false;
+                    }
+                    if let Some(b_idx) = *binding
+                        && !bind_pos_span(ctx, b_idx, pos, end, None, true, st)
+                    {
+                        return false;
+                    }
+                    pos = end;
+                    ops = rest;
+                }
+                PosAtom::Ipv4 | PosAtom::Ip | PosAtom::Hostname | PosAtom::IpOrHost => {
+                    let end =
+                        if matches!(*atom, PosAtom::IpOrHost) && ctx.src.get(pos) == Some(&b'[') {
+                            let Some(rel) = memchr::memchr(b']', &ctx.src[pos + 1..]) else {
+                                return false;
+                            };
+                            if rel == 0 {
+                                return false;
+                            }
+                            pos + 1 + rel + 1
+                        } else if let Some(d) = *delim {
+                            memchr::memchr(d, &ctx.src[pos..]).map_or(ctx.src.len(), |r| pos + r)
+                        } else {
+                            ctx.src.len()
+                        };
+                    let tok = &ctx.src[pos..end];
+                    let ok = match *atom {
+                        PosAtom::Ipv4 => is_exact_ipv4(tok),
+                        PosAtom::Ip => is_exact_ipv4(tok) || is_exact_ipv6(tok),
+                        PosAtom::Hostname => is_exact_hostname(tok),
+                        PosAtom::IpOrHost => {
+                            is_exact_hostname(tok)
+                                || (tok.len() >= 3
+                                    && tok[0] == b'['
+                                    && tok[tok.len() - 1] == b']'
+                                    && memchr::memchr(b']', &tok[1..tok.len() - 1]).is_none())
+                                || is_exact_ipv6(tok)
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    let guaranteed_plain =
+                        !matches!(*atom, PosAtom::IpOrHost) || tok.first() != Some(&b'[');
+                    if let Some(b_idx) = *binding
+                        && !bind_pos_span(ctx, b_idx, pos, end, None, guaranteed_plain, st)
+                    {
+                        return false;
+                    }
+                    pos = end;
+                    ops = rest;
+                }
+                PosAtom::Date(pd) => {
+                    let date = match pd {
+                        PosDate::IsoSpaceSec => {
+                            parse_pos_iso_sec(&ctx.src[pos..], b'-').map(|ms| (19usize, ms))
+                        }
+                        PosDate::SlashSpaceSec => {
+                            parse_pos_iso_sec(&ctx.src[pos..], b'/').map(|ms| (19usize, ms))
+                        }
+                        PosDate::Clf => parse_pos_clf_date(&ctx.src[pos..]),
+                    };
+                    let Some((len, ms)) = date else {
+                        return false;
+                    };
+                    let end = pos + len;
+                    if let Some(b_idx) = *binding
+                        && !bind_pos_span(ctx, b_idx, pos, end, Some(PosVal::Int(ms)), true, st)
+                    {
+                        return false;
+                    }
+                    pos = end;
+                    ops = rest;
+                }
+                PosAtom::NotSpace => {
+                    let max_end = find_grok_space(ctx.src, pos, ctx.body_no_bs);
+                    if max_end == pos {
+                        return false;
+                    }
+                    if delim.is_none_or(is_ascii_grok_space) {
+                        if let Some(b_idx) = *binding
+                            && !bind_pos_span(ctx, b_idx, pos, max_end, None, false, st)
+                        {
+                            return false;
+                        }
+                        pos = max_end;
+                        ops = rest;
+                    } else {
+                        let Some(stop_b) = *delim else {
+                            return false;
+                        };
+                        let saved_unesc = st.unescape_buf.len();
+                        let saved_mask = st.present_mask;
+                        if !*next_is_lit {
+                            let ok = match *binding {
+                                Some(b_idx) => {
+                                    bind_pos_span(ctx, b_idx, pos, max_end, None, false, st)
+                                }
+                                None => true,
+                            };
+                            if ok && match_pos_ops(ctx, rest, max_end, cont, st) {
+                                return true;
+                            }
+                            st.restore(saved_mask, saved_unesc);
+                        }
+                        let mut cur = max_end;
+                        while cur > pos + 1 {
+                            let Some(rel) = memchr::memrchr(stop_b, &ctx.src[pos + 1..cur]) else {
+                                break;
+                            };
+                            let cand = pos + 1 + rel;
+                            let ok = match *binding {
+                                Some(b_idx) => {
+                                    bind_pos_span(ctx, b_idx, pos, cand, None, false, st)
+                                }
+                                None => true,
+                            };
+                            if ok && match_pos_ops(ctx, rest, cand, cont, st) {
+                                return true;
+                            }
+                            st.restore(saved_mask, saved_unesc);
+                            cur = cand;
+                        }
+                        return false;
+                    }
+                }
+                PosAtom::NotByte { byte, non_empty } => {
+                    let limit =
+                        memchr::memchr(byte, &ctx.src[pos..]).map_or(ctx.src.len(), |r| pos + r);
+                    let guaranteed_plain = ctx.body_no_bs && byte == b'"';
+                    if delim.is_none() || *delim == Some(byte) {
+                        if non_empty && limit == pos {
+                            return false;
+                        }
+                        if let Some(b_idx) = *binding
+                            && !bind_pos_span(ctx, b_idx, pos, limit, None, guaranteed_plain, st)
+                        {
+                            return false;
+                        }
+                        pos = limit;
+                        ops = rest;
+                    } else {
+                        let Some(delim_b) = *delim else {
+                            return false;
+                        };
+                        let start_cand =
+                            if delim_b == b' ' && limit == ctx.src.len() && *min_tail_spaces > 0 {
+                                let mut cur = limit;
+                                let mut steps = *min_tail_spaces;
+                                while steps > 0 {
+                                    let Some(rel) = memchr::memrchr(b' ', &ctx.src[pos..cur])
+                                    else {
+                                        return false;
+                                    };
+                                    cur = pos + rel;
+                                    steps -= 1;
+                                }
+                                Some(cur)
+                            } else {
+                                memchr::memrchr(delim_b, &ctx.src[pos..limit]).map(|r| pos + r)
+                            };
+                        let Some(mut cand) = start_cand else {
+                            return false;
+                        };
+                        let saved_unesc = st.unescape_buf.len();
+                        let saved_mask = st.present_mask;
+                        loop {
+                            if !non_empty || cand > pos {
+                                let ok = match *binding {
+                                    Some(b_idx) => bind_pos_span(
+                                        ctx,
+                                        b_idx,
+                                        pos,
+                                        cand,
+                                        None,
+                                        guaranteed_plain,
+                                        st,
+                                    ),
+                                    None => true,
+                                };
+                                if ok && match_pos_ops(ctx, rest, cand, cont, st) {
+                                    return true;
+                                }
+                                st.restore(saved_mask, saved_unesc);
+                            }
+                            if cand <= pos {
+                                break;
+                            }
+                            let Some(rel) = memchr::memrchr(delim_b, &ctx.src[pos..cand]) else {
+                                break;
+                            };
+                            cand = pos + rel;
+                        }
+                        return false;
+                    }
+                }
+                PosAtom::Data { non_empty } => {
+                    if let Some(delim_b) = *delim {
+                        let mut search_from = pos + usize::from(non_empty);
+                        let saved_unesc = st.unescape_buf.len();
+                        let saved_mask = st.present_mask;
+                        while search_from < ctx.src.len() {
+                            let Some(rel) = memchr::memchr(delim_b, &ctx.src[search_from..]) else {
+                                break;
+                            };
+                            let cand = search_from + rel;
+                            let ok = match *binding {
+                                Some(b_idx) => {
+                                    bind_pos_span(ctx, b_idx, pos, cand, None, false, st)
+                                }
+                                None => true,
+                            };
+                            if ok && match_pos_ops(ctx, rest, cand, cont, st) {
+                                return true;
+                            }
+                            st.restore(saved_mask, saved_unesc);
+                            search_from = cand + 1;
+                        }
+                        return false;
+                    }
+                    let end = ctx.src.len();
+                    if non_empty && end == pos {
+                        return false;
+                    }
+                    if let Some(b_idx) = *binding
+                        && !bind_pos_span(ctx, b_idx, pos, end, None, false, st)
+                    {
+                        return false;
+                    }
+                    pos = end;
+                    ops = rest;
+                }
+            },
+        }
+    }
+}
+
+#[inline]
+fn find_grok_space(src: &[u8], pos: usize, only_space_ws: bool) -> usize {
+    if only_space_ws {
+        memchr::memchr(b' ', &src[pos..]).map_or(src.len(), |r| pos + r)
+    } else {
+        let mut i = pos;
+        while i < src.len() && !is_ascii_grok_space(src[i]) {
+            i += 1;
+        }
+        i
+    }
+}
+
+#[inline]
+fn match_pos_integer(src: &[u8], pos: usize) -> Option<(usize, Option<i64>)> {
+    let mut i = pos;
+    let neg = match src.get(i) {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let digit_start = i;
+    let mut acc = 0u64;
+    while i < src.len() {
+        let d = src[i].wrapping_sub(b'0');
+        if d >= 10 {
+            break;
+        }
+        acc = acc.wrapping_mul(10).wrapping_add(u64::from(d));
+        i += 1;
+    }
+    let digits = i - digit_start;
+    if digits == 0 {
+        return None;
+    }
+    let val = if digits <= 18 {
+        i64::try_from(acc).ok().map(|s| if neg { -s } else { s })
+    } else {
+        std::str::from_utf8(&src[pos..i])
+            .ok()
+            .and_then(parse_int_value)
+    };
+    Some((i, val))
+}
+
+fn match_number_end(src: &[u8], pos: usize) -> Option<usize> {
+    let mut i = pos;
+    if matches!(src.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let int_start = i;
+    while i < src.len() && src[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > int_start {
+        if src.get(i) == Some(&b'.') && src.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            i += 2;
+            while i < src.len() && src[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+    } else if src.get(i) == Some(&b'.') && src.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i += 2;
+        while i < src.len() && src[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return None;
+    }
+    if matches!(src.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(src.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < src.len() && src[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            i = j;
+        }
+    }
+    Some(i)
+}
+
+#[inline]
+fn is_exact_ipv4(s: &[u8]) -> bool {
+    let mut dots = 0u8;
+    let mut digits = 0u8;
+    let mut val = 0u16;
+    for &b in s {
+        if b == b'.' {
+            if digits == 0 || val > 255 || dots == 3 {
+                return false;
+            }
+            dots += 1;
+            digits = 0;
+            val = 0;
+        } else if b.is_ascii_digit() {
+            if digits == 3 {
+                return false;
+            }
+            digits += 1;
+            val = val * 10 + u16::from(b - b'0');
+        } else {
+            return false;
+        }
+    }
+    dots == 3 && digits > 0 && val <= 255
+}
+
+#[inline]
+fn is_hex_group(s: &[u8]) -> bool {
+    (1..=4).contains(&s.len()) && s.iter().all(u8::is_ascii_hexdigit)
+}
+
+fn count_hex_groups(s: &[u8]) -> Option<usize> {
+    if s.is_empty() {
+        return Some(0);
+    }
+    let mut count = 0usize;
+    for part in s.split(|&b| b == b':') {
+        if !is_hex_group(part) {
+            return None;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
+fn is_exact_ipv6(s: &[u8]) -> bool {
+    if s == b"::" {
+        return true;
+    }
+    let mut dcolon = None;
+    for i in 0..s.len().saturating_sub(1) {
+        if s[i] == b':' && s[i + 1] == b':' {
+            if dcolon.is_some() {
+                return false;
+            }
+            dcolon = Some(i);
+        }
+    }
+    let Some(dc) = dcolon else {
+        return count_hex_groups(s) == Some(8);
+    };
+    let left = &s[..dc];
+    let right = &s[dc + 2..];
+    if left.ends_with(b":") || right.starts_with(b":") {
+        return false;
+    }
+    if left.is_empty() && right.contains(&b'.') {
+        if is_exact_ipv4(right) {
+            return true;
+        }
+        if right.len() > 5
+            && right[4] == b':'
+            && right[..4].iter().all(|&b| matches!(b, b'f' | b'F'))
+        {
+            return is_exact_ipv4(&right[5..]);
+        }
+        return false;
+    }
+    let Some(l) = count_hex_groups(left) else {
+        return false;
+    };
+    let Some(r) = count_hex_groups(right) else {
+        return false;
+    };
+    l + r <= 7
+}
+
+#[inline]
+fn is_exact_hostname(s: &[u8]) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut label_len = 0usize;
+    let mut last_alnum = false;
+    for &b in s {
+        if b == b'.' {
+            if label_len == 0 || !last_alnum {
+                return false;
+            }
+            label_len = 0;
+            last_alnum = false;
+        } else if b.is_ascii_alphanumeric() {
+            label_len += 1;
+            last_alnum = true;
+        } else if (b == b'-' || b == b'_') && label_len > 0 {
+            label_len += 1;
+            last_alnum = false;
+        } else {
+            return false;
+        }
+    }
+    label_len > 0 && last_alnum
+}
+
+#[inline]
+fn parse_2digits(b: &[u8]) -> Option<u32> {
+    let (d0, d1) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0'));
+    if d0 < 10 && d1 < 10 {
+        Some(u32::from(d0) * 10 + u32::from(d1))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_4digits(b: &[u8]) -> Option<i32> {
+    let hi = parse_2digits(&b[0..2])?;
+    let lo = parse_2digits(&b[2..4])?;
+    Some((hi * 100 + lo).cast_signed())
+}
+
+#[inline]
+fn parse_month_3bytes(b: &[u8]) -> Option<u32> {
+    let k = [
+        b[0].to_ascii_lowercase(),
+        b[1].to_ascii_lowercase(),
+        b[2].to_ascii_lowercase(),
+    ];
+    match &k {
+        b"jan" => Some(1),
+        b"feb" => Some(2),
+        b"mar" => Some(3),
+        b"apr" => Some(4),
+        b"may" => Some(5),
+        b"jun" => Some(6),
+        b"jul" => Some(7),
+        b"aug" => Some(8),
+        b"sep" => Some(9),
+        b"oct" => Some(10),
+        b"nov" => Some(11),
+        b"dec" => Some(12),
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_pos_iso_sec(src: &[u8], sep: u8) -> Option<i64> {
+    if src.len() < 19
+        || src[4] != sep
+        || src[7] != sep
+        || src[10] != b' '
+        || src[13] != b':'
+        || src[16] != b':'
+    {
+        return None;
+    }
+    let year = parse_4digits(&src[0..4])?;
+    let month = parse_2digits(&src[5..7])?;
+    let day = parse_2digits(&src[8..10])?;
+    let mut hour = parse_2digits(&src[11..13])?;
+    let minute = parse_2digits(&src[14..16])?;
+    let second = parse_2digits(&src[17..19])?;
+    if hour == 24 {
+        hour = 0;
+    }
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let secs = days_from_civil(year, month, day) * 86_400
+        + i64::from(hour) * 3_600
+        + i64::from(minute) * 60
+        + i64::from(second);
+    Some(secs * 1_000)
+}
+
+#[inline]
+fn parse_pos_clf_date(src: &[u8]) -> Option<(usize, i64)> {
+    if src.len() < 22
+        || src[2] != b'/'
+        || src[6] != b'/'
+        || src[11] != b':'
+        || src[14] != b':'
+        || src[17] != b':'
+        || src[20] != b' '
+    {
+        return None;
+    }
+    let day = parse_2digits(&src[0..2])?;
+    let month = parse_month_3bytes(&src[3..6])?;
+    let year = parse_4digits(&src[7..11])?;
+    let mut hour = parse_2digits(&src[12..14])?;
+    let minute = parse_2digits(&src[15..17])?;
+    let second = parse_2digits(&src[18..20])?;
+    if hour == 24 {
+        hour = 0;
+    }
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let (tz_len, tz_off) = match src[21] {
+        b'Z' => (1usize, 0i32),
+        b'+' | b'-' => {
+            let sign = if src[21] == b'+' { 1i32 } else { -1i32 };
+            if src.len() < 24 {
+                return None;
+            }
+            let tz_hours = parse_2digits(&src[22..24])?;
+            let (tz_len, tz_mins) = if src.len() >= 27
+                && src[24] == b':'
+                && let Some(m) = parse_2digits(&src[25..27])
+            {
+                (6usize, m)
+            } else if src.len() >= 26
+                && let Some(m) = parse_2digits(&src[24..26])
+            {
+                (5usize, m)
+            } else {
+                (3usize, 0u32)
+            };
+            (
+                tz_len,
+                sign * (tz_hours.cast_signed() * 3_600 + tz_mins.cast_signed() * 60),
+            )
+        }
+        _ => return None,
+    };
+    let secs = days_from_civil(year, month, day) * 86_400
+        + i64::from(hour) * 3_600
+        + i64::from(minute) * 60
+        + i64::from(second)
+        - i64::from(tz_off);
+    Some((21 + tz_len, secs * 1_000))
+}
+
+#[inline]
+fn has_querystring_key(raw: &[u8]) -> bool {
+    let trimmed = raw.strip_prefix(b"?").unwrap_or(raw);
+    trimmed
+        .split(|&b| b == b'&')
+        .any(|pair| !pair.is_empty() && pair.first() != Some(&b'='))
+}
+
+#[inline]
+fn is_plain_pos_bytes(raw: &[u8]) -> bool {
+    raw.iter()
+        .all(|&b| b.wrapping_sub(0x20) < 0x60 && b != b'"' && b != b'\\')
+}
+
+#[allow(clippy::too_many_lines)]
+fn bind_pos_span(
+    ctx: &PosExecCtx<'_>,
+    binding_idx: u16,
+    start: usize,
+    end: usize,
+    pre_val: Option<PosVal>,
+    guaranteed_plain: bool,
+    st: &mut PosMut<'_>,
+) -> bool {
+    let binding = &ctx.bindings[usize::from(binding_idx)];
+    let raw = &ctx.src[start..end];
+    let mut val = match (binding.kind, pre_val) {
+        (PosValKind::Str, _) => PosVal::Str,
+        (PosValKind::Integer | PosValKind::Date | PosValKind::Number, Some(v)) => v,
+        (PosValKind::Integer, None) => {
+            let Some(i) = std::str::from_utf8(raw).ok().and_then(parse_int_value) else {
+                return false;
+            };
+            PosVal::Int(i)
+        }
+        (PosValKind::Number, None) => {
+            let Some(f) = std::str::from_utf8(raw).ok().and_then(parse_float_value) else {
+                return false;
+            };
+            PosVal::Float(f)
+        }
+        (PosValKind::Date, None) => return false,
+    };
+
+    let mut span_start = start;
+    let mut span_len = end - start;
+    let mut present = true;
+
+    match &binding.filter {
+        PosFilter::None => {}
+        PosFilter::NullIf(needle) => {
+            if raw == needle.as_bytes() {
+                present = false;
+            }
+        }
+        PosFilter::Scale(factor) => match val {
+            PosVal::Int(i) => {
+                #[allow(clippy::cast_precision_loss)]
+                let res = (i as f64) * factor;
+                #[allow(clippy::cast_precision_loss)]
+                let max_i64_f64 = i64::MAX as f64;
+                if factor.fract() == 0.0 && res.is_finite() && res.abs() < max_i64_f64 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        val = PosVal::Int(res.round() as i64);
+                    }
+                } else if res.is_finite() {
+                    val = PosVal::Float(res);
+                } else {
+                    present = false;
+                }
+            }
+            PosVal::Float(f) => {
+                let res = f * factor;
+                if res.is_finite() {
+                    val = PosVal::Float(res);
+                } else {
+                    present = false;
+                }
+            }
+            _ => {
+                if let Some(f) = std::str::from_utf8(raw).ok().and_then(parse_float_value)
+                    && (f * factor).is_finite()
+                {
+                    val = PosVal::Float(f * factor);
+                } else {
+                    present = false;
+                }
+            }
+        },
+        PosFilter::Querystring => {
+            if has_querystring_key(raw) {
+                val = PosVal::QueryString;
+            } else {
+                present = false;
+            }
+        }
+        PosFilter::Lowercase => {
+            if matches!(val, PosVal::Str) {
+                let s = std::str::from_utf8(raw).unwrap_or("");
+                let lower = s.to_lowercase();
+                span_start = st.unescape_buf.len();
+                st.unescape_buf.extend_from_slice(lower.as_bytes());
+                span_len = lower.len();
+                val = PosVal::UnescapedStr;
+            }
+        }
+        PosFilter::Uppercase => {
+            if matches!(val, PosVal::Str) {
+                let s = std::str::from_utf8(raw).unwrap_or("");
+                let upper = s.to_uppercase();
+                span_start = st.unescape_buf.len();
+                st.unescape_buf.extend_from_slice(upper.as_bytes());
+                span_len = upper.len();
+                val = PosVal::UnescapedStr;
+            }
+        }
+        PosFilter::Integer => {
+            if let Some(i) = std::str::from_utf8(raw).ok().and_then(parse_int_value) {
+                val = PosVal::Int(i);
+            } else {
+                present = false;
+            }
+        }
+        PosFilter::Number => {
+            if let Some(f) = std::str::from_utf8(raw).ok().and_then(parse_float_value) {
+                val = PosVal::Float(f);
+            } else {
+                present = false;
+            }
+        }
+        PosFilter::Boolean => {
+            if raw.eq_ignore_ascii_case(b"true") || raw == b"1" {
+                val = PosVal::Bool(true);
+            } else if raw.eq_ignore_ascii_case(b"false") || raw == b"0" {
+                val = PosVal::Bool(false);
+            } else {
+                present = false;
+            }
+        }
+    }
+
+    if present && matches!(val, PosVal::Str | PosVal::UnescapedStr) && span_len == 0 {
+        present = false;
+    }
+
+    let plain_val = match val {
+        PosVal::Int(_) | PosVal::Float(_) | PosVal::Bool(_) => true,
+        PosVal::QueryString => false,
+        PosVal::Str => {
+            guaranteed_plain
+                || (ctx.body_no_bs && memchr::memchr(b'"', raw).is_none())
+                || (!ctx.body_no_bs && is_plain_pos_bytes(raw))
+        }
+        PosVal::UnescapedStr => {
+            is_plain_pos_bytes(&st.unescape_buf[span_start..span_start + span_len])
+        }
+    };
+
+    let Ok(start_u32) = u32::try_from(span_start) else {
+        return false;
+    };
+    let Ok(len_u32) = u32::try_from(span_len) else {
+        return false;
+    };
+    let idx = usize::from(binding_idx);
+    let bit = 1u64 << idx;
+    if present {
+        st.present_mask |= bit;
+    } else {
+        st.present_mask &= !bit;
+    }
+    st.spans[idx] = PosSpan {
+        present,
+        start: start_u32,
+        len: len_u32,
+        val,
+        plain_val,
+    };
+    true
 }
 
 fn expand_logstash_pattern(

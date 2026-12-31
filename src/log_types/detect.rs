@@ -139,6 +139,10 @@ impl Detector {
         self.texts.get(number).map(|text| text.itself.as_str())
     }
 
+    pub(super) fn is_unique(&self, number: usize) -> bool {
+        self.texts.get(number).is_some_and(|text| text.unique)
+    }
+
     /// Whether a log may have text that few types have. A type is never found without.
     pub(super) fn may_find(&self, log: &[u8]) -> bool {
         // (some characters that are not ASCII are spaces too)

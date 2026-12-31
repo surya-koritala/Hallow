@@ -25,6 +25,7 @@ All notable changes to **Hallow** are documented in this file.
 - **Databricks (`kind = "databricks"`):** Logs, traces and metrics go straight into your Delta tables with Zerobus Ingest, without files or jobs in between.
 
 ### Performance
+- **Log types are found and read four times faster:** With `[log_types]` on, two cores now take 0.72 million real firewall and network logs a second (0.18 before; Vector does 0.09 with the same work). Hallow learns how the logs of a type are built, and then writes their fields straight into the output. The output is the same as before, byte for byte.
 - **The full copy is written up to 50% faster and needs 120 MB less memory:** With it on, two cores now take 0.71 million real firewall and network logs a second (0.47 before), and 0.41 million of 1 KB (0.32). Its files have the same format.
 - **Compressed logs are sent up to 54% faster on Intel and AMD, and are about 20% smaller:** The Linux downloads and the Docker image now compress with ISA-L, the open source library of Intel. On two cores with gzip on, 1 KB logs go from 0.70 to 1.08 million a second, and real firewall and network logs from 1.29 to 1.70 million. Building from source uses zlib as before, unless you add `--features fast-gzip`.
 

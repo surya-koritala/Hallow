@@ -96,6 +96,14 @@ impl LogType {
             .ok()
     }
 
+    pub(super) fn compiled(&self) -> Option<&CompiledLogType> {
+        self.steps.get_or_init(|| self.compile_builtin()).as_ref()
+    }
+
+    pub(super) const fn ocsf(&self) -> bool {
+        self.ocsf
+    }
+
     /// Runs the steps on a log and sets `matched` when it is of this type. `None` when the steps
     /// cannot be used.
     pub(super) fn run(
@@ -104,7 +112,7 @@ impl LogType {
         service: Option<&str>,
         received_ms: i64,
     ) -> Option<ExecTrack> {
-        let steps = self.steps.get_or_init(|| self.compile_builtin()).as_ref()?;
+        let steps = self.compiled()?;
         if let Some(service) = service
             && event.service.is_none()
         {

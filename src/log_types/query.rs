@@ -619,7 +619,7 @@ pub(super) fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
 }
 
 /// Whether `text` has `part` in it, in upper or lower case.
-fn contains_ci(text: &str, part: &str) -> bool {
+pub(super) fn contains_ci(text: &str, part: &str) -> bool {
     let (text, part) = (text.as_bytes(), part.as_bytes());
     let Some(&first) = part.first() else {
         return true;

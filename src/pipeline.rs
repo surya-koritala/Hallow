@@ -3073,6 +3073,12 @@ impl PipelineVmState {
         self.tally.events_in += 1;
     }
 
+    /// Mutable access to the per-worker log-type shape & plan cache.
+    #[inline]
+    pub(crate) const fn log_shapes_mut(&mut self) -> &mut LogShapeCache {
+        &mut self.log_shapes
+    }
+
     /// Flush all accumulated log-derived metrics and completed tumbling windows across this shard
     /// into an OTLP `ExportMetricsServiceRequest` protobuf wire payload (returns `None` when empty).
     pub fn flush_metrics_otlp(&mut self, now_unix_ns: u64) -> Option<Vec<u8>> {

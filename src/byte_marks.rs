@@ -104,6 +104,286 @@ pub(crate) fn word_mask_64(block: &[u8; 64]) -> u64 {
     (digit | letter | underscore).to_bitmask()
 }
 
+/// One 64-byte block of bitmasks for plain-ASCII `key=value` scanning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct KvMaskBlock {
+    pub(crate) eq: u64,
+    pub(crate) quote: u64,
+    pub(crate) space: u64,
+    pub(crate) key: u64,
+    pub(crate) comma: u64,
+}
+
+/// Aggregate counts collected while building [`KvMaskBlock`]s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct KvMarkSummary {
+    pub(crate) any_comma: bool,
+    pub(crate) eq_count: u32,
+    pub(crate) quote_count: u32,
+}
+
+/// Result of scanning a JSON body into outside-string structural and quote offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsonMarkOutcome {
+    Ok {
+        colon_count: u32,
+        comma_count: u32,
+        quote_count: u32,
+    },
+    Invalid,
+    Fallback,
+}
+
+/// Whether every byte is printable ASCII (`0x20..0x80`) and not `\`.
+#[inline]
+pub(crate) fn is_plain_ascii_no_bs(bytes: &[u8]) -> bool {
+    let (chunks, rest) = bytes.as_chunks::<64>();
+    if !chunks.is_empty() {
+        #[cfg(target_arch = "x86_64")]
+        let chunks_ok = if let Some(simd) = pulp::x86::V4::try_new() {
+            simd.vectorize(wide_x86::PlainNoBs512 { simd, chunks })
+        } else if let Some(simd) = pulp::x86::V3::try_new() {
+            simd.vectorize(wide_x86::PlainNoBs256 { simd, chunks })
+        } else {
+            plain_no_bs_wide(chunks)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let chunks_ok = plain_no_bs_wide(chunks);
+        if !chunks_ok {
+            return false;
+        }
+    }
+    for &b in rest {
+        if b < 0x20 || !b.is_ascii() || b == b'\\' {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn plain_no_bs_wide(chunks: &[[u8; 64]]) -> bool {
+    for block in chunks {
+        let v = u8x64::from(*block);
+        let bad = v | v.simd_lt(u8x64::splat(0x20)) | v.simd_eq(u8x64::splat(b'\\'));
+        if bad.to_bitmask() != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Build `key=value` bitmasks for all 64-byte blocks of `data` in one SIMD pass.
+/// Returns `None` if `data` contains any control byte (`< 0x20`), non-ASCII (`>= 0x80`), or `\`.
+pub(crate) fn mark_kv_blocks(data: &[u8], out: &mut Vec<KvMaskBlock>) -> Option<KvMarkSummary> {
+    out.clear();
+    out.reserve(data.len().div_ceil(64));
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(simd) = pulp::x86::V4::try_new() {
+            return simd.vectorize(wide_x86::Kv512 { simd, data, out });
+        }
+        if let Some(simd) = pulp::x86::V3::try_new() {
+            return simd.vectorize(wide_x86::Kv256 { simd, data, out });
+        }
+    }
+    mark_kv_blocks_wide(data, out)
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn kv_mask_chunk(chunk: [u8; 64]) -> Option<KvMaskBlock> {
+    let v = u8x64::from(chunk);
+    let bad = v | v.simd_lt(u8x64::splat(0x20)) | v.simd_eq(u8x64::splat(b'\\'));
+    if bad.to_bitmask() != 0 {
+        return None;
+    }
+    let eq = v.simd_eq(u8x64::splat(b'=')).to_bitmask();
+    let quote = v.simd_eq(u8x64::splat(b'"')).to_bitmask();
+    let space = v.simd_eq(u8x64::splat(b' ')).to_bitmask();
+    let comma = v.simd_eq(u8x64::splat(b',')).to_bitmask();
+    let digit = (v - u8x64::splat(b'0')).simd_lt(u8x64::splat(10));
+    let letter = ((v | u8x64::splat(0x20)) - u8x64::splat(b'a')).simd_lt(u8x64::splat(26));
+    let dot_dash = (v - u8x64::splat(b'-')).simd_lt(u8x64::splat(2));
+    let under = v.simd_eq(u8x64::splat(b'_'));
+    let key = (digit | letter | dot_dash | under).to_bitmask();
+    Some(KvMaskBlock {
+        eq,
+        quote,
+        space,
+        key,
+        comma,
+    })
+}
+
+fn mark_kv_blocks_wide(data: &[u8], out: &mut Vec<KvMaskBlock>) -> Option<KvMarkSummary> {
+    let (chunks, rest) = data.as_chunks::<64>();
+    let mut any_comma = false;
+    let mut eq_count = 0u32;
+    let mut quote_count = 0u32;
+    for chunk in chunks {
+        let blk = kv_mask_chunk(*chunk)?;
+        any_comma |= blk.comma != 0;
+        eq_count = eq_count.wrapping_add(blk.eq.count_ones());
+        quote_count = quote_count.wrapping_add(blk.quote.count_ones());
+        out.push(blk);
+    }
+    if !rest.is_empty() {
+        // `b'!'` has all mask bits zero, so trailing lanes past `data.len()` never match.
+        let mut tail = [b'!'; 64];
+        tail[..rest.len()].copy_from_slice(rest);
+        let blk = kv_mask_chunk(tail)?;
+        any_comma |= blk.comma != 0;
+        eq_count = eq_count.wrapping_add(blk.eq.count_ones());
+        quote_count = quote_count.wrapping_add(blk.quote.count_ones());
+        out.push(blk);
+    }
+    Some(KvMarkSummary {
+        any_comma,
+        eq_count,
+        quote_count,
+    })
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn prefix_xor_quote(quote: u64, carry: &mut u64) -> u64 {
+    let mut p = quote;
+    p ^= p << 1;
+    p ^= p << 2;
+    p ^= p << 4;
+    p ^= p << 8;
+    p ^= p << 16;
+    p ^= p << 32;
+    let in_str = p ^ *carry;
+    *carry = 0u64.wrapping_sub(in_str >> 63);
+    in_str
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn drain_json_marks(mut marks: u64, base: u32, out: &mut Vec<u32>) {
+    if marks == 0 {
+        return;
+    }
+    let mut buf = [0u32; 64];
+    let mut n = 0usize;
+    while marks != 0 && n < 64 {
+        buf[n] = base + marks.trailing_zeros();
+        n += 1;
+        marks &= marks - 1;
+    }
+    out.extend_from_slice(&buf[..n]);
+}
+
+/// Extract sorted positions of quotes and outside-string JSON structural marks (`{ } [ ] : ,`)
+/// in one SIMD pass. Returns `Fallback` if `data` has any `\`, any byte `>= 0x80`, or any
+/// control byte (`< 0x20`) inside a string, and `Invalid` if quotes are unbalanced.
+pub(crate) fn mark_json_blocks(
+    data: &[u8],
+    base_offset: u32,
+    out: &mut Vec<u32>,
+) -> JsonMarkOutcome {
+    out.clear();
+    if u32::try_from(data.len())
+        .ok()
+        .and_then(|n| base_offset.checked_add(n))
+        .is_none()
+    {
+        return JsonMarkOutcome::Invalid;
+    }
+    out.reserve((data.len() / 4 + 8).min(64 * 1024));
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(simd) = pulp::x86::V4::try_new() {
+            return simd.vectorize(wide_x86::Json512 {
+                simd,
+                data,
+                base_offset,
+                out,
+            });
+        }
+        if let Some(simd) = pulp::x86::V3::try_new() {
+            return simd.vectorize(wide_x86::Json256 {
+                simd,
+                data,
+                base_offset,
+                out,
+            });
+        }
+    }
+    mark_json_blocks_wide(data, base_offset, out)
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn json_mark_chunk(chunk: [u8; 64], carry: &mut u64) -> Option<(u64, u32, u32, u32)> {
+    let v = u8x64::from(chunk);
+    if (v | v.simd_eq(u8x64::splat(b'\\'))).to_bitmask() != 0 {
+        return None;
+    }
+    let quote = v.simd_eq(u8x64::splat(b'"')).to_bitmask();
+    let ctrl = v.simd_lt(u8x64::splat(0x20)).to_bitmask();
+    let in_str = prefix_xor_quote(quote, carry);
+    if (in_str & ctrl) != 0 {
+        return None;
+    }
+    let colon = v.simd_eq(u8x64::splat(b':')).to_bitmask();
+    let comma = v.simd_eq(u8x64::splat(b',')).to_bitmask();
+    let v_or = v | u8x64::splat(0x20);
+    let braces = (v_or.simd_eq(u8x64::splat(b'{')) | v_or.simd_eq(u8x64::splat(b'}'))).to_bitmask();
+    let outside = !in_str;
+    let out_colon = colon & outside;
+    let out_comma = comma & outside;
+    let marks = out_colon | out_comma | (braces & outside) | quote;
+    Some((
+        marks,
+        out_colon.count_ones(),
+        out_comma.count_ones(),
+        quote.count_ones(),
+    ))
+}
+
+fn mark_json_blocks_wide(data: &[u8], base_offset: u32, out: &mut Vec<u32>) -> JsonMarkOutcome {
+    let (chunks, rest) = data.as_chunks::<64>();
+    let mut carry = 0u64;
+    let mut base = base_offset;
+    let mut colon_count = 0u32;
+    let mut comma_count = 0u32;
+    let mut quote_count = 0u32;
+    for chunk in chunks {
+        let Some((marks, col, com, quo)) = json_mark_chunk(*chunk, &mut carry) else {
+            return JsonMarkOutcome::Fallback;
+        };
+        colon_count = colon_count.wrapping_add(col);
+        comma_count = comma_count.wrapping_add(com);
+        quote_count = quote_count.wrapping_add(quo);
+        drain_json_marks(marks, base, out);
+        base = base.wrapping_add(64);
+    }
+    if !rest.is_empty() {
+        // `b' '` has zero bits in quote, backslash, structural, and ctrl/non-ASCII masks.
+        let mut tail = [b' '; 64];
+        tail[..rest.len()].copy_from_slice(rest);
+        let Some((marks, col, com, quo)) = json_mark_chunk(tail, &mut carry) else {
+            return JsonMarkOutcome::Fallback;
+        };
+        colon_count = colon_count.wrapping_add(col);
+        comma_count = comma_count.wrapping_add(com);
+        quote_count = quote_count.wrapping_add(quo);
+        drain_json_marks(marks, base, out);
+    }
+    if carry == 0 {
+        JsonMarkOutcome::Ok {
+            colon_count,
+            comma_count,
+            quote_count,
+        }
+    } else {
+        JsonMarkOutcome::Invalid
+    }
+}
+
 /// Digits, 3 to 6, dashes, one of `@AJ`, z, underscores, b and h, dots.
 type Classes = [u64; 8];
 
@@ -422,7 +702,10 @@ fn mark_blocks(text: &[[u8; 64]], marks: &mut [Block]) {
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::inline_always)]
 mod wide_x86 {
-    use super::{Block, Wanted, starts_in};
+    use super::{
+        Block, JsonMarkOutcome, KvMarkSummary, KvMaskBlock, Wanted, drain_json_marks,
+        prefix_xor_quote, starts_in,
+    };
     use core::arch::x86_64::{__m128i, __m256i, __m512i};
     use pulp::x86::{V3, V4};
 
@@ -741,6 +1024,540 @@ mod wide_x86 {
             }
         }
     }
+
+    /// High- and low-nibble bitmasks for KV key bytes (`0-9`, `A-Z`, `a-z`, `-`, `.`, `_`).
+    const KV_KEY_HALVES: [[u8; 16]; 2] = [
+        [
+            0, 0, 0x10, 0x01, 0x02, 0x0C, 0x02, 0x04, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+        [
+            0x05, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x06, 0x02, 0x02, 0x12,
+            0x12, 0x0A,
+        ],
+    ];
+
+    /// 64 bytes at once: check all bytes are `0x20..0x80` and not `\`.
+    pub(super) struct PlainNoBs512<'a> {
+        pub(super) simd: V4,
+        pub(super) chunks: &'a [[u8; 64]],
+    }
+
+    impl pulp::NullaryFnOnce for PlainNoBs512<'_> {
+        type Output = bool;
+        #[inline(always)]
+        fn call(self) -> bool {
+            let (all, bytes) = (self.simd.avx512f, self.simd.avx512bw);
+            let plain = all._mm512_set1_epi8(0x20);
+            let backslash = all._mm512_set1_epi8(b'\\'.cast_signed());
+            for block in self.chunks {
+                let text: __m512i = pulp::cast(*block);
+                let bad = bytes._mm512_cmplt_epi8_mask(text, plain)
+                    | bytes._mm512_cmpeq_epi8_mask(text, backslash);
+                if bad != 0 {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    /// 32 bytes at once: check all bytes are `0x20..0x80` and not `\`.
+    pub(super) struct PlainNoBs256<'a> {
+        pub(super) simd: V3,
+        pub(super) chunks: &'a [[u8; 64]],
+    }
+
+    impl pulp::NullaryFnOnce for PlainNoBs256<'_> {
+        type Output = bool;
+        #[inline(always)]
+        fn call(self) -> bool {
+            let (avx, avx2) = (self.simd.avx, self.simd.avx2);
+            let plain = avx._mm256_set1_epi8(0x20);
+            let backslash = avx._mm256_set1_epi8(b'\\'.cast_signed());
+            for block in self.chunks {
+                let [lo, hi]: [__m256i; 2] = pulp::cast(*block);
+                let bad_lo = avx2._mm256_or_si256(
+                    avx2._mm256_cmpgt_epi8(plain, lo),
+                    avx2._mm256_cmpeq_epi8(lo, backslash),
+                );
+                let bad_hi = avx2._mm256_or_si256(
+                    avx2._mm256_cmpgt_epi8(plain, hi),
+                    avx2._mm256_cmpeq_epi8(hi, backslash),
+                );
+                if avx2._mm256_movemask_epi8(avx2._mm256_or_si256(bad_lo, bad_hi)) != 0 {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Kv512State {
+        simd: V4,
+        first: __m512i,
+        second: __m512i,
+        low: __m512i,
+        plain: __m512i,
+        backslash: __m512i,
+        eq_v: __m512i,
+        quote_v: __m512i,
+        space_v: __m512i,
+        comma_v: __m512i,
+    }
+
+    impl Kv512State {
+        #[inline(always)]
+        fn mark_chunk(self, chunk: [u8; 64]) -> Option<KvMaskBlock> {
+            let (all, bytes) = (self.simd.avx512f, self.simd.avx512bw);
+            let text: __m512i = pulp::cast(chunk);
+            let bad = bytes._mm512_cmplt_epi8_mask(text, self.plain)
+                | bytes._mm512_cmpeq_epi8_mask(text, self.backslash);
+            if bad != 0 {
+                return None;
+            }
+            let eq = bytes._mm512_cmpeq_epi8_mask(text, self.eq_v);
+            let quote = bytes._mm512_cmpeq_epi8_mask(text, self.quote_v);
+            let space = bytes._mm512_cmpeq_epi8_mask(text, self.space_v);
+            let comma = bytes._mm512_cmpeq_epi8_mask(text, self.comma_v);
+            let top = all._mm512_and_si512(bytes._mm512_srli_epi16::<4>(text), self.low);
+            let found = all._mm512_and_si512(
+                bytes._mm512_shuffle_epi8(self.first, top),
+                bytes._mm512_shuffle_epi8(self.second, text),
+            );
+            let key = bytes._mm512_test_epi8_mask(found, found);
+            Some(KvMaskBlock {
+                eq,
+                quote,
+                space,
+                key,
+                comma,
+            })
+        }
+    }
+
+    /// 64 bytes at once: build `key=value` masks for an entire log body.
+    pub(super) struct Kv512<'a> {
+        pub(super) simd: V4,
+        pub(super) data: &'a [u8],
+        pub(super) out: &'a mut Vec<KvMaskBlock>,
+    }
+
+    impl pulp::NullaryFnOnce for Kv512<'_> {
+        type Output = Option<KvMarkSummary>;
+        #[inline(always)]
+        fn call(self) -> Option<KvMarkSummary> {
+            let all = self.simd.avx512f;
+            let state = Kv512State {
+                simd: self.simd,
+                first: all._mm512_broadcast_i32x4(pulp::cast::<_, __m128i>(KV_KEY_HALVES[0])),
+                second: all._mm512_broadcast_i32x4(pulp::cast::<_, __m128i>(KV_KEY_HALVES[1])),
+                low: all._mm512_set1_epi8(0x0F),
+                plain: all._mm512_set1_epi8(0x20),
+                backslash: all._mm512_set1_epi8(b'\\'.cast_signed()),
+                eq_v: all._mm512_set1_epi8(b'='.cast_signed()),
+                quote_v: all._mm512_set1_epi8(b'"'.cast_signed()),
+                space_v: all._mm512_set1_epi8(b' '.cast_signed()),
+                comma_v: all._mm512_set1_epi8(b','.cast_signed()),
+            };
+            let (chunks, rest) = self.data.as_chunks::<64>();
+            let mut any_comma = false;
+            let mut eq_count = 0u32;
+            let mut quote_count = 0u32;
+            for chunk in chunks {
+                let blk = state.mark_chunk(*chunk)?;
+                any_comma |= blk.comma != 0;
+                eq_count = eq_count.wrapping_add(blk.eq.count_ones());
+                quote_count = quote_count.wrapping_add(blk.quote.count_ones());
+                self.out.push(blk);
+            }
+            if !rest.is_empty() {
+                let mut tail = [b'!'; 64];
+                tail[..rest.len()].copy_from_slice(rest);
+                let blk = state.mark_chunk(tail)?;
+                any_comma |= blk.comma != 0;
+                eq_count = eq_count.wrapping_add(blk.eq.count_ones());
+                quote_count = quote_count.wrapping_add(blk.quote.count_ones());
+                self.out.push(blk);
+            }
+            Some(KvMarkSummary {
+                any_comma,
+                eq_count,
+                quote_count,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Kv256State {
+        simd: V3,
+        first: __m256i,
+        second: __m256i,
+        low: __m256i,
+        zero: __m256i,
+        plain: __m256i,
+        backslash: __m256i,
+        eq_v: __m256i,
+        quote_v: __m256i,
+        space_v: __m256i,
+        comma_v: __m256i,
+    }
+
+    impl Kv256State {
+        #[inline(always)]
+        fn mark_chunk(self, chunk: [u8; 64]) -> Option<KvMaskBlock> {
+            let avx2 = self.simd.avx2;
+            let [lo, hi]: [__m256i; 2] = pulp::cast(chunk);
+            let bad_lo = avx2._mm256_or_si256(
+                avx2._mm256_cmpgt_epi8(self.plain, lo),
+                avx2._mm256_cmpeq_epi8(lo, self.backslash),
+            );
+            let bad_hi = avx2._mm256_or_si256(
+                avx2._mm256_cmpgt_epi8(self.plain, hi),
+                avx2._mm256_cmpeq_epi8(hi, self.backslash),
+            );
+            if avx2._mm256_movemask_epi8(avx2._mm256_or_si256(bad_lo, bad_hi)) != 0 {
+                return None;
+            }
+            let mut out = [[0u32; 5]; 2];
+            let halves = [lo, hi];
+            let mut h = 0;
+            while h < 2 {
+                let text = halves[h];
+                let eq = avx2
+                    ._mm256_movemask_epi8(avx2._mm256_cmpeq_epi8(text, self.eq_v))
+                    .cast_unsigned();
+                let quote = avx2
+                    ._mm256_movemask_epi8(avx2._mm256_cmpeq_epi8(text, self.quote_v))
+                    .cast_unsigned();
+                let space = avx2
+                    ._mm256_movemask_epi8(avx2._mm256_cmpeq_epi8(text, self.space_v))
+                    .cast_unsigned();
+                let comma = avx2
+                    ._mm256_movemask_epi8(avx2._mm256_cmpeq_epi8(text, self.comma_v))
+                    .cast_unsigned();
+                let top = avx2._mm256_and_si256(avx2._mm256_srli_epi16::<4>(text), self.low);
+                let found = avx2._mm256_and_si256(
+                    avx2._mm256_shuffle_epi8(self.first, top),
+                    avx2._mm256_shuffle_epi8(self.second, text),
+                );
+                let none = avx2._mm256_cmpeq_epi8(found, self.zero);
+                let key = !avx2._mm256_movemask_epi8(none).cast_unsigned();
+                out[h] = [eq, quote, space, key, comma];
+                h += 1;
+            }
+            Some(KvMaskBlock {
+                eq: u64::from(out[0][0]) | (u64::from(out[1][0]) << 32),
+                quote: u64::from(out[0][1]) | (u64::from(out[1][1]) << 32),
+                space: u64::from(out[0][2]) | (u64::from(out[1][2]) << 32),
+                key: u64::from(out[0][3]) | (u64::from(out[1][3]) << 32),
+                comma: u64::from(out[0][4]) | (u64::from(out[1][4]) << 32),
+            })
+        }
+    }
+
+    /// 32 bytes at once: build `key=value` masks for an entire log body.
+    pub(super) struct Kv256<'a> {
+        pub(super) simd: V3,
+        pub(super) data: &'a [u8],
+        pub(super) out: &'a mut Vec<KvMaskBlock>,
+    }
+
+    impl pulp::NullaryFnOnce for Kv256<'_> {
+        type Output = Option<KvMarkSummary>;
+        #[inline(always)]
+        fn call(self) -> Option<KvMarkSummary> {
+            let (avx, avx2) = (self.simd.avx, self.simd.avx2);
+            let state = Kv256State {
+                simd: self.simd,
+                first: avx2._mm256_broadcastsi128_si256(pulp::cast::<_, __m128i>(KV_KEY_HALVES[0])),
+                second: avx2
+                    ._mm256_broadcastsi128_si256(pulp::cast::<_, __m128i>(KV_KEY_HALVES[1])),
+                low: avx._mm256_set1_epi8(0x0F),
+                zero: avx._mm256_setzero_si256(),
+                plain: avx._mm256_set1_epi8(0x20),
+                backslash: avx._mm256_set1_epi8(b'\\'.cast_signed()),
+                eq_v: avx._mm256_set1_epi8(b'='.cast_signed()),
+                quote_v: avx._mm256_set1_epi8(b'"'.cast_signed()),
+                space_v: avx._mm256_set1_epi8(b' '.cast_signed()),
+                comma_v: avx._mm256_set1_epi8(b','.cast_signed()),
+            };
+            let (chunks, rest) = self.data.as_chunks::<64>();
+            let mut any_comma = false;
+            let mut eq_count = 0u32;
+            let mut quote_count = 0u32;
+            for chunk in chunks {
+                let blk = state.mark_chunk(*chunk)?;
+                any_comma |= blk.comma != 0;
+                eq_count = eq_count.wrapping_add(blk.eq.count_ones());
+                quote_count = quote_count.wrapping_add(blk.quote.count_ones());
+                self.out.push(blk);
+            }
+            if !rest.is_empty() {
+                let mut tail = [b'!'; 64];
+                tail[..rest.len()].copy_from_slice(rest);
+                let blk = state.mark_chunk(tail)?;
+                any_comma |= blk.comma != 0;
+                eq_count = eq_count.wrapping_add(blk.eq.count_ones());
+                quote_count = quote_count.wrapping_add(blk.quote.count_ones());
+                self.out.push(blk);
+            }
+            Some(KvMarkSummary {
+                any_comma,
+                eq_count,
+                quote_count,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Json512State {
+        simd: V4,
+        zero: __m512i,
+        plain: __m512i,
+        backslash: __m512i,
+        quote_v: __m512i,
+        colon_v: __m512i,
+        comma_v: __m512i,
+        mask_df: __m512i,
+        lbrack: __m512i,
+        rbrack: __m512i,
+    }
+
+    impl Json512State {
+        #[inline(always)]
+        fn mark_chunk(self, chunk: [u8; 64], carry: &mut u64) -> Option<(u64, u32, u32, u32)> {
+            let (all, bytes) = (self.simd.avx512f, self.simd.avx512bw);
+            let text: __m512i = pulp::cast(chunk);
+            let bad = bytes._mm512_cmplt_epi8_mask(text, self.zero)
+                | bytes._mm512_cmpeq_epi8_mask(text, self.backslash);
+            if bad != 0 {
+                return None;
+            }
+            let ctrl = bytes._mm512_cmplt_epi8_mask(text, self.plain);
+            let quote = bytes._mm512_cmpeq_epi8_mask(text, self.quote_v);
+            let in_str = prefix_xor_quote(quote, carry);
+            if (in_str & ctrl) != 0 {
+                return None;
+            }
+            let colon = bytes._mm512_cmpeq_epi8_mask(text, self.colon_v);
+            let comma = bytes._mm512_cmpeq_epi8_mask(text, self.comma_v);
+            let masked = all._mm512_and_si512(text, self.mask_df);
+            let braces = bytes._mm512_cmpeq_epi8_mask(masked, self.lbrack)
+                | bytes._mm512_cmpeq_epi8_mask(masked, self.rbrack);
+            let outside = !in_str;
+            let out_colon = colon & outside;
+            let out_comma = comma & outside;
+            let marks = out_colon | out_comma | (braces & outside) | quote;
+            Some((
+                marks,
+                out_colon.count_ones(),
+                out_comma.count_ones(),
+                quote.count_ones(),
+            ))
+        }
+    }
+
+    /// 64 bytes at once: extract JSON structural marks for an entire log body.
+    pub(super) struct Json512<'a> {
+        pub(super) simd: V4,
+        pub(super) data: &'a [u8],
+        pub(super) base_offset: u32,
+        pub(super) out: &'a mut Vec<u32>,
+    }
+
+    impl pulp::NullaryFnOnce for Json512<'_> {
+        type Output = JsonMarkOutcome;
+        #[inline(always)]
+        fn call(self) -> JsonMarkOutcome {
+            let all = self.simd.avx512f;
+            let state = Json512State {
+                simd: self.simd,
+                zero: all._mm512_set1_epi8(0),
+                plain: all._mm512_set1_epi8(0x20),
+                backslash: all._mm512_set1_epi8(b'\\'.cast_signed()),
+                quote_v: all._mm512_set1_epi8(b'"'.cast_signed()),
+                colon_v: all._mm512_set1_epi8(b':'.cast_signed()),
+                comma_v: all._mm512_set1_epi8(b','.cast_signed()),
+                mask_df: all._mm512_set1_epi8(0xDFu8.cast_signed()),
+                lbrack: all._mm512_set1_epi8(b'['.cast_signed()),
+                rbrack: all._mm512_set1_epi8(b']'.cast_signed()),
+            };
+            let (chunks, rest) = self.data.as_chunks::<64>();
+            let mut carry = 0u64;
+            let mut base = self.base_offset;
+            let mut colon_count = 0u32;
+            let mut comma_count = 0u32;
+            let mut quote_count = 0u32;
+            for chunk in chunks {
+                let Some((marks, col, com, quo)) = state.mark_chunk(*chunk, &mut carry) else {
+                    return JsonMarkOutcome::Fallback;
+                };
+                colon_count = colon_count.wrapping_add(col);
+                comma_count = comma_count.wrapping_add(com);
+                quote_count = quote_count.wrapping_add(quo);
+                drain_json_marks(marks, base, self.out);
+                base = base.wrapping_add(64);
+            }
+            if !rest.is_empty() {
+                let mut tail = [b' '; 64];
+                tail[..rest.len()].copy_from_slice(rest);
+                let Some((marks, col, com, quo)) = state.mark_chunk(tail, &mut carry) else {
+                    return JsonMarkOutcome::Fallback;
+                };
+                colon_count = colon_count.wrapping_add(col);
+                comma_count = comma_count.wrapping_add(com);
+                quote_count = quote_count.wrapping_add(quo);
+                drain_json_marks(marks, base, self.out);
+            }
+            if carry == 0 {
+                JsonMarkOutcome::Ok {
+                    colon_count,
+                    comma_count,
+                    quote_count,
+                }
+            } else {
+                JsonMarkOutcome::Invalid
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Json256State {
+        simd: V3,
+        plain: __m256i,
+        backslash: __m256i,
+        quote_v: __m256i,
+        colon_v: __m256i,
+        comma_v: __m256i,
+        mask_df: __m256i,
+        lbrack: __m256i,
+        rbrack: __m256i,
+    }
+
+    impl Json256State {
+        #[inline(always)]
+        fn mark_chunk(self, chunk: [u8; 64], carry: &mut u64) -> Option<(u64, u32, u32, u32)> {
+            let avx2 = self.simd.avx2;
+            let [lo, hi]: [__m256i; 2] = pulp::cast(chunk);
+            let bad_lo = avx2._mm256_movemask_epi8(lo)
+                | avx2._mm256_movemask_epi8(avx2._mm256_cmpeq_epi8(lo, self.backslash));
+            let bad_hi = avx2._mm256_movemask_epi8(hi)
+                | avx2._mm256_movemask_epi8(avx2._mm256_cmpeq_epi8(hi, self.backslash));
+            if (bad_lo | bad_hi) != 0 {
+                return None;
+            }
+            let mut out = [[0u32; 5]; 2];
+            let halves = [lo, hi];
+            let mut h = 0;
+            while h < 2 {
+                let text = halves[h];
+                let ctrl = avx2
+                    ._mm256_movemask_epi8(avx2._mm256_cmpgt_epi8(self.plain, text))
+                    .cast_unsigned();
+                let quote = avx2
+                    ._mm256_movemask_epi8(avx2._mm256_cmpeq_epi8(text, self.quote_v))
+                    .cast_unsigned();
+                let colon = avx2
+                    ._mm256_movemask_epi8(avx2._mm256_cmpeq_epi8(text, self.colon_v))
+                    .cast_unsigned();
+                let comma = avx2
+                    ._mm256_movemask_epi8(avx2._mm256_cmpeq_epi8(text, self.comma_v))
+                    .cast_unsigned();
+                let masked = avx2._mm256_and_si256(text, self.mask_df);
+                let braces = avx2
+                    ._mm256_movemask_epi8(avx2._mm256_or_si256(
+                        avx2._mm256_cmpeq_epi8(masked, self.lbrack),
+                        avx2._mm256_cmpeq_epi8(masked, self.rbrack),
+                    ))
+                    .cast_unsigned();
+                out[h] = [ctrl, quote, colon, comma, braces];
+                h += 1;
+            }
+            let ctrl = u64::from(out[0][0]) | (u64::from(out[1][0]) << 32);
+            let quote = u64::from(out[0][1]) | (u64::from(out[1][1]) << 32);
+            let in_str = prefix_xor_quote(quote, carry);
+            if (in_str & ctrl) != 0 {
+                return None;
+            }
+            let colon = u64::from(out[0][2]) | (u64::from(out[1][2]) << 32);
+            let comma = u64::from(out[0][3]) | (u64::from(out[1][3]) << 32);
+            let braces = u64::from(out[0][4]) | (u64::from(out[1][4]) << 32);
+            let outside = !in_str;
+            let out_colon = colon & outside;
+            let out_comma = comma & outside;
+            let marks = out_colon | out_comma | (braces & outside) | quote;
+            Some((
+                marks,
+                out_colon.count_ones(),
+                out_comma.count_ones(),
+                quote.count_ones(),
+            ))
+        }
+    }
+
+    /// 32 bytes at once: extract JSON structural marks for an entire log body.
+    pub(super) struct Json256<'a> {
+        pub(super) simd: V3,
+        pub(super) data: &'a [u8],
+        pub(super) base_offset: u32,
+        pub(super) out: &'a mut Vec<u32>,
+    }
+
+    impl pulp::NullaryFnOnce for Json256<'_> {
+        type Output = JsonMarkOutcome;
+        #[inline(always)]
+        fn call(self) -> JsonMarkOutcome {
+            let avx = self.simd.avx;
+            let state = Json256State {
+                simd: self.simd,
+                plain: avx._mm256_set1_epi8(0x20),
+                backslash: avx._mm256_set1_epi8(b'\\'.cast_signed()),
+                quote_v: avx._mm256_set1_epi8(b'"'.cast_signed()),
+                colon_v: avx._mm256_set1_epi8(b':'.cast_signed()),
+                comma_v: avx._mm256_set1_epi8(b','.cast_signed()),
+                mask_df: avx._mm256_set1_epi8(0xDFu8.cast_signed()),
+                lbrack: avx._mm256_set1_epi8(b'['.cast_signed()),
+                rbrack: avx._mm256_set1_epi8(b']'.cast_signed()),
+            };
+            let (chunks, rest) = self.data.as_chunks::<64>();
+            let mut carry = 0u64;
+            let mut base = self.base_offset;
+            let mut colon_count = 0u32;
+            let mut comma_count = 0u32;
+            let mut quote_count = 0u32;
+            for chunk in chunks {
+                let Some((marks, col, com, quo)) = state.mark_chunk(*chunk, &mut carry) else {
+                    return JsonMarkOutcome::Fallback;
+                };
+                colon_count = colon_count.wrapping_add(col);
+                comma_count = comma_count.wrapping_add(com);
+                quote_count = quote_count.wrapping_add(quo);
+                drain_json_marks(marks, base, self.out);
+                base = base.wrapping_add(64);
+            }
+            if !rest.is_empty() {
+                let mut tail = [b' '; 64];
+                tail[..rest.len()].copy_from_slice(rest);
+                let Some((marks, col, com, quo)) = state.mark_chunk(tail, &mut carry) else {
+                    return JsonMarkOutcome::Fallback;
+                };
+                colon_count = colon_count.wrapping_add(col);
+                comma_count = comma_count.wrapping_add(com);
+                quote_count = quote_count.wrapping_add(quo);
+                drain_json_marks(marks, base, self.out);
+            }
+            if carry == 0 {
+                JsonMarkOutcome::Ok {
+                    colon_count,
+                    comma_count,
+                    quote_count,
+                }
+            } else {
+                JsonMarkOutcome::Invalid
+            }
+        }
+    }
 }
 
 #[inline]
@@ -1036,6 +1853,199 @@ mod tests {
                         masks,
                     });
                     assert_eq!(*masks, [want], "avx2 {b:#x} at {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn is_plain_ascii_no_bs_matches_scalar_for_every_byte() {
+        for b in 0..=255u8 {
+            let want = (0x20..0x80).contains(&b) && b != b'\\';
+            for at in [0usize, 1, 31, 32, 63, 64, 65, 127, 128, 150] {
+                let mut buf = vec![b'a'; at + 13];
+                buf[at] = b;
+                assert_eq!(is_plain_ascii_no_bs(&buf), want, "{b:#x} at {at}");
+                #[cfg(target_arch = "x86_64")]
+                if let Some(simd) = pulp::x86::V3::try_new() {
+                    let (chunks, rest) = buf.as_chunks::<64>();
+                    let got = simd.vectorize(wide_x86::PlainNoBs256 { simd, chunks })
+                        && rest
+                            .iter()
+                            .all(|&c| (0x20..0x80).contains(&c) && c != b'\\');
+                    assert_eq!(got, want, "avx2 {b:#x} at {at}");
+                }
+            }
+        }
+        assert!(is_plain_ascii_no_bs(b""));
+    }
+
+    #[test]
+    fn mark_kv_blocks_matches_scalar_for_every_byte_and_tail() {
+        let simple = |data: &[u8]| -> Option<(Vec<KvMaskBlock>, KvMarkSummary)> {
+            let mut out = Vec::new();
+            let mut any_comma = false;
+            let mut eq_count = 0u32;
+            let mut quote_count = 0u32;
+            for chunk in data.chunks(64) {
+                let mut blk = KvMaskBlock::default();
+                for (i, &b) in chunk.iter().enumerate() {
+                    if b < 0x20 || !b.is_ascii() || b == b'\\' {
+                        return None;
+                    }
+                    let bit = 1u64 << i;
+                    if b == b'=' {
+                        blk.eq |= bit;
+                        eq_count += 1;
+                    }
+                    if b == b'"' {
+                        blk.quote |= bit;
+                        quote_count += 1;
+                    }
+                    if b == b' ' {
+                        blk.space |= bit;
+                    }
+                    if b == b',' {
+                        blk.comma |= bit;
+                        any_comma = true;
+                    }
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_') {
+                        blk.key |= bit;
+                    }
+                }
+                out.push(blk);
+            }
+            Some((
+                out,
+                KvMarkSummary {
+                    any_comma,
+                    eq_count,
+                    quote_count,
+                },
+            ))
+        };
+
+        for b in 0..=255u8 {
+            for at in [0usize, 1, 31, 32, 63, 64, 65, 127, 130] {
+                let mut buf = vec![b'!'; at + 7];
+                buf[at] = b;
+                let want = simple(&buf);
+                let mut got = Vec::new();
+                let res = mark_kv_blocks(&buf, &mut got);
+                let mut wide_got = Vec::new();
+                let wide_res = mark_kv_blocks_wide(&buf, &mut wide_got);
+                match &want {
+                    None => {
+                        assert!(res.is_none(), "{b:#x} at {at}");
+                        assert!(wide_res.is_none(), "wide {b:#x} at {at}");
+                    }
+                    Some((want_blocks, want_sum)) => {
+                        assert_eq!(res, Some(*want_sum), "{b:#x} at {at}");
+                        assert_eq!(&got, want_blocks, "{b:#x} at {at}");
+                        assert_eq!(wide_res, Some(*want_sum), "wide {b:#x} at {at}");
+                        assert_eq!(&wide_got, want_blocks, "wide {b:#x} at {at}");
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
+                if let Some(simd) = pulp::x86::V3::try_new() {
+                    let mut v3_got = Vec::new();
+                    let v3_res = simd.vectorize(wide_x86::Kv256 {
+                        simd,
+                        data: &buf,
+                        out: &mut v3_got,
+                    });
+                    match want {
+                        None => assert!(v3_res.is_none(), "avx2 {b:#x} at {at}"),
+                        Some((want_blocks, want_sum)) => {
+                            assert_eq!(v3_res, Some(want_sum), "avx2 {b:#x} at {at}");
+                            assert_eq!(v3_got, want_blocks, "avx2 {b:#x} at {at}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mark_json_blocks_matches_scalar_across_blocks_and_strings() {
+        let simple = |data: &[u8], base: u32| -> (JsonMarkOutcome, Vec<u32>) {
+            let mut in_str = false;
+            let mut marks = Vec::new();
+            let mut colon_count = 0u32;
+            let mut comma_count = 0u32;
+            let mut quote_count = 0u32;
+            for (i, &b) in data.iter().enumerate() {
+                if !b.is_ascii() || b == b'\\' {
+                    return (JsonMarkOutcome::Fallback, Vec::new());
+                }
+                if b == b'"' {
+                    in_str = !in_str;
+                    quote_count += 1;
+                    marks.push(base + u32::try_from(i).unwrap_or(u32::MAX));
+                } else if in_str {
+                    if b < 0x20 {
+                        return (JsonMarkOutcome::Fallback, Vec::new());
+                    }
+                } else if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',') {
+                    if b == b':' {
+                        colon_count += 1;
+                    } else if b == b',' {
+                        comma_count += 1;
+                    }
+                    marks.push(base + u32::try_from(i).unwrap_or(u32::MAX));
+                }
+            }
+            if in_str {
+                (JsonMarkOutcome::Invalid, Vec::new())
+            } else {
+                (
+                    JsonMarkOutcome::Ok {
+                        colon_count,
+                        comma_count,
+                        quote_count,
+                    },
+                    marks,
+                )
+            }
+        };
+
+        let samples: &[&[u8]] = &[
+            b"{\"a\":1,\"b\":[2,3],\"c\":{\"d\":\"{[:,]}\"}}",
+            b"{\n  \"id\" : [ 11169 ],\n  \"msg\" : \"hello, world: [ok]\"\n}",
+            b"{\"long_str\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:{\",\"n\":42}",
+            b"{\"escaped\":\"a\\nb\"}",
+            b"{\"ctrl\":\"a\nb\"}",
+            b"{\"utf8\":\"\xc3\xa9\"}",
+            b"{\"unclosed\":\"abc}",
+        ];
+        for &sample in samples {
+            for base in [0u32, 3, 64] {
+                let (want_out, want_marks) = simple(sample, base);
+                let mut got = Vec::new();
+                let res = mark_json_blocks(sample, base, &mut got);
+                assert_eq!(res, want_out);
+                if matches!(want_out, JsonMarkOutcome::Ok { .. }) {
+                    assert_eq!(got, want_marks);
+                }
+                let mut wide_got = Vec::new();
+                let wide_res = mark_json_blocks_wide(sample, base, &mut wide_got);
+                assert_eq!(wide_res, want_out);
+                if matches!(want_out, JsonMarkOutcome::Ok { .. }) {
+                    assert_eq!(wide_got, want_marks);
+                }
+                #[cfg(target_arch = "x86_64")]
+                if let Some(simd) = pulp::x86::V3::try_new() {
+                    let mut v3_got = Vec::new();
+                    let v3_res = simd.vectorize(wide_x86::Json256 {
+                        simd,
+                        data: sample,
+                        base_offset: base,
+                        out: &mut v3_got,
+                    });
+                    assert_eq!(v3_res, want_out);
+                    if matches!(want_out, JsonMarkOutcome::Ok { .. }) {
+                        assert_eq!(v3_got, want_marks);
+                    }
                 }
             }
         }
