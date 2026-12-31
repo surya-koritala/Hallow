@@ -1,12 +1,12 @@
 <p align="center">
-  <a href="https://hallow.to/benchmarks/"><img alt="At 1 TB of logs a day, Hallow takes a yearly log bill from $822,250 to $73,863, with its own machines and storage included. On a public set of real security logs it sends 96.6% less data to the log tool and keeps every log. Hallow moves 425 TB of logs a day on two CPU cores, and Vector 125 TB with the same job. Hallow delivers 16 million logs a second on two CPU cores over a 50 Gbps network, with its own network layer, and Vector 1.04 million. The normal download delivers 11,335,677 a second on one machine. With the same job, Fluent Bit delivers 878,014, Vector 784,399 and the OpenTelemetry Collector 309,069. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector. A million of these logs take 1.1 seconds of CPU time, against 14.2 for Fluent Bit, 17.8 for the OpenTelemetry Collector and 35.2 for Vector. At full speed Hallow uses 63 MB of memory, Vector 162, Fluent Bit 260 and the OpenTelemetry Collector 366. In one hour it moved 4.8 billion logs and lost none." src="docs/assets/speed.svg" width="100%" /></a>
+  <a href="https://hallow.to/benchmarks/"><img alt="At 1 TB of logs a day, Hallow takes a yearly log bill from $822,250 to $73,863, at list prices and with its own machines and storage included. On 29 days of public security logs it sends 96.6% less to the log tool and keeps every log. One program cuts, hides, keeps, searches and sends logs, metrics, traces, security events and what AI agents do. It knows 240 types of logs and has 59 places to send them to. It reads 718,946 real logs a second into fields on two CPU cores, and Vector 90,700. Hallow moves 425 TB of logs a day on two CPU cores, and Vector 125 TB with the same job. Hallow delivers 16 million logs a second on two CPU cores over a 50 Gbps network, with its own network layer, and Vector 1.04 million. The normal download delivers 11,335,677 a second on one machine. With the same job, Fluent Bit delivers 878,014, Vector 784,399 and the OpenTelemetry Collector 309,069. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector. A million of these logs take 1.1 seconds of CPU time, against 14.2 for Fluent Bit, 17.8 for the OpenTelemetry Collector and 35.2 for Vector. At full speed Hallow uses 63 MB of memory, Vector 162, Fluent Bit 260 and the OpenTelemetry Collector 366. In one hour it moved 4.8 billion logs and lost none." src="docs/assets/speed.svg" width="100%" /></a>
 </p>
 
-<h1 align="center">Ultra-fast telemetry router that cuts observability &amp; SIEM bills up to 95%.</h1>
+<h1 align="center">Cut 96% of the logs you pay for. Keep every one.</h1>
 
 <p align="center">
-  You pay for every log, even the ones nobody reads. <b>Hallow</b> sits in front of Splunk, Datadog and Elastic.<br />
-  It sends them the logs that matter and can keep all of them in your own storage. Open source, one small program.
+  <b>Hallow</b> is one open source program for your logs, metrics, traces and security events.<br />
+  It sends what matters to Splunk, Datadog and Elastic, and keeps every log in your own storage, where you can search it.
 </p>
 
 <p align="center">
