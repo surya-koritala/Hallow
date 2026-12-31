@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://hallow.to/benchmarks/"><img alt="Hallow moves 425 TB of logs a day on two CPU cores, and Vector 125 TB with the same job. Hallow delivers 16 million logs a second on two CPU cores over a 50 Gbps network, with its own network layer, and Vector 1.04 million. The normal download delivers 11,335,677 a second on one machine. With the same job, Fluent Bit delivers 878,014, Vector 784,399 and the OpenTelemetry Collector 309,069. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector. A million of these logs take 1.1 seconds of CPU time, against 14.2 for Fluent Bit, 17.8 for the OpenTelemetry Collector and 35.2 for Vector. At full speed Hallow uses 63 MB of memory, Vector 162, Fluent Bit 260 and the OpenTelemetry Collector 366. In one hour it moved 4.8 billion logs and lost none." src="docs/assets/speed.svg" width="100%" /></a>
+  <a href="https://hallow.to/benchmarks/"><img alt="At 1 TB of logs a day, Hallow takes a yearly log bill from $822,250 to $73,863, with its own machines and storage included. On a public set of real security logs it sends 96.6% less data to the log tool and keeps every log. Hallow moves 425 TB of logs a day on two CPU cores, and Vector 125 TB with the same job. Hallow delivers 16 million logs a second on two CPU cores over a 50 Gbps network, with its own network layer, and Vector 1.04 million. The normal download delivers 11,335,677 a second on one machine. With the same job, Fluent Bit delivers 878,014, Vector 784,399 and the OpenTelemetry Collector 309,069. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector. A million of these logs take 1.1 seconds of CPU time, against 14.2 for Fluent Bit, 17.8 for the OpenTelemetry Collector and 35.2 for Vector. At full speed Hallow uses 63 MB of memory, Vector 162, Fluent Bit 260 and the OpenTelemetry Collector 366. In one hour it moved 4.8 billion logs and lost none." src="docs/assets/speed.svg" width="100%" /></a>
 </p>
 
 <h1 align="center">Ultra-fast telemetry router that cuts observability &amp; SIEM bills up to 95%.</h1>
@@ -30,6 +30,26 @@ curl -fsSL https://hallow.to/install.sh | sh
 <p align="center">
   <a href="https://hallow.to/benchmarks/"><img alt="Hallow moves 425 TB of logs a day on 2 CPU cores, loses none, and costs nothing per gigabyte." src="docs/assets/numbers.svg" width="100%" /></a>
 </p>
+
+## What it saves
+
+We sent public logs of real systems through Hallow with one switch on. The log tool gets what is new, and your own storage gets everything.
+
+| Logs | Taken in | Sent to the log tool | Less |
+| :--- | ---: | ---: | ---: |
+| 29 days of a network: firewalls, Windows servers, web | 27.8 GB | 0.95 GB | **96.6%** |
+| 14 days of a supercomputer at a US national laboratory | 1.1 GB | 0.03 GB | **97.2%** |
+
+No log was lost. The first set has two attacks in it, and 21 of their 22 traces still reached the log tool. In the second, the operators had marked 15 kinds of problems, and all 15 did.
+
+What that means for a yearly bill, at public list prices and with the machines and storage for Hallow included:
+
+| Logs a day | Before | With Hallow | Less |
+| :--- | ---: | ---: | ---: |
+| 1 TB | $822,250 | **$73,863** | 91% |
+| 5 TB | $3,823,750 | **$220,517** | 94% |
+
+[How we counted, and how to test it with these logs yourself](benchmarks/savings)
 
 ## What it does
 
@@ -91,6 +111,21 @@ Do not take our word for it. [The scripts are here](benchmarks), and [all result
 | Search the stored logs | Yes | Extra product | No | No | No |
 
 Cribl details are from its public pages, December 2026. Read more: [a Cribl alternative](https://hallow.to/cribl-alternative/) and [a Vector alternative](https://hallow.to/vector-alternative/).
+
+## What you pay for today, and what it costs here
+
+| What log tools and log pipelines charge for | With Hallow |
+| :--- | :--- |
+| Every gigabyte you send in | Nothing. No price per gigabyte and no limit |
+| A second product that cuts the noise first | One switch: `only_new = true` |
+| Keeping logs for a year | Your own storage, about 2 cents a gigabyte a month, at a tenth of their size |
+| Searching old logs | Built in, by any word or field, without loading them back |
+| Hiding personal data | Built in, before a log leaves your network |
+| Making fields of 240 types of logs | Built in |
+| One console for many machines, with company login | Built in, free up to US $100M in yearly revenue |
+| Moving over from another tool | `hallow migrate` brings your settings |
+
+It runs as one central service, on every machine, or [next to each app](https://hallow.to/docs/kubernetes/).
 
 ## Start in two minutes
 

@@ -321,17 +321,21 @@ impl ObjectStore for FlakyStore {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cold_tap_retries_transient_s3_errors_and_handles_permanent_failure_and_backpressure() {
+fn wire_of_20_spans() -> Bytes {
     let prepared = hallow::bench::build_deterministic_batches(&BenchParams {
         total_traces: 20,
         spans_per_trace: 2,
         spans_per_batch: 20,
         ..Default::default()
     });
-    let sample_wire = prepared.batches[0].0.clone();
+    prepared.batches[0].0.clone()
+}
 
-    // 1. Transient S3 503 SlowDown (2 failures then success) + interval-triggered flush!
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_tap_retries_transient_s3_errors() {
+    let sample_wire = wire_of_20_spans();
+
+    // Transient S3 503 SlowDown (2 failures then success) + interval-triggered flush!
     let store = Arc::new(FlakyStore {
         inner: InMemory::new(),
         fail_puts: AtomicUsize::new(2),
@@ -360,7 +364,16 @@ async fn cold_tap_retries_transient_s3_errors_and_handles_permanent_failure_and_
     assert_eq!(m.spans_written.load(Ordering::Relaxed), 20);
     assert_eq!(m.failed_flushes.load(Ordering::Relaxed), 0);
 
-    // 2. Permanent failure (retries exhausted) + byte-budget drop when queue saturates.
+    // Verify FlakyStore put_opts succeeded by listing stored object!
+    let listed = store.list_with_delimiter(None).await.unwrap();
+    assert!(!listed.common_prefixes.is_empty());
+}
+
+/// Permanent failure (retries exhausted) + byte-budget drop when queue saturates. On one thread, so
+/// that nothing leaves the queue while it is filled.
+#[tokio::test]
+async fn cold_tap_handles_permanent_failure_and_backpressure() {
+    let sample_wire = wire_of_20_spans();
     let failing = Arc::new(FlakyStore {
         inner: InMemory::new(),
         fail_puts: AtomicUsize::new(99),
@@ -393,10 +406,6 @@ async fn cold_tap_retries_transient_s3_errors_and_handles_permanent_failure_and_
     assert!(m2.dropped_batches.load(Ordering::Relaxed) >= 1);
     assert!(m2.failed_flushes.load(Ordering::Relaxed) >= 1);
     assert!(m2.retries.load(Ordering::Relaxed) >= 1);
-
-    // Verify FlakyStore put_opts succeeded on the first store by listing stored object!
-    let listed = store.list_with_delimiter(None).await.unwrap();
-    assert!(!listed.common_prefixes.is_empty());
 }
 
 proptest! {

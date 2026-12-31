@@ -274,6 +274,20 @@ Worker environment variables for optional Fleet Control Plane attachment plus ex
 {{- end }}
 
 {{/*
+A value in the language of Kubernetes policies (CEL), where the members of a list or a map must be of
+one type unless each is `dyn`.
+*/}}
+{{- define "hallow.cel" -}}
+{{- if kindIs "map" . -}}
+{ {{- range $name, $value := . }}{{ $name | toJson }}: dyn({{ include "hallow.cel" $value }}), {{ end -}} }
+{{- else if kindIs "slice" . -}}
+[ {{- range . }}dyn({{ include "hallow.cel" . }}), {{ end -}} ]
+{{- else -}}
+{{ . | toJson }}
+{{- end -}}
+{{- end }}
+
+{{/*
 Where Hallow keeps what has to survive a restart: the disk buffers of the destinations and the logs
 that wait for the archive. The root file system is read-only.
 */}}

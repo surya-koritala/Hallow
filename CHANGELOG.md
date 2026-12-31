@@ -4,6 +4,14 @@ All notable changes to **Hallow** are documented in this file.
 
 ## [Unreleased]
 
+### Added (Savings)
+- **A test of what `only_new` saves, which anyone can repeat (`benchmarks/savings`):** It sends public logs of real systems through Hallow and counts what a log tool still gets.
+- **A new word can make a log news:** Where words are seldom new, a log with a word that none before it had is sent. Before, rare problems could stay in the full copy only, when many logs of the same form came before them.
+
+### Added (Ways to Run)
+- **Hallow next to an app on Kubernetes (`sidecar.enabled` in the Helm chart):** Every new pod with the label `hallow.to/sidecar: "true"` gets it. It needs Kubernetes 1.36 or later and no extra service.
+- **Settings from the variable `HALLOW_CONFIG`:** For places where a file is hard to give, such as Amazon ECS and Google Cloud Run.
+
 ### Added (Search)
 - **Search, group and sort stored logs by any field:** For example `event_type=dns | stats count() by dest_ip | sort -count`. It works for the fields of a log and for those in a log that is JSON. Nothing has to be set up first.
 
@@ -11,6 +19,7 @@ All notable changes to **Hallow** are documented in this file.
 - **Live Windows events (`[sources.windows_events]`):** Reads Security, System, Application and any other channel as events arrive, with their full text. After a restart it goes on where it stopped. It reads more than 20,000 events a second. Until now, Hallow only read `.evtx` files.
 
 ### Added (Destinations)
+- **12 more services are ready in the console:** Dash0, Logz.io, Observe, Chronosphere, Uptrace, Last9, Middleware, Hydrolix, Kloudfuse, OpenObserve, Parseable and VictoriaLogs. Choose one, enter your key, and logs go there with OpenTelemetry.
 - **Sumo Logic (`kind = "sumo_logic"`):** Paste the address of your HTTP source. The console and all messages hide the secret in it.
 - **SentinelOne:** Choose it in the console and enter your write key.
 - **Databricks (`kind = "databricks"`):** Logs, traces and metrics go straight into your Delta tables with Zerobus Ingest, without files or jobs in between.

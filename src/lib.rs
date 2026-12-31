@@ -318,7 +318,8 @@ enum Command {
     /// Start the Hallow OTLP firewall server.
     Run {
         /// The settings file. Without it, the one that the console saves in the folder for the state
-        /// of Hallow (`/var/lib/hallow` or `~/.local/state/hallow`).
+        /// of Hallow (`/var/lib/hallow` or `~/.local/state/hallow`), or else the text in the
+        /// variable `HALLOW_CONFIG`.
         #[arg(short, long)]
         config: Option<PathBuf>,
         /// Runtime resource profile (`default` or `edge` for ultra-low-RAM DaemonSet/agent mode).
@@ -1108,6 +1109,15 @@ where
     }
 }
 
+/// The settings in `HALLOW_CONFIG`, for places where a file is hard to give: next to an app in a pod, on
+/// Amazon ECS or on Google Cloud Run.
+fn settings_of_env() -> Result<HallowConfig, config::ConfigError> {
+    match std::env::var("HALLOW_CONFIG") {
+        Ok(raw) => HallowConfig::with_secrets(&raw, &SecretsConfig::default()),
+        Err(_) => Ok(HallowConfig::default()),
+    }
+}
+
 fn run_server<W: Write>(
     config: Option<PathBuf>,
     profile: &str,
@@ -1125,7 +1135,7 @@ fn run_server<W: Write>(
     let config = config.unwrap_or_else(config::own_settings);
     let loaded = match std::fs::read_to_string(&config) {
         // Nobody has saved settings in the console yet.
-        Err(e) if is_own && e.kind() == std::io::ErrorKind::NotFound => Ok(HallowConfig::default()),
+        Err(e) if is_own && e.kind() == std::io::ErrorKind::NotFound => settings_of_env(),
         text => text
             .map_err(|e| config::ConfigError::Io {
                 path: config.display().to_string(),

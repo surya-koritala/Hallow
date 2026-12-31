@@ -15,6 +15,9 @@ import {
   REF_STORES_TOML,
   REF_SEARCH_FIELDS_SH,
   REF_SUMO_SENTINELONE_TOML,
+  REF_ONLY_NEW_TOML,
+  REF_SIDECAR_SH,
+  REF_SIDECAR_YAML,
   REF_WINDOWS_EVENTS_TOML,
   REF_SAFE_CHANGES_TOML,
   REF_SHAPE_TOML,
@@ -192,6 +195,45 @@ export function ReferencePage() {
           if you need their fields:
         </p>
         <CodeBlock code={REF_JSON_LOGS_TOML} lang="toml" label="A JSON line becomes a log with fields" />
+      </section>
+
+      <section class="doc-section" id="only-new">
+        <h2>Send Only What Is New</h2>
+        <p>
+          Most logs say what others said a moment ago. With <code>only_new = true</code>, a destination gets the first log
+          of each kind, then the 10th, the 100th and so on with their number, one every 10 minutes while it goes on, and
+          one when there are suddenly many more. Warnings and errors always go. Every log is in your full copy, where you
+          can search it or send it on later.
+        </p>
+        <p>
+          Two logs are of one kind if they differ only in numbers, ids, addresses and times, or in a word that changes
+          all the time, like the name of a user. A word that is new where words are seldom new is news, and that log goes.
+        </p>
+        <p>
+          Hallow only holds logs back while the full copy takes them. For the first seconds after a start, and when the
+          storage is down, it sends everything.
+        </p>
+        <CodeBlock code={REF_ONLY_NEW_TOML} lang="toml" label="Send only what is new, and keep everything" />
+      </section>
+
+      <section class="doc-section" id="sidecar">
+        <h2>Next to Your App</h2>
+        <p>
+          Hallow runs as one central service, on each node or machine, or next to each app as a sidecar. On Kubernetes 1.36
+          and later, the Helm chart adds it to every new pod with the label <code>hallow.to/sidecar: &quot;true&quot;</code>.
+          Kubernetes does that by itself, so there is no extra service to run. If it does not work, the app still starts.
+        </p>
+        <CodeBlock code={REF_SIDECAR_SH} lang="sh" label="Hallow next to an app" />
+        <p>
+          Hallow starts before the app and stops after it, and jobs still finish. The app gets the address in{' '}
+          <code>OTEL_EXPORTER_OTLP_ENDPOINT</code>, unless it has one. If you set nothing else, personal data is masked in the
+          pod and everything goes to the central Hallow. Your own settings can say something else:
+        </p>
+        <CodeBlock code={REF_SIDECAR_YAML} lang="yaml" label="Your own settings for the sidecar" />
+        <p>
+          Anywhere else that runs containers, such as Amazon ECS or Google Cloud Run, put the text of your settings into the
+          variable <code>HALLOW_CONFIG</code>. Hallow then needs no file.
+        </p>
       </section>
 
       <section class="doc-section" id="rules">

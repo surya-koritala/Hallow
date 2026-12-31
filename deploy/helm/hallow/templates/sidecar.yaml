@@ -1,0 +1,71 @@
+{{- if .Values.sidecar.enabled }}
+{{- $name := printf "%s-sidecar" (include "hallow.fullname" .) }}
+{{- $central := printf "http://%s.%s.svc:%v" (include "hallow.fullname" .) .Release.Namespace .Values.service.grpcPort }}
+{{- $config := printf "[pii]\nenabled = true\n\n[hot_export]\nenabled = true\nprotocol = \"grpc\"\nendpoint = \"%s\"\n" $central }}
+{{- $probe := dict "tcpSocket" (dict "port" 4318) "periodSeconds" 1 "failureThreshold" 60 }}
+{{- $container := dict
+      "name" "hallow"
+      "image" (printf "%s:%s" .Values.image.repository .Values.image.tag)
+      "imagePullPolicy" .Values.image.pullPolicy
+      "restartPolicy" "Always"
+      "args" (list "run" "--profile" "edge")
+      "env" (list (dict "name" "HALLOW_CONFIG" "value" (.Values.sidecar.configToml | default $config)))
+      "envFrom" (list (dict "secretRef" (dict "name" .Values.sidecar.secretName "optional" true)))
+      "startupProbe" $probe
+      "resources" .Values.sidecar.resources
+      "securityContext" (dict "runAsNonRoot" true "readOnlyRootFilesystem" true "allowPrivilegeEscalation" false "capabilities" (dict "drop" (list "ALL")))
+      "volumeMounts" (list (dict "name" "hallow-state" "mountPath" "/var/lib/hallow")) }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "hallow.labels" . | nindent 4 }}
+spec:
+  # An app never waits for Hallow: when this does not work, the pod starts without it.
+  failurePolicy: Ignore
+  reinvocationPolicy: IfNeeded
+  matchConstraints:
+    objectSelector:
+      matchLabels:
+        hallow.to/sidecar: "true"
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: has-none-yet
+      expression: "!object.spec.?initContainers.orValue([]).exists(c, c.name == 'hallow')"
+  mutations:
+    # First in the list, so that it runs before all others start and until they have stopped.
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          (has(object.spec.initContainers) ? [] : [JSONPatch{op: "add", path: "/spec/initContainers", value: []}]) +
+          (has(object.spec.volumes) ? [] : [JSONPatch{op: "add", path: "/spec/volumes", value: []}]) +
+          [
+            JSONPatch{op: "add", path: "/spec/volumes/-", value: {{ include "hallow.cel" (dict "name" "hallow-state" "emptyDir" dict) }}},
+            JSONPatch{op: "add", path: "/spec/initContainers/0", value: {{ include "hallow.cel" $container }}}
+          ]
+    {{- if .Values.sidecar.setOtelEndpoint }}
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: |
+          Object{spec: Object.spec{containers: object.spec.containers
+            .filter(c, !c.?env.orValue([]).exists(e, e.name == "OTEL_EXPORTER_OTLP_ENDPOINT"))
+            .map(c, Object.spec.containers{name: c.name, env: [
+              Object.spec.containers.env{name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "http://127.0.0.1:4318"},
+              Object.spec.containers.env{name: "OTEL_EXPORTER_OTLP_PROTOCOL", value: "http/protobuf"}
+            ]})}}
+    {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "hallow.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+{{- end }}

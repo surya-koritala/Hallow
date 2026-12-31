@@ -146,6 +146,82 @@ const SERVICES: ConnectorInfo[] = [
       secretHint: 'It holds the word ApiKey, a space and your key.',
     },
   ),
+  service('dash0', 'Dash0', 'https://ingress.your-region.aws.dash0.com', /\bdash0\.com/, {
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'DASH0_AUTH_TOKEN',
+  }),
+  service('logz_io', 'Logz.io', 'https://otlp-listener.logz.io', /\blogz\.io/, {
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'LOGZIO_LOG_TOKEN',
+    summary: 'Logs to Logz.io',
+  }),
+  service(
+    'observe',
+    'Observe',
+    'https://your-customer-id.collect.observeinc.com/v2/otel',
+    /\bobserveinc\.com/,
+    {
+      defaultAuthMode: 'bearer',
+      defaultTokenEnv: 'OBSERVE_INGEST_TOKEN',
+      secretHint: 'It holds the ID of the token, a colon and its secret.',
+    },
+  ),
+  service(
+    'chronosphere',
+    'Chronosphere',
+    'https://your-tenant.chronosphere.io/data/opentelemetry',
+    /\bchronosphere\.io/,
+    { authHeader: 'API-Token', defaultTokenEnv: 'CHRONOSPHERE_API_TOKEN' },
+  ),
+  service('uptrace', 'Uptrace', 'https://api.uptrace.dev', /\buptrace\.dev/, {
+    authHeader: 'uptrace-dsn',
+    defaultTokenEnv: 'UPTRACE_DSN',
+  }),
+  service('last9', 'Last9', 'https://otlp.last9.io', /\blast9\.io/, {
+    authHeader: 'authorization',
+    defaultTokenEnv: 'LAST9_AUTHORIZATION',
+    secretHint: 'It holds the word Basic, a space and your credentials.',
+  }),
+  service('middleware', 'Middleware', 'https://your-uid.middleware.io:443', /\bmiddleware\.io/, {
+    authHeader: 'authorization',
+  }),
+  service('hydrolix', 'Hydrolix', 'https://your-host.hydrolix.live', /\bhydrolix\.live/, {
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'HYDROLIX_TOKEN',
+    headers: [{ name: 'x-hdx-table', label: 'Table', value: 'project.logs' }],
+  }),
+  service('kloudfuse', 'Kloudfuse', 'https://your-host/ingester/otlp', /\/ingester\/otlp/, {
+    authHeader: 'Kf-Api-Key',
+    summary: 'Logs to Kloudfuse',
+  }),
+  service(
+    'openobserve',
+    'OpenObserve',
+    'https://openobserve.example.com/api/default',
+    /\bopenobserve\b/,
+    {
+      defaultAuthMode: 'basic',
+      defaultTokenEnv: 'OPENOBSERVE_PASSWORD',
+      headers: [{ name: 'stream-name', label: 'Stream', value: 'default' }],
+    },
+  ),
+  service('parseable', 'Parseable', 'https://parseable.example.com', /\bparseable\b/, {
+    defaultAuthMode: 'bearer',
+    summary: 'Logs to Parseable',
+    headers: [{ name: 'X-P-Stream', label: 'Dataset', value: 'logs' }],
+  }),
+  service(
+    'victorialogs',
+    'VictoriaLogs',
+    'http://victorialogs.example.com:9428/insert/opentelemetry',
+    /\/insert\/opentelemetry/,
+    {
+      defaultAuthMode: 'none',
+      defaultTokenEnv: '',
+      summary: 'Logs to VictoriaLogs',
+      signIn: ['none', 'basic', 'bearer'],
+    },
+  ),
 ];
 
 export const CONNECTOR_CATALOG: ConnectorInfo[] = [

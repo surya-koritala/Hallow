@@ -471,6 +471,53 @@ steps = [
   { type = "when", expr = "status >= 500", steps = [{ type = "set", field = "level", value = "error" }], otherwise = [{ type = "drop_fields", fields = ["headers"] }] },
 ]`;
 
+export const REF_ONLY_NEW_TOML = `[cold_tap]                                # the full copy, it gets every log
+enabled = true
+destination = "s3://my-logs/archive"
+spool_dir = "/var/lib/hallow/archive"
+
+[[destinations.routes]]
+name = "what_is_new"
+match_signal = "logs"
+targets = ["splunk"]
+only_new = true
+
+[logs]                                    # optional, these are the defaults
+always_send_severity = 13                 # warnings and errors always go
+quiet_after = "10m"                       # after 10 quiet minutes, a log is new again`;
+
+export const REF_SIDECAR_SH = `helm upgrade --install hallow oci://ghcr.io/surya-koritala/charts/hallow \\
+  --namespace observability --create-namespace \\
+  --set sidecar.enabled=true
+
+# then add this label to the pods of an app
+#   labels:
+#     hallow.to/sidecar: "true"`;
+
+export const REF_SIDECAR_YAML = `# values.yaml
+sidecar:
+  enabled: true
+  secretName: hallow-sidecar              # a Secret where the app is: its entries are variables
+  configToml: |
+    [pii]
+    enabled = true
+
+    [hot_export]
+    enabled = false
+
+    [destinations]
+    enabled = true
+
+    [[destinations.destinations]]
+    name = "splunk"
+    kind = "splunk_hec"
+    endpoint = "https://splunk.example.com:8088/services/collector/event"
+    token_env = "SPLUNK_TOKEN"
+
+    [[destinations.routes]]
+    name = "all"
+    targets = ["splunk"]`;
+
 export const REF_WINDOWS_EVENTS_TOML = `[sources.windows_events]
 enabled = true
 channels = ["Security", "System", "Application"]

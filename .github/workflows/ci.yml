@@ -90,6 +90,7 @@ jobs:
             --set autoscaling.enabled=true \
             --set serviceMonitor.enabled=true \
             --set serviceMonitor.scrapeLeader=true >/dev/null
+          helm template hallow deploy/helm/hallow/ --set sidecar.enabled=true >/dev/null
           helm template hallow deploy/helm/hallow/ \
             --set worker.mode=daemonset \
             --set worker.mountHostFs=true \
