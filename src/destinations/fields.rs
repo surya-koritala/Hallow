@@ -593,7 +593,7 @@ impl FieldsForm {
     pub fn of(cfg: &DestinationConfig) -> Self {
         let name = cfg.fields_name();
         match cfg.kind {
-            DestinationKind::OtlpHttp => Self::Otlp,
+            DestinationKind::OtlpHttp | DestinationKind::Databricks => Self::Otlp,
             DestinationKind::SplunkHec if cfg.sends_json() || name.is_empty() => Self::SplunkHost,
             DestinationKind::SplunkHec => Self::Splunk {
                 skip: cfg.kept_of_splunk(),
@@ -627,6 +627,7 @@ impl FieldsForm {
                     is_typed: !matches!(
                         cfg.kind,
                         DestinationKind::Webhook
+                            | DestinationKind::SumoLogic
                             | DestinationKind::Clickhouse
                             | DestinationKind::Kinesis
                             | DestinationKind::Pubsub

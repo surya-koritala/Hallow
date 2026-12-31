@@ -40,6 +40,36 @@ pub(crate) fn find_starts(text: &[[u8; 64]], wanted: &Wanted, starts: &mut [u64]
     }
 }
 
+/// Something to do with the newest instructions that this processor has.
+pub(crate) trait Work {
+    type Output;
+    /// (has to be `#[inline(always)]`, like all that it calls)
+    fn run(self) -> Self::Output;
+}
+
+/// The same code, compiled for newer processors, is often faster.
+pub(crate) fn with_newest<W: Work>(work: W) -> W::Output {
+    #[cfg(target_arch = "x86_64")]
+    {
+        struct Run<W>(W);
+        impl<W: Work> pulp::NullaryFnOnce for Run<W> {
+            type Output = W::Output;
+            #[inline(always)]
+            #[allow(clippy::inline_always)]
+            fn call(self) -> W::Output {
+                self.0.run()
+            }
+        }
+        if let Some(simd) = pulp::x86::V4::try_new() {
+            return simd.vectorize(Run(work));
+        }
+        if let Some(simd) = pulp::x86::V3::try_new() {
+            return simd.vectorize(Run(work));
+        }
+    }
+    work.run()
+}
+
 /// One bit per byte in each 64-byte block: `1` for ASCII word bytes (`[0-9A-Za-z_]`).
 pub(crate) fn word_masks(blocks: &[[u8; 64]], masks: &mut [u64]) {
     #[cfg(target_arch = "x86_64")]

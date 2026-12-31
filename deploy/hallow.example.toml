@@ -331,6 +331,17 @@ checkpoint_path = "/var/lib/hallow/file-tail-ckpt.json"
 multiline = true
 # host = "web-1" # what host.name says in each log; the name of the machine if not set
 
+[sources.windows_events]
+enabled = false
+channels = ["Application", "System", "Security"]
+query = "*"
+read_existing = false
+include_message = true
+include_xml = false
+service_name = "windows-events"
+# Remembers how far it read. Empty: C:\ProgramData\Hallow\windows-events.json
+checkpoint_path = ""
+
 # [[sources.collectors]]
 # name = "okta-prod"
 # enabled = true
@@ -351,7 +362,7 @@ enabled = false
 
 # [[destinations.destinations]]
 # name = "clickhouse_logs"
-# kind = "clickhouse" # otlp_http | splunk_hec | splunk_s2s | datadog_logs | datadog_series | elastic_bulk | loki | clickhouse | prom_remote_write | kafka | nats | syslog | snowflake | bigquery | sentinel | logscale | google_secops | kinesis | firehose | sqs | pubsub | event_hubs | object_storage | postgres | redis | slack | pagerduty | webhook
+# kind = "clickhouse" # otlp_http | splunk_hec | splunk_s2s | datadog_logs | datadog_series | elastic_bulk | loki | clickhouse | prom_remote_write | kafka | nats | syslog | snowflake | bigquery | databricks | sentinel | logscale | google_secops | kinesis | firehose | sqs | pubsub | event_hubs | object_storage | postgres | redis | slack | pagerduty | webhook | sumo_logic
 # endpoint = "http://clickhouse:8123"
 # database = "default"
 # table = "hallow_logs" # supports dynamic ${service} / ${severity} templates
@@ -414,6 +425,38 @@ enabled = false
 # attributes_field = "."
 # # Other names for time, service, severity, text and any field. An empty one leaves it out.
 # names = { "host.name" = "host", severity = "level" }
+
+# [[destinations.destinations]]
+# name = "databricks_otel"
+# kind = "databricks"
+# # Zerobus Ingest URL (AWS: .cloud.databricks.com, Azure: .azuredatabricks.net). /v1/logs, /v1/traces and /v1/metrics are added automatically.
+# endpoint = "https://1234567890123456.zerobus.us-east-1.cloud.databricks.com"
+# # Writes to main.telemetry.hallow_otel_logs, _otel_spans and _otel_metrics (tables must exist).
+# table = "main.telemetry.hallow"
+# # Workspace URL (/oidc/v1/token is added if no path is given) and service principal credentials.
+# oauth_token_url = "https://dbc-example.cloud.databricks.com"
+# oauth_client_id = "your-service-principal-client-id"
+# oauth_client_secret_env = "DATABRICKS_CLIENT_SECRET"
+# # oauth_scope = "zerobus" # optional, defaults to zerobus
+# compression = "gzip" # none or gzip
+
+# [[destinations.destinations]]
+# name = "sumo_logs"
+# kind = "sumo_logic" # alias: sumologic (logs only, 1 MB uncompressed cap, gzip by default)
+# # Full HTTP Source URL; the secret code after /receiver/v1/http/ is hidden in logs and the console.
+# endpoint = "https://collectors.us2.sumologic.com/receiver/v1/http/YOUR_SOURCE_CODE"
+# compression = "gzip" # default is gzip; set "none" to disable
+# extra_headers = { "X-Sumo-Category" = "prod/app", "X-Sumo-Name" = "hallow", "X-Sumo-Host" = "edge-01" }
+
+# [[destinations.destinations]]
+# name = "sentinelone_siem"
+# kind = "splunk_hec"
+# # Regions: us1, ca1, eu1, ap1, aps1, apse2.
+# # Note: SentinelOne drops any log that contains a field named `logfile`.
+# endpoint = "https://ingest.us1.sentinelone.net/services/collector/event"
+# auth_mode = "bearer"
+# token_env = "SENTINELONE_API_KEY"
+# compression = "gzip"
 
 # [[destinations.routes]]
 # name = "fanout_all_logs"

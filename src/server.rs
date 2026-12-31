@@ -1691,6 +1691,9 @@ fn merge_sources_partial(
     if src_table.contains_key("evtx") {
         dst.evtx = src.evtx.clone();
     }
+    if src_table.contains_key("windows_events") {
+        dst.windows_events = src.windows_events.clone();
+    }
     if src_table.contains_key("prometheus_scrape") {
         dst.prometheus_scrape = src.prometheus_scrape.clone();
     }
@@ -6095,6 +6098,8 @@ default_service = "s15"
 default_service = "s16"
 [sources.files]
 default_service = "s17"
+[sources.windows_events]
+service_name = "s18"
 [[sources.collectors]]
 name = "c1"
 "#;
@@ -6109,6 +6114,7 @@ name = "c1"
         assert_eq!(dst.syslog.default_service, "s1");
         assert_eq!(dst.nats.default_service, "s12");
         assert_eq!(dst.files.default_service, "s17");
+        assert_eq!(dst.windows_events.service_name, "s18");
         assert_eq!(dst.collectors.len(), 1);
     }
 

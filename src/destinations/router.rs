@@ -17,8 +17,8 @@ use crate::destinations::wire_sinks::Wires;
 use crate::destinations::{
     BatchLimits, DestSignal, DestinationConfig, DestinationKind, DestinationRouteConfig,
     DestinationsConfig, DestinationsMetrics, REPEATS, RouteLists, SingleDestMetrics,
-    combine_otlp_items, compress_outbound, extract_otlp_logs, extract_otlp_metrics, name_matches,
-    push_json_str, takes_all,
+    combine_otlp_items, compress_outbound, extract_otlp_logs, name_matches, push_json_str,
+    takes_all,
 };
 use crate::direct_path::{
     is_json_list, merge_encoded_batches, partition_encoded_bulk_rows, split_encoded_batch,
@@ -31,7 +31,7 @@ use crate::tls::HallowHttpClient;
 use crate::wal::{WalAppendError, WalFrame, WalFullPolicy};
 use crate::wire::{
     WIRE_LEN, entry_service_name, peek_first_resource_service_name, read_len_delimited, read_tag,
-    scan_export_logs_request, scan_export_trace_request, skip_field,
+    scan_export_logs_request, scan_export_metrics_request, scan_export_trace_request, skip_field,
 };
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -882,14 +882,17 @@ pub fn count_otlp_batch_events(signal: DestSignal, payload: &[u8]) -> u64 {
         }
         DestSignal::Traces => {
             let mut n = 0u64;
-            let _ = scan_export_trace_request(payload, |_| {
+            match scan_export_trace_request(payload, |_| {
                 n = n.saturating_add(1);
-            });
-            n
+            }) {
+                Ok(stats) => stats.spans_scanned.saturating_add(stats.spans_invalid_ids),
+                Err(_) => n,
+            }
         }
-        DestSignal::Metrics => {
-            u64::try_from(extract_otlp_metrics(payload).len()).unwrap_or(u64::MAX)
-        }
+        DestSignal::Metrics => match scan_export_metrics_request(payload, |_| {}) {
+            Ok(stats) => stats.datapoints_scanned,
+            Err(_) => 0,
+        },
     };
     count.max(1)
 }
@@ -3805,7 +3808,11 @@ async fn run_destination_worker(
     // The disk buffer waits until then after a failure.
     let mut drain_at = Instant::now();
     let mut rx_closed = false;
-    let mut shutting_down = is_shutdown(&shutdown_rx);
+    let mut shutting_down = false;
+    if is_shutdown(&shutdown_rx) {
+        // (what is in the queue already is still sent, as for a later stop)
+        shutdown_rx.mark_changed();
+    }
 
     loop {
         if (rx_closed || shutting_down) && in_flight.is_empty() && open_batch.is_none() {
@@ -4078,7 +4085,7 @@ async fn send_encoded_items(
         let Some((mut batch, mut parts)) = merge_encoded_batches(&encoded) else {
             return Ok(());
         };
-        let mode = cfg.compression.trim();
+        let mode = cfg.effective_compression();
         let mut uncompressed = None;
         if batch.content_encoding.is_none() && !matches!(mode, "" | "none") {
             if answers::names_rows(cfg.kind) {
@@ -6777,14 +6784,42 @@ mod tests {
         crate::wire::append_len_field(1, &[1u8; 16], &mut span);
         crate::wire::append_len_field(2, &[2u8; 8], &mut span);
         crate::wire::append_len_field(5, b"GET /pay", &mut span);
+        let mut bad_span = Vec::new();
+        crate::wire::append_len_field(5, b"no-ids", &mut bad_span);
         let mut scope_spans = Vec::new();
         crate::wire::append_len_field(2, &span, &mut scope_spans);
         crate::wire::append_len_field(2, &span, &mut scope_spans);
+        crate::wire::append_len_field(2, &bad_span, &mut scope_spans);
         let mut res_spans = Vec::new();
         crate::wire::append_len_field(2, &scope_spans, &mut res_spans);
         let mut trace_req = Vec::new();
         crate::wire::append_len_field(1, &res_spans, &mut trace_req);
-        assert_eq!(count_otlp_batch_events(DestSignal::Traces, &trace_req), 2);
+        assert_eq!(count_otlp_batch_events(DestSignal::Traces, &trace_req), 3);
+
+        // ExportMetricsServiceRequest with one data point in each of the 5 OTLP metric types.
+        let mut scope_metrics = Vec::new();
+        for (name, field) in [
+            (b"g".as_slice(), 5u32),
+            (b"s".as_slice(), 7),
+            (b"h".as_slice(), 9),
+            (b"e".as_slice(), 10),
+            (b"u".as_slice(), 11),
+        ] {
+            let mut container = Vec::new();
+            crate::wire::append_len_field(1, b"", &mut container);
+            let mut metric = Vec::new();
+            crate::wire::append_len_field(1, name, &mut metric);
+            crate::wire::append_len_field(field, &container, &mut metric);
+            crate::wire::append_len_field(2, &metric, &mut scope_metrics);
+        }
+        let mut res_metrics = Vec::new();
+        crate::wire::append_len_field(2, &scope_metrics, &mut res_metrics);
+        let mut metrics_req = Vec::new();
+        crate::wire::append_len_field(1, &res_metrics, &mut metrics_req);
+        assert_eq!(
+            count_otlp_batch_events(DestSignal::Metrics, &metrics_req),
+            5
+        );
     }
 
     #[tokio::test]
@@ -9682,5 +9717,165 @@ mod tests {
             *taken.lock().unwrap(),
             ["log-0-ok", "log-2-ok", "log-1-busy"]
         );
+    }
+
+    #[tokio::test]
+    async fn databricks_oversized_split_retries_only_failed_half_without_loss_or_duplicates() {
+        let env_var = ["CARGO_PKG_NAME", "PATH", "HOME", "USER"]
+            .into_iter()
+            .find(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+            .unwrap();
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ingest_hits = Arc::new(AtomicUsize::new(0));
+        let (del_srv, hits_srv) = (Arc::clone(&delivered), Arc::clone(&ingest_hits));
+        let (addr, server) = spawn_answering(move |head, body| {
+            if head.uri.path() == "/oidc/v1/token" {
+                return (
+                    200,
+                    r#"{"access_token":"dbx-tok-1","expires_in":3600}"#.to_owned(),
+                );
+            }
+            let hit = hits_srv.fetch_add(1, Ordering::SeqCst);
+            if hit == 1 {
+                return (503, "busy".to_owned());
+            }
+            let labels: Vec<String> = extract_otlp_logs(body)
+                .into_iter()
+                .map(|log| log.body.split(' ').next().unwrap_or_default().to_owned())
+                .collect();
+            del_srv.lock().unwrap().extend(labels);
+            (200, String::new())
+        })
+        .await;
+
+        let router = DestinationRouter::spawn(&DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "dbx".to_owned(),
+                kind: DestinationKind::Databricks,
+                endpoint: format!("http://{addr}"),
+                table: "main.telemetry.hallow".to_owned(),
+                oauth_token_url: format!("http://{addr}"),
+                oauth_client_id: "sp-id".to_owned(),
+                oauth_client_secret_env: env_var.to_owned(),
+                compression: "none".to_owned(),
+                max_retries: 0,
+                batch_max_rows: 1,
+                concurrency: 1,
+                circuit_breaker_failures: 0,
+                max_queue_bytes: 32 * 1024 * 1024,
+                ..Default::default()
+            }],
+            routes: Vec::new(),
+        })
+        .unwrap();
+
+        // 200 records x 60 KB (~12 MB) exceeds Databricks's 10 MB uncompressed cap and splits.
+        let pad = "x".repeat(60_000);
+        let texts: Vec<String> = (0..200).map(|i| format!("dbx-{i:03} {pad}")).collect();
+        let batch = log_batch(&texts);
+        assert!(batch.len() > 10_000_000);
+
+        router
+            .dispatch_backpressured(DestSignal::Logs, "svc-a", &batch)
+            .await;
+        wait_for(|| {
+            ingest_hits.load(Ordering::SeqCst) >= 3 && delivered.lock().unwrap().len() > 100
+        })
+        .await;
+        router.shutdown().await;
+        server.abort();
+
+        let metrics = router.dest_metrics("dbx").unwrap();
+        let mut got = delivered.lock().unwrap().clone();
+        assert_eq!(
+            got.len(),
+            200,
+            "every record delivered once without duplicates or drops"
+        );
+        got.sort();
+        let expected: Vec<String> = (0..200).map(|i| format!("dbx-{i:03}")).collect();
+        assert_eq!(got, expected);
+        assert_eq!(metrics.events_sent.load(Ordering::Relaxed), 200);
+        assert_eq!(metrics.dropped_events.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn otlp_partial_success_counts_sent_and_dropped_for_all_signals() {
+        let (addr, server) = spawn_answering(move |head, _| match head.uri.path() {
+            "/v1/logs" => (
+                200,
+                r#"{"partialSuccess":{"rejectedLogRecords":2,"errorMessage":"bad logs"}}"#
+                    .to_owned(),
+            ),
+            "/v1/traces" => (
+                200,
+                r#"{"partialSuccess":{"rejectedSpans":"2","errorMessage":"bad spans"}}"#.to_owned(),
+            ),
+            "/v1/metrics" => (200, "\x0a\x0a\x08\x03\x12\x06bad pt".to_owned()),
+            _ => (404, String::new()),
+        })
+        .await;
+
+        let router = DestinationRouter::spawn(&DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "otlp".to_owned(),
+                kind: DestinationKind::OtlpHttp,
+                endpoint: format!("http://{addr}"),
+                max_retries: 0,
+                batch_max_rows: 1,
+                concurrency: 1,
+                ..Default::default()
+            }],
+            routes: Vec::new(),
+        })
+        .unwrap();
+
+        let logs = log_batch(&(0..5).map(|i| format!("log-{i}")).collect::<Vec<_>>());
+
+        let mut span = Vec::new();
+        crate::wire::append_len_field(1, &[1u8; 16], &mut span);
+        crate::wire::append_len_field(2, &[2u8; 8], &mut span);
+        crate::wire::append_len_field(5, b"op", &mut span);
+        let mut scope_spans = Vec::new();
+        for _ in 0..4 {
+            crate::wire::append_len_field(2, &span, &mut scope_spans);
+        }
+        let mut res_spans = Vec::new();
+        crate::wire::append_len_field(2, &scope_spans, &mut res_spans);
+        let mut traces = Vec::new();
+        crate::wire::append_len_field(1, &res_spans, &mut traces);
+
+        let mut scope_metrics = Vec::new();
+        for field in [5u32, 7, 9, 10, 11] {
+            let mut container = Vec::new();
+            crate::wire::append_len_field(1, b"", &mut container);
+            let mut metric = Vec::new();
+            crate::wire::append_len_field(1, b"m", &mut metric);
+            crate::wire::append_len_field(field, &container, &mut metric);
+            crate::wire::append_len_field(2, &metric, &mut scope_metrics);
+        }
+        let mut res_metrics = Vec::new();
+        crate::wire::append_len_field(2, &scope_metrics, &mut res_metrics);
+        let mut metrics_wire = Vec::new();
+        crate::wire::append_len_field(1, &res_metrics, &mut metrics_wire);
+
+        router
+            .dispatch_backpressured(DestSignal::Logs, "svc-a", &logs)
+            .await;
+        router
+            .dispatch_backpressured(DestSignal::Traces, "svc-a", &Bytes::from(traces))
+            .await;
+        router
+            .dispatch_backpressured(DestSignal::Metrics, "svc-a", &Bytes::from(metrics_wire))
+            .await;
+        router.shutdown().await;
+        server.abort();
+
+        let m = router.dest_metrics("otlp").unwrap();
+        // (5 - 2) logs + (4 - 2) spans + (5 - 3) metric data points = 7 sent, 7 dropped.
+        assert_eq!(m.events_sent.load(Ordering::Relaxed), 7);
+        assert_eq!(m.dropped_events.load(Ordering::Relaxed), 7);
     }
 }

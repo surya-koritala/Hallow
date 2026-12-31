@@ -10,8 +10,12 @@ import {
   REF_ROUTES_TOML,
   REF_RULES_TOML,
   REF_ASSISTANT_JSON,
+  REF_DATABRICKS_TOML,
   REF_POSTGRES_SQL,
   REF_STORES_TOML,
+  REF_SEARCH_FIELDS_SH,
+  REF_SUMO_SENTINELONE_TOML,
+  REF_WINDOWS_EVENTS_TOML,
   REF_SAFE_CHANGES_TOML,
   REF_SHAPE_TOML,
   REF_SIGN_IN_TOML,
@@ -241,6 +245,27 @@ export function ReferencePage() {
         <CodeBlock code={REF_LOG_TYPES_TOML} lang="toml" label="Settings, all but the first are optional" />
       </section>
 
+      <section class="doc-section" id="windows-events">
+        <h2>Windows Events</h2>
+        <p>
+          On Windows, Hallow reads Security, System, Application and every other channel as events arrive, each with
+          its full text and its fields. After a restart it goes on where it stopped. To read Security, run the service as{' '}
+          <code>LocalSystem</code>, or add its user to the group <strong>Event Log Readers</strong>. A channel that cannot
+          be read is tried again every minute, and the others go on.
+        </p>
+        <CodeBlock code={REF_WINDOWS_EVENTS_TOML} lang="toml" label="Windows events, all but the first are optional" />
+      </section>
+
+      <section class="doc-section" id="search-any-field">
+        <h2>Search by Any Field</h2>
+        <p>
+          Every field of a stored log can be searched, grouped and sorted by its name, in the console and with{' '}
+          <code>hallow search</code>. That works for the fields that came with a log, and for those in a log that is JSON,
+          such as <code>flow.bytes_toserver</code>. Nothing has to be set up or indexed first.
+        </p>
+        <CodeBlock code={REF_SEARCH_FIELDS_SH} lang="sh" label="Search stored logs" />
+      </section>
+
       <section class="doc-section" id="dest-wal-cb">
         <h2>Disk Buffer &amp; Circuit Breaker</h2>
         <p>
@@ -374,8 +399,8 @@ export function ReferencePage() {
           <tbody>
             <tr>
               <td>
-                <code>elastic_bulk</code>, <code>opensearch</code>, <code>webhook</code>, <code>object_storage</code>,{' '}
-                <code>redis</code>, <code>sqs</code>, <code>firehose</code>
+                <code>elastic_bulk</code>, <code>opensearch</code>, <code>webhook</code>, <code>sumo_logic</code>,{' '}
+                <code>object_storage</code>, <code>redis</code>, <code>sqs</code>, <code>firehose</code>
               </td>
               <td>In the object <code>attributes</code></td>
               <td>Another name, or <code>&quot;.&quot;</code> to have them next to the text</td>
@@ -496,6 +521,44 @@ export function ReferencePage() {
         </p>
         <CodeBlock code={REF_POSTGRES_SQL} lang="text" label="Table in Postgres" />
 
+        <h3 id="sumo-and-sentinelone">Sumo Logic and SentinelOne</h3>
+        <p>
+          <code>sumo_logic</code> (alias <code>sumologic</code>) sends logs to a Sumo Logic HTTP Source as one JSON
+          object per line (<code>application/x-ndjson</code>), up to 1 MB (1,000,000 bytes) before compression, with{' '}
+          <code>gzip</code> on by default. The code after <code>/receiver/v1/http/</code> in <code>endpoint</code> is
+          treated as a secret and hidden in logs, errors, metrics, and the console. Pass optional metadata headers (
+          <code>X-Sumo-Category</code>, <code>X-Sumo-Name</code>, <code>X-Sumo-Host</code>) through{' '}
+          <code>extra_headers</code>. Metrics and traces are not supported.
+        </p>
+        <p>
+          SentinelOne accepts Splunk HEC events with Bearer authentication: use <code>kind = &quot;splunk_hec&quot;</code>,{' '}
+          <code>auth_mode = &quot;bearer&quot;</code>, and{' '}
+          <code>https://ingest.&lt;region&gt;.sentinelone.net/services/collector/event</code> for regions{' '}
+          <code>us1</code>, <code>ca1</code>, <code>eu1</code>, <code>ap1</code>, <code>aps1</code>, or{' '}
+          <code>apse2</code>. A field named <code>logfile</code> makes SentinelOne drop the log; drop or rename it
+          (for example with <code>names = &#123; logfile = &quot;&quot; &#125;</code>) if your logs carry one.
+        </p>
+        <CodeBlock code={REF_SUMO_SENTINELONE_TOML} lang="toml" label="Sumo Logic and SentinelOne in hallow.toml" />
+
+        <h3 id="databricks">Databricks (Zerobus Ingest)</h3>
+        <p>
+          <code>databricks</code> sends logs, traces and metrics as OTLP protobuf over HTTP to Databricks Zerobus
+          Ingest (up to 10 MB per request before compression; <code>gzip</code> is allowed). Set <code>endpoint</code>{' '}
+          to the Zerobus host (<code>https://&lt;workspace-id&gt;.zerobus.&lt;region&gt;.cloud.databricks.com</code> or{' '}
+          <code>.azuredatabricks.net</code> on Azure) and <code>table</code> to a three-part prefix{' '}
+          <code>catalog.schema.prefix</code> — logs go to <code>..._otel_logs</code>, traces to{' '}
+          <code>..._otel_spans</code> and metrics to <code>..._otel_metrics</code>.
+        </p>
+        <p>
+          Create the Delta tables first; the SQL to create the logs table is in the Databricks documentation page{' '}
+          <strong>Zerobus Ingest OpenTelemetry</strong>. Use a service principal granted <code>USE CATALOG</code> on
+          the catalog, <code>USE SCHEMA</code> on the schema, and <code>MODIFY</code> and <code>SELECT</code> on the
+          target tables. Set <code>oauth_token_url</code> to the workspace address (Hallow adds{' '}
+          <code>/oidc/v1/token</code> when no path is given), along with <code>oauth_client_id</code> and{' '}
+          <code>oauth_client_secret_env</code>.
+        </p>
+        <CodeBlock code={REF_DATABRICKS_TOML} lang="toml" label="hallow.toml" />
+
         <h3>Per-Destination Batching Defaults</h3>
         <p>
           Each destination combines routed OTLP batches independently inside its own worker pool until any of{' '}
@@ -561,6 +624,13 @@ export function ReferencePage() {
               <td>Stays safely below standard 4 MiB gRPC / Loki distributor request ceilings.</td>
             </tr>
             <tr>
+              <th scope="row"><code>databricks</code></th>
+              <td><code>2,048</code></td>
+              <td><code>2 MiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>Databricks Zerobus Ingest hard cap is 10 MB uncompressed OTLP protobuf per request; supports <code>gzip</code>.</td>
+            </tr>
+            <tr>
               <th scope="row"><code>cloudwatch_logs</code>, <code>event_hubs</code>, <code>azure_monitor</code>, <code>sentinel</code></th>
               <td><code>1,000</code></td>
               <td><code>768 KiB</code></td>
@@ -615,6 +685,13 @@ export function ReferencePage() {
               <td><code>1 MB</code></td>
               <td><code>250 ms</code></td>
               <td>Fits what nginx takes by default. After HTTP <code>413</code> the batch is split.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>sumo_logic</code></th>
+              <td><code>5,000</code></td>
+              <td><code>768 KiB</code></td>
+              <td><code>250 ms</code></td>
+              <td>Hard cap of 1 MB (1,000,000 bytes) before compression; gzip on by default; logs only.</td>
             </tr>
             <tr>
               <th scope="row"><code>slack</code>, <code>pagerduty</code></th>

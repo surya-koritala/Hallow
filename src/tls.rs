@@ -44,6 +44,36 @@ use tower_service::Service;
 
 const MAX_PROXY_HEADER_BYTES: usize = 16 * 1024;
 
+/// Byte range of the secret code after `/receiver/v1/http/` (matched ASCII case-insensitively)
+/// in a Sumo Logic HTTP Source URL or an error message that echoes it.
+pub(crate) fn sumo_secret_range(text: &str) -> Option<std::ops::Range<usize>> {
+    const PREFIX: &[u8] = b"/receiver/v1/http/";
+    let bytes = text.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = bytes
+        .get(offset..)?
+        .windows(PREFIX.len())
+        .position(|w| w.eq_ignore_ascii_case(PREFIX))
+    {
+        let start = offset + rel + PREFIX.len();
+        let tail = &text[start..];
+        let len = tail
+            .find(|c: char| {
+                c.is_ascii_whitespace()
+                    || matches!(
+                        c,
+                        '/' | '?' | '#' | '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';'
+                    )
+            })
+            .unwrap_or(tail.len());
+        if len > 0 {
+            return Some(start..start + len);
+        }
+        offset = start;
+    }
+    None
+}
+
 /// `url` for logs and the console: passwords, keys in the query and long tokens in the path, as
 /// webhooks have them, are replaced by `***`.
 pub(crate) fn without_secrets(url: &str) -> String {
@@ -59,10 +89,14 @@ pub(crate) fn without_secrets(url: &str) -> String {
     let (place, query) = rest
         .split_once('?')
         .map_or((rest, None), |(place, query)| (place, Some(query)));
+    let sumo = sumo_secret_range(place);
+    let mut pos = 0;
     for (i, part) in place.split('/').enumerate() {
         if i > 0 {
             out.push('/');
+            pos += 1;
         }
+        let end = pos + part.len();
         let has = |kind: fn(&char) -> bool| part.chars().any(|c| kind(&c));
         if i == 0 {
             if let Some((_, host)) = part.rsplit_once('@') {
@@ -71,6 +105,13 @@ pub(crate) fn without_secrets(url: &str) -> String {
             } else {
                 out.push_str(part);
             }
+        } else if let Some(r) = &sumo
+            && pos <= r.start
+            && r.end <= end
+        {
+            out.push_str(&place[pos..r.start]);
+            out.push_str("***");
+            out.push_str(&place[r.end..end]);
         } else if part.len() >= 24
             && has(char::is_ascii_digit)
             && has(char::is_ascii_lowercase)
@@ -80,6 +121,7 @@ pub(crate) fn without_secrets(url: &str) -> String {
         } else {
             out.push_str(part);
         }
+        pos = end;
     }
     for (i, pair) in query.into_iter().flat_map(|q| q.split('&')).enumerate() {
         out.push(if i == 0 { '?' } else { '&' });
@@ -1908,10 +1950,29 @@ mod tests {
                 "https://chat.example.com/services/T0/B0/aB3dE5gH7jK9mN1pQ3sT5vX7",
                 "https://chat.example.com/services/T0/B0/***",
             ),
+            (
+                "https://collectors.us2.sumologic.com/receiver/v1/http/ZaVnC4dhaV_short",
+                "https://collectors.us2.sumologic.com/receiver/v1/http/***",
+            ),
+            (
+                "https://collectors.eu.sumologic.com/receiver/v1/http/abc?token=s1&host=web",
+                "https://collectors.eu.sumologic.com/receiver/v1/http/***?token=***&host=web",
+            ),
+            (
+                "https://collectors.us2.sumologic.com/Receiver/V1/HTTP/ZaVnC4dhaV_mixed==",
+                "https://collectors.us2.sumologic.com/Receiver/V1/HTTP/***",
+            ),
         ] {
             let want = if shown.is_empty() { url } else { shown };
             assert_eq!(without_secrets(url), want);
         }
+        let sample = "err /receiver/v1/http/ /Receiver/v1/http/ZaVnC4_code==\"";
+        let range = sumo_secret_range(sample).unwrap();
+        assert_eq!(&sample[range], "ZaVnC4_code==");
+        assert_eq!(
+            sumo_secret_range("https://example.com/receiver/v1/http/"),
+            None
+        );
     }
 
     #[test]

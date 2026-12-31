@@ -78,6 +78,7 @@ test('a place that went away with the form of the messages is not saved', () => 
     'extra',
     'In an object called extra',
   ]);
+  assert.deepEqual(fieldPlaces('sumo_logic', false, 'usual'), fieldPlaces('webhook', false, 'usual'));
 });
 
 test('a line without a name is found', () => {

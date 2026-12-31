@@ -348,7 +348,7 @@ impl KafkaSender {
             }
         };
         let mut left = Vec::new();
-        push_kafka_batches(&mut left, &logs, 0, &cfg.compression);
+        push_kafka_batches(&mut left, &logs, 0, cfg.effective_compression());
         let mut refusals = 0;
         while let Some((at, batch)) = left.pop() {
             match producer.send(&topic, &batch).await {
@@ -370,7 +370,7 @@ impl KafkaSender {
                             &mut left,
                             &logs[part.clone()],
                             part.start,
-                            &cfg.compression,
+                            cfg.effective_compression(),
                         );
                     }
                 }

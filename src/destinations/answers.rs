@@ -73,7 +73,9 @@ pub(crate) fn not_taken(kind: DestinationKind, body: &[u8], rows: usize) -> NotT
         DestinationKind::Sqs => sqs(body, rows),
         DestinationKind::CloudwatchLogs => cloudwatch(body, rows),
         DestinationKind::Bigquery => bigquery(body, rows),
-        DestinationKind::OtlpHttp | DestinationKind::OtlpGrpc => otlp(body, rows),
+        DestinationKind::OtlpHttp | DestinationKind::OtlpGrpc | DestinationKind::Databricks => {
+            otlp(body, rows)
+        }
         // (an error after the first bytes of the answer cannot change its status any more)
         DestinationKind::Clickhouse if body.starts_with(b"Code: ") => {
             NotTaken::all(rows, &short(&String::from_utf8_lossy(body)))
@@ -331,7 +333,7 @@ fn bigquery(body: &[u8], rows: usize) -> NotTaken {
 /// says that they must not be sent again.
 fn otlp(body: &[u8], rows: usize) -> NotTaken {
     let (mut refused, mut message) = (0, String::new());
-    if body.starts_with(b"{") {
+    if body.trim_ascii_start().starts_with(b"{") {
         let _ = mini_json::for_each_object_field(body, |key, partial| {
             if !matches!(key, "partialSuccess" | "partial_success") {
                 return;
@@ -348,7 +350,14 @@ fn otlp(body: &[u8], rows: usize) -> NotTaken {
         for_each_field(body, |field, partial| {
             if let (1, Field::Bytes(partial)) = (field, partial) {
                 for_each_field(partial, |field, value| match (field, value) {
-                    (1, Field::Number(n)) => refused = usize::try_from(n).unwrap_or(0),
+                    (1, Field::Number(n)) => {
+                        let signed = n.cast_signed();
+                        refused = if signed > 0 {
+                            usize::try_from(signed).unwrap_or(usize::MAX)
+                        } else {
+                            0
+                        };
+                    }
                     (2, Field::Bytes(text)) => {
                         message = String::from_utf8_lossy(text).into_owned();
                     }
@@ -409,12 +418,26 @@ fn short(text: &str) -> String {
     text.trim().chars().take(MAX_REASON_CHARS).collect()
 }
 
-/// Why a server refused a request: the status and the start of its message.
-pub(crate) fn refusal(status: StatusCode, body: &[u8]) -> String {
-    // (a character has up to four bytes)
-    let start = &body[..body.len().min(4 * MAX_REASON_CHARS)];
-    let text = String::from_utf8_lossy(start);
-    let message = short(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+/// Why a server refused a request: the status and the start of its message, cleaned before it is
+/// cut to length.
+pub(crate) fn refusal(
+    status: StatusCode,
+    body: &[u8],
+    clean: impl FnOnce(String) -> String,
+) -> String {
+    let body = body.trim_ascii_start();
+    // Room for MAX_REASON_CHARS (up to four bytes each) plus a secret starting before the cut.
+    let mut limit = body.len().min(4 * MAX_REASON_CHARS + 2048);
+    if limit < body.len() {
+        let floor = limit.saturating_sub(3);
+        while limit > floor && (body[limit] & 0xC0) == 0x80 {
+            limit -= 1;
+        }
+    }
+    let text = String::from_utf8_lossy(&body[..limit]);
+    let message = short(&clean(
+        text.split_whitespace().collect::<Vec<_>>().join(" "),
+    ));
     if message.is_empty() {
         format!("HTTP {status}")
     } else {
@@ -438,13 +461,21 @@ mod tests {
 
     #[test]
     fn a_refusal_carries_the_message_of_the_server() {
-        let of = |body: &str| refusal(StatusCode::BAD_REQUEST, body.as_bytes());
+        let of = |body: &str| refusal(StatusCode::BAD_REQUEST, body.as_bytes(), |s| s);
         assert_eq!(of(""), "HTTP 400 Bad Request");
         assert_eq!(
             of("{\n  \"error\": \"no such index\"\n}\n"),
             r#"HTTP 400 Bad Request: { "error": "no such index" }"#
         );
         assert_eq!(of(&"é".repeat(5000)).chars().count(), 222);
+        // Cleaning runs before cutting so a secret straddling MAX_REASON_CHARS is removed whole.
+        let secret = "S".repeat(100);
+        let long = format!("{} {secret} tail", "a".repeat(160));
+        let cleaned = refusal(StatusCode::BAD_REQUEST, long.as_bytes(), |s| {
+            s.replace(&secret, "***")
+        });
+        assert!(!cleaned.contains("SSSS"), "{cleaned}");
+        assert!(cleaned.contains("***"), "{cleaned}");
     }
 
     #[test]
@@ -593,10 +624,27 @@ mod tests {
         let partial = b"\x0a\x07\x08\x03\x12\x03bad";
         let answer = not_taken(DestinationKind::OtlpHttp, partial, 10);
         assert_eq!((answer.unnamed, &answer.reason[..]), (3, "bad"));
-        let json = r#"{"partialSuccess":{"rejectedLogRecords":"12","errorMessage":"bad"}}"#;
+        assert_eq!(
+            not_taken(DestinationKind::Databricks, partial, 10).unnamed,
+            3
+        );
+        // Negative int64 varint (-1) is ignored instead of underflowing or rejecting rows.
+        let neg = b"\x0a\x0b\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01";
+        assert_eq!(not_taken(DestinationKind::OtlpHttp, neg, 10).count(), 0);
+        let json = r#"  {"partialSuccess":{"rejectedLogRecords":"12","errorMessage":"bad"}}"#;
         assert_eq!(
             read(DestinationKind::OtlpGrpc, json, 10),
             (vec![], vec![], 10)
+        );
+        let spans_json = r#"{"partialSuccess":{"rejectedSpans":2,"errorMessage":"bad span"}}"#;
+        assert_eq!(
+            read(DestinationKind::Databricks, spans_json, 5),
+            (vec![], vec![], 2)
+        );
+        let pts_json = r#"{"partial_success":{"rejected_data_points":4,"error_message":"bad pt"}}"#;
+        assert_eq!(
+            read(DestinationKind::OtlpHttp, pts_json, 5),
+            (vec![], vec![], 4)
         );
         for taken in [&b""[..], b"\x0a\x00", b"{}", b"\xff\xff"] {
             assert_eq!(not_taken(DestinationKind::OtlpHttp, taken, 10).count(), 0);

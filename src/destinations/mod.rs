@@ -9,6 +9,7 @@
 
 pub mod answers;
 mod buffer;
+pub(crate) mod databricks;
 pub(crate) mod fields;
 pub mod http_sinks;
 mod requests;
@@ -100,6 +101,8 @@ pub enum DestinationKind {
     Slack,
     Pagerduty,
     Webhook,
+    #[serde(alias = "sumologic")]
+    SumoLogic,
     /// Files in S3, Google Cloud Storage, Azure Blob Storage or a folder.
     #[serde(alias = "s3")]
     ObjectStorage,
@@ -110,6 +113,8 @@ pub enum DestinationKind {
     /// Amazon Data Firehose.
     Firehose,
     Sqs,
+    /// Databricks Zerobus Ingest (OTLP protobuf over HTTP into Delta tables).
+    Databricks,
 }
 
 /// Resolved per-destination batching limits (`max_rows`, `max_bytes`, `max_wait_ms`).
@@ -166,11 +171,13 @@ impl DestinationKind {
             Self::Slack,
             Self::Pagerduty,
             Self::Webhook,
+            Self::SumoLogic,
             Self::ObjectStorage,
             Self::Postgres,
             Self::Redis,
             Self::Firehose,
             Self::Sqs,
+            Self::Databricks,
         ]
     }
 
@@ -206,6 +213,8 @@ impl DestinationKind {
             }),
             // 10 MiB cap: Elasticsearch / AWS OpenSearch _bulk, GCP Cloud Logging.
             Self::ElasticBulk | Self::Opensearch | Self::GcpLogging => Some(plain(10 * MIB, None)),
+            // Databricks Zerobus Ingest: 10 MB uncompressed OTLP protobuf cap.
+            Self::Databricks => Some(plain(databricks::DATABRICKS_MAX_UNCOMPRESSED_BYTES, None)),
             // Prometheus Remote Write (Cortex/Mimir/Thanos default 4 MiB Snappy wire cap).
             Self::PromRemoteWrite => Some(VendorPayloadCap {
                 max_uncompressed_bytes: 32 * MIB,
@@ -235,6 +244,8 @@ impl DestinationKind {
             Self::Slack => Some(plain(256 * KIB, Some(100))),
             // PagerDuty Events API v2: 512 KiB / 100 alerts summarized.
             Self::Pagerduty => Some(plain(512 * KIB, Some(100))),
+            // Sumo Logic HTTP Source: 1 MB (1,000,000 bytes) per request before compression.
+            Self::SumoLogic => Some(plain(1_000_000, None)),
             Self::OtlpHttp
             | Self::Clickhouse
             | Self::Syslog
@@ -276,11 +287,13 @@ impl DestinationKind {
             Self::Slack => "slack",
             Self::Pagerduty => "pagerduty",
             Self::Webhook => "webhook",
+            Self::SumoLogic => "sumo_logic",
             Self::ObjectStorage => "object_storage",
             Self::Postgres => "postgres",
             Self::Redis => "redis",
             Self::Firehose => "firehose",
             Self::Sqs => "sqs",
+            Self::Databricks => "databricks",
         }
     }
 
@@ -331,6 +344,7 @@ impl DestinationKind {
 
     /// Recommended vendor-safe per-destination batching defaults respecting each vendor's
     /// documented HTTP/API request size limits.
+    #[allow(clippy::too_many_lines)]
     pub const fn default_batch_limits(self) -> BatchLimits {
         match self {
             // ClickHouse MergeTree recommends 10k-100k rows/insert to avoid "Too many parts".
@@ -416,7 +430,7 @@ impl DestinationKind {
                 max_wait_ms: 500,
             },
             // Standard OTLP gRPC default max_recv_message_length is 4 MiB -> 2 MiB headroom.
-            Self::OtlpHttp | Self::OtlpGrpc => BatchLimits {
+            Self::OtlpHttp | Self::OtlpGrpc | Self::Databricks => BatchLimits {
                 max_rows: 2_048,
                 max_bytes: 2 * 1024 * 1024,
                 max_wait_ms: 500,
@@ -442,6 +456,12 @@ impl DestinationKind {
             Self::Pagerduty => BatchLimits {
                 max_rows: 100,
                 max_bytes: 256 * 1024,
+                max_wait_ms: 250,
+            },
+            // Sumo Logic HTTP Source hard limit is 1 MB (1,000,000 bytes) before compression.
+            Self::SumoLogic => BatchLimits {
+                max_rows: 5_000,
+                max_bytes: 768 * 1024,
                 max_wait_ms: 250,
             },
             // nginx takes 1 MiB if nobody says otherwise. A smaller limit shows as a 413, and then
@@ -697,7 +717,7 @@ impl Default for DestinationConfig {
             oauth_extensions: BTreeMap::new(),
             region: String::new(),
             aws_role_arn: String::new(),
-            compression: "none".to_owned(),
+            compression: String::new(),
             format: String::new(),
             attributes_field: None,
             resource_field: String::new(),
@@ -773,6 +793,16 @@ impl DestinationConfig {
         }
     }
 
+    /// Effective outbound compression (`"gzip"` by default for `sumo_logic`, `"none"` for other
+    /// kinds when unset).
+    pub fn effective_compression(&self) -> &str {
+        match self.compression.trim() {
+            "" if self.kind == DestinationKind::SumoLogic => "gzip",
+            "" => "none",
+            other => other,
+        }
+    }
+
     /// The most bytes that may wait for this destination: what is set, or 1/64 of the memory that
     /// Hallow may use, from 32 MiB to 128 MiB. A fast network needs the larger queue to stay busy
     /// while a lost packet is sent again.
@@ -825,6 +855,7 @@ impl DestinationConfig {
             (
                 None,
                 DestinationKind::Webhook
+                | DestinationKind::SumoLogic
                 | DestinationKind::SplunkHec
                 | DestinationKind::ElasticBulk
                 | DestinationKind::Opensearch
@@ -1004,6 +1035,9 @@ impl DestinationConfig {
                 self.splunk_hec_ack_poll_interval_ms
             ));
         }
+        if self.kind == DestinationKind::Databricks {
+            databricks::validate_config(self)?;
+        }
         self.validate_kafka_sasl(name)
     }
 
@@ -1069,20 +1103,27 @@ impl DestinationConfig {
 
     /// Returns `true` if this destination accepts `signal`.
     pub fn accepts_signal(&self, signal: DestSignal) -> bool {
+        if self.kind == DestinationKind::SumoLogic && signal != DestSignal::Logs {
+            return false;
+        }
         if self.signals.is_empty() {
             return match signal {
                 DestSignal::Metrics => {
                     self.kind.is_metric_sink()
                         || matches!(
                             self.kind,
-                            DestinationKind::OtlpHttp | DestinationKind::OtlpGrpc
+                            DestinationKind::OtlpHttp
+                                | DestinationKind::OtlpGrpc
+                                | DestinationKind::Databricks
                         )
                 }
                 DestSignal::Logs => !self.kind.is_metric_sink(),
                 DestSignal::Traces => {
                     matches!(
                         self.kind,
-                        DestinationKind::OtlpHttp | DestinationKind::OtlpGrpc
+                        DestinationKind::OtlpHttp
+                            | DestinationKind::OtlpGrpc
+                            | DestinationKind::Databricks
                     )
                 }
             };
@@ -1131,7 +1172,9 @@ impl DestinationConfig {
             DestinationKind::Clickhouse | DestinationKind::Snowflake => {
                 format!("{}.{}", self.database, self.table)
             }
-            DestinationKind::Bigquery | DestinationKind::Postgres => self.table.clone(),
+            DestinationKind::Bigquery | DestinationKind::Postgres | DestinationKind::Databricks => {
+                self.table.clone()
+            }
             DestinationKind::Redis
             | DestinationKind::Firehose
             | DestinationKind::Kafka
@@ -1162,7 +1205,7 @@ impl DestinationConfig {
         DestinationMeta {
             endpoint: crate::tls::without_secrets(&endpoint),
             resource,
-            compression: self.compression.clone(),
+            compression: self.effective_compression().to_owned(),
             dlq_uri: crate::tls::without_secrets(&self.dlq_uri),
             auth_mode: self.auth_mode.clone(),
         }
@@ -1348,11 +1391,12 @@ pub(crate) fn push_stopped(out: &mut String, group: &str, list: &[DestinationCon
         if !out.ends_with('[') {
             out.push(',');
         }
+        let endpoint = crate::tls::without_secrets(&d.endpoint);
         let fields = [
             ("{\"group\":", group),
             (",\"name\":", d.name.as_str()),
             (",\"kind\":", d.kind.as_str()),
-            (",\"endpoint\":", d.endpoint.as_str()),
+            (",\"endpoint\":", endpoint.as_str()),
         ];
         for (key, value) in fields {
             out.push_str(key);
@@ -2392,7 +2436,10 @@ thread_local! {
 
 /// The state of a compressor is hundreds of kilobytes, so each thread sets it up only once.
 struct Compressors {
+    #[cfg(not(all(feature = "fast-gzip", target_os = "linux", target_arch = "x86_64")))]
     gzip: Option<flate2::Compress>,
+    #[cfg(all(feature = "fast-gzip", target_os = "linux", target_arch = "x86_64"))]
+    gzip: Option<hgzip::Gzip>,
     zstd: Option<zstd::bulk::Compressor<'static>>,
     out: Vec<u8>,
 }
@@ -2411,6 +2458,13 @@ impl Compressors {
     }
 
     /// Same as [`Self::zstd`] for gzip.
+    #[cfg(all(feature = "fast-gzip", target_os = "linux", target_arch = "x86_64"))]
+    fn gzip(&mut self, raw: &[u8]) -> bool {
+        self.gzip.get_or_insert_default().append(raw, &mut self.out)
+    }
+
+    /// Same as [`Self::zstd`] for gzip.
+    #[cfg(not(all(feature = "fast-gzip", target_os = "linux", target_arch = "x86_64")))]
     fn gzip(&mut self, raw: &[u8]) -> bool {
         let level = flate2::Compression::fast();
         let gzip = self
@@ -2949,6 +3003,7 @@ circuit_breaker_cooldown_ms = 2500
             DestinationKind::Slack,
             DestinationKind::Pagerduty,
             DestinationKind::Webhook,
+            DestinationKind::SumoLogic,
         ] {
             assert!(!kind.as_str().is_empty());
         }
@@ -3399,5 +3454,275 @@ circuit_breaker_cooldown_ms = 2500
         for bad in ["", "BBR", "bbr;", "a_name_that_is_too_long"] {
             assert!(check(bad).unwrap_err().contains("tcp_congestion"), "{bad}");
         }
+    }
+
+    #[test]
+    fn sumo_logic_kind_defaults_signals_and_secret_hiding() {
+        let ep = "https://collectors.us2.sumologic.com/receiver/v1/http/ZaVnC4_secret_code";
+        let raw = format!("name = \"sumo\"\nkind = \"sumo_logic\"\nendpoint = \"{ep}\"\n");
+        let cfg: DestinationConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(cfg.kind, DestinationKind::SumoLogic);
+        assert_eq!(cfg.kind.as_str(), "sumo_logic");
+        assert_eq!(cfg.validate(), Ok(()));
+        assert_eq!(cfg.effective_compression(), "gzip");
+        assert_eq!(cfg.fields_name(), "attributes");
+        assert!(cfg.accepts_signal(DestSignal::Logs));
+        assert!(!cfg.accepts_signal(DestSignal::Metrics));
+        assert!(!cfg.accepts_signal(DestSignal::Traces));
+
+        let alias_raw = format!(
+            "name = \"sumo2\"\nkind = \"sumologic\"\nendpoint = \"{ep}\"\n\
+             compression = \"none\"\nsignals = [\"*\"]\n"
+        );
+        let alias: DestinationConfig = toml::from_str(&alias_raw).unwrap();
+        assert_eq!(alias.kind, DestinationKind::SumoLogic);
+        assert_eq!(alias.effective_compression(), "none");
+        assert!(alias.accepts_signal(DestSignal::Logs));
+        assert!(!alias.accepts_signal(DestSignal::Metrics));
+        assert!(!alias.accepts_signal(DestSignal::Traces));
+
+        let cap = DestinationKind::SumoLogic.vendor_payload_cap().unwrap();
+        assert_eq!(cap.max_uncompressed_bytes, 1_000_000);
+        assert_eq!(cap.max_wire_bytes, 1_000_000);
+
+        let meta = cfg.public_meta();
+        assert_eq!(meta.compression, "gzip");
+        assert_eq!(
+            meta.endpoint,
+            "https://collectors.us2.sumologic.com/receiver/v1/http/***"
+        );
+        assert!(!meta.endpoint.contains("ZaVnC4_secret_code"));
+
+        let mut stopped_cfg = cfg;
+        stopped_cfg.enabled = false;
+        let mut stopped = String::from("[");
+        push_stopped(&mut stopped, "prod", &[stopped_cfg]);
+        assert!(stopped.contains("/receiver/v1/http/***"));
+        assert!(!stopped.contains("ZaVnC4_secret_code"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn validation_meta_routing_and_otlp_metric_split_roundtrip() {
+        // Default batch limits for object storage, Firehose, SQS, SIEM, OTLP, and NATS.
+        let obj_lim = DestinationKind::ObjectStorage.default_batch_limits();
+        assert_eq!(obj_lim.max_rows, 100_000);
+        assert_eq!(obj_lim.max_bytes, 16 * 1024 * 1024);
+        assert_eq!(obj_lim.max_wait_ms, 10_000);
+        assert_eq!(
+            DestinationKind::Firehose.default_batch_limits().max_rows,
+            500
+        );
+        assert_eq!(DestinationKind::Sqs.default_batch_limits().max_rows, 80);
+        assert_eq!(
+            DestinationKind::Logscale.default_batch_limits().max_bytes,
+            3 * 1024 * 1024
+        );
+        assert_eq!(
+            DestinationKind::OtlpHttp.default_batch_limits().max_bytes,
+            2 * 1024 * 1024
+        );
+
+        // Clear validation errors for Splunk HEC ack/channel and Kafka OAUTHBEARER / MSK IAM.
+        let invalid_cases = [
+            (
+                "splunk_hec_channel",
+                DestinationConfig {
+                    name: "sp".to_owned(),
+                    kind: DestinationKind::SplunkHec,
+                    endpoint: "https://splunk.example.com".to_owned(),
+                    splunk_hec_channel: "bad channel".to_owned(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "splunk_hec_ack_timeout_ms",
+                DestinationConfig {
+                    name: "sp".to_owned(),
+                    kind: DestinationKind::SplunkHec,
+                    endpoint: "https://splunk.example.com".to_owned(),
+                    splunk_hec_ack_timeout_ms: 10,
+                    ..Default::default()
+                },
+            ),
+            (
+                "splunk_hec_ack_poll_interval_ms",
+                DestinationConfig {
+                    name: "sp".to_owned(),
+                    kind: DestinationKind::SplunkHec,
+                    endpoint: "https://splunk.example.com".to_owned(),
+                    splunk_hec_ack_poll_interval_ms: 5,
+                    ..Default::default()
+                },
+            ),
+            (
+                "oauth_client_id",
+                DestinationConfig {
+                    name: "kf".to_owned(),
+                    kind: DestinationKind::Kafka,
+                    brokers: vec!["b:9092".to_owned()],
+                    sasl_mechanism: "OAUTHBEARER".to_owned(),
+                    oauth_token_url: "https://idp.example.com/token".to_owned(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "aws_role_arn",
+                DestinationConfig {
+                    name: "msk".to_owned(),
+                    kind: DestinationKind::Kafka,
+                    brokers: vec!["b:9098".to_owned()],
+                    sasl_mechanism: "AWS_MSK_IAM".to_owned(),
+                    aws_role_arn: "arn:aws:iam::123:role/bad role".to_owned(),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (expected, cfg) in &invalid_cases {
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.contains(expected),
+                "expected '{expected}' in validation error: {err}"
+            );
+        }
+
+        // Default AWS endpoints in public_meta for Firehose and Kinesis.
+        let fh_cfg = DestinationConfig {
+            kind: DestinationKind::Firehose,
+            region: "eu-west-1".to_owned(),
+            topic: "delivery-stream".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            fh_cfg.public_meta().endpoint,
+            "https://firehose.eu-west-1.amazonaws.com/"
+        );
+        assert_eq!(fh_cfg.public_meta().resource, "delivery-stream");
+        let kin_cfg = DestinationConfig {
+            kind: DestinationKind::Kinesis,
+            region: "ap-south-1".to_owned(),
+            topic: "log-stream".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            kin_cfg.public_meta().endpoint,
+            "https://kinesis.ap-south-1.amazonaws.com/"
+        );
+        assert_eq!(kin_cfg.public_meta().resource, "log-stream");
+
+        // Multi-wildcard route matching and independent leader/local final-route tracking.
+        assert!(name_matches("pay*api*v1", "pay-core-api-v1"));
+        assert!(!name_matches("pay*api*v1", "pay-core-v1"));
+        assert!(!name_matches("pay*api*v1", "auth-api-v1"));
+        let mut lists = RouteLists::default();
+        assert!(lists.takes(false, true, false));
+        assert!(lists.takes(false, true, true));
+        assert!(!lists.takes(false, true, false));
+        assert!(lists.takes(true, true, false));
+        assert!(lists.takes(true, true, true));
+        assert!(!lists.takes(true, true, false));
+
+        // Combine, split, re-encode, and extract OTLP metrics (gauge + sum with labels).
+        let input_metrics = [
+            ExtractedMetric {
+                name: "http.latency".to_owned(),
+                service_name: "checkout".to_owned(),
+                timestamp_ns: 1_700_000_000_000_000_000,
+                value: 12.5,
+                is_sum: false,
+                labels: vec![("env".to_owned(), "prod".to_owned())],
+            },
+            ExtractedMetric {
+                name: "http.requests".to_owned(),
+                service_name: "billing".to_owned(),
+                timestamp_ns: 1_700_000_001_000_000_000,
+                value: 42.0,
+                is_sum: true,
+                labels: vec![
+                    ("method".to_owned(), "POST".to_owned()),
+                    ("code".to_owned(), "201".to_owned()),
+                ],
+            },
+        ];
+        let gauge_wire = encode_extracted_metrics_otlp(&input_metrics[..1]);
+        let sum_wire = encode_extracted_metrics_otlp(&input_metrics[1..]);
+
+        assert!(combine_otlp_items(&[]).is_empty());
+        assert_eq!(combine_otlp_items(&[(1, gauge_wire.clone())]), gauge_wire);
+        let combined = combine_otlp_items(&[(1, gauge_wire.clone()), (1, sum_wire.clone())]);
+
+        let roundtrip = extract_otlp_metrics(&combined);
+        assert_eq!(roundtrip.len(), 2);
+        assert_eq!(roundtrip[0].name, "http.latency");
+        assert_eq!(roundtrip[0].service_name, "checkout");
+        assert!(!roundtrip[0].is_sum);
+        assert!((roundtrip[0].value - 12.5).abs() < f64::EPSILON);
+        assert_eq!(roundtrip[0].labels, input_metrics[0].labels);
+        assert_eq!(roundtrip[1].name, "http.requests");
+        assert_eq!(roundtrip[1].service_name, "billing");
+        assert!(roundtrip[1].is_sum);
+        assert!((roundtrip[1].value - 42.0).abs() < f64::EPSILON);
+        assert_eq!(roundtrip[1].labels, input_metrics[1].labels);
+
+        assert!(split_repeated_proto_field_in_half(&gauge_wire, 1).is_none());
+        let (left, right) = split_repeated_proto_field_in_half(&combined, 1).unwrap();
+        assert_eq!(extract_otlp_metrics(&left)[0].name, "http.latency");
+        assert_eq!(extract_otlp_metrics(&right)[0].name, "http.requests");
+
+        // Unknown top-level field skipped during split; truncated wire returns None.
+        let mut with_extra = Vec::new();
+        encode_varint(99u64 << 3, &mut with_extra);
+        encode_varint(1, &mut with_extra);
+        with_extra.extend_from_slice(&combined);
+        let (first_half, second_half) = split_repeated_proto_field_in_half(&with_extra, 1).unwrap();
+        assert_eq!(extract_otlp_metrics(&first_half)[0].name, "http.latency");
+        assert_eq!(extract_otlp_metrics(&second_half)[0].name, "http.requests");
+        assert!(split_repeated_proto_field_in_half(&combined[..combined.len() - 1], 1).is_none());
+
+        // Malformed / truncated OTLP metric wire payloads are ignored safely without dropping valid parts.
+        let unnamed_metric = {
+            let mut dp = Vec::new();
+            encode_varint((4u64 << 3) | 1, &mut dp);
+            dp.extend_from_slice(&1.0f64.to_le_bytes());
+            let mut g = Vec::new();
+            append_len_field(1, &dp, &mut g);
+            let mut m = Vec::new();
+            append_len_field(5, &g, &mut m);
+            let mut scope_msg = Vec::new();
+            append_len_field(2, &m, &mut scope_msg);
+            let mut res_msg = Vec::new();
+            append_len_field(2, &scope_msg, &mut res_msg);
+            let mut req = Vec::new();
+            append_len_field(1, &res_msg, &mut req);
+            req
+        };
+        assert!(extract_otlp_metrics(&unnamed_metric).is_empty());
+
+        // Truncated sub-messages at every nesting depth and truncated AnyValue fields.
+        for bad in [
+            &[0x0a, 0x02, 0x0a, 0x7f][..], // truncated Resource inside ResourceMetrics
+            &[0x0a, 0x04, 0x12, 0x02, 0x12, 0x7f], // truncated Metric inside ScopeMetrics
+            &[0x0a, 0x06, 0x12, 0x04, 0x12, 0x02, 0x2a, 0x7f], // truncated Gauge inside Metric
+            &[0x0a, 0x02, 0x08, 0x80],     // truncated unknown varint in ResourceMetrics
+            &[0x0a, 0x04, 0x12, 0x02, 0x08, 0x80], // truncated unknown varint in ScopeMetrics
+            &[0x0a, 0x06, 0x12, 0x04, 0x12, 0x02, 0x08, 0x80], // truncated unknown varint in Metric
+        ] {
+            assert!(extract_otlp_metrics(bad).is_empty(), "{bad:x?}");
+        }
+        // KeyValue with unknown field and truncated AnyValue variants.
+        let mut kv_unknown = Vec::new();
+        encode_varint(9u64 << 3, &mut kv_unknown);
+        encode_varint(1, &mut kv_unknown);
+        append_len_field(1, b"k", &mut kv_unknown);
+        append_len_field(2, &[0x0a, 0x7f], &mut kv_unknown); // truncated string_value
+        assert_eq!(
+            parse_single_kv(&kv_unknown),
+            Some(("k".to_owned(), String::new()))
+        );
+        assert_eq!(parse_single_kv(&[0x12, 0x02, 0x0a, 0x00]), None); // empty key
+        assert_eq!(parse_any_value_str(&[2 << 3, 0x80]), ""); // truncated bool varint
+        assert_eq!(parse_any_value_str(&[3 << 3, 0x80]), ""); // truncated int varint
+        assert_eq!(parse_any_value_str(&[(4 << 3) | 1, 0, 1, 2]), ""); // truncated double
+        assert_eq!(parse_any_value_str(&[0x80]), ""); // truncated tag
     }
 }

@@ -97,8 +97,8 @@ export function QuickstartPage(props: QuickstartPageProps) {
               OTLP (gRPC, HTTP Protobuf &amp; JSON), Syslog (UDP/TCP/TLS), Splunk HEC &amp; S2S v3/v4, Datadog, Elastic
               Beats (Lumberjack v2) &amp; <code>_bulk</code>, Fluentd/Fluent Bit (MessagePack + ACK), Loki, PromRW
               (Snappy), StatsD, InfluxDB/Graphite, NetFlow/IPFIX, GELF, SNMP, Kafka/Redpanda (+ Avro), NATS JetStream,
-              Kinesis, Pub/Sub, Event Hubs, S3+SQS, File Tailer, Windows WEF &amp; binary <code>.evtx</code>, and 10
-              SaaS REST Collectors.
+              Kinesis, Pub/Sub, Event Hubs, S3+SQS, File Tailer, live Windows Event Log, WEF &amp; binary{' '}
+              <code>.evtx</code>, and 10 SaaS REST Collectors.
             </p>
           </div>
           <div class="cap-card">
@@ -115,7 +115,7 @@ export function QuickstartPage(props: QuickstartPageProps) {
             <p>
               ClickHouse (native LEB128 <code>RowBinary</code> &amp; <code>JSONEachRow</code>), Splunk HEC/S2S, Datadog,
               Elasticsearch/OpenSearch, Loki, PromRW, Kafka/Redpanda (Zstd <code>RecordBatch v2</code>), NATS, Kinesis,
-              Pub/Sub, Event Hubs, Syslog, Snowflake, BigQuery, Sentinel, LogScale, Google SecOps, Slack, PagerDuty,
+              Pub/Sub, Event Hubs, Syslog, Snowflake, BigQuery, Databricks, Sentinel, LogScale, Google SecOps, Slack, PagerDuty,
               Webhooks, plus S3/GCS/Azure Zstd Parquet + Iceberg REST + <code>hallow replay</code>.
             </p>
           </div>

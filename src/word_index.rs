@@ -15,14 +15,16 @@
 //!
 //! The bytes sit between the row group and the footer. Other Parquet readers skip them.
 
-use std::collections::HashSet;
-use std::hash::{BuildHasher, Hasher, RandomState};
+use crate::byte_marks::{Work, with_newest};
+use std::hash::{BuildHasher as _, RandomState};
 use std::ops::Range;
 
 /// Parquet key/value metadata key that says where the v1 index is and how it is laid out.
 pub const WORD_INDEX_META_KEY: &str = "hallow.word_index.v1";
 /// Parquet key/value metadata key for the v2 index (8-byte-at-a-time word hash).
 pub const WORD_INDEX_META_KEY_V2: &str = "hallow.word_index.v2";
+/// Parquet key/value metadata flag noting that the word index also covers attributes and JSON values.
+pub const WORD_INDEX_ATTRS_META_KEY: &str = "hallow.word_index.attrs";
 /// Rows per chunk, and the row limit of a Parquet page.
 pub const CHUNK_ROWS: usize = 2048;
 
@@ -155,10 +157,39 @@ fn hash_short_v2(packed: u64) -> u64 {
 
 #[inline]
 fn hash_word_v2(word: &[u8]) -> u64 {
-    if word.len() <= 8 {
+    let len = word.len();
+    if len <= 8 {
         return hash_short_v2(pack_short_word(word));
     }
-    let mut h = V2_SEED ^ (word.len() as u64).wrapping_mul(V2_SECRET2);
+    let h0 = V2_SEED ^ (len as u64).wrapping_mul(V2_SECRET2);
+    if len <= 16 {
+        let v0 = u64::from_le_bytes([
+            word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+        ]) | FOLD_MASK_U64;
+        let h1 = mum(h0 ^ v0, V2_SECRET1);
+        let h2 = if len == 16 {
+            let v1 = u64::from_le_bytes([
+                word[8], word[9], word[10], word[11], word[12], word[13], word[14], word[15],
+            ]) | FOLD_MASK_U64;
+            mum(h1 ^ v1, V2_SECRET1)
+        } else {
+            let tail_raw = u64::from_le_bytes([
+                word[len - 8],
+                word[len - 7],
+                word[len - 6],
+                word[len - 5],
+                word[len - 4],
+                word[len - 3],
+                word[len - 2],
+                word[len - 1],
+            ]);
+            let shift = (16 - len) * 8;
+            let tail = (tail_raw >> shift) | (FOLD_MASK_U64 >> shift);
+            mum(h1 ^ tail, V2_SECRET2)
+        };
+        return mum(h2, V2_SEED ^ V2_SECRET1);
+    }
+    let mut h = h0;
     let (chunks, tail) = word.as_chunks::<8>();
     for chunk in chunks {
         let v = u64::from_le_bytes(*chunk) | FOLD_MASK_U64;
@@ -254,54 +285,233 @@ pub fn service_key(name: &[u8]) -> u64 {
     finish_hash(name.iter().fold(!HASH_SEED, step))
 }
 
-/// The words are already hashed, but anyone can work out that hash. A secret number is mixed in, so
-/// that nobody can write logs whose words all end up in one place of the set.
-#[derive(Clone)]
-struct Secret(u64);
-
-impl BuildHasher for Secret {
-    type Hasher = Self;
-    fn build_hasher(&self) -> Self {
-        self.clone()
-    }
-}
-
-impl Hasher for Secret {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, _: &[u8]) {}
-    fn write_u64(&mut self, v: u64) {
-        let product = u128::from(v ^ self.0) * 0x9E37_79B9_7F4A_7C15;
-        #[allow(clippy::cast_possible_truncation)]
-        let (low, high) = (product as u64, (product >> 64) as u64);
-        self.0 = low ^ high;
-    }
-}
-
-type WordSet = HashSet<u64, Secret>;
-
 /// A chunk with this many different words is not indexed: every search looks into it.
 const MOST_WORDS: usize = 1 << 18;
-const SHORT_CACHE_SIZE: usize = 1024;
-const SHORT_CACHE_MASK: u64 = 1023;
-const RECENT_KEYS_SIZE: usize = 512;
-const RECENT_KEYS_MASK: u64 = 511;
+/// Words that `seen` has room for: 64 KiB, which is faster than a smaller table with more misses.
+const SEEN_BITS: u32 = 12;
+const INIT_SET_CAP: usize = 8192;
+const MAX_KEPT_SET_CAP: usize = 65_536;
+/// All words up to this long are looked up in the same way, without a branch on the length.
+const SHORT: usize = 16;
+/// Zeros behind a text, so that a word can be read as [`SHORT`] bytes wherever it starts.
+const PADDING: usize = 64;
+/// Ones for the bytes of a word of this length.
+const LENGTH_MASK: [u128; SHORT + 1] = {
+    let mut out = [0; SHORT + 1];
+    let mut len = 1;
+    while len <= SHORT {
+        out[len] = u128::MAX >> (8 * (SHORT - len));
+        len += 1;
+    }
+    out
+};
+const FOLD_MASK: u128 = u128::MAX / 255 * 0x20;
+
+/// Where to look for a word in `seen`.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn slot_of(word: u128) -> usize {
+    let (low, high) = (word as u64, (word >> 64) as u64);
+    let mixed = (low ^ high.wrapping_mul(V2_SECRET2)).wrapping_mul(HASH_SEED);
+    (mixed >> (64 - SEEN_BITS)) as usize
+}
+
+/// A text on its way to words.
+#[derive(Default)]
+struct Splitter {
+    padded: Vec<u8>,
+    /// Where words start and end, in turns.
+    edges: Vec<u32>,
+    found: usize,
+    was_word: u64,
+}
+
+impl Splitter {
+    /// Blocks of 64 bytes that are split at once.
+    const BLOCKS: usize = 64;
+    const MAX_KEPT_BYTES: usize = 256 * 1024;
+
+    /// Start with `text`. Returns how many blocks it has.
+    fn start(&mut self, text: &[u8]) -> usize {
+        // At least one zero comes after the text, so its last word ends too.
+        let blocks = text.len() / 64 + 1;
+        self.padded.clear();
+        self.padded.reserve(blocks * 64 + PADDING);
+        self.padded.extend_from_slice(text);
+        self.padded.resize(blocks * 64 + PADDING, 0);
+        self.edges.resize(Self::BLOCKS * 64 + 1, 0);
+        (self.found, self.was_word) = (0, 0);
+        blocks
+    }
+
+    /// Find the words that end in the blocks from `first` on. A word that goes on behind them comes
+    /// with the next ones.
+    #[inline(always)]
+    #[allow(clippy::cast_possible_truncation, clippy::inline_always)]
+    fn words(&mut self, first: usize, end: usize) -> (&[u8], &[[u32; 2]]) {
+        if self.found % 2 == 1 {
+            self.edges[0] = self.edges[self.found - 1];
+        }
+        self.found %= 2;
+        let mut masks = [0; Self::BLOCKS];
+        let blocks = &self.padded.as_chunks::<64>().0[first..end];
+        crate::byte_marks::word_masks(blocks, &mut masks[..blocks.len()]);
+        for (block, &mask) in masks[..blocks.len()].iter().enumerate() {
+            let at = ((first + block) * 64) as u32;
+            let mut edges = mask ^ (mask << 1 | self.was_word);
+            self.was_word = mask >> 63;
+            while edges != 0 {
+                self.edges[self.found] = at + edges.trailing_zeros();
+                self.found += 1;
+                edges &= edges - 1;
+            }
+        }
+        (&self.padded, self.edges[..self.found].as_chunks().0)
+    }
+
+    fn finish(&mut self) {
+        if self.padded.capacity() > Self::MAX_KEPT_BYTES {
+            self.padded = Vec::new();
+        }
+    }
+}
+
+/// Flat open-addressed table for one chunk's keys, reset in O(1) via generation numbers.
+/// A secret seed is mixed into the slot hash so crafted logs cannot force probe collisions.
+struct FlatKeySet {
+    keys: Vec<u64>,
+    epochs: Vec<u32>,
+    mask: usize,
+    epoch: u32,
+    len: usize,
+    secret: u64,
+}
+
+impl FlatKeySet {
+    fn new(secret: u64) -> Self {
+        Self {
+            keys: vec![0; INIT_SET_CAP],
+            epochs: vec![0; INIT_SET_CAP],
+            mask: INIT_SET_CAP - 1,
+            epoch: 1,
+            len: 0,
+            secret,
+        }
+    }
+
+    #[inline]
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epochs.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.keys.len() > MAX_KEPT_SET_CAP {
+            self.keys = vec![0; INIT_SET_CAP];
+            self.epochs = vec![0; INIT_SET_CAP];
+            self.mask = INIT_SET_CAP - 1;
+            self.epoch = 1;
+            self.len = 0;
+        } else {
+            self.clear();
+        }
+    }
+
+    #[inline]
+    fn slot_of(&self, key: u64) -> usize {
+        let h = mum(key ^ self.secret, 0x9E37_79B9_7F4A_7C15);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            (h as usize) & self.mask
+        }
+    }
+
+    /// Insert `key`, returning `true` only when it was not already present in this chunk.
+    #[inline]
+    fn insert(&mut self, key: u64) -> bool {
+        if self.len * 4 >= self.keys.len() * 3 {
+            self.grow();
+        }
+        let mut idx = self.slot_of(key);
+        let epoch = self.epoch;
+        loop {
+            if self.epochs[idx] != epoch {
+                self.epochs[idx] = epoch;
+                self.keys[idx] = key;
+                self.len += 1;
+                return true;
+            }
+            if self.keys[idx] == key {
+                return false;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = self.keys.len() * 2;
+        let new_mask = new_cap - 1;
+        let mut new_keys = vec![0u64; new_cap];
+        let mut new_epochs = vec![0u32; new_cap];
+        let cur_epoch = self.epoch;
+        let secret = self.secret;
+        for (&k, &e) in self.keys.iter().zip(&self.epochs) {
+            if e != cur_epoch {
+                continue;
+            }
+            let h = mum(k ^ secret, 0x9E37_79B9_7F4A_7C15);
+            #[allow(clippy::cast_possible_truncation)]
+            let mut idx = (h as usize) & new_mask;
+            while new_epochs[idx] != 0 {
+                idx = (idx + 1) & new_mask;
+            }
+            new_epochs[idx] = 1;
+            new_keys[idx] = k;
+        }
+        self.keys = new_keys;
+        self.epochs = new_epochs;
+        self.mask = new_mask;
+        self.epoch = 1;
+    }
+}
+
+struct IndexText<'a> {
+    index: &'a mut WordIndexBuilder,
+    text: &'a [u8],
+    trigrams: Option<&'a mut crate::search_index::TrigramSet>,
+}
+
+impl Work for IndexText<'_> {
+    type Output = ();
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn run(self) {
+        self.index.index_words(self.text, self.trigrams);
+    }
+}
 
 /// Collects the words of a file, row by row.
 pub struct WordIndexBuilder {
     version: WordIndexVersion,
     all_keys: Vec<u64>,
-    chunk_starts: Vec<usize>,
-    active_set: WordSet,
-    /// Lossless cache of 1..=8-byte folded words seen in the current chunk (`0` = empty).
-    seen_short: Box<[u64; SHORT_CACHE_SIZE]>,
-    /// Direct-mapped cache of recent keys inserted into `active_set` (`0` = empty).
-    recent_keys: Box<[u64; RECENT_KEYS_SIZE]>,
-    /// Whether entries in `seen_short` have also been recorded in the caller's `TrigramSet`.
+    chunk_ends: Vec<usize>,
+    active_set: FlatKeySet,
+    /// Words of up to [`SHORT`] bytes that this chunk has already, in lowercase. 0 is none.
+    seen: Box<[u128; 1 << SEEN_BITS]>,
+    split: Splitter,
+    /// Whether the words in `seen` are also in the caller's `TrigramSet`.
     chunk_has_trigrams: bool,
     rows: usize,
-    secret: Secret,
     solve_rows: Vec<u64>,
 }
 
@@ -328,17 +538,17 @@ impl WordIndexBuilder {
 
     /// Create a builder for a specific word-index version.
     pub fn with_version(version: WordIndexVersion) -> Self {
-        let secret = Secret(RandomState::new().hash_one(0));
+        let secret = RandomState::new().hash_one(0);
         Self {
             version,
             all_keys: Vec::new(),
-            chunk_starts: Vec::new(),
-            active_set: WordSet::with_hasher(secret.clone()),
-            seen_short: Box::new([0u64; SHORT_CACHE_SIZE]),
-            recent_keys: Box::new([0u64; RECENT_KEYS_SIZE]),
+            chunk_ends: Vec::new(),
+            active_set: FlatKeySet::new(secret),
+            #[allow(clippy::large_stack_arrays)]
+            seen: Box::new([0; 1 << SEEN_BITS]),
+            split: Splitter::default(),
             chunk_has_trigrams: false,
             rows: 0,
-            secret,
             solve_rows: Vec::new(),
         }
     }
@@ -354,13 +564,9 @@ impl WordIndexBuilder {
         if self.all_keys.capacity() > (1 << 20) {
             self.all_keys.shrink_to(1 << 18);
         }
-        self.chunk_starts.clear();
-        self.active_set.clear();
-        if self.active_set.capacity() > (1 << 17) {
-            self.active_set = WordSet::with_hasher(self.secret.clone());
-        }
-        self.seen_short.fill(0);
-        self.recent_keys.fill(0);
+        self.chunk_ends.clear();
+        self.active_set.reset();
+        self.seen.fill(0);
         self.chunk_has_trigrams = false;
         self.rows = 0;
         if self.solve_rows.capacity() > (1 << 18) {
@@ -369,29 +575,28 @@ impl WordIndexBuilder {
     }
 
     fn flush_active_chunk(&mut self) {
-        self.chunk_starts.push(self.all_keys.len());
-        self.all_keys.extend(self.active_set.drain());
-        self.seen_short.fill(0);
-        self.recent_keys.fill(0);
+        self.chunk_ends.push(self.all_keys.len());
+        self.active_set.clear();
+        self.seen.fill(0);
         self.chunk_has_trigrams = false;
     }
 
     #[inline]
     fn chunk_slice(&self, chunk: usize) -> &[u64] {
-        let start = self.chunk_starts[chunk];
-        let end = self
-            .chunk_starts
-            .get(chunk + 1)
-            .copied()
-            .unwrap_or(self.all_keys.len());
+        let start = if chunk == 0 {
+            0
+        } else {
+            self.chunk_ends[chunk - 1]
+        };
+        let end = self.chunk_ends[chunk];
         &self.all_keys[start..end]
     }
 
     #[cfg(test)]
     fn chunk_len(&self, chunk: usize) -> usize {
-        if chunk < self.chunk_starts.len() {
+        if chunk < self.chunk_ends.len() {
             self.chunk_slice(chunk).len()
-        } else if chunk == self.chunk_starts.len() && self.rows > 0 {
+        } else if chunk == self.chunk_ends.len() && self.rows > 0 {
             self.active_set.len()
         } else {
             0
@@ -412,14 +617,9 @@ impl WordIndexBuilder {
         if self.rows == 0 || self.active_set.len() >= MOST_WORDS {
             return;
         }
-        if key != 0 {
-            let slot = usize::try_from(key & RECENT_KEYS_MASK).unwrap_or(0);
-            if self.recent_keys[slot] == key {
-                return;
-            }
-            self.recent_keys[slot] = key;
+        if self.active_set.insert(key) {
+            self.all_keys.push(key);
         }
-        self.active_set.insert(key);
     }
 
     /// Add the words of a text to the current row.
@@ -432,55 +632,98 @@ impl WordIndexBuilder {
     pub(crate) fn add_text_with_trigrams(
         &mut self,
         text: &[u8],
-        mut trigrams: Option<&mut crate::search_index::TrigramSet>,
+        trigrams: Option<&mut crate::search_index::TrigramSet>,
     ) {
-        if self.rows == 0 {
-            if let Some(t) = trigrams {
-                t.add_text(text);
-            }
+        if let Some(trigrams) = trigrams {
+            let _ = self.add_body_with_trigrams(text, trigrams);
             return;
         }
-        if trigrams.is_some() && !self.chunk_has_trigrams {
-            self.seen_short.fill(0);
-            self.chunk_has_trigrams = true;
+        if self.rows == 0 {
+            return;
         }
-        let version = self.version;
-        for_each_word_slice(text, |word| {
-            if word.len() <= 8 {
-                let packed = pack_short_word(word);
-                let slot = usize::try_from(
-                    (packed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) & SHORT_CACHE_MASK,
-                )
-                .unwrap_or(0);
-                if self.seen_short[slot] == packed {
-                    return;
-                }
-                self.seen_short[slot] = packed;
-                if let Some(t) = trigrams.as_deref_mut() {
-                    t.add_short_folded(packed, word.len());
-                }
-                if self.active_set.len() < MOST_WORDS {
-                    let key = match version {
-                        WordIndexVersion::V2 => hash_short_v2(packed),
-                        WordIndexVersion::V1 => hash_word_v1(word),
-                    };
-                    self.active_set.insert(key);
-                }
-                return;
+        self.index_text(text, None);
+    }
+
+    /// Add the words and trigrams of a log body. Returns whether all of `text` is ASCII.
+    pub(crate) fn add_body_with_trigrams(
+        &mut self,
+        text: &[u8],
+        trigrams: &mut crate::search_index::TrigramSet,
+    ) -> bool {
+        if self.rows == 0 {
+            trigrams.add_text(text);
+        } else {
+            if !self.chunk_has_trigrams {
+                self.seen.fill(0);
+                self.chunk_has_trigrams = true;
             }
-            // Long words always update trigrams unconditionally so a colliding trace_id key
-            // in `recent_keys` can never hide a word from the file-level trigram bloom filter.
-            if let Some(t) = trigrams.as_deref_mut() {
-                t.add_word_bytes(word);
-            }
-            if self.active_set.len() < MOST_WORDS {
-                let key = match version {
-                    WordIndexVersion::V2 => hash_word_v2(word),
-                    WordIndexVersion::V1 => hash_word_v1(word),
-                };
-                self.add_key(key);
-            }
+            self.index_text(text, Some(trigrams));
+        }
+        text.is_ascii()
+    }
+
+    fn index_text(&mut self, text: &[u8], trigrams: Option<&mut crate::search_index::TrigramSet>) {
+        with_newest(IndexText {
+            index: self,
+            text,
+            trigrams,
         });
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn index_words(
+        &mut self,
+        text: &[u8],
+        mut trigrams: Option<&mut crate::search_index::TrigramSet>,
+    ) {
+        let mut split = std::mem::take(&mut self.split);
+        let blocks = split.start(text);
+        for first in (0..blocks).step_by(Splitter::BLOCKS) {
+            let end = blocks.min(first + Splitter::BLOCKS);
+            let (padded, words) = split.words(first, end);
+            for &[start, end] in words {
+                let (start, len) = (start as usize, (end - start) as usize);
+                let Some(bytes) = padded.get(start..).and_then(<[u8]>::first_chunk) else {
+                    continue;
+                };
+                let word = u128::from_le_bytes(*bytes) | FOLD_MASK;
+                let word = word & LENGTH_MASK[len.min(SHORT)];
+                let slot = slot_of(word);
+                if self.seen[slot] != word || len > SHORT {
+                    let text = &padded[start..start + len];
+                    self.index_word(text, word, slot, trigrams.as_deref_mut());
+                }
+            }
+        }
+        split.finish();
+        self.split = split;
+    }
+
+    /// Add a word that is not in `seen`.
+    #[inline(never)]
+    fn index_word(
+        &mut self,
+        text: &[u8],
+        word: u128,
+        slot: usize,
+        trigrams: Option<&mut crate::search_index::TrigramSet>,
+    ) {
+        if text.len() <= SHORT && (trigrams.is_some() || !self.chunk_has_trigrams) {
+            self.seen[slot] = word;
+        }
+        if let Some(trigrams) = trigrams {
+            trigrams.add_word_bytes(text);
+        }
+        if self.active_set.len() < MOST_WORDS {
+            let key = match self.version {
+                WordIndexVersion::V1 => hash_word_v1(text),
+                WordIndexVersion::V2 => hash_word_v2(text),
+            };
+            if self.active_set.insert(key) {
+                self.all_keys.push(key);
+            }
+        }
     }
 
     /// Build the index bytes. `None` when the file has no words.
@@ -496,7 +739,7 @@ impl WordIndexBuilder {
             return None;
         }
         self.flush_active_chunk();
-        let num_chunks = self.chunk_starts.len();
+        let num_chunks = self.chunk_ends.len();
         // Every chunk gets as much space as the largest one. So that a few large chunks cannot blow
         // up the index, those far above the average are not indexed.
         let total = self.all_keys.len();
@@ -525,15 +768,12 @@ impl WordIndexBuilder {
         let row_count = layout.segments as usize * WINDOW;
         self.solve_rows.clear();
         self.solve_rows.resize(row_count, 0);
-        let chunk_starts = &self.chunk_starts;
+        let chunk_ends = &self.chunk_ends;
         let all_keys = &self.all_keys;
         let solve_rows = &mut self.solve_rows;
         for chunk in 0..num_chunks {
-            let start = chunk_starts[chunk];
-            let end = chunk_starts
-                .get(chunk + 1)
-                .copied()
-                .unwrap_or(all_keys.len());
+            let start = if chunk == 0 { 0 } else { chunk_ends[chunk - 1] };
+            let end = chunk_ends[chunk];
             let words = &all_keys[start..end];
             if words.len() > limit {
                 continue; // (all zeros is a "maybe" for every word)
@@ -543,12 +783,12 @@ impl WordIndexBuilder {
                 let (at, picks) = layout.slots_of(key);
                 add_equation(solve_rows, at, picks);
             }
-            let row_of_segments = out.chunks_exact_mut(num_chunks * SEGMENT_BYTES);
-            solve(
-                solve_rows,
-                chunk as u64,
-                row_of_segments.map(|r| &mut r[chunk * SEGMENT_BYTES..]),
-            );
+            with_newest(Solve {
+                rows: solve_rows,
+                out,
+                chunk,
+                num_chunks,
+            });
         }
         Some(layout)
     }
@@ -573,29 +813,39 @@ fn add_equation(rows: &mut [u64], mut at: usize, mut picks: u64) {
     }
 }
 
-/// Fill the slots from the last to the first, so that every row is even. Slots without a row get
-/// random bits.
-fn solve<'a>(
-    rows: &[u64],
-    seed: u64,
-    segments: impl DoubleEndedIterator<Item = &'a mut [u8]> + ExactSizeIterator,
-) {
-    let mut columns = [0u64; COLUMNS];
-    let mut random = seed;
-    for (rows, out) in rows.chunks_exact(WINDOW).zip(segments).rev() {
-        for &row in rows.iter().rev() {
-            random = random.wrapping_add(HASH_SEED);
-            // Branchless: when row == 0, (next & 0) is 0 so only rand_bits contributes;
-            // when row != 0, rand_bits is 0 so only the parity bit contributes.
-            let rand_bits = if row == 0 { finish_hash(random) } else { 0 };
-            for (i, column) in columns.iter_mut().enumerate() {
-                let next = *column << 1;
-                let bit = u64::from((next & row).count_ones() & 1) | ((rand_bits >> i) & 1);
-                *column = next | bit;
+/// Fill the slots of a chunk from the last to the first, so that every row is even. Slots without a
+/// row get random bits.
+struct Solve<'a> {
+    rows: &'a [u64],
+    out: &'a mut [u8],
+    chunk: usize,
+    num_chunks: usize,
+}
+
+impl Work for Solve<'_> {
+    type Output = ();
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn run(self) {
+        let mut columns = [0u64; COLUMNS];
+        let mut random = self.chunk as u64;
+        let segments = self.out.chunks_exact_mut(self.num_chunks * SEGMENT_BYTES);
+        for (rows, out) in self.rows.chunks_exact(WINDOW).zip(segments).rev() {
+            for &row in rows.iter().rev() {
+                random = random.wrapping_add(HASH_SEED);
+                // Branchless: when row == 0, (next & 0) is 0 so only rand_bits contributes;
+                // when row != 0, rand_bits is 0 so only the parity bit contributes.
+                let rand_bits = if row == 0 { finish_hash(random) } else { 0 };
+                for (i, column) in columns.iter_mut().enumerate() {
+                    let next = *column << 1;
+                    let bit = u64::from((next & row).count_ones() & 1) | ((rand_bits >> i) & 1);
+                    *column = next | bit;
+                }
             }
-        }
-        for (bytes, column) in out.chunks_exact_mut(8).zip(columns) {
-            bytes.copy_from_slice(&column.to_le_bytes());
+            let out = &mut out[self.chunk * SEGMENT_BYTES..];
+            for (bytes, column) in out.chunks_exact_mut(8).zip(columns) {
+                bytes.copy_from_slice(&column.to_le_bytes());
+            }
         }
     }
 }
@@ -983,6 +1233,192 @@ mod tests {
                     assert!(keep[chunk], "pass {pass} row {row} missed word {w:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn hash_word_v2_fast_paths_match_loop_for_all_lengths() {
+        let ref_hash = |word: &[u8]| {
+            if word.len() <= 8 {
+                return hash_short_v2(pack_short_word(word));
+            }
+            let mut h = V2_SEED ^ (word.len() as u64).wrapping_mul(V2_SECRET2);
+            let (chunks, tail) = word.as_chunks::<8>();
+            for chunk in chunks {
+                let v = u64::from_le_bytes(*chunk) | FOLD_MASK_U64;
+                h = mum(h ^ v, V2_SECRET1);
+            }
+            if !tail.is_empty() {
+                h = mum(h ^ pack_short_word(tail), V2_SECRET2);
+            }
+            mum(h, V2_SEED ^ V2_SECRET1)
+        };
+        let sample = b"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_xyz";
+        for len in 1..=sample.len() {
+            let w = &sample[..len];
+            assert_eq!(hash_word_v2(w), ref_hash(w), "len={len}");
+        }
+    }
+
+    #[test]
+    fn line_diff_matches_scalar_reference_on_boundaries_and_chunks() {
+        let base = "2026-01-15T10:00:00Z fw-edge01 action=ALLOW proto=TCP src=10.20.30.40 dst=192.168.1.50 dport=443 bytes=1280 msg=connection_established_ok_tail_marker_0123456789";
+        let lines: Vec<Vec<u8>> = vec![
+            base.as_bytes().to_vec(),
+            // Identical line (100% skipped)
+            base.as_bytes().to_vec(),
+            // Split word across block boundary (byte 63/64) and change single char
+            base.replace("192.168", "192 168").into_bytes(),
+            // Re-join word across separator
+            base.replace("action=ALLOW", "action_ALLOW").into_bytes(),
+            // Shorten line mid-word so final word is a strict prefix of previous line's final word
+            base.as_bytes()[..base.len() - 5].to_vec(),
+            // Lengthen line back past previous line
+            format!("{base} extra_suffix_word_99").into_bytes(),
+            // Non-ASCII byte near tail
+            format!("{base} caf\u{00e9}_end").into_bytes(),
+            // Invalid UTF-8 byte in middle
+            [
+                &base.as_bytes()[..70],
+                &[0xFF, 0xFE],
+                &base.as_bytes()[72..],
+            ]
+            .concat(),
+            // Short line (< 32 bytes) then long line again
+            b"short_ok".to_vec(),
+            base.replace("ALLOW", "DENY").into_bytes(),
+            // Words of another length, one more and one less, and other separators
+            base.replace("10.20.30.40", "8.8.4.114")
+                .replace("443", "65535")
+                .into_bytes(),
+            base.replace("proto=TCP ", "").into_bytes(),
+            base.replace("dport=", "zone=dmz;user=alice@example dport=")
+                .into_bytes(),
+            base.replace('=', ":").into_bytes(),
+            format!("{base}=").into_bytes(),
+            b"2026-01-15T10:00:00Z".to_vec(),
+            b"2026-01-1 now something else that is not like it at all, but starts the same"
+                .to_vec(),
+        ];
+
+        let mut fast = WordIndexBuilder::v2();
+        let mut fast_tri = crate::search_index::TrigramSet::default();
+        let mut ref_tri = crate::search_index::TrigramSet::default();
+        let mut all_rows: Vec<(usize, Vec<u8>)> = Vec::new();
+
+        // Span two chunks so chunk boundary resets `prev_body` properly.
+        for row in 0..(CHUNK_ROWS + lines.len()) {
+            fast.next_row();
+            let line = if row < lines.len() {
+                lines[row].clone()
+            } else if row >= CHUNK_ROWS {
+                lines[row - CHUNK_ROWS].clone()
+            } else {
+                base.as_bytes().to_vec()
+            };
+            let ascii = fast.add_body_with_trigrams(&line, &mut fast_tri);
+            assert_eq!(ascii, line.is_ascii(), "row {row}");
+            // Mix attribute indexing (without trigrams) into the same chunk, then ensure a later
+            // body with the same short word still populates trigrams.
+            if row == 0 {
+                fast.add_text(b"attronly");
+            } else if row == 1 {
+                let extra = b"attronly_trigger attronly";
+                let _ = fast.add_body_with_trigrams(extra, &mut fast_tri);
+                ref_tri.add_text(extra);
+            }
+            ref_tri.add_text(&line);
+            all_rows.push((row / CHUNK_ROWS, line));
+        }
+
+        let mut out = Vec::new();
+        let layout = fast.finish_into(&mut out).unwrap();
+        assert_eq!(layout.chunks, 2);
+
+        let mut f_fast = crate::search_index::BodyTokenFilter::with_body_bytes_hint(65_536);
+        let mut f_ref = crate::search_index::BodyTokenFilter::with_body_bytes_hint(65_536);
+        f_fast.insert_trigrams(&fast_tri);
+        f_ref.insert_trigrams(&ref_tri);
+        assert_eq!(f_fast, f_ref);
+
+        for (chunk, line) in &all_rows {
+            for w in line.split(|&b| !is_word_byte(b)).filter(|w| !w.is_empty()) {
+                let k = hash_word_v2(w);
+                let r = layout.range(k);
+                let a = usize::try_from(r.start - layout.offset).unwrap();
+                let e = usize::try_from(r.end - layout.offset).unwrap();
+                let mut keep = vec![true; layout.chunks as usize];
+                layout.keep_chunks_with(k, &out[a..e], &mut keep);
+                assert!(keep[*chunk], "chunk {chunk} missed word {w:?}");
+            }
+        }
+    }
+
+    /// Logs made of parts that repeat, change, go and come: every word is found, and the index has
+    /// no others.
+    #[test]
+    fn comparing_logs_finds_the_same_words_as_reading_all_of_them() {
+        let mut state = 7_u64;
+        let mut random = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % below as u64).unwrap()
+        };
+        let parts: &[&[u8]] = &[
+            b"date=",
+            b" ",
+            b"src",
+            b"_",
+            b"192",
+            b".",
+            b"=",
+            b"\"",
+            b"{\"a\":",
+            b", ",
+            b"x",
+            b"accept",
+            b"accepted",
+            b"\xff",
+            b"0",
+            b"\n",
+            b"aLongerWordThanSixteenBytes",
+            b"-",
+        ];
+        for _ in 0..300 {
+            let mut log: Vec<&[u8]> = (0..40).map(|_| parts[random(parts.len())]).collect();
+            let (mut fast, mut simple) = (WordIndexBuilder::v2(), WordIndexBuilder::v2());
+            let mut found = crate::search_index::TrigramSet::default();
+            let mut expected = crate::search_index::TrigramSet::default();
+            for _ in 0..30 {
+                for _ in 0..random(6) {
+                    let at = random(log.len());
+                    match random(3) {
+                        0 => log[at] = parts[random(parts.len())],
+                        1 => log.insert(at, parts[random(parts.len())]),
+                        _ if log.len() > 5 => drop(log.remove(at)),
+                        _ => {}
+                    }
+                }
+                let text = log.concat();
+                fast.next_row();
+                simple.next_row();
+                assert_eq!(
+                    fast.add_body_with_trigrams(&text, &mut found),
+                    text.is_ascii()
+                );
+                simple.add_text(&text);
+                expected.add_text(&text);
+            }
+            fast.all_keys.sort_unstable();
+            simple.all_keys.sort_unstable();
+            assert_eq!(fast.all_keys, simple.all_keys);
+            let filter = |trigrams| {
+                let mut filter = crate::search_index::BodyTokenFilter::with_body_bytes_hint(65_536);
+                filter.insert_trigrams(trigrams);
+                filter
+            };
+            assert_eq!(filter(&found), filter(&expected));
         }
     }
 }

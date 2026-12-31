@@ -140,7 +140,7 @@ impl Stores {
             text.extend_from_slice(log.body.as_bytes());
             text.push(b'\n');
         }
-        let (body, encoding) = compress_outbound(&cfg.compression, Bytes::from(text));
+        let (body, encoding) = compress_outbound(cfg.effective_compression(), Bytes::from(text));
         // (batches from old WAL files have no number of their own)
         let batch = if batch == 0 { next_batch_uid() } else { batch };
         let path = file_path(cfg, files.folder, batch, &logs[0], encoding);

@@ -30,7 +30,7 @@ export const USUAL: Look = {
 
 const METADATA = 'structured_metadata';
 const COLUMNS = ['clickhouse', 'bigquery', 'snowflake', 'azure_monitor', 'sentinel'];
-const OBJECTS = ['elastic_bulk', 'opensearch', 'webhook', 'kinesis', 'pubsub', 'event_hubs'];
+const OBJECTS = ['elastic_bulk', 'opensearch', 'webhook', 'sumo_logic', 'kinesis', 'pubsub', 'event_hubs'];
 const FLAT = ['datadog_logs', 'gcp_logging'];
 const LINES = ['splunk_hec', 'loki', 'cloudwatch_logs'];
 const MESSAGES = ['kafka', 'nats', 'redis', 'sqs', 'firehose', 'object_storage'];

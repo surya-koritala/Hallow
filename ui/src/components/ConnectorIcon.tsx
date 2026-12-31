@@ -432,6 +432,22 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     hasTlsProxy: true,
   },
   {
+    id: 'databricks',
+    name: 'Databricks',
+    shortName: 'Databricks',
+    category: 'destination',
+    protocol: 'HTTPS · Zerobus Ingest (OTLP)',
+    summary: 'Logs, traces and metrics into Delta tables',
+    defaultEndpoint: 'https://your-workspace-id.zerobus.us-east-1.cloud.databricks.com',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'auto',
+    defaultTokenEnv: '',
+    resourceLabel: 'Table prefix (catalog.schema.prefix)',
+    defaultResource: 'main.telemetry.hallow',
+    defaultOAuthTokenUrl: 'https://your-workspace.cloud.databricks.com',
+    hasTlsProxy: true,
+  },
+  {
     id: 's3_lake',
     name: 'Amazon S3',
     shortName: 'AWS S3',
@@ -481,6 +497,42 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
     defaultTokenEnv: 'SECOPS_TOKEN',
+    hasTlsProxy: true,
+  },
+  {
+    id: 'sumo_logic',
+    name: 'Sumo Logic',
+    shortName: 'Sumo Logic',
+    category: 'destination',
+    protocol: 'HTTPS · NDJSON',
+    summary: 'Logs to a Sumo Logic HTTP Source',
+    defaultEndpoint: 'https://collectors.us2.sumologic.com/receiver/v1/http/your-source-code',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+    signIn: ['none'],
+    headers: [
+      { name: 'X-Sumo-Category', label: 'Source category (optional)', value: '' },
+      { name: 'X-Sumo-Name', label: 'Source name (optional)', value: '' },
+      { name: 'X-Sumo-Host', label: 'Source host (optional)', value: '' },
+    ],
+    hasTlsProxy: true,
+  },
+  {
+    id: 'sentinelone',
+    name: 'SentinelOne',
+    shortName: 'SentinelOne',
+    category: 'destination',
+    protocol: 'HTTPS · Splunk HEC',
+    summary: 'Security logs to SentinelOne SIEM',
+    defaultEndpoint: 'https://ingest.us1.sentinelone.net/services/collector/event',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'SENTINELONE_API_KEY',
+    kind: 'splunk_hec',
+    host: /\bsentinelone\.net/i,
+    signIn: ['bearer'],
+    messages: 'text',
     hasTlsProxy: true,
   },
   {
@@ -979,6 +1031,20 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: '',
   },
   {
+    id: 'src_windows_events',
+    name: 'Windows Event Log',
+    shortName: 'Windows Events',
+    category: 'source',
+    protocol: 'Windows · Live Event Log',
+    summary: 'Live Application, System and Security channels',
+    defaultEndpoint: 'Application, System, Security',
+    defaultCompression: 'none',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+    resourceLabel: 'Query',
+    defaultResource: '*',
+  },
+  {
     id: 'src_wef',
     name: 'Windows events',
     shortName: 'WEF / EVTX',
@@ -1117,7 +1183,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
 /** What the console knows about a kind of connection, or about the service at its address. */
 export function getConnectorInfo(kind: string, endpoint = ''): ConnectorInfo {
   const normalized = kind.toLowerCase();
-  const known = SERVICES.find((c) => c.kind === normalized && c.host?.test(endpoint));
+  const known = CONNECTOR_CATALOG.find((c) => c.kind === normalized && c.host?.test(endpoint));
   if (known) return known;
   const exact = CONNECTOR_CATALOG.find((c) => c.id === normalized);
   if (exact) return exact;
@@ -1137,8 +1203,10 @@ export function getConnectorInfo(kind: string, endpoint = ''): ConnectorInfo {
 }
 
 /** The icon of a connection. */
-export const iconOf = (kind: string, endpoint: string): string =>
-  SERVICES.find((c) => c === getConnectorInfo(kind, endpoint))?.id ?? kind;
+export const iconOf = (kind: string, endpoint: string): string => {
+  const info = getConnectorInfo(kind, endpoint);
+  return info.host ? info.id : kind;
+};
 
 interface ConnectorIconProps {
   kind: string;
@@ -1164,9 +1232,17 @@ const GLYPHS: Record<string, string> = {
   redis: 'M4 8l8-4 8 4-8 4zM4 12l8 4 8-4M4 16l8 4 8-4',
   sqs: 'M4 7h4v10H4zM10 7h4v10h-4zM16 7h4v10h-4z',
   firehose: 'M4 7h9M4 12h13M4 17h9M14 8.5l3.5 3.5-3.5 3.5',
+  databricks: 'M6.5 5h4.5a7 7 0 0 1 0 14H6.5z',
   service: 'M7.5 18a4 4 0 0 1-.6-7.9 5.5 5.5 0 0 1 10.6 1.3A3.4 3.4 0 0 1 17 18z',
   webhook:
     'M9.5 14.5 14.5 9.5M8.2 11.4l-1.5 1.5a3 3 0 1 0 4.2 4.2l1.5-1.5M15.8 12.6l1.5-1.5a3 3 0 1 0-4.2-4.2l-1.5 1.5',
+};
+
+/** Plain letter icons for services without an official logo file. */
+const LETTERS: Record<string, string> = {
+  databricks: 'D',
+  sumo_logic: 'SL',
+  sentinelone: 'S1',
 };
 
 const glyph = (id: string): string =>
@@ -1174,7 +1250,9 @@ const glyph = (id: string): string =>
 
 export function ConnectorIcon(props: ConnectorIconProps) {
   const h = () => props.size ?? 28;
+  const id = () => props.kind.toLowerCase().replace(/^src_/, '');
   const logo = () => logoFor(props.kind);
+  const letters = () => LETTERS[id()];
   const box = () => ({ 'inline-size': `${Math.round(h() * 1.4)}px`, 'block-size': `${h()}px` });
 
   return (
@@ -1182,9 +1260,21 @@ export function ConnectorIcon(props: ConnectorIconProps) {
       when={logo()}
       fallback={
         <span class="conn-icon" style={box()} aria-hidden="true">
-          <svg viewBox="0 0 24 24">
-            <path d={glyph(props.kind.toLowerCase().replace(/^src_/, ''))} />
-          </svg>
+          <Show
+            when={letters()}
+            fallback={
+              <svg viewBox="0 0 24 24">
+                <path d={glyph(id())} />
+              </svg>
+            }
+          >
+            {(text) => (
+              <svg viewBox="0 0 24 24">
+                <rect x="2.5" y="3.5" width="19" height="17" rx="4" />
+                <text x="12" y="15.2">{text()}</text>
+              </svg>
+            )}
+          </Show>
         </span>
       }
     >

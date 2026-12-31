@@ -1,0 +1,16 @@
+[package]
+name = "hallow-gzip"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Fast gzip for Hallow with Intel ISA-L"
+repository = "https://github.com/surya-koritala/Hallow"
+
+[lib]
+name = "hgzip"
+
+[dependencies]
+isal-sys = "0.5.3"
+
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

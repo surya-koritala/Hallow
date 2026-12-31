@@ -473,11 +473,13 @@ fn all_destination_kinds() -> Vec<DestinationKind> {
         DestinationKind::GcpLogging,
         DestinationKind::AzureMonitor,
         DestinationKind::Webhook,
+        DestinationKind::SumoLogic,
         DestinationKind::ObjectStorage,
         DestinationKind::Postgres,
         DestinationKind::Redis,
         DestinationKind::Firehose,
         DestinationKind::Sqs,
+        DestinationKind::Databricks,
     ];
     // Compile-time exhaustiveness guard: adding a new DestinationKind forces updating this list.
     for &k in &kinds {
@@ -510,11 +512,13 @@ fn all_destination_kinds() -> Vec<DestinationKind> {
             | DestinationKind::GcpLogging
             | DestinationKind::AzureMonitor
             | DestinationKind::Webhook
+            | DestinationKind::SumoLogic
             | DestinationKind::ObjectStorage
             | DestinationKind::Postgres
             | DestinationKind::Redis
             | DestinationKind::Firehose
-            | DestinationKind::Sqs => {}
+            | DestinationKind::Sqs
+            | DestinationKind::Databricks => {}
         }
     }
     kinds
@@ -617,6 +621,7 @@ fn schema_metadata_and_all_top_level_hallow_config_keys_match_bidirectionally() 
         "s3_sqs",
         "files",
         "evtx",
+        "windows_events",
         "prometheus_scrape",
         "host_metrics",
         "journald",
@@ -630,7 +635,7 @@ fn schema_metadata_and_all_top_level_hallow_config_keys_match_bidirectionally() 
     let schema_sources: BTreeSet<&str> = source_props.keys().map(String::as_str).collect();
     assert_eq!(
         schema_sources, expected_sources,
-        "JSON Schema [sources.*] keys must match all 25 SourcesConfig fields"
+        "JSON Schema [sources.*] keys must match all 26 SourcesConfig fields"
     );
 
     let mut sources_toml = String::new();
@@ -732,8 +737,13 @@ fn destination_kind_matches_json_schema_bidirectionally() {
 
     // Every DestinationKind in JSON Schema must deserialize cleanly in HallowConfig.
     for kind in &schema_kinds {
+        let extra = if *kind == "databricks" {
+            "table = \"main.telemetry.hallow\"\noauth_token_url = \"https://dbc.cloud.databricks.com\"\noauth_client_id = \"sp-id\"\noauth_client_secret_env = \"DATABRICKS_CLIENT_SECRET\"\n"
+        } else {
+            ""
+        };
         let cfg_toml = format!(
-            "[destinations]\nenabled = true\n[[destinations.destinations]]\nname = \"d_{kind}\"\nkind = \"{kind}\"\nendpoint = \"http://127.0.0.1:8080\"\n"
+            "[destinations]\nenabled = true\n[[destinations.destinations]]\nname = \"d_{kind}\"\nkind = \"{kind}\"\nendpoint = \"http://127.0.0.1:8080\"\n{extra}"
         );
         HallowConfig::from_toml_str(&cfg_toml).unwrap_or_else(|err| {
             panic!("DestinationKind '{kind}' from schema failed HallowConfig validation: {err}")
@@ -827,7 +837,8 @@ fn core_config_enums_match_json_schema() {
             "row_binary",
             "arrow_stream",
             "json",
-            "text"
+            "text",
+            "protobuf"
         ])
     );
     let expected_sasl = BTreeSet::from([
@@ -919,6 +930,22 @@ region = "us-west-2"
     assert_eq!(
         rp_cfg.destinations.destinations[0].kind,
         DestinationKind::Kafka
+    );
+
+    // Also verify `kind = "sumologic"` serde alias maps cleanly to DestinationKind::SumoLogic.
+    let sumo_toml = r#"
+[destinations]
+enabled = true
+[[destinations.destinations]]
+name = "sumo_sink"
+kind = "sumologic"
+endpoint = "https://collectors.us2.sumologic.com/receiver/v1/http/example"
+extra_headers = { "X-Sumo-Category" = "prod/app", "X-Sumo-Name" = "hallow", "X-Sumo-Host" = "web-1" }
+"#;
+    let sumo_cfg = HallowConfig::from_toml_str(sumo_toml).expect("sumologic alias must parse");
+    assert_eq!(
+        sumo_cfg.destinations.destinations[0].kind,
+        DestinationKind::SumoLogic
     );
 }
 

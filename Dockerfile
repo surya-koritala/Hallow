@@ -3,7 +3,7 @@
 FROM rust:1.97-bookworm AS builder
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake \
+    && apt-get install -y --no-install-recommends autoconf automake cmake libtool nasm \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -15,7 +15,7 @@ COPY assets ./assets
 COPY ui/dist ./ui/dist
 COPY docs/assets/hallow-mark.svg ./docs/assets/hallow-mark.svg
 
-RUN cargo build --release --bin hallow \
+RUN cargo build --release --bin hallow --features fast-gzip \
     && mkdir -p /data/hallow-cold /data/hallow-wal \
     && chown 65532:65532 /data/hallow-cold /data/hallow-wal
 

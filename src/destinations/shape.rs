@@ -926,6 +926,7 @@ impl DestinationConfig {
                 DestinationKind::ElasticBulk
                     | DestinationKind::Opensearch
                     | DestinationKind::Webhook
+                    | DestinationKind::SumoLogic
                     | DestinationKind::DatadogLogs
                     | DestinationKind::GcpLogging
                     | DestinationKind::AzureMonitor

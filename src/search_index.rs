@@ -219,25 +219,6 @@ impl TrigramSet {
             c1 = c2;
         }
     }
-
-    /// Add all trigrams of a 1..=8-byte word packed as little-endian folded bytes (`b | 0x20`).
-    #[inline]
-    pub(crate) fn add_short_folded(&mut self, packed: u64, len: usize) {
-        if len < 3 {
-            return;
-        }
-        let bytes = packed.to_le_bytes();
-        let limit = len.min(8);
-        let mut c0 = usize::from(FOLDED_TO_CODE[usize::from(bytes[0] & 0x7F)]);
-        let mut c1 = usize::from(FOLDED_TO_CODE[usize::from(bytes[1] & 0x7F)]);
-        for &b in &bytes[2..limit] {
-            let c2 = usize::from(FOLDED_TO_CODE[usize::from(b & 0x7F)]);
-            let id = (c0 * TRIGRAM_ALPHA + c1) * TRIGRAM_ALPHA + c2;
-            self.0[id >> 6] |= 1u64 << (id & 63);
-            c0 = c1;
-            c1 = c2;
-        }
-    }
 }
 
 #[inline]
@@ -617,15 +598,7 @@ mod tests {
 
         let mut via_words = TrigramSet::default();
         for w in sample.split(|&b| !is_word_byte(b)) {
-            if w.len() <= 8 {
-                let mut buf = [0u8; 8];
-                for (dst, &src) in buf.iter_mut().zip(w) {
-                    *dst = src | 0x20;
-                }
-                via_words.add_short_folded(u64::from_le_bytes(buf), w.len());
-            } else {
-                via_words.add_word_bytes(w);
-            }
+            via_words.add_word_bytes(w);
         }
         assert_eq!(via_text.0, via_words.0);
 

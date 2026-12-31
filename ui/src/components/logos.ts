@@ -62,6 +62,7 @@ const BY_ID: Record<string, string> = {
   splunk_hec: 'splunk-wordmark',
   splunk_s2s: 'splunk-wordmark',
   wef: 'windows',
+  windows_events: 'windows',
 };
 
 const TILE = new Set(['kafka', 'elasticsearch', 'beats']);

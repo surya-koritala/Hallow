@@ -1886,6 +1886,14 @@
       stroke-linecap: round;
       stroke-linejoin: round;
     }
+
+    svg text {
+      fill: currentColor;
+      stroke: none;
+      font-size: 9.5px;
+      font-weight: 600;
+      text-anchor: middle;
+    }
   }
 
   /* Dark theme: the owner's dark-background file, or a white tile when there is none */

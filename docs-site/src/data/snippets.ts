@@ -89,8 +89,8 @@ hallow version`,
     id: 'windows',
     label: 'Windows',
     lang: 'powershell',
-    filename: 'Windows x86_64 (includes native binary .evtx tailer)',
-    note: 'Native x86_64 release archive that reads .evtx files and WEF.',
+    filename: 'Windows x86_64 (live Windows Event Log & binary .evtx)',
+    note: 'Native x86_64 release archive that subscribes live to Windows Event Log channels and reads .evtx files and WEF.',
     code: `Invoke-WebRequest \`
   -Uri "https://github.com/surya-koritala/Hallow/releases/latest/download/hallow-windows-amd64.zip" \`
   -OutFile "hallow-windows-amd64.zip"
@@ -471,6 +471,19 @@ steps = [
   { type = "when", expr = "status >= 500", steps = [{ type = "set", field = "level", value = "error" }], otherwise = [{ type = "drop_fields", fields = ["headers"] }] },
 ]`;
 
+export const REF_WINDOWS_EVENTS_TOML = `[sources.windows_events]
+enabled = true
+channels = ["Security", "System", "Application"]
+query = "*"                               # or an XPath filter: "*[System[Level<=3]]"
+read_existing = false                     # true: also the events that are there already
+include_xml = false                       # true: also the XML of each event`;
+
+export const REF_SEARCH_FIELDS_SH = `# where do most DNS requests go?
+hallow search --source s3://my-logs/archive -q 'event_type=dns | stats count() by dest_ip | sort -count'
+
+# all failed payments in Canada
+hallow search --source file:///var/lib/hallow/cold -q 'status=500 country=CA'`;
+
 export const REF_SAFE_CHANGES_TOML = `# settings of a worker group: they add to the file on each machine
 [[destinations.destinations]]
 name = "clickhouse"                       # a new name: machines send here too
@@ -559,6 +572,24 @@ kind = "firehose"
 region = "us-east-1"
 topic = "logs-to-s3"                          # name of the Firehose stream`;
 
+export const REF_SUMO_SENTINELONE_TOML = `[[destinations.destinations]]
+name = "sumo_logs"
+kind = "sumo_logic"                           # alias: sumologic (logs only)
+endpoint = "https://collectors.us2.sumologic.com/receiver/v1/http/YOUR_SOURCE_CODE"
+compression = "gzip"                          # default is gzip; set "none" to disable
+extra_headers = { "X-Sumo-Category" = "prod/app", "X-Sumo-Name" = "hallow", "X-Sumo-Host" = "web-1" }
+
+[[destinations.destinations]]
+name = "sentinelone"
+kind = "splunk_hec"
+# Regions: us1, ca1, eu1, ap1, aps1, apse2
+endpoint = "https://ingest.us1.sentinelone.net/services/collector/event"
+auth_mode = "bearer"
+token_env = "SENTINELONE_API_KEY"
+compression = "gzip"
+# SentinelOne drops any log that has a field named "logfile"; leave it out or rename it:
+names = { logfile = "" }`;
+
 export const REF_POSTGRES_SQL = `CREATE TABLE hallow_logs (
   timestamp       timestamptz NOT NULL,
   service         text,
@@ -568,6 +599,16 @@ export const REF_POSTGRES_SQL = `CREATE TABLE hallow_logs (
   attributes      jsonb
 );
 CREATE INDEX ON hallow_logs (timestamp);`;
+
+export const REF_DATABRICKS_TOML = `[[destinations.destinations]]
+name = "databricks"
+kind = "databricks"
+endpoint = "https://1234567890123456.zerobus.us-east-1.cloud.databricks.com"
+table = "main.telemetry.hallow"            # writes to _otel_logs, _otel_spans and _otel_metrics
+oauth_token_url = "https://dbc-example.cloud.databricks.com"
+oauth_client_id = "your-service-principal-client-id"
+oauth_client_secret_env = "DATABRICKS_CLIENT_SECRET"
+compression = "gzip"                       # none or gzip`;
 
 export const REF_ASSISTANT_JSON = `{
   "mcpServers": {

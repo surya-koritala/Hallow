@@ -143,7 +143,7 @@ impl SecretsResolver {
                 return Err("env:// secret reference requires a variable name".to_owned());
             }
             std::env::var(key).map_err(|_| format!("environment variable '{key}' is not set"))?
-        } else if let Some(path_str) = s.strip_prefix("file://") {
+        } else if let Some(path_str) = crate::config::local_path(s) {
             read_small_file(path_str)?
         } else if let Some(vault_spec) = s.strip_prefix("vault://") {
             self.resolve_vault(vault_spec).await?
