@@ -75,6 +75,17 @@ export default function RateChart(props: {
     return path;
   }
 
+  /** The upper edge of it */
+  function edge(pick: (p: RatePoint) => number | null): string {
+    let [path, isOpen] = ['', false];
+    props.points.forEach((p, i) => {
+      const v = pick(p);
+      if (v !== null) path += `${isOpen ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+      isOpen = v !== null;
+    });
+    return path;
+  }
+
   function move(e: PointerEvent) {
     const r = (e.currentTarget as Element).getBoundingClientRect();
     if (count() < 2 || r.width <= 0) return;
@@ -100,7 +111,9 @@ export default function RateChart(props: {
         >
           <For each={[0, H / 2]}>{(g) => <line x1="0" x2={W} y1={g} y2={g} class="rate-grid" />}</For>
           <path d={area((p) => p.inRate)} class="rate-in" />
+          <path d={edge((p) => p.inRate)} class="rate-in-line" />
           <path d={area((p) => p.outRate)} class="rate-out" />
+          <path d={edge((p) => p.outRate)} class="rate-out-line" />
           <line x1="0" x2={W} y1={H} y2={H} class="rate-base" />
           <Show when={at()}>
             <line x1={x(hover()!)} x2={x(hover()!)} y1="0" y2={H} class="rate-cursor" />

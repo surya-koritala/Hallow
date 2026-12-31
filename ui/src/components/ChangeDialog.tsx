@@ -143,7 +143,7 @@ export default function ChangeDialog(props: ChangeDialogProps) {
 
   const sendText = () => {
     if (busy()) return 'Sending…';
-    if (!leader()) return 'Apply now';
+    if (!leader()) return now()?.can_save && save() ? 'Save' : 'Use now';
     if (machines() < 2) return 'Send';
     return share() === 100 ? `Send to ${machines()} machines` : `Send to ${share()}% first`;
   };

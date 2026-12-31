@@ -5,8 +5,14 @@ All notable changes to **Hallow** are documented in this file.
 ## [Unreleased]
 
 ### Added (Savings)
+- **Filters that are never held back (`always_send` under `[logs]`):** List filters in the same language as `[[pipelines.routes]]`, such as `'service == "payments"'`, and matching logs are always sent on `only_new` routes even when nothing about them is new.
 - **A test of what `only_new` saves, which anyone can repeat (`benchmarks/savings`):** It sends public logs of real systems through Hallow and counts what a log tool still gets.
 - **A new word can make a log news:** Where words are seldom new, a log with a word that none before it had is sent. Before, rare problems could stay in the full copy only, when many logs of the same form came before them.
+
+### Changed (Console)
+- **A new console:** All settings are in one place, with one bar to look at the changes and save them. Home shows the money saved first, and what needs a look. Live logs and search are one page. A connection opens next to the list, with its test. Press ⌘K or Ctrl+K to find a page, a setting, a connection or a machine. Old addresses still work.
+- **Personal data shows what it hides:** How many values of each kind were hidden, and how the logs that come in now look with other settings.
+- **Search shows the newest logs first,** and its chart counts all logs that it finds, not only those on the page.
 
 ### Added (Ways to Run)
 - **Hallow next to an app on Kubernetes (`sidecar.enabled` in the Helm chart):** Every new pod with the label `hallow.to/sidecar: "true"` gets it. It needs Kubernetes 1.36 or later and no extra service.

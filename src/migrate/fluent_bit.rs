@@ -1513,7 +1513,7 @@ fn output(
     let url = |port: &str| format!("{scheme}://{host}:{}", text("port", port));
     if matches!(kind, "stdout" | "null") {
         ir.warnings.push(format!(
-            "Fluent Bit [OUTPUT] '{kind}' omitted; Hallow shows logs on the page Live Logs"
+            "Fluent Bit [OUTPUT] '{kind}' omitted; Hallow shows live logs on the page Logs"
         ));
         return steps;
     }

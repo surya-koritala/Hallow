@@ -974,7 +974,7 @@ fn exporter(id: &str, opts: &Opts<'_>, extensions: &[(String, Val)], ir: &mut Mi
     let kind = kind_of(id);
     if matches!(kind.as_str(), "debug" | "logging" | "nop") {
         ir.warnings.push(format!(
-            "OTel '{id}' exporter omitted; Hallow shows logs on the page Live Logs"
+            "OTel '{id}' exporter omitted; Hallow shows live logs on the page Logs"
         ));
         return;
     }

@@ -79,6 +79,8 @@ export interface OverviewStats {
   logs_held_back: number;
   traces_dropped: number;
   pii_redactions: number;
+  /** The same for each kind, such as "email". Machines before 0.31 do not say it. */
+  pii_by_kind?: Record<string, number>;
   dest_events_sent: number;
   dest_failures: number;
   dest_dlq_written: number;
