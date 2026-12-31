@@ -1151,6 +1151,31 @@
               }
             }
           }
+        },
+        "own": {
+          "type": "array",
+          "description": "Types of your own, for logs that Hallow does not know.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "pattern"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9._-]{1,64}$",
+                "description": "Its name, which its logs get as hallow.log_type."
+              },
+              "service": {
+                "type": "string",
+                "default": "",
+                "description": "The service of its logs. Empty means all."
+              },
+              "pattern": {
+                "type": "string",
+                "description": "How its logs are written, such as `charge of <user.email> took <duration_ms:number> ms`. `<name>` is one word, `<name:number>` a number, and `<name:text>` may have spaces. A part with the name `_` is not kept. `<<` stands for `<` itself."
+              }
+            }
+          }
         }
       }
     },

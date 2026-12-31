@@ -1,3 +1,4 @@
+import type { NewKind } from './newKinds';
 import type { Asked } from './types';
 
 export type Role = 'machine' | 'viewer' | 'operator' | 'editor' | 'admin';
@@ -236,6 +237,8 @@ export interface LogTypes {
   unclear: number;
   /** Logs that look like a type, which nobody confirmed. Older machines do not say. */
   asked?: Asked[];
+  /** Logs of no known type that may get a name */
+  new?: NewKind[];
   /** The types that come with Hallow */
   names?: { id: string; name: string }[];
   known_types: number;

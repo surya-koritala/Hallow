@@ -180,6 +180,10 @@ self_id = "hallow-0"
 # [[log_types.confirmed]]
 # service = "edge-fw"
 # looks_like = "fortinet-fortigate"   # add type = "none" when it is wrong
+# [[log_types.own]]     # a type of your own, for logs that Hallow does not know
+# name = "failed-charge"
+# service = "billing-api"
+# pattern = "charge failed for <user.email> after <duration_ms:number> ms, card <reason>"
 
 # Optional zero-copy CSV tables, MaxMind GeoIP2 MMDBs, Threat-Intel IOC feeds,
 # Kubernetes Pod metadata, and Cloud instance metadata (live-reloadable)

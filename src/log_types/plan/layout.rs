@@ -583,7 +583,7 @@ fn class_of_value(
     }
 }
 
-/// Match a canonical JSON integer at/// Match a canonical JSON integer at `body[pos..end_limit]` (rejecting `-0`, floats, and overflow).
+/// Match a canonical JSON integer at `body[pos..end_limit]` (rejecting `-0`, floats, and overflow).
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn match_json_int(body: &[u8], pos: usize, end_limit: usize) -> Option<usize> {

@@ -16,6 +16,7 @@ All notable changes to **Hallow** are documented in this file.
 
 ### Changed (Log Types)
 - **A type is only used when it is sure:** When a field or the name of the service says the type, or the log has its maker's mark such as `%ASA-`, it is used at once. A log that only looks like a type now stays as it is, and **Settings > Log types** asks about it. You see one of the logs and what a yes adds, and say yes, choose another type, or leave it without one. Set `only_sure = false` under `[log_types]` to use every type at once as before.
+- **Give logs that Hallow does not know a name:** The console shows them by service, with what changes from log to log already marked: email addresses, IP addresses, times, numbers and words. Name the parts and the type, and every such log gets these fields. In the settings it is one line, such as `pattern = "charge failed for <user.email> after <duration_ms:number> ms"` under `[[log_types.own]]`.
 - **A search for `hallow.log_type` in stored logs says why it finds nothing:** They are stored as they came, without a type.
 
 ### Added (Ways to Run)
@@ -35,7 +36,7 @@ All notable changes to **Hallow** are documented in this file.
 - **Databricks (`kind = "databricks"`):** Logs, traces and metrics go straight into your Delta tables with Zerobus Ingest, without files or jobs in between.
 
 ### Performance
-- **Log types are found and read four times faster:** With `[log_types]` on, two cores now take 0.72 million real firewall and network logs a second (0.18 before; Vector does 0.09 with the same work). Hallow learns how the logs of a type are built, and then writes their fields straight into the output. The output is the same as before, byte for byte.
+- **Log types are found and read almost six times faster:** With `[log_types]` on, two cores now take 1.02 million real firewall and network logs a second (0.17 before; Vector does 0.09 with the same work). Hallow learns how the logs of a type are built, and then writes their fields straight into the output. The output is the same as before, byte for byte.
 - **The full copy is written up to 50% faster and needs 120 MB less memory:** With it on, two cores now take 0.71 million real firewall and network logs a second (0.47 before), and 0.41 million of 1 KB (0.32). Its files have the same format.
 - **Compressed logs are sent up to 54% faster on Intel and AMD, and are about 20% smaller:** The Linux downloads and the Docker image now compress with ISA-L, the open source library of Intel. On two cores with gzip on, 1 KB logs go from 0.70 to 1.08 million a second, and real firewall and network logs from 1.29 to 1.70 million. Building from source uses zlib as before, unless you add `--features fast-gzip`.
 

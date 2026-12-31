@@ -1021,6 +1021,9 @@ impl LiveTransformSnapshot {
                 *value = self.pii.hide(value);
             }
         }
+        for sample in report.new.iter_mut().flat_map(|new| &mut new.samples) {
+            *sample = self.pii.hide(sample);
+        }
         report
     }
 }

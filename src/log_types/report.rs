@@ -1,6 +1,6 @@
 //! What machines say about the types of their logs.
 
-use super::{LogTypeRegistry, ParsedLogEvent, builtin};
+use super::{LogTypeRegistry, NewKinds, NewReport, ParsedLogEvent, builtin};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -20,7 +20,12 @@ pub struct LogTypesReport {
     pub unclear: u64,
     /// Logs that look like a type, which nobody confirmed.
     pub asked: Vec<AskedReport>,
+    /// Logs of no known type that the user may give a name.
+    pub new: Vec<NewReport>,
 }
+
+/// How many questions a machine asks at once.
+const MAX_ASKED: usize = 50;
 
 /// Logs of one service that look like a type. They get none until somebody says that it is right.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +55,11 @@ impl LogTypeRegistry {
             unknown: counts.unknown_total,
             unclear: counts.ambiguous_total,
             asked: self.asked_report(),
+            new: self
+                .new
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .report(),
         }
     }
 }
@@ -75,6 +85,7 @@ impl LogTypeRegistry {
             })
             .collect();
         asked.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+        asked.truncate(MAX_ASKED);
         asked
     }
 }
@@ -206,12 +217,17 @@ pub(crate) fn log_types_json(reports: &[LogTypesReport]) -> String {
     }
     let mut all: Vec<_> = all.into_iter().collect();
     all.sort_by_key(|(_, (logs, _))| std::cmp::Reverse(*logs));
+    let mut new = NewKinds::default();
+    for found in reports.iter().flat_map(|report| &report.new) {
+        new.add_all(found);
+    }
     let types = all.into_iter().map(|(name, (logs, machines))| {
         serde_json::json!({ "name": name, "logs": logs, "machines": machines })
     });
     serde_json::json!({
         "types": types.collect::<Vec<_>>(),
         "asked": all_asked(reports),
+        "new": new.report(),
         "names": titles(),
         "unknown": reports.iter().map(|report| report.unknown).sum::<u64>(),
         "unclear": reports.iter().map(|report| report.unclear).sum::<u64>(),

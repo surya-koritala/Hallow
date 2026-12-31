@@ -3,6 +3,7 @@ import { For, Show, createMemo, createResource, createSignal, onCleanup } from '
 import { apiFetch, fmtBytes, fmtNumber, type LogTypes } from '../../api';
 import { ListSetting, PartHead, SwitchSetting } from '../../components/ui';
 import { parseBodyFields } from '../../logs';
+import { fits, ownTypesOf, toSettings, type NewKind, type OwnType } from '../../newKinds';
 import { can, needs } from '../../session';
 import { put, saved, setting } from '../../settings';
 import type { TomlValue } from '../../toml';
@@ -15,6 +16,7 @@ import {
   withAnswer,
   type Asked,
 } from '../../types';
+import NameKind from './NameKind';
 
 const EVERY_MS = 10_000;
 const FIRST = 12;
@@ -47,17 +49,43 @@ export default function LogTypesPart(props: { leader: boolean }) {
     put('log-types', at('confirmed'), list, [], `Logs of ${from}: ${titleOf(type ?? 'asked again')}`);
   };
 
+  const own = () => ownTypesOf(setting<TomlValue>(at('own'), []));
+  const ownNames = createMemo(() => new Set(own().map((o) => o.name)));
+  const saveOwn = (types: OwnType[], text: string) =>
+    put('log-types', at('own'), toSettings(types), [], text);
+  const taken = createMemo(() => new Set([...titles().keys(), ...ownNames()]));
+  /** Logs without a type, by service, that did not get a name just now */
+  const unnamed = createMemo(() => {
+    const has = (kind: NewKind) =>
+      own().some(
+        (o) => (!o.service || o.service === kind.service) && fits(o.pattern, kind.samples[0]),
+      );
+    const services = new Map<string, NewKind[]>();
+    for (const kind of found.latest?.new ?? []) {
+      if (has(kind)) continue;
+      services.set(kind.service, [...(services.get(kind.service) ?? []), kind]);
+    }
+    return [...services].map(([service, kinds]) => ({
+      service,
+      kinds,
+      logs: kinds.reduce((sum, kind) => sum + kind.logs, 0),
+    }));
+  });
+  const [naming, setNaming] = createSignal<NewKind[]>();
+
   const others = () => {
     const { unknown = 0, unclear = 0 } = found.latest ?? {};
+    const shown = unnamed().reduce((sum, u) => sum + u.logs, 0);
     return [
-      unknown > 0 && `${fmtNumber(unknown)} logs are of no known type`,
+      // (those with a line of their own are only counted now and then)
+      unknown > shown * 1.05 && `${fmtNumber(unknown)} logs are of no known type`,
       unclear > 0 && `${fmtNumber(unclear)} fit more than one`,
     ]
       .filter(Boolean)
       .join(', and ');
   };
 
-  return (
+  const Overview = () => (
     <div class="part">
       <PartHead
         title="Log types"
@@ -153,7 +181,7 @@ export default function LogTypesPart(props: { leader: boolean }) {
         </div>
       </Show>
 
-      <Show when={isOn() && types().length > 0}>
+      <Show when={isOn() && types().length + unnamed().length > 0}>
         <div class="card">
           <div class="table-wrap">
             <table>
@@ -179,14 +207,46 @@ export default function LogTypesPart(props: { leader: boolean }) {
                       <td class="muted">
                         {!setting(at('only_sure'), true)
                           ? 'It looks like it'
-                          : confirmed().has(t.name)
-                            ? 'You confirmed it'
-                            : 'The log says it'}
+                          : ownNames().has(t.name)
+                            ? 'You made it'
+                            : confirmed().has(t.name)
+                              ? 'You confirmed it'
+                              : 'The log says it'}
                       </td>
                       <Show when={props.leader}>
                         <td class="cell-num">{fmtNumber(t.machines)}</td>
                       </Show>
                       <td class="cell-num">{fmtNumber(t.logs)}</td>
+                    </tr>
+                  )}
+                </For>
+                <For each={unnamed()}>
+                  {(u) => (
+                    <tr>
+                      <th scope="row" class="types-none">
+                        No name yet
+                      </th>
+                      <td class="muted">
+                        {u.service || 'Logs without a service'}
+                        {u.kinds.length > 1 ? `, ${u.kinds.length} kinds of logs` : ''}
+                      </td>
+                      <Show when={props.leader}>
+                        <td />
+                      </Show>
+                      <td class="cell-num">
+                        <span class="types-name-it">
+                          {fmtNumber(u.logs)}
+                          <button
+                            type="button"
+                            class="btn btn-xs"
+                            disabled={off()}
+                            title={needs('editor')}
+                            onClick={() => setNaming(u.kinds)}
+                          >
+                            {u.kinds.length > 1 ? 'Name them' : 'Name it'}
+                          </button>
+                        </span>
+                      </td>
                     </tr>
                   )}
                 </For>
@@ -203,6 +263,37 @@ export default function LogTypesPart(props: { leader: boolean }) {
               </Show>
             </div>
           </Show>
+        </div>
+      </Show>
+
+      <Show when={isOn() && own().length > 0}>
+        <div class="card types-own">
+          <h3>Your own types</h3>
+          <For each={own()}>
+            {(o) => (
+              <div class="types-row">
+                <div class="types-what">
+                  <h4>
+                    {o.name} <span class="muted">from {o.service || 'all services'}</span>
+                  </h4>
+                  <p class="mono types-pattern">{o.pattern}</p>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  disabled={off()}
+                  onClick={() =>
+                    saveOwn(
+                      own().filter((other) => other.name !== o.name),
+                      `Type ${o.name} removed`,
+                    )
+                  }
+                >
+                  Remove
+                </button>
+              </div>
+            )}
+          </For>
         </div>
       </Show>
 
@@ -259,6 +350,20 @@ export default function LogTypesPart(props: { leader: boolean }) {
         <p class="muted">The answers count for all machines of this group.</p>
       </Show>
     </div>
+  );
+
+  return (
+    <Show when={naming()} fallback={<Overview />}>
+      {(kinds) => (
+        <NameKind
+          kinds={kinds()}
+          taken={taken()}
+          disabled={off()}
+          onUse={(type) => saveOwn([...own(), type], `New type ${type.name}`)}
+          onClose={() => setNaming(undefined)}
+        />
+      )}
+    </Show>
   );
 }
 

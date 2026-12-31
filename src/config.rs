@@ -1750,7 +1750,7 @@ impl HallowConfig {
             errors.push(format!("pipelines: {err}"));
         }
         if let Err(err) = self.log_types.check() {
-            errors.push(format!("log_types.allow: {err}"));
+            errors.push(format!("log_types: {err}"));
         }
         if (self.metric_transforms.enabled || !self.metric_transforms.rules.is_empty())
             && let Err(err) = self.metric_transforms.validate()
