@@ -846,6 +846,8 @@ pub struct LogsConfig {
     /// Logs with at least this OTLP severity are always new (`1..=24`, default `13`, which is
     /// warnings and errors). `0` = the level does not matter.
     pub always_send_severity: u8,
+    /// Logs that one of these filters takes are always sent, also when nothing about them is new.
+    pub always_send: Vec<String>,
     /// Logs are new again after none like them came for so long (`1s..=24h`, default `10m`).
     pub quiet_after: HumanDuration,
     /// So many patterns of logs are known at once. The one that did not come for the longest time
@@ -872,6 +874,7 @@ impl Default for LogsConfig {
         Self {
             enabled: false,
             always_send_severity: 13,
+            always_send: Vec::new(),
             quiet_after: HumanDuration::from_duration(Duration::from_mins(10)),
             max_templates: 4_096,
             fold_window: HumanDuration::from_duration(Duration::from_secs(5)),
@@ -1635,6 +1638,13 @@ impl HallowConfig {
                 "logs.always_send_severity ({}) must be within 0..=24",
                 l.always_send_severity
             ));
+        }
+        for filter in &l.always_send {
+            if let Err(err) =
+                crate::pipeline::AlwaysSendFilters::compile(std::slice::from_ref(filter))
+            {
+                errors.push(format!("logs.always_send: {err}"));
+            }
         }
         let quiet = l.quiet_after.as_duration();
         if quiet < Duration::from_secs(1) || quiet > Duration::from_hours(24) {
@@ -3060,6 +3070,43 @@ cache_max_bytes = "1KiB"
             panic!("expected search validation errors");
         };
         assert_eq!(errs.len(), 3, "errs={errs:?}");
+    }
+
+    #[test]
+    fn logs_always_send_parses_and_rejects_bad_filters() {
+        assert!(HallowConfig::default().logs.always_send.is_empty());
+
+        let ok = HallowConfig::from_toml_str(
+            r#"
+[logs]
+always_send = [
+    'service == "payments"',
+    'severity >= 9',
+    'body ~= "order-[0-9]+"',
+]
+"#,
+        )
+        .unwrap();
+        assert_eq!(ok.logs.always_send.len(), 3);
+
+        let bad_expr = "service ==";
+        let bad_re = r#"body ~= "[unclosed""#;
+        let raw = format!(
+            "[logs]\nalways_send = [{}, {}]\n",
+            toml::Value::from(bad_expr),
+            toml::Value::from(bad_re),
+        );
+        let Err(ConfigError::Validation(errs)) = HallowConfig::from_toml_str(&raw) else {
+            panic!("expected always_send validation errors");
+        };
+        assert!(
+            errs.iter().any(|e| e.contains(bad_expr)),
+            "error must name failing filter: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains(bad_re)),
+            "error must name failing regex filter: {errs:?}"
+        );
     }
 
     impl HumanDuration {

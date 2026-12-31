@@ -2403,6 +2403,7 @@ fn spawn_savings(
     savings: Arc<Savings>,
     capture: Arc<LiveCaptureHub>,
     reloader: Arc<ConfigReloader>,
+    cold_metrics: Arc<ColdTapMetrics>,
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -2446,6 +2447,7 @@ fn spawn_savings(
             let counts = savings::Counts {
                 logs: came_in(),
                 spans: metrics.spans_ingested.load(Ordering::Relaxed),
+                archive_bytes: cold_metrics.parquet_bytes.load(Ordering::Relaxed),
                 to: to.collect(),
             };
             let version = metrics.config_reloads.load(Ordering::Relaxed);
@@ -2476,7 +2478,9 @@ struct ServerWorkerTelemetry {
 impl WorkerTelemetrySource for ServerWorkerTelemetry {
     fn snapshot(&self, applied_version: u64, applied_sha: &str, last_err: &str) -> WorkerHeartbeat {
         let snap = Arc::clone(&self.transform_rx.borrow());
-        let pii_redactions = snap.pii.metrics().redactions_total.load(Ordering::Relaxed);
+        let pii_metrics = snap.pii.metrics();
+        let pii_redactions = pii_metrics.redactions_total.load(Ordering::Relaxed);
+        let pii_by_kind = pii_metrics.by_kind();
         let dest_router = Arc::clone(&*self.destinations_rx.borrow());
         let dest_metrics = dest_router.metrics();
         let mut dests = Vec::with_capacity(dest_metrics.per_dest.len());
@@ -2530,6 +2534,7 @@ impl WorkerTelemetrySource for ServerWorkerTelemetry {
             unrouted: self.metrics.unrouted(&self.exporter_metrics),
             traces_dropped: self.metrics.traces_dropped_healthy.load(Ordering::Relaxed),
             pii_redactions,
+            pii_by_kind,
             dest_events_sent: total_sent,
             dest_failures: total_fail,
             dest_dlq_written: total_dlq,
@@ -2971,6 +2976,7 @@ async fn start_with_config_path_inner(
             savings,
             Arc::clone(&capture),
             Arc::clone(&reloader),
+            Arc::clone(&cold_metrics),
             transform_rx.clone(),
             destinations_rx.clone(),
             shutdown_rx.clone(),
@@ -3855,18 +3861,31 @@ fn process_log_shard_batch(
 ) -> Option<usize> {
     let active = tx_ctx.is_active();
     let keeps_agents = tx_ctx.snap.agents.is_some();
+    let reads_source = tx_ctx.snap.pipelines.reads_source()
+        || news
+            .as_ref()
+            .is_some_and(Session::always_send_reads_source);
     let clock_ms = crate::sources::unix_now_ns() / 1_000_000;
     let (mut seen, mut stopped_at, mut count) = (0, None, 0);
-    let mut send = |log: &LogRecordView<'_>, batches: &mut LogBatches, of: u64, names: &[_]| {
+    let mut send = |log: &LogRecordView<'_>,
+                    tape: Option<(&EventTape, usize)>,
+                    batches: &mut LogBatches,
+                    of: u64,
+                    names: &[_]| {
         count += 1;
         let is_new = match news {
-            Some(news) if !(keeps_agents && is_agent_log(log.raw_log_record)) => news.see(&LogOf {
-                service: log.service_name,
-                severity: log.severity_number,
-                text: log.body,
-                fields: &LogFields::of(log),
-                outputs: of,
-            }),
+            Some(news) if !(keeps_agents && is_agent_log(log.raw_log_record)) => news
+                .see_with_tape(
+                    &LogOf {
+                        service: log.service_name,
+                        severity: log.severity_number,
+                        timestamp_ns: log.time_unix_nano,
+                        text: log.body,
+                        fields: &LogFields::of(log),
+                        outputs: of,
+                    },
+                    tape,
+                ),
             _ => Seen::New,
         };
         let log = EmittedLog {
@@ -3886,7 +3905,7 @@ fn process_log_shard_batch(
             return;
         }
         if !active {
-            send(&log, batches, 0, &[]);
+            send(&log, None, batches, 0, &[]);
             return;
         }
 
@@ -3904,7 +3923,7 @@ fn process_log_shard_batch(
             log.service_name,
             &body,
         );
-        if tx_ctx.snap.pipelines.reads_source() {
+        if reads_source {
             tx_ctx.tape.set_source(ev_idx, source_of(log.raw_scope));
         }
         load_otlp_log_attrs_into_tape(
@@ -4010,7 +4029,13 @@ fn process_log_shard_batch(
                 raw_attributes: &tx_ctx.record_buf,
             };
             let outputs = ev_meta.outputs & tx_ctx.snap.asked_outputs;
-            send(&transformed, batches, outputs, &tx_ctx.snap.outputs);
+            send(
+                &transformed,
+                Some((&tx_ctx.tape, out_idx)),
+                batches,
+                outputs,
+                &tx_ctx.snap.outputs,
+            );
         }
         if out_len > 1 && batches.bytes() > MAX_PENDING_LOG_BYTES {
             stopped_at = Some(seen);
@@ -4976,7 +5001,9 @@ fn render_standalone_overview_json(state: &AdminState) -> String {
     let spans_in = state.metrics.spans_ingested.load(Ordering::Relaxed);
     let logs_held_back = state.metrics.held_back(&state.exporter_metrics);
     let traces_dropped = state.metrics.traces_dropped_healthy.load(Ordering::Relaxed);
-    let pii_redactions = snap.pii.metrics().redactions_total.load(Ordering::Relaxed);
+    let pii_metrics = snap.pii.metrics();
+    let pii_redactions = pii_metrics.redactions_total.load(Ordering::Relaxed);
+    let pii_by_kind = pii_metrics.by_kind().to_json();
     let (mut dest_sent, mut dest_fail, mut dest_dlq) = (0u64, 0u64, 0u64);
     let dest_router = Arc::clone(&*state.destinations_rx.borrow());
     for (_, _, m) in &dest_router.metrics().per_dest {
@@ -4999,7 +5026,7 @@ fn render_standalone_overview_json(state: &AdminState) -> String {
         ..Default::default()
     });
     format!(
-        "{{\"mode\":\"standalone\",\"version\":\"{}\",\"workers_total\":1,\"workers_healthy\":1,\"workers_stale\":0,\"groups_total\":0,\"active_alerts\":0,\"logs_ingested\":{},\"spans_ingested\":{},\"logs_held_back\":{logs_held_back},\"logs_folded\":{logs_held_back},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"events_received\":{},\"events_removed\":{},\"hot_reduction_pct\":{:.2}}}",
+        "{{\"mode\":\"standalone\",\"version\":\"{}\",\"workers_total\":1,\"workers_healthy\":1,\"workers_stale\":0,\"groups_total\":0,\"active_alerts\":0,\"logs_ingested\":{},\"spans_ingested\":{},\"logs_held_back\":{logs_held_back},\"logs_folded\":{logs_held_back},\"traces_dropped\":{},\"pii_redactions\":{},\"pii_by_kind\":{pii_by_kind},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"events_received\":{},\"events_removed\":{},\"hot_reduction_pct\":{:.2}}}",
         crate::VERSION,
         logs_in,
         spans_in,
@@ -5622,9 +5649,8 @@ async fn handle_send_stored(req: &Request<Incoming>, state: &AdminState) -> Resp
     let job = tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(async move {
             archive.store_now(STORED_ANSWER / 2).await;
-            let always_from = cfg.logs.always_send_severity;
             let apply = |logs: &Bytes| rules.apply(logs);
-            let done = sender.send(&ask, &tap, &router, always_from, apply).await;
+            let done = sender.send(&ask, &tap, &router, &cfg.logs, apply).await;
             let (level, result) = match &done {
                 Ok(report) if report.failed + report.unreadable == 0 => {
                     (LogLevel::Info, report.to_json())
@@ -6397,6 +6423,87 @@ name = "c1"
         srv.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn standalone_overview_reports_pii_by_kind() {
+        let mut cfg = HallowConfig::default();
+        cfg.apply_edge_profile();
+        cfg.hot_export.enabled = false;
+        cfg.pii.enabled = true;
+        cfg.pii.detect_ipv4 = true;
+        cfg.pii.detect_phone = true;
+        cfg.pii.custom_rules.push(crate::pii::CustomPiiRule {
+            name: "cust".to_owned(),
+            pattern: r"\bCUST-\d{4}\b".to_owned(),
+            ..Default::default()
+        });
+        cfg.ingress.grpc_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        cfg.ingress.http_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        cfg.ingress.admin_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+
+        let srv = start(cfg).await.unwrap();
+        let client =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+                .unwrap();
+
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("test");
+        enc.push_record(
+            b"checkout",
+            1_700_000_000_000_000_000,
+            9,
+            b"INFO",
+            b"user=alice@example.com ssn=123-45-6789 ip=10.0.0.1 phone=555-123-4567 id=CUST-9999",
+            &[],
+        );
+        let (wire, _) = enc.finish().unwrap();
+        let post = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/v1/logs", srv.http_addr))
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .body(Full::new(wire))
+            .unwrap();
+        assert_eq!(client.request(post).await.unwrap().status(), StatusCode::OK);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut body = serde_json::Value::Null;
+        while Instant::now() < deadline {
+            let resp = client
+                .request(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("http://{}/api/v1/overview", srv.admin_addr))
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            body = serde_json::from_slice(&bytes).unwrap();
+            if body["pii_by_kind"]["custom"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(body["pii_redactions"], 5);
+        assert_eq!(
+            body["pii_by_kind"],
+            serde_json::json!({
+                "email": 1,
+                "credit_card": 0,
+                "ssn": 1,
+                "jwt": 0,
+                "aws_key": 0,
+                "gcp_key": 0,
+                "github_token": 0,
+                "ipv4": 1,
+                "phone": 1,
+                "custom": 1
+            })
+        );
+
+        srv.shutdown().await;
+    }
+
     #[test]
     fn a_log_worker_sends_split_logs_in_parts() {
         let cfg = HallowConfig::from_toml_str(
@@ -6430,6 +6537,61 @@ name = "c1"
             parts.push(batches.ready.drain(..).map(|b| b.count).sum::<usize>());
         }
         assert_eq!(parts, [80, 80, 0]);
+    }
+
+    #[test]
+    fn only_new_always_send_works_on_normal_path() {
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("hallow.source.syslog");
+        for i in 0..5u64 {
+            enc.push_record(b"payments", 1 + i, 9, b"INFO", b"charged order 1", &[]);
+            enc.push_record(b"other", 10 + i, 9, b"INFO", b"charged order 1", &[]);
+        }
+        let payload = enc.finish().unwrap().0;
+        let count_otlp = |bytes: &Bytes| {
+            let mut n = 0usize;
+            scan_export_logs_request(bytes, |_| n += 1).unwrap();
+            n
+        };
+
+        for pii_on in [false, true] {
+            let mut rules = HallowConfig::default();
+            rules.pii.enabled = pii_on;
+            let pii = Arc::new(PiiFirewall::compile(&rules.pii).unwrap());
+            let proof = crate::cold::ArchiveProof::new(Duration::from_mins(1));
+            proof.renew();
+
+            // Without always_send: 1 per service sent, 4 per service held back.
+            let pat_off = Arc::new(Patterns::new(&rules.logs, 1, Some(proof.clone())));
+            let mut news_off = Some(Session::new(&pat_off, 13, false));
+            let [sent_off, rep_off] =
+                run_log_worker(&payload, &pii, &rules, None, &mut news_off);
+            assert_eq!(
+                (count_otlp(&sent_off), count_otlp(&rep_off)),
+                (2, 8),
+                "pii_on={pii_on}"
+            );
+
+            // With both direct-eligible and computed always_send filters.
+            for filter in [
+                r#"service == "payments""#,
+                r#"lower(service) == "payments""#,
+                r#"hallow.source == "syslog" && service == "payments""#,
+            ] {
+                let logs_cfg = LogsConfig {
+                    always_send: vec![filter.to_owned()],
+                    ..Default::default()
+                };
+                let pat_on = Arc::new(Patterns::new(&logs_cfg, 1, Some(proof.clone())));
+                let mut news_on = Some(Session::new(&pat_on, 13, false));
+                let [sent_on, rep_on] =
+                    run_log_worker(&payload, &pii, &rules, None, &mut news_on);
+                assert_eq!(
+                    (count_otlp(&sent_on), count_otlp(&rep_on)),
+                    (6, 4),
+                    "pii_on={pii_on} filter={filter}"
+                );
+            }
+        }
     }
 
     #[test]

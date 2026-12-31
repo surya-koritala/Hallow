@@ -9,7 +9,7 @@
 
 use crate::avro::{AvroSchema, parse_confluent_wire_header};
 use crate::config::{HallowConfig, LogLevel};
-use crate::destinations::fields::LogFields;
+use crate::destinations::fields::{LogFields, RECORD_ATTRIBUTES, for_each_attribute, value_text};
 use crate::destinations::severity_num_to_text;
 use crate::destinations::shape::time_in;
 use crate::expr::{CompiledExpr, resolve_json_raw, unwind_json_array};
@@ -17,11 +17,12 @@ use crate::log_types::{LogShapeCache, LogTypeRegistry};
 use crate::logs::mix64;
 use crate::lookup::LookupRegistry;
 use crate::obslog::RateLimitedLog;
+use crate::patterns::LogOf;
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::red::DURATION_BOUNDS_MS;
 use crate::sources::cloud_streams::decode_base64;
 use crate::sources::records::{SEVERITIES, TEXTS};
-use crate::sources::{severity_named, severity_of_level};
+use crate::sources::{severity_named, severity_of_level, source_of};
 use crate::stateful::{
     CorrelateSpec, CorrelatedSession, DEFAULT_MAX_GROUPS, DEFAULT_MAX_SAMPLES_PER_GROUP,
     SessionCorrelator, WindowAggregateSpec, WindowAggregator,
@@ -31,7 +32,10 @@ use crate::tape::{
     find_timestamp_ns, is_inside, parse_cef_into, parse_csv_into, parse_json_under, parse_kv_into,
     parse_leef_into, parse_syslog_into, parse_xml_into,
 };
-use crate::wire::{append_len_field, encode_varint};
+use crate::wire::{
+    append_len_field, encode_varint, read_fixed64, read_len_delimited, read_tag, read_varint,
+    skip_field,
+};
 use regex_automata::Input;
 use regex_automata::meta::{Cache as MetaCache, Regex as MetaRegex};
 use regex_automata::util::captures::Captures;
@@ -1188,6 +1192,465 @@ fn resolved_as_f64(v: ResolvedVal<'_>) -> Option<f64> {
         ResolvedVal::Float(f) => Some(f),
         ResolvedVal::Str(b) => std::str::from_utf8(b).ok()?.trim().parse::<f64>().ok(),
         _ => None,
+    }
+}
+
+static NEXT_ALWAYS_SEND_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Compiled `logs.always_send` filters, using the same language as `[[pipelines.routes]]`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AlwaysSendFilters {
+    id: u64,
+    exprs: Vec<Expr>,
+    regexes: Vec<MetaRegex>,
+    direct_ok: bool,
+    reads_fields: bool,
+    reads_source: bool,
+}
+
+impl AlwaysSendFilters {
+    /// Compile every filter in `logs.always_send` once when settings are read.
+    pub(crate) fn compile(filters: &[String]) -> Result<Self, PipelineError> {
+        if filters.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut exprs = Vec::with_capacity(filters.len());
+        let mut regexes = Vec::new();
+        for raw in filters {
+            let expr = ExprParser::parse(raw, &mut regexes).map_err(|err| match err {
+                PipelineError::InvalidExpr { .. } => err,
+                PipelineError::InvalidRegex { pattern, message } => PipelineError::InvalidExpr {
+                    expr: raw.clone(),
+                    message: format!("invalid regex '{pattern}': {message}"),
+                },
+                other => PipelineError::InvalidExpr {
+                    expr: raw.clone(),
+                    message: other.to_string(),
+                },
+            })?;
+            exprs.push(expr);
+        }
+        let mut direct_ok = true;
+        let mut reads_fields = false;
+        let mut reads_source = false;
+        for expr in &exprs {
+            inspect_always_send_expr(expr, &mut direct_ok, &mut reads_fields, &mut reads_source);
+        }
+        Ok(Self {
+            id: NEXT_ALWAYS_SEND_ID.fetch_add(1, Ordering::Relaxed),
+            exprs,
+            regexes,
+            direct_ok,
+            reads_fields,
+            reads_source,
+        })
+    }
+
+    /// Whether every configured `always_send` filter can run cheaply on the direct path.
+    pub(crate) fn is_direct_eligible(filters: &[String]) -> bool {
+        filters.is_empty() || Self::compile(filters).is_ok_and(|compiled| compiled.direct_ok)
+    }
+
+    #[inline]
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.exprs.is_empty()
+    }
+
+    #[inline]
+    pub(crate) const fn can_eval_direct(&self) -> bool {
+        self.direct_ok
+    }
+
+    #[inline]
+    pub(crate) const fn reads_fields(&self) -> bool {
+        self.reads_fields
+    }
+
+    #[inline]
+    pub(crate) const fn reads_source(&self) -> bool {
+        self.reads_source
+    }
+
+    pub(crate) fn create_caches(&self) -> Vec<MetaCache> {
+        self.regexes.iter().map(MetaRegex::create_cache).collect()
+    }
+
+    /// Evaluate all compiled filters against an event already on `tape`.
+    pub(crate) fn matches_tape(
+        &self,
+        tape: &EventTape,
+        event_idx: usize,
+        caches: &mut [MetaCache],
+    ) -> bool {
+        self.exprs
+            .iter()
+            .any(|expr| eval_expr(expr, tape, event_idx, &self.regexes, caches))
+    }
+
+    /// Evaluate all compiled filters directly against `log` (requires `can_eval_direct()`).
+    pub(crate) fn matches_log(&self, log: &LogOf<'_>, caches: &mut [MetaCache]) -> bool {
+        self.exprs
+            .iter()
+            .any(|expr| eval_expr_on_log(expr, log, &self.regexes, caches))
+    }
+
+    /// Load `log` onto a reusable `tape` and evaluate all compiled filters.
+    pub(crate) fn matches_log_on_tape(
+        &self,
+        log: &LogOf<'_>,
+        tape: &mut EventTape,
+        caches: &mut [MetaCache],
+    ) -> bool {
+        tape.clear();
+        let ev = tape.push_event(
+            EventKind::Log,
+            log.timestamp_ns,
+            log.severity,
+            log.service,
+            log.text,
+        );
+        if self.reads_source {
+            tape.set_source(ev, source_of(log.fields.scope));
+        }
+        load_log_fields_into_tape(log.fields, tape, ev);
+        self.matches_tape(tape, ev, caches)
+    }
+}
+
+fn note_always_send_field(field: &[u8], reads_fields: &mut bool, reads_source: &mut bool) {
+    match field {
+        b"service" | b"_service" | b"body" | b"_raw" | b"severity" | b"timestamp_ns" => {}
+        _ if field == SOURCE_FIELD => *reads_source = true,
+        _ => *reads_fields = true,
+    }
+}
+
+fn inspect_always_send_expr(
+    expr: &Expr,
+    direct_ok: &mut bool,
+    reads_fields: &mut bool,
+    reads_source: &mut bool,
+) {
+    match expr {
+        Expr::Const(_) => {}
+        Expr::Exists(field) | Expr::Cmp { field, .. } | Expr::Regex { field, .. } => {
+            note_always_send_field(field, reads_fields, reads_source);
+        }
+        Expr::Computed(compiled) => {
+            *direct_ok = false;
+            compiled.for_each_field(&mut |name| {
+                note_always_send_field(name.as_bytes(), reads_fields, reads_source);
+            });
+        }
+        Expr::Not(inner) => {
+            inspect_always_send_expr(inner, direct_ok, reads_fields, reads_source);
+        }
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            inspect_always_send_expr(a, direct_ok, reads_fields, reads_source);
+            inspect_always_send_expr(b, direct_ok, reads_fields, reads_source);
+        }
+    }
+}
+
+enum ResolvedLogVal<'a> {
+    Str(Cow<'a, [u8]>),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Null,
+}
+
+impl<'a> ResolvedLogVal<'a> {
+    const fn from_resolved(v: ResolvedVal<'a>) -> Self {
+        match v {
+            ResolvedVal::Str(s) => Self::Str(Cow::Borrowed(s)),
+            ResolvedVal::Int(i) => Self::Int(i),
+            ResolvedVal::Float(f) => Self::Float(f),
+            ResolvedVal::Bool(b) => Self::Bool(b),
+            ResolvedVal::Null => Self::Null,
+        }
+    }
+
+    fn as_resolved(&self) -> ResolvedVal<'_> {
+        match self {
+            Self::Str(bytes) => ResolvedVal::Str(bytes.as_ref()),
+            Self::Int(v) => ResolvedVal::Int(*v),
+            Self::Float(v) => ResolvedVal::Float(*v),
+            Self::Bool(v) => ResolvedVal::Bool(*v),
+            Self::Null => ResolvedVal::Null,
+        }
+    }
+}
+
+fn eval_expr_on_log(
+    expr: &Expr,
+    log: &LogOf<'_>,
+    regexes: &[MetaRegex],
+    regex_caches: &mut [MetaCache],
+) -> bool {
+    match expr {
+        Expr::Const(b) => *b,
+        Expr::Exists(field) => {
+            resolve_log_value(log, field).is_some() || log_has_inside(log.fields, field)
+        }
+        Expr::Computed(_) => false,
+        Expr::Not(inner) => !eval_expr_on_log(inner, log, regexes, regex_caches),
+        Expr::And(a, b) => {
+            eval_expr_on_log(a, log, regexes, regex_caches)
+                && eval_expr_on_log(b, log, regexes, regex_caches)
+        }
+        Expr::Or(a, b) => {
+            eval_expr_on_log(a, log, regexes, regex_caches)
+                || eval_expr_on_log(b, log, regexes, regex_caches)
+        }
+        Expr::Regex { field, regex_slot } => {
+            let Some(val) = resolve_log_value(log, field) else {
+                return false;
+            };
+            let ResolvedVal::Str(bytes) = val.as_resolved() else {
+                return false;
+            };
+            let input = Input::new(bytes);
+            regexes[*regex_slot]
+                .search_with(&mut regex_caches[*regex_slot], &input)
+                .is_some()
+        }
+        Expr::Cmp { field, op, rhs } => {
+            let Some(lhs) = resolve_log_value(log, field) else {
+                return matches!(op, CmpOp::Neq);
+            };
+            compare_values(lhs.as_resolved(), *op, rhs)
+        }
+    }
+}
+
+fn resolve_log_value<'a>(log: &LogOf<'a>, field: &[u8]) -> Option<ResolvedLogVal<'a>> {
+    match field {
+        b"service" | b"_service" => return Some(ResolvedLogVal::Str(Cow::Borrowed(log.service))),
+        b"body" | b"_raw" => return Some(ResolvedLogVal::Str(Cow::Borrowed(log.text))),
+        SOURCE_FIELD => {
+            let source = source_of(log.fields.scope);
+            return (!source.is_empty()).then_some(ResolvedLogVal::Str(Cow::Borrowed(source)));
+        }
+        b"severity" => return Some(ResolvedLogVal::Int(i64::from(log.severity))),
+        b"timestamp_ns" => {
+            return Some(ResolvedLogVal::Int(
+                i64::try_from(log.timestamp_ns).unwrap_or(i64::MAX),
+            ));
+        }
+        _ => {}
+    }
+    if let Some((tape, ev)) = log.fields.tape {
+        match tape.get_field(ev, field) {
+            Some(FieldValue::Null) if log.fields.tape_replaces => return None,
+            Some(FieldValue::Null) => return Some(ResolvedLogVal::Null),
+            Some(FieldValue::Str(r) | FieldValue::Json(r)) => {
+                return Some(ResolvedLogVal::Str(Cow::Borrowed(tape.slice(r))));
+            }
+            Some(FieldValue::Int(v)) => return Some(ResolvedLogVal::Int(v)),
+            Some(FieldValue::Float(v)) => return Some(ResolvedLogVal::Float(v)),
+            Some(FieldValue::Bool(v)) => return Some(ResolvedLogVal::Bool(v)),
+            None => {
+                if let Some(v) = value_inside(tape, ev, field) {
+                    return Some(ResolvedLogVal::from_resolved(v));
+                }
+            }
+        }
+    }
+    if let Some((_, text)) = log.fields.own.iter().rfind(|(name, _)| *name == field) {
+        return Some(ResolvedLogVal::Str(Cow::Borrowed(text.as_bytes())));
+    }
+    if let Some((_, text)) = log.fields.list.iter().rfind(|(name, _)| *name == field) {
+        return Some(ResolvedLogVal::Str(Cow::Borrowed(text)));
+    }
+    if let Some(header) = log.fields.syslog {
+        let found = match field {
+            b"host" => header.host.map(|s| ResolvedLogVal::Str(Cow::Borrowed(s))),
+            b"app_name" => header.app.map(|s| ResolvedLogVal::Str(Cow::Borrowed(s))),
+            b"proc_id" => header
+                .process
+                .map(|s| ResolvedLogVal::Str(Cow::Borrowed(s))),
+            b"msg_id" => header
+                .message
+                .map(|s| ResolvedLogVal::Str(Cow::Borrowed(s))),
+            b"syslog.priority" => header
+                .numbers
+                .map(|n| ResolvedLogVal::Str(Cow::Owned(n.priority.to_string().into_bytes()))),
+            b"syslog.facility" => header.numbers.map(|n| {
+                ResolvedLogVal::Str(Cow::Owned((n.priority >> 3).to_string().into_bytes()))
+            }),
+            b"syslog.severity" => header.numbers.map(|n| {
+                ResolvedLogVal::Str(Cow::Owned((n.priority & 7).to_string().into_bytes()))
+            }),
+            b"syslog.version" => header
+                .numbers
+                .and_then(|n| n.version)
+                .map(|v| ResolvedLogVal::Str(Cow::Owned(v.to_string().into_bytes()))),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    if !log.fields.record.is_empty() {
+        let mut exact: Option<&'a [u8]> = None;
+        let mut nested: Option<(usize, &'a [u8])> = None;
+        for_each_attribute(log.fields.record, RECORD_ATTRIBUTES, |name, any| {
+            if name == field {
+                exact = Some(any);
+            } else if field.starts_with(name) && field.get(name.len()) == Some(&b'.') {
+                nested = Some((name.len() + 1, any));
+            }
+        });
+        if let Some(any) = exact {
+            return decode_any_value(any);
+        }
+        if let Some((at, any)) = nested {
+            return resolve_any_nested(any, &field[at..]);
+        }
+    }
+    None
+}
+
+fn decode_any_value(any: &[u8]) -> Option<ResolvedLogVal<'_>> {
+    let mut pos = 0usize;
+    while pos < any.len() {
+        let Ok((af, aw)) = read_tag(any, &mut pos) else {
+            break;
+        };
+        match (af, aw) {
+            (1, 2) => {
+                let s = read_len_delimited(any, &mut pos).ok()?;
+                return Some(ResolvedLogVal::Str(Cow::Borrowed(s)));
+            }
+            (2, 0) => {
+                let b = read_varint(any, &mut pos).ok()?;
+                return Some(ResolvedLogVal::Bool(b != 0));
+            }
+            (3, 0) => {
+                let i = read_varint(any, &mut pos).ok()?;
+                return Some(ResolvedLogVal::Int(i.cast_signed()));
+            }
+            (4, 1) => {
+                let bits = read_fixed64(any, &mut pos).ok()?;
+                return Some(ResolvedLogVal::Float(f64::from_bits(bits)));
+            }
+            (5..=7, 2) => return Some(ResolvedLogVal::Str(value_text(any))),
+            _ if skip_field(any, &mut pos, aw).is_ok() => {}
+            _ => break,
+        }
+    }
+    None
+}
+
+fn resolve_any_nested(any: &[u8], path: &[u8]) -> Option<ResolvedLogVal<'static>> {
+    let mut pos = 0usize;
+    let mut is_container = false;
+    while pos < any.len() {
+        let Ok((af, aw)) = read_tag(any, &mut pos) else {
+            break;
+        };
+        if matches!((af, aw), (5 | 6, 2)) {
+            is_container = true;
+            break;
+        }
+        if skip_field(any, &mut pos, aw).is_err() {
+            break;
+        }
+    }
+    if !is_container {
+        return None;
+    }
+    let json = value_text(any);
+    let path = std::str::from_utf8(path).ok()?;
+    let value = resolve_json_raw(&json, path)?;
+    let text = std::str::from_utf8(value).ok()?;
+    Some(match value.first()? {
+        b'"' => ResolvedLogVal::Str(Cow::Owned(
+            value.strip_prefix(b"\"")?.strip_suffix(b"\"")?.to_vec(),
+        )),
+        b't' => ResolvedLogVal::Bool(true),
+        b'f' => ResolvedLogVal::Bool(false),
+        b'n' => ResolvedLogVal::Null,
+        b'{' | b'[' => ResolvedLogVal::Str(Cow::Owned(value.to_vec())),
+        _ => match text.parse() {
+            Ok(number) => ResolvedLogVal::Int(number),
+            Err(_) => ResolvedLogVal::Float(text.parse().ok()?),
+        },
+    })
+}
+
+fn log_has_inside(fields: &LogFields<'_>, prefix: &[u8]) -> bool {
+    if let Some((tape, ev)) = fields.tape
+        && tape.has_inside(ev, prefix)
+    {
+        return true;
+    }
+    if fields.own.iter().any(|(name, _)| is_inside(name, prefix))
+        || fields.list.iter().any(|(name, _)| is_inside(name, prefix))
+    {
+        return true;
+    }
+    if let Some(header) = fields.syslog
+        && prefix == b"syslog"
+        && header.numbers.is_some()
+    {
+        return true;
+    }
+    let mut found = false;
+    for_each_attribute(fields.record, RECORD_ATTRIBUTES, |name, _| {
+        found |= is_inside(name, prefix);
+    });
+    found
+}
+
+fn load_log_fields_into_tape(fields: &LogFields<'_>, tape: &mut EventTape, ev: usize) {
+    for (name, text) in fields.own {
+        let _ = tape.set_str(ev, name, text.as_bytes());
+    }
+    for (name, text) in fields.list {
+        let _ = tape.set_str(ev, name, text);
+    }
+    if let Some(header) = fields.syslog {
+        header.for_each(|name, value| {
+            let _ = tape.set_str(ev, name, &value.text());
+        });
+    }
+    if !fields.record.is_empty() {
+        crate::server::load_otlp_log_attrs_into_tape(fields.record, tape, ev, None);
+    }
+    if let Some((src_tape, src_ev)) = fields.tape {
+        for (name, value) in src_tape.iter_fields(src_ev) {
+            match value {
+                FieldValue::Null if fields.tape_replaces => {
+                    let _ = tape.drop_field(ev, name);
+                }
+                FieldValue::Null => {
+                    let _ = tape.set_field(ev, name, FieldValue::Null);
+                }
+                FieldValue::Str(r) => {
+                    let _ = tape.set_str(ev, name, src_tape.slice(r));
+                }
+                FieldValue::Json(r) => {
+                    let vr = tape.push_bytes(src_tape.slice(r));
+                    let _ = tape.set_field(ev, name, FieldValue::Json(vr));
+                }
+                FieldValue::Int(v) => {
+                    let _ = tape.set_field(ev, name, FieldValue::Int(v));
+                }
+                FieldValue::Float(v) => {
+                    let _ = tape.set_field(ev, name, FieldValue::Float(v));
+                }
+                FieldValue::Bool(v) => {
+                    let _ = tape.set_field(ev, name, FieldValue::Bool(v));
+                }
+            }
+        }
     }
 }
 

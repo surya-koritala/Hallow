@@ -757,6 +757,14 @@
           "default": 13,
           "description": "Logs with at least this OTLP severity are always new (13 = warnings and errors, 17 = errors). 0 = the level does not matter."
         },
+        "always_send": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Logs that one of these filters takes are always sent, also when nothing about them is new. The filters are written like those of [[pipelines.routes]], such as 'service == \"payments\"'."
+        },
         "quiet_after": {
           "$ref": "#/$defs/HumanDuration",
           "default": "10m",

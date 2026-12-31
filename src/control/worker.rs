@@ -10,6 +10,7 @@ use crate::destinations::push_json_str;
 use crate::log_types::LogTypesReport;
 use crate::obslog::log_event;
 use crate::patterns::PatternsReport;
+use crate::pii::PiiByKind;
 use crate::tls::{HallowHttpClient, build_http_client, read_body};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
@@ -133,6 +134,7 @@ pub struct WorkerHeartbeat {
     pub unrouted: u64,
     pub traces_dropped: u64,
     pub pii_redactions: u64,
+    pub pii_by_kind: PiiByKind,
     pub dest_events_sent: u64,
     pub dest_failures: u64,
     pub dest_dlq_written: u64,

@@ -117,7 +117,7 @@ use crate::patterns::{LogOf, Patterns, Seen, Session};
 use crate::pii::{
     DirectBodyMask, DirectFieldMask, MaskOut, PiiCache, PiiFirewall, RedactOutcome, match_email_at,
 };
-use crate::pipeline::{PipelineEngine, PipelineVmState, Uses};
+use crate::pipeline::{AlwaysSendFilters, PipelineEngine, PipelineVmState, Uses};
 use crate::server::{RuntimeMetrics, append_otlp_attr_kv, load_otlp_log_attrs_into_tape};
 use crate::sources::elastic::service_of_index;
 use crate::sources::records::{Attributes, is_severity};
@@ -387,6 +387,12 @@ pub fn evaluate_direct_path_eligibility(cfg: &HallowConfig) -> DirectPathDecisio
     }
     if cfg.pipelines.enabled && !cfg.pipelines.routes.is_empty() && cfg.pipelines.keeps_state() {
         return DirectPathDecision::Fallback("pipeline_keeps_state");
+    }
+    if cfg.only_new_from().is_some()
+        && !cfg.logs.always_send.is_empty()
+        && !AlwaysSendFilters::is_direct_eligible(&cfg.logs.always_send)
+    {
+        return DirectPathDecision::Fallback("always_send_filter");
     }
     // (`[hot_export]` and the archive get all logs, whatever the destinations are)
     let without_destinations = |reason| {
@@ -1064,6 +1070,10 @@ impl DirectRoutingPlan {
         self.targets.get(idx).and_then(Option::as_ref)
     }
 
+    fn asks_for_new(&self) -> bool {
+        self.routes.iter().any(|r| r.only_new)
+    }
+
     /// Where a log of `service` goes that rules sent to `outputs`.
     fn find_places(&self, service: &str, outputs: u64, places: &mut Places) {
         places.all.clear();
@@ -1369,6 +1379,11 @@ impl DirectLogState {
     /// Whether more than the time, severity, service and text of a log is of use.
     pub(crate) fn wants_fields(&self) -> bool {
         self.pipelines.is_some()
+            || (self
+                .plan
+                .as_ref()
+                .is_some_and(DirectRoutingPlan::asks_for_new)
+                && self.patterns.always_send_reads_fields())
             || self.plan.as_ref().is_some_and(|plan| {
                 let mut targets = plan.targets.iter().flatten();
                 targets.any(DirectDestTarget::wants_fields)
@@ -8669,9 +8684,14 @@ impl DirectBatchSession {
         let news = self
             .news
             .get_or_insert_with(|| Session::new(&state.patterns, always_from, refusable));
+        let ts_ns = match rec.timestamp_ns {
+            0 => fields.observed_ns,
+            time => time,
+        };
         let seen = news.see(&LogOf {
             service: rec.service_name,
             severity: rec.severity_number,
+            timestamp_ns: ts_ns,
             text: body.text,
             fields,
             outputs: self.outputs,
@@ -12277,6 +12297,111 @@ final_route = true
             }
         }
         assert!(sent_by_all > 1000 && held_back_by_all > 1000 && typed > 100);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn only_new_always_send_works_on_direct_path_and_with_log_types() {
+        async fn run_direct(
+            cfg: &HallowConfig,
+            records: &[(&[u8], &[u8])],
+        ) -> (LogCounts, usize) {
+            let pii = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let state = state_for(cfg, pii, Arc::clone(&router), None);
+            assert!(state.is_active());
+            let mut sess = DirectBatchSession::new(&state);
+            let mut ready = Vec::new();
+            let fields = LogFields::default();
+            for (idx, &(svc, body)) in records.iter().enumerate() {
+                let rec = DirectLogRecord {
+                    timestamp_ns: 1_767_225_600_000_000_000 + idx as u64,
+                    severity_number: 9,
+                    severity_text: b"INFO",
+                    service_name: svc,
+                    body,
+                };
+                sess.push_record(&rec, &fields, &state, &mut ready);
+            }
+            let counts = sess.flush_all(&state, &mut ready);
+            let emitted: usize = ready.iter().map(|b| b.batch.event_count).sum();
+            router.shutdown().await;
+            (counts, emitted)
+        }
+
+        let base_cfg = |log_types: bool, always_send: Vec<String>| {
+            let mut cfg = minimal_eligible_config();
+            cfg.destinations.routes = vec![DestinationRouteConfig {
+                targets: vec!["http_out".to_owned()],
+                only_new: true,
+                ..Default::default()
+            }];
+            cfg.logs.always_send = always_send;
+            if log_types {
+                cfg.log_types.enabled = true;
+                cfg.log_types.allow = vec!["nginx".to_owned()];
+            }
+            cfg
+        };
+
+        // 1. Eligibility: cheap filters stay on direct path, computed filters fall back.
+        let cheap = base_cfg(false, vec![r#"service == "payments""#.to_owned()]);
+        assert_eq!(
+            evaluate_direct_path_eligibility(&cheap),
+            DirectPathDecision::Active
+        );
+        let computed = base_cfg(false, vec![r#"lower(service) == "payments""#.to_owned()]);
+        assert_eq!(
+            evaluate_direct_path_eligibility(&computed),
+            DirectPathDecision::Fallback("always_send_filter")
+        );
+        let mut no_only_new = computed;
+        no_only_new.destinations.routes.clear();
+        assert_eq!(
+            evaluate_direct_path_eligibility(&no_only_new),
+            DirectPathDecision::Active
+        );
+
+        // 2. Direct path without log types: held back without always_send, sent with it.
+        let mut plain = Vec::new();
+        for _ in 0..5 {
+            plain.push((b"payments".as_slice(), b"charged order 1".as_slice()));
+            plain.push((b"other".as_slice(), b"charged order 1".as_slice()));
+        }
+        let (c_off, e_off) = run_direct(&base_cfg(false, Vec::new()), &plain).await;
+        assert_eq!((c_off.sent, c_off.held_back, e_off), (10, 8, 2));
+
+        let (c_on, e_on) = run_direct(
+            &base_cfg(false, vec![r#"service == "payments""#.to_owned()]),
+            &plain,
+        )
+        .await;
+        assert_eq!((c_on.sent, c_on.held_back, e_on), (10, 4, 6));
+
+        // 3. Direct path WITH log types on: held back without always_send, sent with it
+        //    (matching both an extracted log_types field and a plain service filter).
+        let nginx_line = br#"10.0.0.1 - - [12/Apr/2026:10:00:00 +0000] "GET /ok HTTP/1.1" 200 65 "-" "curl/8.9""#;
+        let mut typed = Vec::new();
+        for _ in 0..5 {
+            typed.push((b"nginx".as_slice(), nginx_line.as_slice()));
+            typed.push((b"payments".as_slice(), b"charged order 1".as_slice()));
+            typed.push((b"other".as_slice(), b"charged order 1".as_slice()));
+        }
+        let (typed_off, out_off) = run_direct(&base_cfg(true, Vec::new()), &typed).await;
+        assert_eq!((typed_off.sent, typed_off.held_back, out_off), (15, 12, 3));
+
+        let (typed_on, out_on) = run_direct(
+            &base_cfg(
+                true,
+                vec![
+                    r#"http.status_code == 200 && hallow.log_type == "nginx""#.to_owned(),
+                    r#"service == "payments""#.to_owned(),
+                ],
+            ),
+            &typed,
+        )
+        .await;
+        assert_eq!((typed_on.sent, typed_on.held_back, out_on), (15, 4, 11));
     }
 
     /// The standard path compares logs after all of their fields are masked, so there the patterns

@@ -213,6 +213,11 @@ export function ReferencePage() {
           Hallow only holds logs back while the full copy takes them. For the first seconds after a start, and when the
           storage is down, it sends everything.
         </p>
+        <p>
+          To keep some logs from ever being held back, list filters under <code>always_send</code> in{' '}
+          <code>[logs]</code>. Each entry uses the same filter language as <code>[[pipelines.routes]]</code>, and a log
+          that matches any of them is always sent even when nothing about it is new.
+        </p>
         <CodeBlock code={REF_ONLY_NEW_TOML} lang="toml" label="Send only what is new, and keep everything" />
       </section>
 
@@ -763,7 +768,7 @@ export function ReferencePage() {
         <h2>Sign-In, Teams &amp; Company Login</h2>
         <p>
           The first start of <code>hallow leader</code> makes the account <code>admin</code> and prints its password.
-          Under <strong>People and keys</strong> in the console, add people and give each one a role and the worker groups they
+          Under <strong>Settings</strong>, <strong>People</strong> in the console, add people and give each one a role and the worker groups they
           see, and make keys for machines and scripts. A machine puts its key in <code>[control_plane] auth_token_env</code>;
           that key can report in and fetch settings, and nothing else. <code>--reset-admin</code> gives <code>admin</code> a
           new password.
@@ -806,7 +811,7 @@ export function ReferencePage() {
           wrong, search the archive, watch live logs, find what costs most, try rules, and plan and make a change.
         </p>
         <p>
-          Under <strong>People and keys</strong>, press <strong>Add a key</strong> and give the settings it shows to your
+          Under <strong>Settings</strong>, <strong>Keys</strong>, press <strong>Add a key</strong> and give the settings it shows to your
           assistant. The key decides what the assistant sees and may do: <code>viewer</code> only looks,{' '}
           <code>operator</code> can also send stored logs, <code>editor</code> can also change settings. Start with a
           viewer. Everything that changes something is in the change log. On a machine without a leader, the key is its{' '}

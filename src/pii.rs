@@ -29,7 +29,7 @@ use memchr::{memchr, memchr_iter, memchr2, memrchr};
 use regex_automata::Input;
 use regex_automata::meta::{Cache as MetaCache, Regex as MetaRegex};
 use ring::digest;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::ops::Range;
@@ -170,6 +170,78 @@ impl fmt::Display for PiiError {
 
 impl std::error::Error for PiiError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum PiiKind {
+    Email = 0,
+    CreditCard = 1,
+    Ssn = 2,
+    Jwt = 3,
+    AwsKey = 4,
+    GcpKey = 5,
+    GithubToken = 6,
+    Ipv4 = 7,
+    Phone = 8,
+    Custom = 9,
+}
+
+impl PiiKind {
+    const COUNT: usize = 10;
+}
+
+/// Count of hidden personal values, broken down by detector kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PiiByKind {
+    pub email: u64,
+    pub credit_card: u64,
+    pub ssn: u64,
+    pub jwt: u64,
+    pub aws_key: u64,
+    pub gcp_key: u64,
+    pub github_token: u64,
+    pub ipv4: u64,
+    pub phone: u64,
+    pub custom: u64,
+}
+
+impl PiiByKind {
+    /// Add another breakdown to this one, saturating at `u64::MAX`.
+    #[must_use]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            email: self.email.saturating_add(other.email),
+            credit_card: self.credit_card.saturating_add(other.credit_card),
+            ssn: self.ssn.saturating_add(other.ssn),
+            jwt: self.jwt.saturating_add(other.jwt),
+            aws_key: self.aws_key.saturating_add(other.aws_key),
+            gcp_key: self.gcp_key.saturating_add(other.gcp_key),
+            github_token: self.github_token.saturating_add(other.github_token),
+            ipv4: self.ipv4.saturating_add(other.ipv4),
+            phone: self.phone.saturating_add(other.phone),
+            custom: self.custom.saturating_add(other.custom),
+        }
+    }
+
+    /// Render as a compact JSON object.
+    #[must_use]
+    pub fn to_json(self) -> String {
+        format!(
+            "{{\"email\":{},\"credit_card\":{},\"ssn\":{},\"jwt\":{},\"aws_key\":{},\"gcp_key\":{},\"github_token\":{},\"ipv4\":{},\"phone\":{},\"custom\":{}}}",
+            self.email,
+            self.credit_card,
+            self.ssn,
+            self.jwt,
+            self.aws_key,
+            self.gcp_key,
+            self.github_token,
+            self.ipv4,
+            self.phone,
+            self.custom,
+        )
+    }
+}
+
 /// Lock-free runtime counters published by `/metrics`.
 #[derive(Debug, Default)]
 pub struct PiiMetrics {
@@ -178,9 +250,28 @@ pub struct PiiMetrics {
     pub redactions_total: AtomicU64,
     pub fields_dropped: AtomicU64,
     pub depth_limit_redactions: AtomicU64,
+    by_kind: [AtomicU64; PiiKind::COUNT],
 }
 
 impl PiiMetrics {
+    /// Snapshot of hidden personal values by kind.
+    #[must_use]
+    pub fn by_kind(&self) -> PiiByKind {
+        let load = |kind: PiiKind| self.by_kind[kind as usize].load(Ordering::Relaxed);
+        PiiByKind {
+            email: load(PiiKind::Email),
+            credit_card: load(PiiKind::CreditCard),
+            ssn: load(PiiKind::Ssn),
+            jwt: load(PiiKind::Jwt),
+            aws_key: load(PiiKind::AwsKey),
+            gcp_key: load(PiiKind::GcpKey),
+            github_token: load(PiiKind::GithubToken),
+            ipv4: load(PiiKind::Ipv4),
+            phone: load(PiiKind::Phone),
+            custom: load(PiiKind::Custom),
+        }
+    }
+
     /// Render PII firewall metrics in Prometheus text exposition format.
     pub fn render_prometheus(&self, out: &mut String) {
         let _ = writeln!(
@@ -226,6 +317,7 @@ enum PostValidator {
 #[derive(Debug, Clone)]
 struct CompiledRule {
     name: String,
+    kind: PiiKind,
     action: PiiAction,
     replacement: Vec<u8>,
     keep_last: usize,
@@ -237,6 +329,7 @@ struct CompiledRule {
 impl CompiledRule {
     fn new(
         name: &str,
+        kind: PiiKind,
         action: PiiAction,
         replacement: &[u8],
         keep_last: usize,
@@ -244,6 +337,7 @@ impl CompiledRule {
     ) -> Self {
         Self {
             name: name.to_owned(),
+            kind,
             action,
             replacement: replacement.to_vec(),
             keep_last,
@@ -281,12 +375,13 @@ impl PiiCache {
         self.tally.fields += u64::from(!input.is_empty());
     }
 
-    /// Add batched counts from the direct fast path.
+    /// Add batched counts from the direct fast path (which only runs in email-only mode).
     #[inline]
     pub(crate) fn add_fast_counts(&mut self, events: u64, fields: u64, redactions: u64) {
         self.tally.events += events;
         self.tally.fields += fields;
         self.tally.redactions += redactions;
+        self.tally.by_kind[PiiKind::Email as usize] += redactions;
     }
 
     /// Count clean fields that skipped full regex scanning (e.g. cached headers or clean body subslices).
@@ -380,6 +475,7 @@ struct PiiTally {
     fields: u64,
     redactions: u64,
     dropped: u64,
+    by_kind: [u64; PiiKind::COUNT],
 }
 
 impl PiiTally {
@@ -705,6 +801,7 @@ impl PiiFirewall {
                 };
                 rules.push(CompiledRule::new(
                     &custom.name,
+                    PiiKind::Custom,
                     custom.action,
                     &repl,
                     custom.keep_last,
@@ -872,7 +969,7 @@ impl PiiFirewall {
     ) -> RedactOutcome<'a> {
         cache.tally.events += 1;
         cache.tally.fields += u64::from(!input.is_empty());
-        let res = self.redact_uncounted(input, out, &mut cache.scan);
+        let res = self.redact_uncounted(input, out, &mut cache.scan, &mut cache.tally.by_kind);
         cache.tally.count(&res);
         res
     }
@@ -892,7 +989,7 @@ impl PiiFirewall {
             return Some(Cow::Borrowed(value));
         }
         let mut masked = Vec::new();
-        let res = self.redact_uncounted(value, &mut masked, &mut cache.scan);
+        let res = self.redact_uncounted(value, &mut masked, &mut cache.scan, &mut cache.tally.by_kind);
         cache.tally.count(&res);
         match res {
             RedactOutcome::Clean(text) => {
@@ -1025,6 +1122,11 @@ impl PiiFirewall {
                 total.fetch_add(n, Ordering::Relaxed);
             }
         }
+        for (total, n) in self.metrics.by_kind.iter().zip(t.by_kind) {
+            if n > 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
     }
 
     fn redact_prefiltered<'a>(
@@ -1033,8 +1135,8 @@ impl PiiFirewall {
         out: &mut Vec<u8>,
         scan: &mut Scan,
     ) -> RedactOutcome<'a> {
-        let res = self.redact_uncounted(input, out, scan);
         let mut tally = PiiTally::default();
+        let res = self.redact_uncounted(input, out, scan, &mut tally.by_kind);
         tally.count(&res);
         self.add_counts(tally);
         res
@@ -1045,13 +1147,14 @@ impl PiiFirewall {
         input: &'a [u8],
         out: &mut O,
         scan: &mut Scan,
+        by_kind: &mut [u64; PiiKind::COUNT],
     ) -> RedactOutcome<'a> {
         if !self.enabled || input.is_empty() {
             return RedactOutcome::Clean(Cow::Borrowed(input));
         }
         let only_builtin = self.has_only_builtin();
         let has_web = if self.is_email_only() {
-            if let Some(res) = self.redact_email_only(input, out, None) {
+            if let Some(res) = self.redact_email_only(input, out, None, by_kind) {
                 return res;
             }
             true
@@ -1062,7 +1165,7 @@ impl PiiFirewall {
         if only_builtin && scan.windows.is_empty() {
             return RedactOutcome::Clean(Cow::Borrowed(input));
         }
-        self.redact_matches(input, out, scan)
+        self.redact_matches(input, out, scan, by_kind)
     }
 
     /// Fast path when only built-in e-mail detection is on. Returns `None` after rewinding `out`
@@ -1072,6 +1175,7 @@ impl PiiFirewall {
         input: &'a [u8],
         out: &mut O,
         mut record_windows: Option<&mut Vec<Window>>,
+        by_kind: &mut [u64; PiiKind::COUNT],
     ) -> Option<RedactOutcome<'a>> {
         if let Some(w) = record_windows.as_deref_mut() {
             w.clear();
@@ -1107,6 +1211,7 @@ impl PiiFirewall {
             }
             if let Some((start, end)) = match_email_at(input, cursor, at) {
                 if rule.action == PiiAction::DropField {
+                    by_kind[rule.kind as usize] += 1;
                     return Some(RedactOutcome::DropField);
                 }
                 if match_count == 0 {
@@ -1129,6 +1234,7 @@ impl PiiFirewall {
         if match_count == 0 {
             Some(RedactOutcome::Clean(Cow::Borrowed(input)))
         } else {
+            by_kind[rule.kind as usize] += match_count as u64;
             out.keep(input, last_copied..input.len());
             Some(RedactOutcome::Redacted {
                 matches: match_count,
@@ -1144,6 +1250,7 @@ impl PiiFirewall {
         input: &'a [u8],
         out: &mut O,
         scan: &mut Scan,
+        by_kind: &mut [u64; PiiKind::COUNT],
     ) -> RedactOutcome<'a> {
         let Scan {
             caches,
@@ -1154,6 +1261,7 @@ impl PiiFirewall {
         let mut cursor = 0usize;
         let mut last_copied = 0usize;
         let mut match_count = 0usize;
+        let mut found = [0u64; PiiKind::COUNT];
 
         next.clear();
         next.resize(
@@ -1191,6 +1299,7 @@ impl PiiFirewall {
 
             if valid {
                 if rule.action == PiiAction::DropField {
+                    by_kind[rule.kind as usize] += 1;
                     return RedactOutcome::DropField;
                 }
                 if match_count == 0 {
@@ -1200,6 +1309,7 @@ impl PiiFirewall {
                 out.mask(rule.plain, |o| self.emit_redacted(rule, matched, o));
                 last_copied = end;
                 match_count += 1;
+                found[rule.kind as usize] += 1;
             }
             cursor = if end > cursor { end } else { cursor + 1 };
             find_next(next, cursor, false);
@@ -1208,6 +1318,9 @@ impl PiiFirewall {
         if match_count == 0 {
             RedactOutcome::Clean(Cow::Borrowed(input))
         } else {
+            for (dst, n) in by_kind.iter_mut().zip(found) {
+                *dst += n;
+            }
             out.keep(input, last_copied..input.len());
             RedactOutcome::Redacted {
                 matches: match_count,
@@ -1273,14 +1386,17 @@ impl PiiFirewall {
         body: &'a [u8],
         out: &mut O,
         scan: &mut Scan,
+        by_kind: &mut [u64; PiiKind::COUNT],
     ) -> (RedactOutcome<'a>, bool) {
         if self.is_email_only() {
-            if let Some(res) = self.redact_email_only(body, out, Some(&mut scan.body_windows)) {
+            if let Some(res) =
+                self.redact_email_only(body, out, Some(&mut scan.body_windows), by_kind)
+            {
                 let complete = !matches!(res, RedactOutcome::DropField);
                 return (res, complete);
             }
             collect_trigger_windows(body, &self.triggers, true, &mut scan.windows);
-            let res = self.redact_matches(body, out, scan);
+            let res = self.redact_matches(body, out, scan, by_kind);
             std::mem::swap(&mut scan.windows, &mut scan.body_windows);
             return (res, true);
         }
@@ -1290,7 +1406,7 @@ impl PiiFirewall {
             scan.body_windows.clear();
             return (RedactOutcome::Clean(Cow::Borrowed(body)), true);
         }
-        let res = self.redact_matches(body, out, scan);
+        let res = self.redact_matches(body, out, scan, by_kind);
         std::mem::swap(&mut scan.windows, &mut scan.body_windows);
         (res, true)
     }
@@ -1320,9 +1436,12 @@ impl PiiFirewall {
             return (DirectBodyMask::Clean, true);
         }
         let (res, complete) = if self.has_only_builtin() {
-            self.redact_body_recording_windows(body, out, &mut cache.scan)
+            self.redact_body_recording_windows(body, out, &mut cache.scan, &mut cache.tally.by_kind)
         } else {
-            (self.redact_uncounted(body, out, &mut cache.scan), false)
+            (
+                self.redact_uncounted(body, out, &mut cache.scan, &mut cache.tally.by_kind),
+                false,
+            )
         };
         cache.tally.count(&res);
         let outcome = match res {
@@ -1369,7 +1488,8 @@ impl PiiFirewall {
         if cache.clean.has(value) {
             return DirectFieldMask::Clean;
         }
-        let res = self.redact_uncounted(value, &mut cache.scratch, &mut cache.scan);
+        let res =
+            self.redact_uncounted(value, &mut cache.scratch, &mut cache.scan, &mut cache.tally.by_kind);
         cache.tally.count(&res);
         match res {
             RedactOutcome::Clean(_) => {
@@ -1462,9 +1582,12 @@ impl PiiFirewall {
             let outcome = {
                 let body = tape.slice(orig_body);
                 let (res, complete) = if only_builtin {
-                    self.redact_body_recording_windows(body, scratch, scan)
+                    self.redact_body_recording_windows(body, scratch, scan, &mut tally.by_kind)
                 } else {
-                    (self.redact_uncounted(body, scratch, scan), false)
+                    (
+                        self.redact_uncounted(body, scratch, scan, &mut tally.by_kind),
+                        false,
+                    )
                 };
                 body_windows_ready = complete;
                 tally.count(&res);
@@ -1544,7 +1667,7 @@ impl PiiFirewall {
             }
 
             let action = {
-                let res = self.redact_uncounted(value, scratch, scan);
+                let res = self.redact_uncounted(value, scratch, scan, &mut tally.by_kind);
                 tally.count(&res);
                 match res {
                     RedactOutcome::Clean(_) => {
@@ -2096,10 +2219,11 @@ fn collect_builtin_pii_rules(
     patterns: &mut Vec<String>,
     rules: &mut Vec<CompiledRule>,
 ) {
-    let builtins: [(bool, &str, &str, &str, PostValidator); 10] = [
+    let builtins: [(bool, &str, PiiKind, &str, &str, PostValidator); 10] = [
         (
             cfg.detect_ssn,
             "ssn",
+            PiiKind::Ssn,
             r"\b\d{3}-\d{2}-\d{4}\b",
             "[REDACTED:SSN]",
             PostValidator::Ssn,
@@ -2107,6 +2231,7 @@ fn collect_builtin_pii_rules(
         (
             cfg.detect_credit_card,
             "credit_card",
+            PiiKind::CreditCard,
             r"\b(?:[3-6]\d{3}[ -]?\d{4}[ -]?\d{4}[ -]?\d{1,7}|3[47]\d{2}[ -]?\d{6}[ -]?\d{5})\b",
             "[REDACTED:CC]",
             PostValidator::CreditCardLuhn,
@@ -2114,6 +2239,7 @@ fn collect_builtin_pii_rules(
         (
             cfg.detect_jwt,
             "jwt",
+            PiiKind::Jwt,
             r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
             "[REDACTED:JWT]",
             PostValidator::None,
@@ -2121,6 +2247,7 @@ fn collect_builtin_pii_rules(
         (
             cfg.detect_aws_key,
             "aws_key",
+            PiiKind::AwsKey,
             r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b",
             "[REDACTED:AWS_KEY]",
             PostValidator::None,
@@ -2128,6 +2255,7 @@ fn collect_builtin_pii_rules(
         (
             cfg.detect_gcp_key,
             "gcp_key",
+            PiiKind::GcpKey,
             r"\bAIza[0-9A-Za-z_-]{35}\b",
             "[REDACTED:GCP_KEY]",
             PostValidator::None,
@@ -2135,6 +2263,7 @@ fn collect_builtin_pii_rules(
         (
             cfg.detect_github_token,
             "github_token",
+            PiiKind::GithubToken,
             r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b",
             "[REDACTED:GITHUB_TOKEN]",
             PostValidator::None,
@@ -2142,6 +2271,7 @@ fn collect_builtin_pii_rules(
         (
             cfg.detect_email,
             "email",
+            PiiKind::Email,
             r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b",
             "[REDACTED:EMAIL]",
             PostValidator::None,
@@ -2149,6 +2279,7 @@ fn collect_builtin_pii_rules(
         (
             cfg.detect_ipv4,
             "ipv4",
+            PiiKind::Ipv4,
             r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b",
             "[REDACTED:IP]",
             PostValidator::None,
@@ -2156,6 +2287,7 @@ fn collect_builtin_pii_rules(
         (
             cfg.detect_phone,
             "phone",
+            PiiKind::Phone,
             r"\b(?:\+?1[-.\s])?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b",
             "[REDACTED:PHONE]",
             PostValidator::None,
@@ -2163,17 +2295,19 @@ fn collect_builtin_pii_rules(
         (
             cfg.detect_email,
             "email",
+            PiiKind::Email,
             r"\b[A-Za-z0-9._%+-]+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b",
             "[REDACTED:EMAIL]",
             PostValidator::None,
         ),
     ];
 
-    for (on, name, pat, repl, validator) in builtins {
+    for (on, name, kind, pat, repl, validator) in builtins {
         if on {
             patterns.push(pat.to_owned());
             rules.push(CompiledRule::new(
                 name,
+                kind,
                 cfg.default_action,
                 repl.as_bytes(),
                 cfg.mask_keep_last,
@@ -4687,12 +4821,18 @@ mod tests {
             let mut dropped = 0u64;
             let mut scratch = Vec::new();
             let mut scan = Scan::default();
+            let mut by_kind = [0u64; PiiKind::COUNT];
 
             let ev = *tape.event(ev_idx).unwrap();
             if !ev.body.is_empty() && !ev.masks_body_late {
                 fields += 1;
                 let outcome = {
-                    let res = fw.redact_uncounted(tape.slice(ev.body), &mut scratch, &mut scan);
+                    let res = fw.redact_uncounted(
+                        tape.slice(ev.body),
+                        &mut scratch,
+                        &mut scan,
+                        &mut by_kind,
+                    );
                     match res {
                         RedactOutcome::Clean(_) => 0,
                         RedactOutcome::Redacted { matches } => {
@@ -4733,7 +4873,7 @@ mod tests {
                 }
                 fields += 1;
                 let action = {
-                    let res = fw.redact_uncounted(value, &mut scratch, &mut scan);
+                    let res = fw.redact_uncounted(value, &mut scratch, &mut scan, &mut by_kind);
                     match res {
                         RedactOutcome::Clean(_) => 0,
                         RedactOutcome::Redacted { matches } => {
@@ -4907,5 +5047,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pii_by_kind_counts_all_builtin_and_custom_rules() {
+        let mut cfg = PiiConfig {
+            enabled: true,
+            detect_ipv4: true,
+            detect_phone: true,
+            ..Default::default()
+        };
+        cfg.custom_rules.push(CustomPiiRule {
+            name: "cust_a".to_owned(),
+            pattern: r"\bCUST-\d{4}\b".to_owned(),
+            ..Default::default()
+        });
+        cfg.custom_rules.push(CustomPiiRule {
+            name: "cust_b".to_owned(),
+            pattern: r"\bACCT-\d{4}\b".to_owned(),
+            ..Default::default()
+        });
+        let fw = PiiFirewall::compile(&cfg).unwrap();
+        let mut cache = fw.new_cache();
+        let mut out = Vec::new();
+
+        // Clean text leaves every counter at zero.
+        let _ = fw.redact_slice_cached(b"plain text with nothing personal", &mut cache);
+        assert_eq!(fw.metrics().by_kind(), PiiByKind::default());
+
+        let samples: &[&[u8]] = &[
+            b"mail=alice@example.com web=bob%40example.org",
+            b"card=4111111111111111",
+            b"ssn=123-45-6789",
+            b"jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+            b"aws=AKIAIOSFODNN7EXAMPLE",
+            b"gcp=AIzaSyA1234567890abcdefghijklmnopqrstuv",
+            b"gh=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            b"ip=192.168.1.10",
+            b"phone=555-123-4567",
+            b"own=CUST-1234 and ACCT-5678",
+        ];
+        for sample in samples {
+            let _ = fw.mask_body(sample, &mut cache, &mut out);
+        }
+        fw.flush_tally(&mut cache);
+
+        let expected = PiiByKind {
+            email: 2,
+            credit_card: 1,
+            ssn: 1,
+            jwt: 1,
+            aws_key: 1,
+            gcp_key: 1,
+            github_token: 1,
+            ipv4: 1,
+            phone: 1,
+            custom: 2,
+        };
+        assert_eq!(fw.metrics().by_kind(), expected);
+        assert_eq!(fw.metrics().redactions_total.load(Ordering::Relaxed), 12);
+
+        // Email-only fast path and DropField both attribute to their kind.
+        let mut email_only = all_off_pii_config();
+        email_only.detect_email = true;
+        let email_fw = PiiFirewall::compile(&email_only).unwrap();
+        let mut email_cache = email_fw.new_cache();
+        email_cache.add_fast_counts(2, 2, 3);
+        email_fw.flush_tally(&mut email_cache);
+        assert_eq!(email_fw.metrics().by_kind().email, 3);
+
+        let parsed: PiiByKind = serde_json::from_str(&expected.to_json()).unwrap();
+        assert_eq!(parsed, expected);
+        let partial: PiiByKind = serde_json::from_str(r#"{"email":4}"#).unwrap();
+        assert_eq!(partial.email, 4);
+        assert_eq!(partial.custom, 0);
     }
 }

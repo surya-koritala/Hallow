@@ -315,7 +315,7 @@ export const SEARCH_INDEX: SearchEntry[] = [
     category: 'Reference',
     title: 'Send only what is new (only_new)',
     summary: 'Hold repeats back from the log tool you pay for, and keep every log in your own storage.',
-    keywords: 'only_new savings cost bill reduce noise repeats duplicate dedup pattern always_send_severity quiet_after cold_tap',
+    keywords: 'only_new savings cost bill reduce noise repeats duplicate dedup pattern always_send always_send_severity quiet_after cold_tap',
   },
   {
     id: 'ref-sidecar',

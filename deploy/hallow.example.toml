@@ -122,6 +122,8 @@ allowlist_keys = ["service.name", "env", "deployment.environment", "http.method"
 always_send_severity = 13
 # and logs that did not come for this long are new again.
 quiet_after = "10m"
+# Never hold these back, whatever they are. Written like the filter of a rule.
+# always_send = ['service == "payments"']
 max_templates = 4096
 similarity_threshold = 0.5
 max_children_per_node = 64

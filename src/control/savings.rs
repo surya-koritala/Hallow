@@ -87,6 +87,8 @@ pub struct SavingsReport {
     pub seconds: u64,
     pub logs: u64,
     pub bytes: u64,
+    /// Bytes of archive files that `[cold_tap]` stored in the same time.
+    pub archive_bytes: u64,
     /// All that comes in is stored too, also what a rule drops.
     pub archived: bool,
     pub destinations: Vec<Got>,
@@ -124,6 +126,7 @@ pub struct Kind {
 pub(crate) struct Counts {
     pub logs: u64,
     pub spans: u64,
+    pub archive_bytes: u64,
     /// The name of a destination, what was sent there, and what it did not get because it is like
     /// others before.
     pub to: Vec<(String, u64, u64)>,
@@ -168,6 +171,7 @@ impl Size {
 struct Hour {
     from_ms: u64,
     all: Size,
+    archive_bytes: u64,
     got: Vec<Size>,
 }
 
@@ -478,6 +482,7 @@ impl Learned {
             self.hours.push_back(Hour {
                 from_ms: now_ms,
                 all: Size::default(),
+                archive_bytes: 0,
                 got: vec![Size::default(); self.got.len()],
             });
             return;
@@ -513,9 +518,15 @@ impl Learned {
             self.kinds.retain(|_, kind| kind.logs > least);
         }
 
-        let Some(size) = self.all.of_one() else {
-            return;
+        let archived_bytes = if rules.archived {
+            grown(before.archive_bytes, now.archive_bytes)
+        } else {
+            0
         };
+        let size = self.all.of_one();
+        if size.is_none() && archived_bytes == 0 {
+            return;
+        }
         if self
             .hours
             .back()
@@ -524,6 +535,7 @@ impl Learned {
             self.hours.push_back(Hour {
                 from_ms: now_ms,
                 all: Size::default(),
+                archive_bytes: 0,
                 got: vec![Size::default(); self.got.len()],
             });
             if self.hours.len() > HOURS {
@@ -531,6 +543,10 @@ impl Learned {
             }
         }
         let Some(hour) = self.hours.back_mut() else {
+            return;
+        };
+        hour.archive_bytes = hour.archive_bytes.saturating_add(archived_bytes);
+        let Some(size) = size else {
             return;
         };
         hour.all.add(came, came * size);
@@ -554,9 +570,14 @@ impl Learned {
             return SavingsReport::default();
         };
         let whole = |n: f64| n.max(0.0).round() as u64;
-        let (mut all, mut got) = (Size::default(), vec![Size::default(); self.got.len()]);
+        let (mut all, mut archive_bytes, mut got) = (
+            Size::default(),
+            0u64,
+            vec![Size::default(); self.got.len()],
+        );
         for hour in &self.hours {
             all.add(hour.all.logs, hour.all.bytes);
+            archive_bytes = archive_bytes.saturating_add(hour.archive_bytes);
             for (sum, size) in got.iter_mut().zip(&hour.got) {
                 sum.add(size.logs, size.bytes);
             }
@@ -599,6 +620,7 @@ impl Learned {
             seconds: now_ms.saturating_sub(first.from_ms) / 1000,
             logs: whole(all.logs),
             bytes: whole(all.bytes),
+            archive_bytes: if rules.archived { archive_bytes } else { 0 },
             archived: rules.archived,
             destinations: destinations.collect(),
             kinds,
@@ -700,6 +722,7 @@ pub struct GroupSavings {
     pub seconds: u64,
     pub logs_a_day: u64,
     pub bytes_a_day: u64,
+    pub archive_bytes_a_day: u64,
     pub archived: bool,
     pub destinations: Vec<Got>,
     pub kinds: Vec<Kind>,
@@ -722,6 +745,9 @@ impl GroupSavings {
             out.seconds = out.seconds.max(report.seconds);
             out.logs_a_day += a_day(report.logs);
             out.bytes_a_day += a_day(report.bytes);
+            if report.archived {
+                out.archive_bytes_a_day += a_day(report.archive_bytes);
+            }
             out.archived &= report.archived;
             for got in &report.destinations {
                 let known = out.destinations.iter().position(|d| d.name == got.name);
@@ -971,6 +997,7 @@ price_per_million = 0.5
         let counts = |logs, sent, spans| Counts {
             logs,
             spans,
+            archive_bytes: 0,
             to: vec![("splunk".to_owned(), sent, 0)],
         };
         // Half of the logs are dropped, a quarter is for debugging.
@@ -1042,6 +1069,7 @@ price_per_million = 0.5
             seconds,
             logs: bytes / 100,
             bytes,
+            archive_bytes: if archived { bytes / 20 } else { 0 },
             archived,
             destinations: vec![Got {
                 name: "splunk".to_owned(),
@@ -1067,6 +1095,7 @@ price_per_million = 0.5
         let group = GroupSavings::of("web", &reports);
         assert_eq!((group.machines, group.seconds), (2, 7_200));
         assert_eq!((group.bytes_a_day, group.logs_a_day), (36_000_000, 360_000));
+        assert_eq!(group.archive_bytes_a_day, 1_800_000);
         assert_eq!(group.destinations[0].bytes, 18_000_000);
         assert_eq!(group.kinds.len(), 1);
         assert_eq!(group.kinds[0].to["splunk"], 3_600_000);
@@ -1088,5 +1117,90 @@ price_per_million = 0.5
         for bad in [r#"{"per_gb":-1}"#, r#"{"per_gb":1e9}"#, r#"{"per_gb":"2"}"#] {
             assert!(read(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn archive_bytes_a_day_tracks_cold_tap_and_accepts_old_heartbeats() {
+        let mut cfg = HallowConfig::from_toml_str(RULES).unwrap();
+        let logs = vec![log("shop", 9, "hello world")];
+        let start = 1_798_000_000_000;
+
+        // With [cold_tap] enabled: archive_bytes grows and scales to a day like bytes_a_day.
+        let savings = Savings::default();
+        let ask = || (cfg.clone(), Arc::default());
+        savings.learn(
+            &[],
+            Counts {
+                logs: 100,
+                spans: 0,
+                archive_bytes: 500,
+                to: vec![("splunk".to_owned(), 100, 0)],
+            },
+            start,
+            1,
+            ask,
+        );
+        savings.learn(
+            &logs,
+            Counts {
+                logs: 1_100,
+                spans: 0,
+                archive_bytes: 2_500,
+                to: vec![("splunk".to_owned(), 1_100, 0)],
+            },
+            start + 3_600_000,
+            1,
+            || unreachable!(),
+        );
+        let report = savings.lock().report(start + 3_600_000);
+        assert!(report.archived);
+        assert_eq!(report.archive_bytes, 2_000);
+        let group = GroupSavings::of("prod", &[report]);
+        assert_eq!(group.archive_bytes_a_day, 2_000 * 24);
+        let json: serde_json::Value = serde_json::from_str(&savings_json(&[group])).unwrap();
+        assert_eq!(json["groups"][0]["archive_bytes_a_day"], 48_000);
+
+        // When [cold_tap] is off: archive_bytes_a_day is 0 even if counter is non-zero.
+        cfg.cold_tap.enabled = false;
+        let off = Savings::default();
+        off.learn(
+            &[],
+            Counts {
+                logs: 10,
+                spans: 0,
+                archive_bytes: 100,
+                to: vec![("splunk".to_owned(), 10, 0)],
+            },
+            start,
+            1,
+            || (cfg.clone(), Arc::default()),
+        );
+        off.learn(
+            &logs,
+            Counts {
+                logs: 110,
+                spans: 0,
+                archive_bytes: 900,
+                to: vec![("splunk".to_owned(), 110, 0)],
+            },
+            start + 3_600_000,
+            1,
+            || unreachable!(),
+        );
+        let off_report = off.lock().report(start + 3_600_000);
+        assert!(!off_report.archived);
+        assert_eq!(off_report.archive_bytes, 0);
+        assert_eq!(GroupSavings::of("prod", &[off_report]).archive_bytes_a_day, 0);
+
+        // Heartbeat from an older machine without `archive_bytes` is still accepted.
+        let old_hb: crate::control::worker::WorkerHeartbeat = serde_json::from_str(
+            r#"{"worker_id":"w-old","group":"prod","savings":{"seconds":3600,"logs":100,"bytes":10000,"archived":true}}"#,
+        )
+        .unwrap();
+        let old_report = old_hb.savings.unwrap();
+        assert_eq!(old_report.archive_bytes, 0);
+        let old_group = GroupSavings::of("prod", &[old_report]);
+        assert_eq!(old_group.bytes_a_day, 240_000);
+        assert_eq!(old_group.archive_bytes_a_day, 0);
     }
 }
