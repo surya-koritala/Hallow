@@ -5,7 +5,7 @@
 # Tagged GitHub Releases automatically stamp the exact release version and
 # SHA-256 checksums into the published `hallow.rb` release asset.
 class Hallow < Formula
-  desc "Ultra-fast logs, metrics, traces and security, with far smaller log bills"
+  desc "Ultra-fast router and collector for logs, metrics, traces and security"
   homepage "https://github.com/surya-koritala/Hallow"
   version "0.22.0"
   license all_of: ["AGPL-3.0-only", :cannot_represent]

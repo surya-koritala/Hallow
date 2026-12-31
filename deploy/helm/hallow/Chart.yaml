@@ -1,6 +1,6 @@
 apiVersion: v2
 name: hallow
-description: Ultra-fast logs, metrics, traces and security in one. Cuts log bills by up to 96.6%.
+description: Ultra-fast router and collector for logs, metrics, traces and security. Cuts log bills by up to 96.6%.
 type: application
 version: 0.30.0
 appVersion: "0.30.0"
