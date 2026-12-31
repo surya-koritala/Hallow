@@ -3499,6 +3499,15 @@ fn group_key_limit_note() -> String {
     )
 }
 
+const TYPE_FIELD: &str = "hallow.log_type";
+
+/// Why a search for a log type finds nothing.
+fn no_types_note() -> String {
+    format!(
+        "Stored logs are as they came, without {TYPE_FIELD}. Search for a service, a field or a word of them."
+    )
+}
+
 fn push_unique_note(notes: &mut Vec<String>, note: String) {
     if !notes.iter().any(|existing| existing == &note) && notes.len() < MAX_REPORT_ERRORS {
         notes.push(note);
@@ -5212,6 +5221,7 @@ struct SearchAccumulator {
     timechart_sort: Option<SortStage>,
     timechart_limit: Option<usize>,
     selected_fields: Vec<String>,
+    asks_for_type: bool,
 }
 
 impl SearchAccumulator {
@@ -5256,6 +5266,10 @@ impl SearchAccumulator {
             timechart_sort,
             timechart_limit,
             selected_fields: filter.pipe.fields.clone(),
+            asks_for_type: filter
+                .compiled_conditions
+                .iter()
+                .any(|condition| condition.field == TYPE_FIELD),
         }
     }
 
@@ -5353,6 +5367,9 @@ impl SearchAccumulator {
             if overflowed {
                 push_unique_note(&mut self.report.notes, group_key_limit_note());
             }
+        }
+        if self.asks_for_type && self.report.rows_matched == 0 {
+            push_unique_note(&mut self.report.notes, no_types_note());
         }
         self.report.selected_fields = self.selected_fields;
         self.report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -15847,6 +15864,26 @@ mod tests {
                 Some(SearchFieldValue::Int(5)),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_search_for_a_type_says_that_stored_logs_have_none() {
+        let dir = fresh_temp_dir("no-types");
+        std::fs::write(
+            dir.join("a.ndjson"),
+            r#"{"timestamp_ns":1736935265000000000,"service":"fw","body":"deny"}"#,
+        )
+        .unwrap();
+        let mut req = SearchRequest {
+            source: format!("file://{}", dir.display()),
+            query: "hallow.log_type=cisco-asa".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(execute_search(&req).await.unwrap().notes, [no_types_note()]);
+        req.query = "service=fw".to_owned();
+        let found = execute_search(&req).await.unwrap();
+        assert_eq!((found.rows_matched, found.notes.len()), (1, 0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

@@ -1121,6 +1121,36 @@
           "type": "boolean",
           "default": false,
           "description": "Also write a copy of the fields under the names of the Open Cybersecurity Schema Framework, for the types that have them."
+        },
+        "only_sure": {
+          "type": "boolean",
+          "default": true,
+          "description": "Only logs that say their type themselves get one, and those that you confirmed. Others that look like a type stay as they are, and the console asks about them. When this is off, they get it at once, which can be wrong."
+        },
+        "confirmed": {
+          "type": "array",
+          "description": "What you said about logs that look like a type.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["looks_like"],
+            "properties": {
+              "service": {
+                "type": "string",
+                "default": "",
+                "description": "The service of the logs. Empty means all."
+              },
+              "looks_like": {
+                "type": "string",
+                "description": "The type that they look like."
+              },
+              "type": {
+                "type": "string",
+                "default": "",
+                "description": "The type that they are of, or `none`. Without it, it is the one they look like."
+              }
+            }
+          }
         }
       }
     },

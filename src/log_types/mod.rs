@@ -24,6 +24,7 @@ mod steps;
 mod values;
 mod web;
 
+use crate::byte_marks::ByteMarks;
 use crate::destinations::fields::{LogFields, SyslogHeader};
 use crate::direct_path::FastOut;
 use crate::logs::{hash_bytes, mix64, tokenize_log_body};
@@ -35,8 +36,8 @@ use kind::{LogType, Marks};
 use memchr::memmem;
 pub(crate) use plan::{DirectFormMode, DirectLogMeta, DirectPii};
 use plan::{DirectReadyPlan, DirectRouteOutcome, ExecOpts, PlanCache, PlanExec};
-pub use report::LogTypesReport;
 pub(crate) use report::log_types_json;
+pub use report::{AskedReport, LogTypesReport};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -44,6 +45,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use steps::ExecTrack;
 pub(crate) use values::epoch_to_unix_ns;
 
@@ -83,19 +85,52 @@ const NAMED_IN: [&[u8]; 5] = [
 const WRITTEN_BY: [&[u8]; 3] = [b"k8s.container.name", b"app_name", b"syslog.identifier"];
 
 /// Usual names of programs and containers that differ from the name of the type.
-const OTHER_NAMES: [(&str, &str); 7] = [
+const OTHER_NAMES: [(&str, &str); 17] = [
     ("audit", "linux-audit-logs"),
+    ("audispd", "linux-audit-logs"),
     ("postgres", "postgresql"),
     ("mongo", "mongodb"),
     ("mongod", "mongodb"),
+    ("mongos", "mongodb"),
     ("httpd", "apache"),
     ("apache2", "apache"),
     ("mysqld", "mysql"),
+    ("mariadbd", "mysql"),
+    ("named", "bind9"),
+    ("slapd", "openldap"),
+    ("redis-server", "redis"),
+    ("varnishd", "varnish"),
+    ("dockerd", "docker"),
+    ("ovpn-server", "openvpn"),
+    ("sshd-session", "sshd"),
+];
+
+/// What the makers of some devices put at the start of each log, and the type it stands for.
+const MAKERS_MARKS: [(&str, &str); 9] = [
+    ("%ASA-", "cisco-asa"),
+    ("%FTD-", "cisco-secure-firewall"),
+    ("|Fortinet|Fortigate|", "fortinet-fortigate"),
+    ("|Palo Alto Networks|PAN-OS|", "pan.firewall"),
+    ("|Thycotic Software|Secret Server|", "delinea-secret-server"),
+    (
+        "|Thycotic|Application Control Solution|",
+        "delinea-privilege-manager",
+    ),
+    (
+        "|Thycotic|Local Security Solution|",
+        "delinea-privilege-manager",
+    ),
+    ("|Delinea|PrivilegeManager|", "delinea-privilege-manager"),
+    (
+        "|Contrast Security|Contrast Agent Java|",
+        "contrastsecurity",
+    ),
 ];
 
 /// Settings of `[log_types]`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct LogTypesConfig {
     /// Finds the type of each log and makes fields of its text. Off by default.
     pub enabled: bool,
@@ -109,6 +144,43 @@ pub struct LogTypesConfig {
     /// Also writes a copy of the fields under the names of the Open Cybersecurity Schema
     /// Framework (OCSF), for the types that have them.
     pub ocsf: bool,
+    /// Only logs that say their type themselves get one, and those that you confirmed. Others that
+    /// look like a type stay as they are, and the console asks. On by default.
+    pub only_sure: bool,
+    /// What you said about logs that look like a type.
+    pub confirmed: Vec<Confirmed>,
+}
+
+impl Default for LogTypesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow: Vec::new(),
+            definitions_dir: String::new(),
+            replace_body: false,
+            ocsf: false,
+            only_sure: true,
+            confirmed: Vec::new(),
+        }
+    }
+}
+
+/// What the logs of a service that look like a type are.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Confirmed {
+    /// The service of the logs. Empty means all.
+    pub service: String,
+    /// The type that they look like.
+    pub looks_like: String,
+    /// The type that they are of, or `none`. Without it, it is the one they look like.
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+impl Confirmed {
+    /// The word for logs that are of no type.
+    pub const NONE: &str = "none";
 }
 
 impl LogTypesConfig {
@@ -125,7 +197,11 @@ impl LogTypesConfig {
             let mut types = builtin::BUILTIN.iter();
             name.is_empty() || types.any(|(other, _)| other.eq_ignore_ascii_case(name))
         };
-        let wrong = self.allow.iter().find(|name| !is_type(name));
+        let confirmed = self.confirmed.iter().flat_map(|c| [&c.looks_like, &c.kind]);
+        let names = self.allow.iter().chain(confirmed);
+        let wrong = names
+            .filter(|name| name.trim() != Confirmed::NONE)
+            .find(|name| !is_type(name));
         wrong.map_or(Ok(()), |name| Err(format!("there is no log type '{name}'")))
     }
 }
@@ -151,6 +227,8 @@ enum Known {
     Unknown,
     /// More than one type fits.
     Unclear,
+    /// It looks like this type, but nobody confirmed that it is one.
+    Asked(usize),
 }
 
 /// A type remembered by the distinguishing texts of a log matched in `compare`.
@@ -172,14 +250,16 @@ pub struct LogShapeCache {
     entries: HashMap<u64, Known>,
     order: VecDeque<u64>,
     recent: Vec<RecentType>,
+    /// The same for logs that only look like a type.
+    asked: Vec<RecentType>,
     /// Which texts logs had that are of no type or of more than one, and how many there were.
     no_type: HashMap<u64, (Known, u32)>,
     /// The last log was not tried with all types.
     is_skipped: bool,
     /// The file of the last log, and the type that its name says.
     file: (Vec<u8>, Option<usize>),
-    /// Last two names looked up in `type_named_cached` (e.g. `app_name` and `service`).
-    last_type_names: [(Vec<u8>, Option<usize>); 2],
+    /// Last four names looked up in `type_named_cached` (e.g. `app_name` and `service`).
+    last_type_names: [(Vec<u8>, Option<usize>); 4],
     last_type_next: u8,
     /// Names of services and programs, and the type number each names (if any).
     names: Vec<(Vec<u8>, Option<usize>)>,
@@ -213,10 +293,16 @@ impl LogShapeCache {
             entries: HashMap::new(),
             order: VecDeque::new(),
             recent: Vec::new(),
+            asked: Vec::new(),
             no_type: HashMap::new(),
             is_skipped: false,
             file: (Vec::new(), None),
-            last_type_names: [(Vec::new(), None), (Vec::new(), None)],
+            last_type_names: [
+                (Vec::new(), None),
+                (Vec::new(), None),
+                (Vec::new(), None),
+                (Vec::new(), None),
+            ],
             last_type_next: 0,
             names: vec![(Vec::new(), None); NAMES],
             record: (Vec::new(), false),
@@ -238,6 +324,11 @@ impl LogShapeCache {
     #[cfg(test)]
     pub(super) const fn plan_hits(&self) -> u64 {
         self.plans.plan_hits
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn layout_hits(&self) -> u64 {
+        self.plans.layout_hits
     }
 
     fn insert(&mut self, shape: u64, known: Known) {
@@ -410,6 +501,60 @@ struct Counts {
     checked_again: u64,
     /// The logs of each type.
     seen: Vec<u64>,
+    /// Logs that only look like a type.
+    asked: Vec<Asked>,
+}
+
+/// Logs of one service that look like a type, which nobody confirmed.
+#[derive(Debug, Clone, Default)]
+struct Asked {
+    service: String,
+    number: usize,
+    logs: u64,
+    bytes: u64,
+    /// The start of one of them.
+    sample: String,
+    /// The texts in it that say which type it may be.
+    texts: Vec<u32>,
+}
+
+/// How many services with logs that look like a type are remembered.
+const MAX_ASKED: usize = 200;
+/// How much of a log is kept to show it.
+const SAMPLE_BYTES: usize = 2_000;
+
+impl Counts {
+    fn ask(&mut self, service: &[u8], number: usize, text: &str, texts: &[u32]) {
+        let known = |a: &&mut Asked| a.number == number && a.service.as_bytes() == service;
+        let place = if let Some(asked) = self.asked.iter_mut().find(known) {
+            asked
+        } else {
+            if self.asked.len() >= MAX_ASKED {
+                return;
+            }
+            self.asked.push(Asked {
+                service: String::from_utf8_lossy(service).into_owned(),
+                number,
+                sample: text[..text.floor_char_boundary(SAMPLE_BYTES)].to_owned(),
+                texts: texts.to_vec(),
+                ..Asked::default()
+            });
+            let Some(asked) = self.asked.last_mut() else {
+                return;
+            };
+            asked
+        };
+        place.logs += 1;
+        place.bytes += text.len() as u64;
+    }
+}
+
+/// What is to be done with a log that looks like a type.
+enum Decision {
+    /// It is of this type.
+    Is(usize),
+    IsNone,
+    Ask,
 }
 
 /// The counts of a [`LogTypeRegistry`] at one time.
@@ -514,6 +659,13 @@ pub struct LogTypeRegistry {
     counters: Counters,
     /// How many logs of each type there were.
     seen: Vec<AtomicU64>,
+    /// Logs that only look like a type get none.
+    only_sure: bool,
+    /// The first so many types are of the user, who says what they look like.
+    own: usize,
+    /// What the user said: the service, the type its logs look like and the type they are of.
+    confirmed: Vec<(String, usize, Option<usize>)>,
+    asked: Mutex<Vec<Asked>>,
 }
 
 impl LogTypeRegistry {
@@ -546,6 +698,7 @@ impl LogTypeRegistry {
                 types.push((kind, marks));
             }
         }
+        let own = types.len();
         for &(name, json) in builtin::BUILTIN {
             let lower = name.to_ascii_lowercase();
             if (missing.remove(&lower) || all) && !own_names.contains(&lower) {
@@ -559,6 +712,21 @@ impl LogTypeRegistry {
         let mut registry = Self::new(types)?;
         registry.replace_body = cfg.replace_body;
         registry.settings = cfg.clone();
+        registry.only_sure = cfg.only_sure;
+        registry.own = own;
+        registry.confirmed = cfg
+            .confirmed
+            .iter()
+            .filter_map(|c| {
+                let looks_like = registry.type_named(&c.looks_like)?;
+                let kind = match c.kind.trim() {
+                    "" => Some(looks_like),
+                    Confirmed::NONE => None,
+                    name => Some(registry.type_named(name)?),
+                };
+                Some((c.service.trim().to_owned(), looks_like, kind))
+            })
+            .collect();
         Ok(registry)
     }
 
@@ -612,6 +780,10 @@ impl LogTypeRegistry {
             by_name,
             detector,
             counters: Counters::default(),
+            only_sure: false,
+            own: 0,
+            confirmed: Vec::new(),
+            asked: Mutex::default(),
         })
     }
 
@@ -781,6 +953,87 @@ impl LogTypeRegistry {
         for (total, count) in self.seen.iter().zip(&mut counts.seen) {
             add(total, count);
         }
+        if counts.asked.iter().any(|asked| asked.logs > 0) {
+            self.add_asked(&mut counts.asked);
+        }
+    }
+
+    fn add_asked(&self, new: &mut [Asked]) {
+        let mut all = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        for asked in new {
+            let same = |a: &&mut Asked| a.number == asked.number && a.service == asked.service;
+            if let Some(known) = all.iter_mut().find(same) {
+                known.logs += asked.logs;
+                known.bytes += asked.bytes;
+            } else if all.len() < MAX_ASKED {
+                all.push(asked.clone());
+            }
+            (asked.logs, asked.bytes) = (0, 0);
+        }
+    }
+
+    /// What to do with a log of `service` that looks like type `number`.
+    fn decide(&self, service: &[u8], number: usize, text: &str) -> Decision {
+        let said = |of: &str| {
+            let same = |(s, looks_like, _): &&(String, usize, Option<usize>)| {
+                *looks_like == number && s == of
+            };
+            self.confirmed.iter().find(same).map(|(.., kind)| *kind)
+        };
+        let service = std::str::from_utf8(service).unwrap_or_default();
+        match said(service).or_else(|| said("")) {
+            Some(Some(kind)) => return Decision::Is(kind),
+            Some(None) => return Decision::IsNone,
+            None => {}
+        }
+        if !self.only_sure || number < self.own || self.says_itself(number, text) {
+            return Decision::Is(number);
+        }
+        Decision::Ask
+    }
+
+    /// Whether the start of a log has a mark that its maker puts there, with the name in it.
+    fn says_itself(&self, number: usize, text: &str) -> bool {
+        let start = &text.as_bytes()[..text.len().min(256)];
+        let id = self.types[number].id.as_str();
+        // (nginx, Apache and many others write these the same way, so no maker is named)
+        if id == "web-access" {
+            return true;
+        }
+        let mut marks = MAKERS_MARKS.iter().filter(|(_, name)| *name == id);
+        marks.any(|(mark, _)| memmem::find(start, mark.as_bytes()).is_some())
+    }
+
+    /// Whether a log has the texts of one before it that looked like a type and got none.
+    fn asked_before(
+        &self,
+        service: &[u8],
+        text: &[u8],
+        is_json: bool,
+        cache: &mut LogShapeCache,
+    ) -> Option<usize> {
+        let has = |text_number: &u32| {
+            let needle = self.detector.text(*text_number as usize);
+            needle.is_some_and(|needle| memmem::find(text, needle.as_bytes()).is_some())
+        };
+        let place = cache.asked.iter().position(|asked| {
+            asked.is_json == is_json
+                && asked.service == service
+                && asked.texts_len > 0
+                && asked.texts[..usize::from(asked.texts_len)].iter().all(has)
+        })?;
+        cache.asked[..=place].rotate_right(1);
+        Some(cache.asked[0].type_idx)
+    }
+
+    /// Count a log that looks like a type and gets none.
+    fn count_asked(service: &[u8], number: usize, text: &str, cache: &mut LogShapeCache) {
+        let texts = cache
+            .asked
+            .iter()
+            .find(|a| a.type_idx == number && a.service == service);
+        let texts = texts.map_or(&[][..], |a| &a.texts[..usize::from(a.texts_len)]);
+        cache.counts.ask(service, number, text, texts);
     }
 
     /// Whether a log may be of a known type, going by its text and the names it came with. If not,
@@ -807,11 +1060,10 @@ impl LogTypeRegistry {
         if name.is_empty() {
             return None;
         }
-        if cache.last_type_names[0].0.as_slice() == name {
-            return cache.last_type_names[0].1;
-        }
-        if cache.last_type_names[1].0.as_slice() == name {
-            return cache.last_type_names[1].1;
+        for (known, idx) in &cache.last_type_names {
+            if known.as_slice() == name {
+                return *idx;
+            }
         }
         self.type_named_cached_slow(name, cache)
     }
@@ -834,7 +1086,7 @@ impl LogTypeRegistry {
             known.extend_from_slice(name);
         }
         let ans = *known_idx;
-        let slot = usize::from(cache.last_type_next & 1);
+        let slot = usize::from(cache.last_type_next & 3);
         cache.last_type_next = cache.last_type_next.wrapping_add(1);
         cache.last_type_names[slot].0.clear();
         cache.last_type_names[slot].0.extend_from_slice(name);
@@ -953,6 +1205,10 @@ impl LogTypeRegistry {
                 cache.counts.unclear += 1;
                 return None;
             }
+            Some(Known::Asked(number)) => {
+                Self::count_asked(service, number, text, cache);
+                return None;
+            }
             None => {
                 let is_json = text.trim_start().starts_with('{');
                 if let Some((number, marker)) =
@@ -965,7 +1221,7 @@ impl LogTypeRegistry {
             }
         }
         let is_json = text.trim_start().starts_with('{');
-        let result = self.compare(text, is_json, received_ms, cache);
+        let result = self.compare(service, text, is_json, received_ms, cache);
         let known = match &result {
             Ok(fit) => {
                 let has_form = fit.structural || self.types[fit.found.type_idx].json_hint;
@@ -984,6 +1240,7 @@ impl LogTypeRegistry {
             Known::Type(..) => {}
             Known::Unknown => cache.counts.unknown += 1,
             Known::Unclear => cache.counts.unclear += 1,
+            Known::Asked(number) => Self::count_asked(service, number, text, cache),
         }
         result.ok().map(|fit| fit.found.type_idx)
     }
@@ -1032,11 +1289,15 @@ impl LogTypeRegistry {
     /// On `Ok`, the winning parsed event is in `cache.event`.
     fn compare(
         &self,
+        service: &[u8],
         text: &str,
         is_json: bool,
         received_ms: i64,
         cache: &mut LogShapeCache,
     ) -> Result<Fit, Known> {
+        if let Some(number) = self.asked_before(service, text.as_bytes(), is_json, cache) {
+            return Err(Known::Asked(number));
+        }
         self.detector
             .find(text, is_json, &self.types, &mut cache.scratch);
         // No steps can make up for text that is missing.
@@ -1066,7 +1327,33 @@ impl LogTypeRegistry {
                 cache.no_type.entry(texts).or_insert((*known, 1)).0 = *known;
             }
         }
-        result
+        let mut fit = result?;
+        let number = fit.found.type_idx;
+        match self.decide(service, number, text) {
+            Decision::Is(kind) if kind == number => Ok(fit),
+            Decision::Is(kind) => {
+                // (only for logs of this shape, because the texts are those of the other type)
+                fit.found = Found::of(kind);
+                let read = self.read(kind, text, None, received_ms, &mut cache.event);
+                read.map(|_| fit).ok_or(Known::Unknown)
+            }
+            Decision::IsNone => Err(Known::Unknown),
+            Decision::Ask => {
+                let (texts, texts_len) = fit.found.top_texts();
+                cache.asked.truncate(RECENT_TYPES * 2 - 1);
+                cache.asked.insert(
+                    0,
+                    RecentType {
+                        type_idx: number,
+                        service: service.to_vec(),
+                        is_json,
+                        texts,
+                        texts_len,
+                    },
+                );
+                Err(Known::Asked(number))
+            }
+        }
     }
 
     /// Runs the steps of all types in `cache.scratch.found`.
@@ -1139,6 +1426,7 @@ impl LogTypeRegistry {
         &self,
         service: &[u8],
         body: &[u8],
+        body_marks: Option<(&ByteMarks, usize)>,
         syslog: Option<&SyslogHeader<'_>>,
         list: &[(&[u8], &[u8])],
         received_ms: i64,
@@ -1212,6 +1500,7 @@ impl LogTypeRegistry {
                 None,
                 opts,
                 body,
+                body_marks,
                 service,
                 received_ms,
             ) {
@@ -1240,6 +1529,7 @@ impl LogTypeRegistry {
                 None,
                 opts,
                 body,
+                body_marks,
                 service,
                 received_ms,
             ) {
@@ -1260,6 +1550,7 @@ impl LogTypeRegistry {
             &self.types,
             &self.detector,
             body,
+            body_marks,
             service,
             received_ms,
         ) {
@@ -1291,6 +1582,13 @@ impl LogTypeRegistry {
                 cache.counts.unclear += 1;
                 return DirectEval::NotMatched;
             }
+            Some(Known::Asked(number)) => {
+                let Ok(text) = std::str::from_utf8(body) else {
+                    return DirectEval::Fallback;
+                };
+                Self::count_asked(service, number, text, cache);
+                return DirectEval::NotMatched;
+            }
             Some(Known::Type(number, marker)) => {
                 let marker_ok = marker
                     .and_then(|m| self.detector.text(m))
@@ -1309,6 +1607,7 @@ impl LogTypeRegistry {
                         None,
                         opts,
                         body,
+                        body_marks,
                         service,
                         received_ms,
                     ) {
@@ -1361,6 +1660,7 @@ impl LogTypeRegistry {
                 unique_marker.map(|m| (m, texts, texts_len)),
                 opts,
                 body,
+                body_marks,
                 service,
                 received_ms,
             ) {
@@ -1377,6 +1677,12 @@ impl LogTypeRegistry {
                 Err(PlanExec::NotMatched) => {}
                 Err(PlanExec::Fallback | PlanExec::Applied) => return DirectEval::Fallback,
             }
+        }
+        if let Ok(text) = std::str::from_utf8(body)
+            && let Some(number) = self.asked_before(service, body, is_json, cache)
+        {
+            Self::count_asked(service, number, text, cache);
+            return DirectEval::NotMatched;
         }
         DirectEval::Fallback
     }
@@ -1650,6 +1956,11 @@ impl LogTypeRegistry {
                 cache.counts.unclear += 1;
                 return false;
             }
+            Some(Known::Asked(number)) => {
+                let text = tape.str_slice(meta.body).unwrap_or("");
+                Self::count_asked(tape.slice(meta.service), number, text, cache);
+                return false;
+            }
             None => {
                 let is_json = tape
                     .str_slice(meta.body)
@@ -1671,7 +1982,8 @@ impl LogTypeRegistry {
         let (result, is_json) = {
             let text = tape.str_slice(meta.body).unwrap_or("");
             let is_json = text.trim_start().starts_with('{');
-            let res = self.compare(text, is_json, received_ms, cache);
+            let service = tape.slice(meta.service);
+            let res = self.compare(service, text, is_json, received_ms, cache);
             (res, is_json)
         };
         let (known, route_texts) = match &result {
@@ -1728,6 +2040,11 @@ impl LogTypeRegistry {
             }
             Err(Known::Unclear) => {
                 cache.counts.unclear += 1;
+                false
+            }
+            Err(Known::Asked(number)) => {
+                let text = tape.str_slice(meta.body).unwrap_or("");
+                Self::count_asked(tape.slice(meta.service), number, text, cache);
                 false
             }
             Err(Known::Type(..)) => false,
@@ -2076,6 +2393,108 @@ mod tests {
     use super::query::{eval_query, parse_query};
     use super::web::{parse_datadog_url, parse_user_agent};
     use super::*;
+
+    const FIREWALL: &str = r#"date=2025-05-10 time=12:00:00 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.1.2.3 srcport=54321 srcintf="lan1" dstip=198.51.100.10 dstport=443 dstintf="wan1" sessionid=713111 proto=6 action="close" policyid=10 service="HTTPS" duration=61 sentbyte=2190 rcvdbyte=4632"#;
+
+    fn sure(confirmed: &[(&str, &str, &str)]) -> LogTypeRegistry {
+        let confirmed = confirmed
+            .iter()
+            .map(|(service, looks_like, kind)| Confirmed {
+                service: (*service).to_owned(),
+                looks_like: (*looks_like).to_owned(),
+                kind: (*kind).to_owned(),
+            });
+        LogTypeRegistry::compile(&LogTypesConfig {
+            enabled: true,
+            confirmed: confirmed.collect(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    /// The type that both paths give a log, which has to be the same.
+    fn kind_of(reg: &LogTypeRegistry, service: &str, text: &str) -> Option<String> {
+        let mut cache = LogShapeCache::default();
+        let mut last = None;
+        for _ in 0..3 {
+            let found = reg.detect_and_parse(None, service.as_bytes(), text, 0, &mut cache);
+            last = found.map(|(name, _)| name.to_owned());
+            let direct = reg.eval_direct(
+                service.as_bytes(),
+                text.as_bytes(),
+                None,
+                None,
+                &[],
+                0,
+                &mut cache,
+            );
+            match direct {
+                DirectEval::Matched(hit) => {
+                    assert_eq!(Some(&reg.types[hit.plan.type_idx].id), last.as_ref());
+                }
+                DirectEval::NotMatched => assert_eq!(last, None),
+                DirectEval::Fallback => {}
+            }
+        }
+        reg.flush_counts(&mut cache);
+        last
+    }
+
+    #[test]
+    fn a_log_that_only_looks_like_a_type_gets_none_until_that_is_confirmed() {
+        let reg = sure(&[]);
+        assert_eq!(kind_of(&reg, "edge", FIREWALL), None);
+        let asked = reg.report().asked;
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].service, "edge");
+        assert_eq!(asked[0].looks_like, "fortinet-fortigate");
+        assert_eq!(asked[0].sample, FIREWALL);
+        assert_eq!(asked[0].bytes, asked[0].logs * FIREWALL.len() as u64);
+        assert!(asked[0].logs >= 3 && !asked[0].texts.is_empty());
+
+        let fortigate = Some("fortinet-fortigate".to_owned());
+        let yes = sure(&[("edge", "fortinet-fortigate", "")]);
+        assert_eq!(kind_of(&yes, "edge", FIREWALL), fortigate);
+        assert!(yes.report().asked.is_empty());
+        // It was only confirmed for this service.
+        assert_eq!(kind_of(&yes, "other", FIREWALL), None);
+        assert_eq!(yes.report().asked[0].service, "other");
+        let for_all = sure(&[("", "fortinet-fortigate", "")]);
+        assert_eq!(kind_of(&for_all, "other", FIREWALL), fortigate);
+
+        let no = sure(&[("edge", "fortinet-fortigate", Confirmed::NONE)]);
+        assert_eq!(kind_of(&no, "edge", FIREWALL), None);
+        assert!(no.report().asked.is_empty());
+    }
+
+    #[test]
+    fn a_log_that_says_its_type_gets_it_at_once() {
+        let reg = sure(&[]);
+        let fortigate = Some("fortinet-fortigate".to_owned());
+        assert_eq!(kind_of(&reg, "fortinet-fortigate", FIREWALL), fortigate);
+        let asa = "<190>2025-11-25T07:19:27Z: %ASA-6-109005: Authentication succeeded for user 'james.anderson' from 192.0.2.2/1194 to 192.0.2.1/1194 on interface tap0";
+        assert_eq!(kind_of(&reg, "fw", asa).as_deref(), Some("cisco-asa"));
+        assert!(reg.report().asked.is_empty());
+    }
+
+    #[test]
+    fn a_confirmed_type_has_to_exist() {
+        let wrong = |looks_like: &str, kind: &str| {
+            let confirmed = vec![Confirmed {
+                looks_like: looks_like.to_owned(),
+                kind: kind.to_owned(),
+                ..Default::default()
+            }];
+            let cfg = LogTypesConfig {
+                enabled: true,
+                confirmed,
+                ..Default::default()
+            };
+            cfg.check().is_err()
+        };
+        assert!(!wrong("nginx", "") && !wrong("nginx", "none") && !wrong("nginx", "apache"));
+        assert!(wrong("ngnix", "") && wrong("nginx", "apach"));
+    }
 
     #[test]
     fn disabled_config_costs_nothing() {

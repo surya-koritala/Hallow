@@ -5,6 +5,7 @@
 mod direct;
 mod json;
 mod kv;
+mod layout;
 mod run;
 mod symbols;
 mod values;
@@ -16,7 +17,7 @@ use super::detect::{Detector, MAX_HITS};
 use super::grok::{CompiledGrokParser, KvRuleInfo, PosMatchOutcome};
 use super::kind::LogType;
 use super::steps::CompiledLogType;
-use crate::byte_marks::is_plain_ascii_no_bs;
+use crate::byte_marks::{ByteMarks, is_plain_ascii_no_bs};
 use crate::logs::{hash_bytes, mix64};
 use crate::pii::{PiiCache, PiiFirewall, SkipFieldsMode};
 use crate::tape::{ByteRange, EventTape, TapeEvent};
@@ -29,6 +30,7 @@ use kv::{
     KvExpect, KvFastResult, KvPrep, earlier_kv_rule_may_match, kv_hash_from_spans, prep_kv_masks,
     scan_kv_from_masks, scan_kv_slow,
 };
+use layout::{DirectLayoutCache, DirectLayoutHit, LayoutLearnCtx, encode_exec_opts};
 use memchr::memmem;
 use run::{LastInitFields, apply_phase2_to_tape, eval_branch_phase1};
 use std::collections::{HashMap, VecDeque};
@@ -51,7 +53,7 @@ const MAX_PLAN_SLAB_BYTES: usize = 128 * 1024;
 const MAX_WIRE_SLAB_BYTES: usize = 128 * 1024;
 const MAX_SCRATCH_BYTES: usize = 64 * 1024;
 const STATUS_CACHE_SIZE: usize = 64;
-const DATE_CACHE_SIZE: usize = 8;
+const DATE_CACHE_SIZE: usize = 16;
 const WEB_CACHE_SIZE: usize = 64;
 const MAX_CACHED_VAL_LEN: usize = 256;
 const BUILTIN_LOG_TYPE: u8 = 1 << 0;
@@ -120,6 +122,8 @@ pub(crate) struct DirectLogMeta {
     pub(crate) service_override: Option<Vec<u8>>,
     pub(crate) has_splunk_special: bool,
     pub(crate) est_fields_bytes: usize,
+    pub(crate) no_email_marks: Option<bool>,
+    pub(crate) body_plain_ascii: Option<bool>,
 }
 
 /// Compiled straight-line execution plan for one guard outcome of a `(type, layout)`.
@@ -293,6 +297,7 @@ pub(super) struct PlanCache {
     last_kv_route: Option<PredictedRoute>,
     last_json_route: Option<PredictedRoute>,
     last_pos_route: Option<PredictedRoute>,
+    layouts: DirectLayoutCache,
     scratch: PlanScratch,
     caches: ValueCaches,
     #[cfg(test)]
@@ -301,6 +306,8 @@ pub(super) struct PlanCache {
     pub(super) plan_hits: u64,
     #[cfg(test)]
     pub(super) pred_hits: u64,
+    #[cfg(test)]
+    pub(super) layout_hits: u64,
 }
 
 /// One log's phase-1 execution result (no borrow of `EventTape`), ready for phase-2 tape writes.
@@ -350,13 +357,21 @@ struct RegisterRouteSpec {
     route_kind: RouteKind,
 }
 
+/// Execution target for direct zero-tape emission: either a whole-layout template or a plan.
+#[derive(Debug, Clone, Copy)]
+enum DirectExecKind {
+    Plan(ReadyPlan),
+    Layout(DirectLayoutHit),
+}
+
 /// Completed phase-1 evaluation for direct (zero-tape) emission into destination output.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DirectReadyPlan {
     pub(super) type_idx: usize,
-    rp: ReadyPlan,
+    exec: DirectExecKind,
     struct_sig: Option<u64>,
     update_sig_plan: bool,
+    learn_ctx: LayoutLearnCtx,
 }
 
 /// Result of direct route prediction on raw bytes.
@@ -494,6 +509,7 @@ impl PlanCache {
                 detector,
                 replace_body,
                 body,
+                None,
                 service,
                 false,
                 received_ms,
@@ -502,9 +518,13 @@ impl PlanCache {
                 DirectRouteOutcome::Miss | DirectRouteOutcome::Fallback => return None,
             }
         };
-        self.finish_plan_phase2(&dp.rp, meta, tape, event);
-        self.apply_plan_updates(
+        let DirectExecKind::Plan(rp) = dp.exec else {
+            return None;
+        };
+        self.finish_plan_phase2(&rp, meta, tape, event);
+        let _ = self.apply_plan_updates(
             &dp,
+            rp.plan_id,
             &types[dp.type_idx],
             None,
             tape.slice(meta.service),
@@ -520,10 +540,20 @@ impl PlanCache {
         types: &[LogType],
         detector: &Detector,
         body: &[u8],
+        body_marks: Option<(&ByteMarks, usize)>,
         service: &[u8],
         received_ms: i64,
     ) -> DirectRouteOutcome {
-        self.phase1_route(types, detector, false, body, service, true, received_ms)
+        self.phase1_route(
+            types,
+            detector,
+            false,
+            body,
+            body_marks,
+            service,
+            true,
+            received_ms,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -533,6 +563,7 @@ impl PlanCache {
         detector: &Detector,
         replace_body: bool,
         body: &[u8],
+        body_marks: Option<(&ByteMarks, usize)>,
         service: &[u8],
         plain_only: bool,
         received_ms: i64,
@@ -554,6 +585,27 @@ impl PlanCache {
                 t.trim_start().starts_with('{')
             }
         };
+        if plain_only
+            && let Some((type_idx, hit)) = self.layouts.try_match_route(
+                &self.plans,
+                detector,
+                service,
+                body,
+                body_marks,
+                is_json,
+                received_ms,
+                &mut self.scratch,
+                &mut self.caches,
+            )
+        {
+            return DirectRouteOutcome::Hit(DirectReadyPlan {
+                type_idx,
+                exec: DirectExecKind::Layout(hit),
+                struct_sig: None,
+                update_sig_plan: false,
+                learn_ctx: LayoutLearnCtx::None,
+            });
+        }
         let opts = ExecOpts {
             allow_unmatched_json: false,
             require_specific: false,
@@ -785,9 +837,10 @@ impl PlanCache {
         });
         DirectRouteOutcome::Hit(DirectReadyPlan {
             type_idx: cand.type_idx,
-            rp,
+            exec: DirectExecKind::Plan(rp),
             struct_sig,
             update_sig_plan: false,
+            learn_ctx: LayoutLearnCtx::Route(cand),
         })
     }
 
@@ -989,9 +1042,10 @@ impl PlanCache {
                         });
                         return DirectRouteOutcome::Hit(DirectReadyPlan {
                             type_idx: cand.type_idx,
-                            rp,
+                            exec: DirectExecKind::Plan(rp),
                             struct_sig: Some(sig),
                             update_sig_plan: false,
+                            learn_ctx: LayoutLearnCtx::Route(cand),
                         });
                     }
                 }
@@ -1035,9 +1089,10 @@ impl PlanCache {
                         });
                         return DirectRouteOutcome::Hit(DirectReadyPlan {
                             type_idx: cand.type_idx,
-                            rp,
+                            exec: DirectExecKind::Plan(rp),
                             struct_sig: sig,
                             update_sig_plan: false,
+                            learn_ctx: LayoutLearnCtx::Route(cand),
                         });
                     }
                 }
@@ -1127,9 +1182,10 @@ impl PlanCache {
                             {
                                 return DirectRouteOutcome::Hit(DirectReadyPlan {
                                     type_idx: pred_cand.type_idx,
-                                    rp,
+                                    exec: DirectExecKind::Plan(rp),
                                     struct_sig: None,
                                     update_sig_plan: false,
+                                    learn_ctx: LayoutLearnCtx::None,
                                 });
                             }
                             skipped_pair = Some((pred_cand.type_idx, pred_cand.marker_id));
@@ -1170,9 +1226,10 @@ impl PlanCache {
                                 });
                                 return DirectRouteOutcome::Hit(DirectReadyPlan {
                                     type_idx: cand.type_idx,
-                                    rp,
+                                    exec: DirectExecKind::Plan(rp),
                                     struct_sig: None,
                                     update_sig_plan: false,
+                                    learn_ctx: LayoutLearnCtx::None,
                                 });
                             }
                         } else {
@@ -1266,9 +1323,10 @@ impl PlanCache {
                 });
                 return DirectRouteOutcome::Hit(DirectReadyPlan {
                     type_idx: cand.type_idx,
-                    rp,
+                    exec: DirectExecKind::Plan(rp),
                     struct_sig: None,
                     update_sig_plan: false,
+                    learn_ctx: LayoutLearnCtx::None,
                 });
             }
         }
@@ -1305,6 +1363,7 @@ impl PlanCache {
                 reg_spec,
                 opts,
                 body,
+                None,
                 service,
                 false,
                 received_ms,
@@ -1313,9 +1372,13 @@ impl PlanCache {
                 Err(exec) => return exec,
             }
         };
-        self.finish_plan_phase2(&dp.rp, meta, tape, event);
-        self.apply_plan_updates(
+        let DirectExecKind::Plan(rp) = dp.exec else {
+            return PlanExec::Fallback;
+        };
+        self.finish_plan_phase2(&rp, meta, tape, event);
+        let _ = self.apply_plan_updates(
             &dp,
+            rp.plan_id,
             kind,
             register_route.map(|(d, ..)| d),
             tape.slice(meta.service),
@@ -1334,6 +1397,7 @@ impl PlanCache {
         register_route: Option<(usize, [u32; MAX_HITS], u8)>,
         opts: ExecOpts,
         body: &[u8],
+        body_marks: Option<(&ByteMarks, usize)>,
         service: &[u8],
         received_ms: i64,
     ) -> Result<DirectReadyPlan, PlanExec> {
@@ -1344,6 +1408,7 @@ impl PlanCache {
             register_route,
             opts,
             body,
+            body_marks,
             service,
             true,
             received_ms,
@@ -1359,6 +1424,7 @@ impl PlanCache {
         register_route: Option<(usize, [u32; MAX_HITS], u8)>,
         opts: ExecOpts,
         body: &[u8],
+        body_marks: Option<(&ByteMarks, usize)>,
         service: &[u8],
         plain_only: bool,
         received_ms: i64,
@@ -1397,6 +1463,30 @@ impl PlanCache {
                 text.trim_start().starts_with('{')
             }
         };
+        if plain_only
+            && register_route.is_none()
+            && let Some(hit) = self.layouts.try_match_for_type(
+                &self.plans,
+                type_idx,
+                use_event_service,
+                opts,
+                service,
+                body,
+                body_marks,
+                is_json,
+                received_ms,
+                &mut self.scratch,
+                &mut self.caches,
+            )
+        {
+            return Ok(DirectReadyPlan {
+                type_idx,
+                exec: DirectExecKind::Layout(hit),
+                struct_sig: None,
+                update_sig_plan: false,
+                learn_ctx: LayoutLearnCtx::None,
+            });
+        }
         let init_service = use_event_service
             .then(|| std::str::from_utf8(service).ok().filter(|s| !s.is_empty()))
             .flatten();
@@ -1642,11 +1732,20 @@ impl PlanCache {
                 texts_len,
                 route_kind,
             });
+        let learn_ctx = if register_route.is_some() {
+            LayoutLearnCtx::None
+        } else {
+            LayoutLearnCtx::ForType {
+                use_event_service,
+                opts_bits: encode_exec_opts(opts),
+            }
+        };
         Ok(DirectReadyPlan {
             type_idx,
-            rp,
+            exec: DirectExecKind::Plan(rp),
             struct_sig,
             update_sig_plan: update_sig,
+            learn_ctx,
         })
     }
 
@@ -1655,13 +1754,14 @@ impl PlanCache {
     fn apply_plan_updates(
         &mut self,
         dp: &DirectReadyPlan,
+        plan_id: usize,
         kind: &LogType,
         detector: Option<&Detector>,
         service: &[u8],
         body: &[u8],
-    ) {
+    ) -> Option<(RouteCandidate, RouteKind)> {
         if dp.update_sig_plan {
-            self.set_sig_plan_for_type(dp.type_idx, dp.struct_sig, dp.rp.plan_id);
+            self.set_sig_plan_for_type(dp.type_idx, dp.struct_sig, plan_id);
         }
         if let Some(upd) = self.scratch.route_update.take() {
             match upd {
@@ -1672,7 +1772,7 @@ impl PlanCache {
                         sig,
                         service,
                         cand,
-                        dp.rp.plan_id,
+                        plan_id,
                     );
                 }
                 DirectRouteUpdate::Kv {
@@ -1688,7 +1788,7 @@ impl PlanCache {
                             sig,
                             service,
                             cand,
-                            dp.rp.plan_id,
+                            plan_id,
                         );
                     }
                     if rotate_idx > 0 && rotate_idx < self.kv_types.len() {
@@ -1696,7 +1796,7 @@ impl PlanCache {
                     }
                 }
                 DirectRouteUpdate::Pos { cand, rotate_idx } => {
-                    set_predicted_route(&mut self.last_pos_route, service, cand, dp.rp.plan_id);
+                    set_predicted_route(&mut self.last_pos_route, service, cand, plan_id);
                     if let Some(idx) = rotate_idx
                         && idx > 0
                         && idx < self.pos_types.len()
@@ -1716,7 +1816,7 @@ impl PlanCache {
             };
             let built = self
                 .plans
-                .get(dp.rp.plan_id)
+                .get(plan_id)
                 .and_then(Option::as_ref)
                 .map(|plan| {
                     let cand = build_route_candidate(
@@ -1741,7 +1841,7 @@ impl PlanCache {
                         dp.struct_sig,
                         service,
                         cand,
-                        dp.rp.plan_id,
+                        plan_id,
                     ),
                     RouteKind::Kv => set_sig_route(
                         &mut self.last_kv_route,
@@ -1749,14 +1849,16 @@ impl PlanCache {
                         dp.struct_sig,
                         service,
                         cand,
-                        dp.rp.plan_id,
+                        plan_id,
                     ),
                     RouteKind::Positional => {
-                        set_predicted_route(&mut self.last_pos_route, service, cand, dp.rp.plan_id);
+                        set_predicted_route(&mut self.last_pos_route, service, cand, plan_id);
                     }
                 }
+                return Some((cand, spec.route_kind));
             }
         }
+        None
     }
 
     /// Commit caches and test counters after a direct-output hit is accepted.
@@ -1768,12 +1870,46 @@ impl PlanCache {
         service: &[u8],
         body: &[u8],
     ) {
-        self.apply_plan_updates(dp, kind, Some(detector), service, body);
-        #[cfg(test)]
-        {
-            self.plan_hits += 1;
-            if !dp.rp.need_verify {
-                self.pred_hits += 1;
+        match dp.exec {
+            DirectExecKind::Layout(_) => {
+                #[cfg(test)]
+                {
+                    self.plan_hits += 1;
+                    self.pred_hits += 1;
+                    self.layout_hits += 1;
+                }
+            }
+            DirectExecKind::Plan(rp) => {
+                let registered =
+                    self.apply_plan_updates(dp, rp.plan_id, kind, Some(detector), service, body);
+                let learn_ctx = match registered {
+                    Some((cand, RouteKind::Kv | RouteKind::Json)) => LayoutLearnCtx::Route(cand),
+                    _ => dp.learn_ctx,
+                };
+                if !matches!(learn_ctx, LayoutLearnCtx::None)
+                    && let Some(Some(plan)) = self.plans.get(rp.plan_id)
+                {
+                    let kv_info = kind.compiled().and_then(CompiledLogType::message_kv_rule);
+                    self.layouts.learn_from_plan(
+                        dp.type_idx,
+                        rp.plan_id,
+                        rp.branch_idx,
+                        plan,
+                        kv_info,
+                        learn_ctx,
+                        detector,
+                        service,
+                        body,
+                        &self.scratch,
+                    );
+                }
+                #[cfg(test)]
+                {
+                    self.plan_hits += 1;
+                    if !rp.need_verify {
+                        self.pred_hits += 1;
+                    }
+                }
             }
         }
     }
@@ -1955,6 +2091,7 @@ impl PlanCache {
             }
         }
         self.last_plan_for_type.retain(|&(_, id)| id != plan_id);
+        self.layouts.invalidate_plan(plan_id);
     }
 
     fn insert_plan(&mut self, key: (usize, u64), entry: PlanEntry) -> PlanSlot {

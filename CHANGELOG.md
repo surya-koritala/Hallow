@@ -14,6 +14,10 @@ All notable changes to **Hallow** are documented in this file.
 - **Personal data shows what it hides:** How many values of each kind were hidden, and how the logs that come in now look with other settings.
 - **Search shows the newest logs first,** and its chart counts all logs that it finds, not only those on the page.
 
+### Changed (Log Types)
+- **A type is only used when it is sure:** When a field or the name of the service says the type, or the log has its maker's mark such as `%ASA-`, it is used at once. A log that only looks like a type now stays as it is, and **Settings > Log types** asks about it. You see one of the logs and what a yes adds, and say yes, choose another type, or leave it without one. Set `only_sure = false` under `[log_types]` to use every type at once as before.
+- **A search for `hallow.log_type` in stored logs says why it finds nothing:** They are stored as they came, without a type.
+
 ### Added (Ways to Run)
 - **Hallow next to an app on Kubernetes (`sidecar.enabled` in the Helm chart):** Every new pod with the label `hallow.to/sidecar: "true"` gets it. It needs Kubernetes 1.36 or later and no extra service.
 - **Settings from the variable `HALLOW_CONFIG`:** For places where a file is hard to give, such as Amazon ECS and Google Cloud Run.

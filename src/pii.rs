@@ -406,6 +406,7 @@ impl PiiCache {
         if self.scan.body_windows.capacity() > 1024 {
             self.scan.body_windows = Vec::with_capacity(16);
         }
+        self.scan.single_email_match = None;
     }
 }
 
@@ -454,6 +455,8 @@ struct Scan {
     windows: Vec<Window>,
     /// Trigger windows collected from the raw event body so clean body-subslice fields can skip scanning.
     body_windows: Vec<Window>,
+    /// Exact `(start, end)` match in `orig_body` when email-only body redaction found one `@` window and one match.
+    single_email_match: Option<(usize, usize)>,
     /// The next match of each rule.
     next: Vec<Next>,
 }
@@ -885,10 +888,46 @@ impl PiiFirewall {
         (self.triggers.on & TRIG_CC) != 0 && matches!(first_digit, b'3'..=b'6')
     }
 
+    /// Whether built-in credit-card detection is enabled.
+    #[inline]
+    pub(crate) const fn has_cc_trigger(&self) -> bool {
+        (self.triggers.on & TRIG_CC) != 0
+    }
+
     /// Whether only built-in e-mail detection is enabled.
     #[inline]
     pub(crate) fn is_email_only(&self) -> bool {
         self.has_only_builtin() && self.triggers.on == TRIG_EMAIL | TRIG_WEB_EMAIL
+    }
+
+    /// Exact `(start, end, replacement)` when email-only body redaction found one `@` and one match.
+    #[inline]
+    pub(crate) fn single_body_email_match(
+        &self,
+        cache: &PiiCache,
+    ) -> Option<(usize, usize, &[u8])> {
+        let (start, end) = cache.scan.single_email_match?;
+        let repl = self.email_static_replacement()?;
+        Some((start, end, repl))
+    }
+
+    /// Whether the last `mask_body_direct` recorded zero trigger windows on the body.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) const fn body_windows_empty(cache: &PiiCache) -> bool {
+        cache.scan.body_windows.is_empty()
+    }
+
+    /// Whether `start..end` does not overlap any trigger window recorded from the raw body.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn body_subslice_no_window(start: usize, end: usize, cache: &PiiCache) -> bool {
+        let windows = &cache.scan.body_windows;
+        match windows.as_slice() {
+            [] => true,
+            [w] => start >= w.end || w.start >= end,
+            _ => !overlaps_any_window(windows, start, end),
+        }
     }
 
     /// Static plain-JSON replacement bytes when only built-in e-mail masking is enabled with a
@@ -935,6 +974,7 @@ impl PiiFirewall {
                 caches,
                 windows: Vec::with_capacity(16),
                 body_windows: Vec::with_capacity(16),
+                single_email_match: None,
                 next: Vec::with_capacity(self.finders.len()),
             },
             tally: PiiTally::default(),
@@ -957,6 +997,20 @@ impl PiiFirewall {
     /// touching `out` or performing any heap allocation.
     pub fn redact_slice<'a>(&self, input: &'a [u8], out: &mut Vec<u8>) -> RedactOutcome<'a> {
         self.redact_prefiltered(input, out, &mut Scan::default())
+    }
+
+    /// `text` with personal data hidden, to show it. This is not counted.
+    pub(crate) fn hide(&self, text: &str) -> String {
+        if !self.enabled {
+            return text.to_owned();
+        }
+        let (mut out, mut cache) = (Vec::new(), self.new_cache());
+        let mut by_kind = [0; PiiKind::COUNT];
+        match self.redact_uncounted(text.as_bytes(), &mut out, &mut cache.scan, &mut by_kind) {
+            RedactOutcome::Clean(_) => text.to_owned(),
+            RedactOutcome::Redacted { .. } => String::from_utf8_lossy(&out).into_owned(),
+            RedactOutcome::DropField => String::new(),
+        }
     }
 
     /// Mask one log body into `out`, counting in `cache` until [`Self::flush_tally`].
@@ -1159,7 +1213,7 @@ impl PiiFirewall {
         }
         let only_builtin = self.has_only_builtin();
         let has_web = if self.is_email_only() {
-            if let Some(res) = self.redact_email_only(input, out, None, by_kind) {
+            if let Some(res) = self.redact_email_only(input, out, None, None, by_kind) {
                 return res;
             }
             true
@@ -1180,16 +1234,21 @@ impl PiiFirewall {
         input: &'a [u8],
         out: &mut O,
         mut record_windows: Option<&mut Vec<Window>>,
+        mut record_single: Option<&mut Option<(usize, usize)>>,
         by_kind: &mut [u64; PiiKind::COUNT],
     ) -> Option<RedactOutcome<'a>> {
         if let Some(w) = record_windows.as_deref_mut() {
             w.clear();
+        }
+        if let Some(slot) = record_single.as_deref_mut() {
+            *slot = None;
         }
         let rule = &self.rules[0];
         let mut cursor = 0usize;
         let mut scan_pos = 0usize;
         let mut last_copied = 0usize;
         let mut match_count = 0usize;
+        let mut first_match: Option<(usize, usize)> = None;
 
         while scan_pos < input.len() {
             let Some(at) = out.find_email_mark(input, scan_pos) else {
@@ -1221,6 +1280,7 @@ impl PiiFirewall {
                 }
                 if match_count == 0 {
                     out.begin();
+                    first_match = Some((start, end));
                 }
                 out.keep(input, last_copied..start);
                 out.mask(rule.plain, |o| {
@@ -1240,6 +1300,12 @@ impl PiiFirewall {
             Some(RedactOutcome::Clean(Cow::Borrowed(input)))
         } else {
             by_kind[rule.kind as usize] += match_count as u64;
+            if match_count == 1
+                && record_windows.as_deref().is_some_and(|w| w.len() == 1)
+                && let Some(slot) = record_single
+            {
+                *slot = first_match;
+            }
             out.keep(input, last_copied..input.len());
             Some(RedactOutcome::Redacted {
                 matches: match_count,
@@ -1393,13 +1459,19 @@ impl PiiFirewall {
         scan: &mut Scan,
         by_kind: &mut [u64; PiiKind::COUNT],
     ) -> (RedactOutcome<'a>, bool) {
+        scan.single_email_match = None;
         if self.is_email_only() {
-            if let Some(res) =
-                self.redact_email_only(body, out, Some(&mut scan.body_windows), by_kind)
-            {
+            if let Some(res) = self.redact_email_only(
+                body,
+                out,
+                Some(&mut scan.body_windows),
+                Some(&mut scan.single_email_match),
+                by_kind,
+            ) {
                 let complete = !matches!(res, RedactOutcome::DropField);
                 return (res, complete);
             }
+            scan.single_email_match = None;
             collect_trigger_windows(body, &self.triggers, true, &mut scan.windows);
             let res = self.redact_matches(body, out, scan, by_kind);
             std::mem::swap(&mut scan.windows, &mut scan.body_windows);
@@ -1427,6 +1499,7 @@ impl PiiFirewall {
         cache: &mut PiiCache,
         out: &mut O,
     ) -> (DirectBodyMask, bool) {
+        cache.scan.single_email_match = None;
         if !self.enabled {
             return (DirectBodyMask::Clean, false);
         }
@@ -4787,6 +4860,7 @@ mod tests {
 
         let reg = LogTypeRegistry::compile(&LogTypesConfig {
             enabled: true,
+            only_sure: false,
             allow: vec!["fortinet-fortigate".to_owned(), "suricata".to_owned()],
             ..Default::default()
         })

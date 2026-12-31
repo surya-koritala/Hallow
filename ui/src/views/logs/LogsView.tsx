@@ -1032,7 +1032,8 @@ export default function LogsView(props: LogsViewProps) {
                           ? 'Logs appear here as they arrive. Personal data is hidden as your rules say.'
                           : 'Press Live to watch logs as they arrive.'
                         : report()
-                          ? `Read ${fmtNumber(report()!.rows_scanned)} logs in ${fmtNumber(report()!.files_scanned)} files.`
+                          ? (report()!.notes?.[0] ??
+                            `Read ${fmtNumber(report()!.rows_scanned)} logs in ${fmtNumber(report()!.files_scanned)} files.`)
                           : 'Press Enter to search your full copy.'
                     }
                   />

@@ -4,6 +4,7 @@
 
 use super::json::{JsonKind, JsonSpan};
 use super::kv::{KvParsedVal, KvSpan, parse_kv_unquoted_scalar};
+use super::layout::{prepare_direct_layout, write_direct_layout_fields};
 use super::run::eval_pos_span;
 use super::symbols::{PlanOutput, SymVal};
 use super::values::{
@@ -12,8 +13,9 @@ use super::values::{
 };
 use super::{
     BUILTIN_LOG_TYPE, BUILTIN_SPAN_ID, BUILTIN_STATUS, BUILTIN_TRACE_ID, BranchOutcome, BranchPlan,
-    DirectFormMode, DirectLogMeta, DirectPii, DirectReadyPlan, MAX_CACHED_INIT_FIELDS,
-    MAX_CACHED_INIT_SIG_BYTES, MAX_WIRE_SLAB_BYTES, PlanCache, PlanInputKind, SLAB_TYPE_ID_OFF,
+    DirectExecKind, DirectFormMode, DirectLogMeta, DirectPii, DirectReadyPlan,
+    MAX_CACHED_INIT_FIELDS, MAX_CACHED_INIT_SIG_BYTES, MAX_WIRE_SLAB_BYTES, PlanCache,
+    PlanInputKind, SLAB_TYPE_ID_OFF,
 };
 use crate::destinations::fields::{SYSLOG_FIELD_NAMES, SyslogHeader};
 use crate::direct_path::{FastOut, push_json_bytes_lossy, push_json_text};
@@ -21,17 +23,17 @@ use crate::pii::{DirectFieldMask, PiiFirewall, SkipFieldsMode};
 use crate::tape::{MAX_FIELDS_PER_EVENT, MAX_KEY_BYTES, fmt_i64_buf};
 use std::sync::Arc;
 
-const DF_BUILTIN_MASK: u8 = 0x0F;
-const DF_CHECK_ALL: u8 = 1 << 4;
-const DF_IS_HOST: u8 = 1 << 5;
-const DF_IS_HOST_NAME: u8 = 1 << 6;
-const DF_CONST_PII_CLEAN: u8 = 1 << 7;
+pub(super) const DF_BUILTIN_MASK: u8 = 0x0F;
+pub(super) const DF_CHECK_ALL: u8 = 1 << 4;
+pub(super) const DF_IS_HOST: u8 = 1 << 5;
+pub(super) const DF_IS_HOST_NAME: u8 = 1 << 6;
+pub(super) const DF_CONST_PII_CLEAN: u8 = 1 << 7;
 
-const DF2_SPLUNK_SOURCE: u8 = 1 << 0;
-const DF2_SPLUNK_SOURCETYPE: u8 = 1 << 1;
-const DF2_DEFAULT_TRACE: u8 = 1 << 2;
-const DF2_DEFAULT_SPAN: u8 = 1 << 3;
-const DF2_CONST_NON_EMPTY: u8 = 1 << 4;
+pub(super) const DF2_SPLUNK_SOURCE: u8 = 1 << 0;
+pub(super) const DF2_SPLUNK_SOURCETYPE: u8 = 1 << 1;
+pub(super) const DF2_DEFAULT_TRACE: u8 = 1 << 2;
+pub(super) const DF2_DEFAULT_SPAN: u8 = 1 << 3;
+pub(super) const DF2_CONST_NON_EMPTY: u8 = 1 << 4;
 
 const fn pad64(src: &[u8]) -> [u8; 64] {
     let mut out = [0u8; 64];
@@ -43,15 +45,15 @@ const fn pad64(src: &[u8]) -> [u8; 64] {
     out
 }
 
-const PAD_STATUS_KEY: [u8; 64] = pad64(b",\"status\":\"");
-const PAD_STATUS_LEN: usize = 11;
-const PAD_TRACE_KEY: [u8; 64] = pad64(b",\"trace_id\":\"");
-const PAD_TRACE_LEN: usize = 13;
-const PAD_SPAN_KEY: [u8; 64] = pad64(b",\"span_id\":\"");
-const PAD_SPAN_LEN: usize = 12;
+pub(super) const PAD_STATUS_KEY: [u8; 64] = pad64(b",\"status\":\"");
+pub(super) const PAD_STATUS_LEN: usize = 11;
+pub(super) const PAD_TRACE_KEY: [u8; 64] = pad64(b",\"trace_id\":\"");
+pub(super) const PAD_TRACE_LEN: usize = 13;
+pub(super) const PAD_SPAN_KEY: [u8; 64] = pad64(b",\"span_id\":\"");
+pub(super) const PAD_SPAN_LEN: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirectValKind {
+pub(super) enum DirectValKind {
     Const,
     JsonStr,
     JsonInt,
@@ -64,27 +66,27 @@ enum DirectValKind {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DirectEntry {
-    slab_off: u32,
+pub(super) struct DirectEntry {
+    pub(super) slab_off: u32,
     /// Full `,"key":"val"` length for `Const`; `,"key":"` length for dynamic values.
-    slab_len: u16,
+    pub(super) slab_len: u16,
     /// Length of `,"key":"` prefix (also used when a `Const` value is redacted by PII).
-    prefix_len: u16,
-    src_idx: u16,
-    out_idx: u16,
-    val_kind: DirectValKind,
-    flags: u8,
-    flags2: u8,
+    pub(super) prefix_len: u16,
+    pub(super) src_idx: u16,
+    pub(super) out_idx: u16,
+    pub(super) val_kind: DirectValKind,
+    pub(super) flags: u8,
+    pub(super) flags2: u8,
 }
 
 #[derive(Debug, Clone)]
-struct DirectListInit {
-    syslog_mask: u8,
-    names: Vec<(u16, u16)>,
-    sig: Vec<u8>,
-    builtins: u8,
-    any_collision: bool,
-    skip_bits: Vec<u64>,
+pub(super) struct DirectListInit {
+    pub(super) syslog_mask: u8,
+    pub(super) names: Vec<(u16, u16)>,
+    pub(super) sig: Vec<u8>,
+    pub(super) builtins: u8,
+    pub(super) any_collision: bool,
+    pub(super) skip_bits: Vec<u64>,
 }
 
 /// Pre-encoded JSON/Splunk member wire bytes and incoming-field collision cache for one branch.
@@ -92,20 +94,20 @@ struct DirectListInit {
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct DirectBranchEmit {
     /// Pre-encoded wire bytes, starting with `,"hallow.log_type":"<id>"`, padded with 64 zero bytes.
-    wire_slab: Vec<u8>,
-    log_type_full_len: u16,
-    log_type_prefix_len: u16,
-    log_type_pii_clean: bool,
-    entries: Vec<DirectEntry>,
-    total_names_bytes: usize,
+    pub(super) wire_slab: Vec<u8>,
+    pub(super) log_type_full_len: u16,
+    pub(super) log_type_prefix_len: u16,
+    pub(super) log_type_pii_clean: bool,
+    pub(super) entries: Vec<DirectEntry>,
+    pub(super) total_names_bytes: usize,
     /// Bit `k` (0..8) is 1 iff any output collides with `SYSLOG_FIELD_NAMES[k]`.
-    syslog_collision_mask: u8,
-    last_syslog_mask: u8,
-    last_syslog_skip: Vec<u64>,
-    last_list_init: Option<DirectListInit>,
-    has_splunk_special: bool,
-    has_check_all: bool,
-    has_web_hit: bool,
+    pub(super) syslog_collision_mask: u8,
+    pub(super) last_syslog_mask: u8,
+    pub(super) last_syslog_skip: Vec<u64>,
+    pub(super) last_list_init: Option<DirectListInit>,
+    pub(super) has_splunk_special: bool,
+    pub(super) has_check_all: bool,
+    pub(super) has_web_hit: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,7 +119,7 @@ pub(super) enum DirectEmitSlot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirectSkipSrc {
+pub(super) enum DirectSkipSrc {
     None,
     Syslog,
     List,
@@ -134,11 +136,25 @@ impl PlanCache {
         orig_service: &[u8],
         incoming_count: usize,
     ) -> Option<DirectLogMeta> {
+        let rp = match dp.exec {
+            DirectExecKind::Layout(hit) => {
+                return prepare_direct_layout(
+                    &self.plans,
+                    &self.layouts,
+                    hit,
+                    orig_body,
+                    orig_service,
+                    incoming_count,
+                    &self.scratch,
+                );
+            }
+            DirectExecKind::Plan(rp) => rp,
+        };
         let Self { plans, scratch, .. } = self;
-        let plan = plans.get_mut(dp.rp.plan_id)?.as_mut()?;
+        let plan = plans.get_mut(rp.plan_id)?.as_mut()?;
         let input_kind = plan.input_kind;
         let type_id_plain = plan.type_id_plain;
-        let BranchOutcome::Plan(branch) = &mut plan.branches[dp.rp.branch_idx] else {
+        let BranchOutcome::Plan(branch) = &mut plan.branches[rp.branch_idx] else {
             return None;
         };
         let branch = branch.as_mut();
@@ -190,6 +206,8 @@ impl PlanCache {
             service_override,
             has_splunk_special: direct.has_splunk_special || !scratch.tags_out.is_empty(),
             est_fields_bytes,
+            no_email_marks: None,
+            body_plain_ascii: None,
         })
     }
 
@@ -208,12 +226,32 @@ impl PlanCache {
         out: &mut FastOut<'_>,
         splunk_host: &mut Vec<u8>,
     ) {
+        let rp = match dp.exec {
+            DirectExecKind::Layout(hit) => {
+                write_direct_layout_fields(
+                    &mut self.plans,
+                    &self.layouts,
+                    hit,
+                    form,
+                    orig_body,
+                    orig_service,
+                    incoming_syslog,
+                    incoming_list,
+                    pii,
+                    &mut self.scratch,
+                    out,
+                    splunk_host,
+                );
+                return;
+            }
+            DirectExecKind::Plan(rp) => rp,
+        };
         let Self { plans, scratch, .. } = self;
-        let Some(Some(plan)) = plans.get_mut(dp.rp.plan_id) else {
+        let Some(Some(plan)) = plans.get_mut(rp.plan_id) else {
             return;
         };
         let input_kind = plan.input_kind;
-        let BranchOutcome::Plan(branch) = &mut plan.branches[dp.rp.branch_idx] else {
+        let BranchOutcome::Plan(branch) = &mut plan.branches[rp.branch_idx] else {
             return;
         };
         let branch = branch.as_mut();
@@ -927,7 +965,7 @@ impl DirectBranchEmit {
 }
 
 #[inline]
-fn resolve_direct_init(
+pub(super) fn resolve_direct_init(
     direct: &mut DirectBranchEmit,
     smask: u8,
     incoming_list: &[(&[u8], &[u8])],
@@ -1064,7 +1102,7 @@ fn emitted_has_key(buf: &[u8], spans: &[(u32, u16)], limit: usize, key: &[u8]) -
 
 #[inline(always)]
 #[allow(clippy::inline_always)]
-fn pii_skips_literal(pii: &DirectPii<'_>, key: &[u8]) -> bool {
+pub(super) fn pii_skips_literal(pii: &DirectPii<'_>, key: &[u8]) -> bool {
     match pii.skip_mode {
         SkipFieldsMode::None | SkipFieldsMode::TraceSpan { .. } => false,
         SkipFieldsMode::Custom => pii.fw.is_skipped_key(key),
@@ -1073,7 +1111,7 @@ fn pii_skips_literal(pii: &DirectPii<'_>, key: &[u8]) -> bool {
 
 #[inline(always)]
 #[allow(clippy::inline_always)]
-fn pii_skips_trace_span(pii: &DirectPii<'_>, df2: u8, key: &[u8]) -> bool {
+pub(super) fn pii_skips_trace_span(pii: &DirectPii<'_>, df2: u8, key: &[u8]) -> bool {
     match pii.skip_mode {
         SkipFieldsMode::None => false,
         SkipFieldsMode::TraceSpan { trace, span } => {
@@ -1085,7 +1123,7 @@ fn pii_skips_trace_span(pii: &DirectPii<'_>, df2: u8, key: &[u8]) -> bool {
 
 #[inline(always)]
 #[allow(clippy::inline_always)]
-fn pii_skips_entry(
+pub(super) fn pii_skips_entry(
     pii: &DirectPii<'_>,
     flags2: u8,
     outputs: &[PlanOutput],
@@ -1107,7 +1145,7 @@ fn pii_skips_entry(
 }
 
 #[inline]
-fn capture_splunk_host(splunk_host: &mut Vec<u8>, bytes: &[u8], plain: bool) {
+pub(super) fn capture_splunk_host(splunk_host: &mut Vec<u8>, bytes: &[u8], plain: bool) {
     if !bytes.is_empty() && splunk_host.is_empty() {
         if plain {
             splunk_host.push(b'"');
@@ -1120,7 +1158,7 @@ fn capture_splunk_host(splunk_host: &mut Vec<u8>, bytes: &[u8], plain: bool) {
 }
 
 #[inline]
-fn emit_redacted_entry(
+pub(super) fn emit_redacted_entry(
     entry: DirectEntry,
     wire_slab: &[u8],
     red: &[u8],
@@ -1144,7 +1182,7 @@ fn emit_redacted_entry(
 
 #[inline(always)]
 #[allow(clippy::inline_always, clippy::too_many_arguments)]
-fn emit_const_entry(
+pub(super) fn emit_const_entry(
     entry: DirectEntry,
     wire_slab: &[u8],
     outputs: &[PlanOutput],
@@ -1198,7 +1236,7 @@ fn emit_const_entry(
 
 #[inline(always)]
 #[allow(clippy::inline_always, clippy::too_many_arguments)]
-fn emit_body_str_entry(
+pub(super) fn emit_body_str_entry(
     entry: DirectEntry,
     wire_slab: &[u8],
     outputs: &[PlanOutput],
@@ -1268,7 +1306,7 @@ fn emit_body_str_entry(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn emit_non_body_str_entry(
+pub(super) fn emit_non_body_str_entry(
     entry: DirectEntry,
     wire_slab: &[u8],
     outputs: &[PlanOutput],
@@ -1327,7 +1365,7 @@ fn emit_non_body_str_entry(
 
 #[inline(always)]
 #[allow(clippy::inline_always, clippy::too_many_arguments)]
-fn emit_i64_entry(
+pub(super) fn emit_i64_entry(
     entry: DirectEntry,
     wire_slab: &[u8],
     outputs: &[PlanOutput],
@@ -1384,7 +1422,7 @@ fn emit_i64_entry(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn emit_f64_entry(
+pub(super) fn emit_f64_entry(
     entry: DirectEntry,
     wire_slab: &[u8],
     f: f64,

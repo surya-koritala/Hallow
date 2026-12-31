@@ -1,3 +1,5 @@
+import type { Asked } from './types';
+
 export type Role = 'machine' | 'viewer' | 'operator' | 'editor' | 'admin';
 
 export interface PasskeyInfo {
@@ -232,6 +234,10 @@ export interface LogTypes {
   /** Logs of no known type, and those that fit more than one */
   unknown: number;
   unclear: number;
+  /** Logs that look like a type, which nobody confirmed. Older machines do not say. */
+  asked?: Asked[];
+  /** The types that come with Hallow */
+  names?: { id: string; name: string }[];
   known_types: number;
   machines: number;
   machines_on: number;
@@ -520,6 +526,8 @@ export interface SearchReport {
   buckets: SearchBucket[];
   stats_rows: SearchStatsRow[];
   timeline: SearchTimechartBucket[];
+  /** What to know about the result */
+  notes?: string[];
 }
 
 export interface SavedLakeQuery {

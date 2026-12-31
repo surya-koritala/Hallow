@@ -202,6 +202,14 @@ impl Detector {
 }
 
 impl Found {
+    /// One of a type that no text in the log tells.
+    pub(super) fn of(type_idx: usize) -> Self {
+        Self {
+            type_idx,
+            ..Self::default()
+        }
+    }
+
     /// Whether a log with this text may be taken for one of the type, if its steps fit.
     pub(super) const fn has_enough(&self, is_json: bool, least: u32) -> bool {
         self.texts >= least

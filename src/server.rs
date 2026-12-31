@@ -1014,7 +1014,14 @@ impl LiveTransformSnapshot {
 
     fn log_types_report(&self) -> LogTypesReport {
         let types = self.pipelines.log_types();
-        types.map(LogTypeRegistry::report).unwrap_or_default()
+        let mut report = types.map(LogTypeRegistry::report).unwrap_or_default();
+        for asked in &mut report.asked {
+            asked.sample = self.pii.hide(&asked.sample);
+            for value in asked.fields.values_mut() {
+                *value = self.pii.hide(value);
+            }
+        }
+        report
     }
 }
 

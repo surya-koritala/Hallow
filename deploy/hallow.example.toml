@@ -176,6 +176,10 @@ self_id = "hallow-0"
 # definitions_dir = "/etc/hallow/log-types"   # definitions of your own
 # replace_body = false  # true: only keep the message that was found in the text
 # ocsf = false          # true: also write the fields with their OCSF names
+# only_sure = true      # logs that only look like a type stay as they are until you confirm it
+# [[log_types.confirmed]]
+# service = "edge-fw"
+# looks_like = "fortinet-fortigate"   # add type = "none" when it is wrong
 
 # Optional zero-copy CSV tables, MaxMind GeoIP2 MMDBs, Threat-Intel IOC feeds,
 # Kubernetes Pod metadata, and Cloud instance metadata (live-reloadable)

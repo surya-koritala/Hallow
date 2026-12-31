@@ -1,0 +1,10 @@
+[package]
+name = "hallow-wide"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Text work for Hallow on the widest registers"
+repository = "https://github.com/surya-koritala/Hallow"
+
+[lib]
+name = "hwide"

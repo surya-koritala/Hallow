@@ -48,6 +48,8 @@ pub(super) struct PlanScratch {
     pub(super) float_buf: String,
     pub(super) emitted_keys: Vec<u8>,
     pub(super) emitted_key_spans: Vec<(u32, u16)>,
+    pub(super) layout_vals: Vec<(u32, u32)>,
+    pub(super) layout_kinds: Vec<u8>,
     pub(super) ready: ReadyApply,
     pub(super) route_update: Option<DirectRouteUpdate>,
     pub(super) register_route: Option<RegisterRouteSpec>,
@@ -76,7 +78,15 @@ impl PlanScratch {
         self.span_segs.clear();
         self.key_unesc.clear();
         self.unescape_buf.clear();
+        self.layout_vals.clear();
+        self.layout_kinds.clear();
         self.json_all_plain = false;
+        if self.layout_vals.capacity() > 256 {
+            self.layout_vals.shrink_to(256);
+        }
+        if self.layout_kinds.capacity() > 256 {
+            self.layout_kinds.shrink_to(256);
+        }
         if self.kv_masks.capacity() > 1024 {
             self.kv_masks.shrink_to(1024);
         }
@@ -1143,8 +1153,8 @@ pub(super) fn parse_date_fast(
             if let Some(base_ms) = cache.lookup(prefix, tz) {
                 return Some(base_ms + frac_ms);
             }
-            let t = std::str::from_utf8(b).ok()?;
-            let ms = parse_str_to_epoch_ms(t, received_ms)?;
+            let ms = crate::tape::parse_timestamp_ns(b, 1970)
+                .map(|ns| (ns / 1_000_000).cast_signed())?;
             if prefix[17] != b'6' && ms >= frac_ms {
                 cache.insert(prefix, tz, ms - frac_ms);
             }

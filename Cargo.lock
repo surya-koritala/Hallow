@@ -1468,6 +1468,7 @@ dependencies = [
  "glob",
  "hallow-gzip",
  "hallow-net",
+ "hallow-wide",
  "hallow-winevents",
  "http",
  "http-body-util",
@@ -1530,6 +1531,10 @@ dependencies = [
  "bytes",
  "libc",
 ]
+
+[[package]]
+name = "hallow-wide"
+version = "0.1.0"
 
 [[package]]
 name = "hallow-winevents"

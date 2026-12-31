@@ -1942,7 +1942,7 @@ fn header_words<'a>(rest: &'a [u8], separators: Separators<'_>) -> Option<([&'a 
     Some((words, pos))
 }
 
-/// Same as [`header_words`] when the words are at most 64 bytes long together and have exactly one
+/// Same as [`header_words`] when the words are at most 128 bytes long together and have exactly one
 /// space between them, without a branch for each word. Otherwise `None`.
 #[inline(always)]
 #[allow(clippy::inline_always)]
@@ -1952,19 +1952,26 @@ fn usual_header_words<'a>(
     at: usize,
 ) -> Option<([&'a [u8]; 5], usize)> {
     const TS: usize = 2; // after the version and a space
-    let ends = marks.window::<SEPARATOR>(at + TS);
+    let ends = u128::from(marks.window::<SEPARATOR>(at + TS))
+        | (u128::from(marks.window::<SEPARATOR>(at + TS + 64)) << 64);
     let mut left = ends;
     let [ts, host, app, process, msgid] = [(); 5].map(|()| {
         let end = left.trailing_zeros();
         left &= left.wrapping_sub(1);
         end as usize
     });
-    if msgid >= 64 || TS + msgid >= rest.len() {
+    if msgid >= 128 || TS + msgid >= rest.len() {
         return None;
     }
     let empty = ends & ((ends << 1) | 1);
-    let not_space = ends & marks.window::<SPECIAL>(at + TS);
-    if (empty | not_space) << (63 - msgid) != 0 {
+    let spec_lo = marks.window::<SPECIAL>(at + TS);
+    let spec_hi = if msgid >= 64 {
+        marks.window::<SPECIAL>(at + TS + 64)
+    } else {
+        0
+    };
+    let not_space = ends & (u128::from(spec_lo) | (u128::from(spec_hi) << 64));
+    if (empty | not_space) << (127 - msgid) != 0 {
         return None;
     }
     let words = &rest[TS..TS + msgid];
@@ -2514,66 +2521,107 @@ pub fn push_json_bytes_lossy(out: &mut Vec<u8>, raw: &[u8]) {
     out.push(b'"');
 }
 
-/// Copy `len` bytes from `src[off..]` into `dst[*pos..]` with fixed vector moves for short pieces.
+/// Copy `len` bytes from `src[off..]` into `dst[*pos..]` with fixed vector moves to avoid libc
+/// `memmove` overhead on short and medium slices.
 #[inline(always)]
 #[allow(clippy::inline_always)]
-fn copy_slice_32(dst: &mut [u8], pos: &mut usize, src: &[u8], off: usize, len: usize) {
+pub(crate) fn copy_slice_fast(dst: &mut [u8], pos: &mut usize, src: &[u8], off: usize, len: usize) {
     if len == 0 {
         return;
     }
-    if len <= 32 {
-        if let (Some(d), Some(s)) = (dst.get_mut(*pos..*pos + 32), src.get(off..off + 32)) {
+    let p = *pos;
+    if len <= 16 {
+        if let (Some(d), Some(s)) = (dst.get_mut(p..p + 16), src.get(off..off + 16)) {
             d.copy_from_slice(s);
-            *pos += len;
+            *pos = p + len;
             return;
         }
-        if len <= 16
-            && let (Some(d), Some(s)) = (dst.get_mut(*pos..*pos + 16), src.get(off..off + 16))
-        {
-            d.copy_from_slice(s);
-            *pos += len;
-            return;
+        if len >= 8 {
+            dst[p..p + 8].copy_from_slice(&src[off..off + 8]);
+            dst[p + len - 8..p + len].copy_from_slice(&src[off + len - 8..off + len]);
+        } else if len >= 4 {
+            dst[p..p + 4].copy_from_slice(&src[off..off + 4]);
+            dst[p + len - 4..p + len].copy_from_slice(&src[off + len - 4..off + len]);
+        } else if len >= 2 {
+            dst[p..p + 2].copy_from_slice(&src[off..off + 2]);
+            dst[p + len - 1] = src[off + len - 1];
+        } else {
+            dst[p] = src[off];
         }
-        if len <= 8
-            && let (Some(d), Some(s)) = (dst.get_mut(*pos..*pos + 8), src.get(off..off + 8))
-        {
-            d.copy_from_slice(s);
-            *pos += len;
-            return;
-        }
-    } else if len <= 64
-        && let (Some(d), Some(s)) = (dst.get_mut(*pos..*pos + 64), src.get(off..off + 64))
-    {
-        d.copy_from_slice(s);
-        *pos += len;
+        *pos = p + len;
         return;
     }
-    let end = *pos + len;
-    dst[*pos..end].copy_from_slice(&src[off..off + len]);
+    if len <= 32 {
+        if let (Some(d), Some(s)) = (dst.get_mut(p..p + 32), src.get(off..off + 32)) {
+            d.copy_from_slice(s);
+            *pos = p + len;
+            return;
+        }
+        dst[p..p + 16].copy_from_slice(&src[off..off + 16]);
+        dst[p + len - 16..p + len].copy_from_slice(&src[off + len - 16..off + len]);
+        *pos = p + len;
+        return;
+    }
+    if len <= 64 {
+        if let (Some(d), Some(s)) = (dst.get_mut(p..p + 64), src.get(off..off + 64)) {
+            d.copy_from_slice(s);
+            *pos = p + len;
+            return;
+        }
+        dst[p..p + 32].copy_from_slice(&src[off..off + 32]);
+        dst[p + len - 32..p + len].copy_from_slice(&src[off + len - 32..off + len]);
+        *pos = p + len;
+        return;
+    }
+    if len <= 512 {
+        let mut i = 0usize;
+        while i + 64 < len {
+            dst[p + i..p + i + 64].copy_from_slice(&src[off + i..off + i + 64]);
+            i += 64;
+        }
+        dst[p + len - 64..p + len].copy_from_slice(&src[off + len - 64..off + len]);
+        *pos = p + len;
+        return;
+    }
+    let end = p + len;
+    dst[p..end].copy_from_slice(&src[off..off + len]);
     *pos = end;
 }
 
-/// Copy `len` bytes from a padded slab `src_padded[off..]` into `dst[*pos..]` using fixed 32/64-byte moves.
+/// Copy `len` bytes from a padded slab `src_padded[off..]` into `dst[*pos..]` using fixed
+/// 16/32/64-byte moves.
 #[inline(always)]
 #[allow(clippy::inline_always)]
-fn copy_padded_32(dst: &mut [u8], pos: &mut usize, src_padded: &[u8], off: usize, len: usize) {
-    if len <= 32
-        && let (Some(d), Some(s)) = (dst.get_mut(*pos..*pos + 32), src_padded.get(off..off + 32))
+pub(crate) fn copy_padded_fast(
+    dst: &mut [u8],
+    pos: &mut usize,
+    src_padded: &[u8],
+    off: usize,
+    len: usize,
+) {
+    let p = *pos;
+    if len <= 16
+        && let (Some(d), Some(s)) = (dst.get_mut(p..p + 16), src_padded.get(off..off + 16))
     {
         d.copy_from_slice(s);
-        *pos += len;
+        *pos = p + len;
+        return;
+    }
+    if len <= 32
+        && let (Some(d), Some(s)) = (dst.get_mut(p..p + 32), src_padded.get(off..off + 32))
+    {
+        d.copy_from_slice(s);
+        *pos = p + len;
         return;
     }
     if len <= 64
-        && let (Some(d), Some(s)) = (dst.get_mut(*pos..*pos + 64), src_padded.get(off..off + 64))
+        && let (Some(d), Some(s)) = (dst.get_mut(p..p + 64), src_padded.get(off..off + 64))
     {
         d.copy_from_slice(s);
-        *pos += len;
+        *pos = p + len;
         return;
     }
-    let end = *pos + len;
-    dst[*pos..end].copy_from_slice(&src_padded[off..off + len]);
-    *pos = end;
+    copy_slice_fast(dst, pos, src_padded, off, len);
 }
 
 struct WriteJsonAsciiSlice<'a> {
@@ -2621,11 +2669,11 @@ impl crate::byte_marks::Work for WriteJsonAsciiSlice<'_> {
                     b'\r' => b'r',
                     b'\t' => b't',
                     _ => {
-                        copy_slice_32(dst, &mut pos, raw, flushed, hit - flushed);
+                        copy_slice_fast(dst, &mut pos, raw, flushed, hit - flushed);
                         return (hit, pos);
                     }
                 };
-                copy_slice_32(dst, &mut pos, raw, flushed, hit - flushed);
+                copy_slice_fast(dst, &mut pos, raw, flushed, hit - flushed);
                 dst[pos] = b'\\';
                 dst[pos + 1] = esc_second;
                 pos += 2;
@@ -2634,7 +2682,7 @@ impl crate::byte_marks::Work for WriteJsonAsciiSlice<'_> {
             }
             if non_ascii != 0 {
                 let stop_at = base + stop;
-                copy_slice_32(dst, &mut pos, raw, flushed, stop_at - flushed);
+                copy_slice_fast(dst, &mut pos, raw, flushed, stop_at - flushed);
                 return (stop_at, pos);
             }
         }
@@ -2642,7 +2690,7 @@ impl crate::byte_marks::Work for WriteJsonAsciiSlice<'_> {
         for (i, &b) in rest.iter().enumerate() {
             if !b.is_ascii() {
                 let stop_at = tail_base + i;
-                copy_slice_32(dst, &mut pos, raw, flushed, stop_at - flushed);
+                copy_slice_fast(dst, &mut pos, raw, flushed, stop_at - flushed);
                 return (stop_at, pos);
             }
             if b < 0x20 || b == b'"' || b == b'\\' {
@@ -2654,18 +2702,18 @@ impl crate::byte_marks::Work for WriteJsonAsciiSlice<'_> {
                     b'\r' => b'r',
                     b'\t' => b't',
                     _ => {
-                        copy_slice_32(dst, &mut pos, raw, flushed, hit - flushed);
+                        copy_slice_fast(dst, &mut pos, raw, flushed, hit - flushed);
                         return (hit, pos);
                     }
                 };
-                copy_slice_32(dst, &mut pos, raw, flushed, hit - flushed);
+                copy_slice_fast(dst, &mut pos, raw, flushed, hit - flushed);
                 dst[pos] = b'\\';
                 dst[pos + 1] = esc_second;
                 pos += 2;
                 flushed = hit + 1;
             }
         }
-        copy_slice_32(dst, &mut pos, raw, flushed, raw.len() - flushed);
+        copy_slice_fast(dst, &mut pos, raw, flushed, raw.len() - flushed);
         (raw.len(), pos)
     }
 }
@@ -2675,7 +2723,7 @@ fn write_json_ascii_short_slice(raw: &[u8], dst: &mut [u8], mut pos: usize) -> (
     let mut flushed = 0usize;
     for (i, &b) in raw.iter().enumerate() {
         if !b.is_ascii() {
-            copy_slice_32(dst, &mut pos, raw, flushed, i - flushed);
+            copy_slice_fast(dst, &mut pos, raw, flushed, i - flushed);
             return (i, pos);
         }
         if b < 0x20 || b == b'"' || b == b'\\' {
@@ -2686,22 +2734,22 @@ fn write_json_ascii_short_slice(raw: &[u8], dst: &mut [u8], mut pos: usize) -> (
                 b'\r' => b'r',
                 b'\t' => b't',
                 _ => {
-                    copy_slice_32(dst, &mut pos, raw, flushed, i - flushed);
+                    copy_slice_fast(dst, &mut pos, raw, flushed, i - flushed);
                     return (i, pos);
                 }
             };
-            copy_slice_32(dst, &mut pos, raw, flushed, i - flushed);
+            copy_slice_fast(dst, &mut pos, raw, flushed, i - flushed);
             dst[pos] = b'\\';
             dst[pos + 1] = esc_second;
             pos += 2;
             flushed = i + 1;
         }
     }
-    copy_slice_32(dst, &mut pos, raw, flushed, raw.len() - flushed);
+    copy_slice_fast(dst, &mut pos, raw, flushed, raw.len() - flushed);
     (raw.len(), pos)
 }
 
-/// Safe slice-based writer into a pre-sized `Vec<u8>` using fixed 32-byte copies for short pieces.
+/// Safe slice-based writer into a pre-sized `Vec<u8>` using fixed vector copies for short pieces.
 pub(crate) struct FastOut<'a> {
     buf: &'a mut Vec<u8>,
     pos: usize,
@@ -2718,6 +2766,18 @@ impl<'a> FastOut<'a> {
     #[allow(clippy::inline_always)]
     pub(crate) const fn pos(&self) -> usize {
         self.pos
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn set_pos(&mut self, pos: usize) {
+        self.pos = pos;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn raw_parts_mut(&mut self) -> (&mut [u8], usize) {
+        (self.buf.as_mut_slice(), self.pos)
     }
 
     #[inline(always)]
@@ -2739,7 +2799,13 @@ impl<'a> FastOut<'a> {
     fn grow(&mut self, extra: usize) {
         let want = self.pos.saturating_add(extra).saturating_add(64);
         if want > self.buf.len() {
-            let next = self.buf.len().saturating_mul(2).max(want);
+            let cap = self.buf.capacity();
+            let doubled = self.buf.len().saturating_mul(2).max(want);
+            let next = if want <= cap {
+                doubled.min(cap)
+            } else {
+                doubled
+            };
             self.buf.resize(next, 0);
         }
     }
@@ -2772,7 +2838,7 @@ impl<'a> FastOut<'a> {
         if self.pos.saturating_add(len).saturating_add(64) > self.buf.len() {
             self.grow(len);
         }
-        copy_slice_32(self.buf.as_mut_slice(), &mut self.pos, src, 0, len);
+        copy_slice_fast(self.buf.as_mut_slice(), &mut self.pos, src, 0, len);
     }
 
     #[inline(always)]
@@ -2781,7 +2847,7 @@ impl<'a> FastOut<'a> {
         if self.pos.saturating_add(len).saturating_add(64) > self.buf.len() {
             self.grow(len);
         }
-        copy_padded_32(self.buf.as_mut_slice(), &mut self.pos, src_padded, off, len);
+        copy_padded_fast(self.buf.as_mut_slice(), &mut self.pos, src_padded, off, len);
     }
 
     #[inline(always)]
@@ -2800,8 +2866,8 @@ impl<'a> FastOut<'a> {
             self.grow(total);
         }
         let dst = self.buf.as_mut_slice();
-        copy_padded_32(dst, &mut self.pos, slab, slab_off, slab_len);
-        copy_slice_32(dst, &mut self.pos, val_src, val_off, val_len);
+        copy_padded_fast(dst, &mut self.pos, slab, slab_off, slab_len);
+        copy_slice_fast(dst, &mut self.pos, val_src, val_off, val_len);
         dst[self.pos] = b'"';
         self.pos += 1;
     }
@@ -2847,6 +2913,76 @@ impl<'a> FastOut<'a> {
         }
     }
 
+    /// Append `body.text[part]` to an open JSON string, walking precomputed `SPECIAL` bitmasks
+    /// instead of re-scanning the slice.
+    #[inline]
+    pub(crate) fn write_json_text_marked(&mut self, body: LogText<'_>, mut part: Range<usize>) {
+        self.ensure(part.len().saturating_mul(2).saturating_add(64));
+        let text = &body.text[part.clone()];
+        if let Some((read, written)) = hwide::escape(text, &mut self.buf[self.pos..]) {
+            self.pos += written;
+            part.start += read;
+        }
+        if part.is_empty() {
+            return;
+        }
+        let Some((marks, at)) = body.marks else {
+            self.write_json_text(&body.text[part]);
+            return;
+        };
+        let Some((first_blk, head_mask, tail_mask, blocks)) =
+            marks.block_span(at + part.start, at + part.end)
+        else {
+            self.write_json_text(&body.text[part]);
+            return;
+        };
+        let Some(last_i) = blocks.len().checked_sub(1) else {
+            return;
+        };
+        let src = body.text;
+        self.ensure(part.len().saturating_mul(2));
+        let dst = self.buf.as_mut_slice();
+        let mut pos = self.pos;
+        let mut flushed = part.start;
+        for (i, blk) in blocks.iter().enumerate() {
+            let mut bits = blk[SPECIAL];
+            if i == 0 {
+                bits &= head_mask;
+            }
+            if i == last_i {
+                bits &= tail_mask;
+            }
+            if bits == 0 {
+                continue;
+            }
+            let blk_base = (first_blk + i) * 64;
+            while bits != 0 {
+                let hit = blk_base + bits.trailing_zeros() as usize - at;
+                let esc_second = match src[hit] {
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    b'\n' => b'n',
+                    b'\r' => b'r',
+                    b'\t' => b't',
+                    _ => {
+                        copy_slice_fast(dst, &mut pos, src, flushed, hit - flushed);
+                        self.pos = pos;
+                        self.write_json_text_slow(&src[hit..part.end]);
+                        return;
+                    }
+                };
+                copy_slice_fast(dst, &mut pos, src, flushed, hit - flushed);
+                dst[pos] = b'\\';
+                dst[pos + 1] = esc_second;
+                pos += 2;
+                flushed = hit + 1;
+                bits &= bits - 1;
+            }
+        }
+        copy_slice_fast(dst, &mut pos, src, flushed, part.end - flushed);
+        self.pos = pos;
+    }
+
     #[inline]
     pub(crate) fn write_json_kv_escaped(
         &mut self,
@@ -2884,12 +3020,12 @@ impl<'a> FastOut<'a> {
             dst[self.pos] = b',';
             dst[self.pos + 1] = b'"';
             self.pos += 2;
-            copy_slice_32(dst, &mut self.pos, name, 0, name.len());
+            copy_slice_fast(dst, &mut self.pos, name, 0, name.len());
             dst[self.pos] = b'"';
             dst[self.pos + 1] = b':';
             dst[self.pos + 2] = b'"';
             self.pos += 3;
-            copy_slice_32(dst, &mut self.pos, val, 0, val.len());
+            copy_slice_fast(dst, &mut self.pos, val, 0, val.len());
             dst[self.pos] = b'"';
             self.pos += 1;
             return;
@@ -5237,8 +5373,8 @@ impl DirectDestBuffer {
                 self.batch_uid = next_batch_uid();
             }
         }
-        if self.buf.len() < self.buf.capacity() {
-            self.buf.resize(self.buf.capacity(), 0);
+        if self.buf.len() < len {
+            self.buf.resize(len, 0);
         }
         self.fast_len = Some(len);
         len
@@ -5268,7 +5404,14 @@ impl DirectDestBuffer {
     fn ensure_fast_room(&mut self, written: usize, need: usize) {
         let want = written.saturating_add(need);
         if want > self.buf.len() {
-            self.buf.resize((self.buf.len() * 2).max(want), 0);
+            let cap = self.buf.capacity();
+            let doubled = self.buf.len().saturating_mul(2).max(want);
+            let next = if want <= cap {
+                doubled.min(cap)
+            } else {
+                doubled
+            };
+            self.buf.resize(next, 0);
         }
     }
 
@@ -5520,7 +5663,26 @@ impl DirectDestBuffer {
         fields: &LogFields<'_>,
         mut masking: Masking<'_>,
     ) {
-        self.exit_fast();
+        let fast_pos = if self.rows > 0
+            && matches!(
+                target.format,
+                DirectDestFormat::WebhookJson
+                    | DirectDestFormat::SumoLogic
+                    | DirectDestFormat::ClickhouseJsonEachRow
+                    | DirectDestFormat::SplunkHec
+            ) {
+            self.fast_len.take()
+        } else {
+            self.exit_fast();
+            None
+        };
+        let mut fast_buf = Vec::new();
+        if fast_pos.is_some() {
+            // Keep the pooled output buffer in fast mode so an occasional fallback row does not
+            // truncate it and force the next fast row to zero-fill the tail.
+            self.scratch.clear();
+            fast_buf = std::mem::replace(&mut self.buf, std::mem::take(&mut self.scratch));
+        }
         let sev_text = match sev_text {
             b"" if target.format != DirectDestFormat::OtlpHttp => {
                 severity_num_to_text(sev_num).as_bytes()
@@ -5644,6 +5806,17 @@ impl DirectDestBuffer {
             self.middles[middle] = RowMiddle::default();
         }
         self.rows += 1;
+        if let Some(pos) = fast_pos {
+            let mut row = std::mem::replace(&mut self.buf, fast_buf);
+            let row_len = row.len();
+            self.ensure_fast_room(pos, row_len + 64);
+            self.buf[pos..pos + row_len].copy_from_slice(&row);
+            self.fast_len = Some(pos + row_len);
+            row.clear();
+            if row.capacity() <= 64 * 1024 {
+                self.scratch = row;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -5901,7 +6074,11 @@ impl DirectDestBuffer {
         if target.format == DirectDestFormat::Loki {
             self.loki.pop_last();
         }
-        self.buf.truncate(prev_len);
+        if self.fast_len.is_some() {
+            self.fast_len = Some(prev_len);
+        } else {
+            self.buf.truncate(prev_len);
+        }
         self.rows -= 1;
     }
 
@@ -5989,8 +6166,6 @@ impl DirectDestBuffer {
                     spare = Some(logs);
                 }
             }
-        } else if let Some(len) = fast_len.take() {
-            self.buf.truncate(len);
         }
         let rows = self.rows;
         let batch_uid = self.batch_uid;
@@ -7270,6 +7445,13 @@ impl DirectBatchSession {
         self.disable_direct_type_output = disabled;
     }
 
+    #[cfg(test)]
+    pub(crate) fn direct_layout_hits(&mut self) -> u64 {
+        self.run
+            .as_mut()
+            .map_or(0, |r| r.vm.log_shapes_mut().layout_hits())
+    }
+
     /// About how many bytes the first batch of each destination will take.
     fn expect(&mut self, bytes: usize) {
         let hint = bytes.min(MAX_DIRECT_BATCH_BYTES);
@@ -8289,6 +8471,7 @@ impl DirectBatchSession {
         let matched = match types.eval_direct(
             rec.service_name,
             body.text,
+            body.marks,
             fields.syslog,
             fields.list,
             received_ms,
@@ -8408,9 +8591,10 @@ impl DirectBatchSession {
                 let had_rows = dbuf.rows > 0;
                 let body_plain_no_pii = !pii_on
                     && (body.plain_ascii
-                        || body
-                            .marks
-                            .is_some_and(|(m, at)| !m.any::<SPECIAL>(at, at + body.text.len())));
+                        || meta.body_plain_ascii.unwrap_or_else(|| {
+                            body.marks
+                                .is_some_and(|(m, at)| !m.any::<SPECIAL>(at, at + body.text.len()))
+                        }));
                 let body_in = if pii_on {
                     DirectBodyInput::MaskInline {
                         body,
@@ -8418,10 +8602,11 @@ impl DirectBatchSession {
                         tmp: &mut masked_buf,
                     }
                 } else {
-                    DirectBodyInput::Ready {
-                        raw: body.text,
+                    DirectBodyInput::Ready(LogText {
+                        text: body.text,
+                        marks: body.marks,
                         plain_ascii: body_plain_no_pii,
-                    }
+                    })
                 };
                 write_direct_typed_row(
                     dbuf,
@@ -8459,10 +8644,11 @@ impl DirectBatchSession {
                                 tmp: &mut masked_buf,
                             }
                         } else {
-                            DirectBodyInput::Ready {
-                                raw: body.text,
+                            DirectBodyInput::Ready(LogText {
+                                text: body.text,
+                                marks: body.marks,
                                 plain_ascii: body_plain_no_pii,
-                            }
+                            })
                         };
                         write_direct_typed_row(
                             dbuf,
@@ -8488,7 +8674,11 @@ impl DirectBatchSession {
                 ready.extend(dbuf.finish_if_full(target, source_max_rows));
             }
         } else {
-            let (body_plain_orig, no_email_marks) = if let Some((m, at)) = body.marks {
+            let (body_plain_orig, no_email_marks) = if let (Some(plain), Some(no_email)) =
+                (meta.body_plain_ascii, meta.no_email_marks)
+            {
+                (body.plain_ascii || plain, no_email)
+            } else if let Some((m, at)) = body.marks {
                 let end = at + body.text.len();
                 if body.plain_ascii {
                     (true, !m.any::<EMAIL_MARK>(at, end))
@@ -8499,7 +8689,7 @@ impl DirectBatchSession {
             } else {
                 (body.plain_ascii, false)
             };
-            let (masked_body, body_plain, body_windows_ready) = if pii_on {
+            let (ready_body, body_windows_ready) = if pii_on {
                 masked_buf.clear();
                 let mut sink = MarkedVecOut {
                     out: &mut masked_buf,
@@ -8507,13 +8697,29 @@ impl DirectBatchSession {
                 };
                 let (outcome, win_ready) =
                     pii.mask_body_direct(body.text, no_email_marks, &mut self.pii_cache, &mut sink);
-                match outcome {
-                    DirectBodyMask::Clean => (body.text, body_plain_orig, win_ready),
-                    DirectBodyMask::Redacted => (masked_buf.as_slice(), false, win_ready),
-                    DirectBodyMask::DropField => (b"".as_slice(), true, win_ready),
-                }
+                let out_body = match outcome {
+                    DirectBodyMask::Clean => LogText {
+                        text: body.text,
+                        marks: body.marks,
+                        plain_ascii: body_plain_orig,
+                    },
+                    DirectBodyMask::Redacted => LogText::unmarked(masked_buf.as_slice()),
+                    DirectBodyMask::DropField => LogText {
+                        text: b"",
+                        marks: None,
+                        plain_ascii: true,
+                    },
+                };
+                (out_body, win_ready)
             } else {
-                (body.text, body_plain_orig, false)
+                (
+                    LogText {
+                        text: body.text,
+                        marks: body.marks,
+                        plain_ascii: body_plain_orig,
+                    },
+                    false,
+                )
             };
 
             for (dest_pos, &dest_idx) in dests.iter().enumerate() {
@@ -8537,10 +8743,7 @@ impl DirectBatchSession {
                         eff_svc,
                         body.text,
                         rec.service_name,
-                        DirectBodyInput::Ready {
-                            raw: masked_body,
-                            plain_ascii: body_plain,
-                        },
+                        DirectBodyInput::Ready(ready_body),
                         fields,
                         &matched,
                         &meta,
@@ -8561,10 +8764,7 @@ impl DirectBatchSession {
                             eff_svc,
                             body.text,
                             rec.service_name,
-                            DirectBodyInput::Ready {
-                                raw: masked_body,
-                                plain_ascii: body_plain,
-                            },
+                            DirectBodyInput::Ready(ready_body),
                             fields,
                             &matched,
                             &meta,
@@ -8595,10 +8795,7 @@ impl DirectBatchSession {
                             eff_svc,
                             body.text,
                             rec.service_name,
-                            DirectBodyInput::Ready {
-                                raw: masked_body,
-                                plain_ascii: body_plain,
-                            },
+                            DirectBodyInput::Ready(ready_body),
                             fields,
                             &matched,
                             &meta,
@@ -8791,8 +8988,9 @@ impl DirectBatchSession {
             let Some(dbuf) = self.buffers.get_mut(dest_idx) else {
                 continue;
             };
-            dbuf.exit_fast();
-            let prev_len = dbuf.buf.len();
+            let prev_len = dbuf
+                .fast_len
+                .unwrap_or(if dbuf.rows == 0 { 0 } else { dbuf.buf.len() });
             let had_rows = dbuf.rows > 0;
             dbuf.append_encoded(
                 target,
@@ -9088,7 +9286,7 @@ impl MaskOut for FastJsonBodyOut<'_, '_, '_> {
         if self.body.plain_ascii {
             self.out.write_bytes(&input[part]);
         } else {
-            self.out.write_json_text(&input[part]);
+            self.out.write_json_text_marked(self.body, part);
         }
     }
     fn mask(&mut self, plain: bool, write: impl FnOnce(&mut Vec<u8>)) {
@@ -9133,10 +9331,7 @@ enum DirectBodyInput<'body, 'pii, 'tmp> {
         pii: &'pii PiiFirewall,
         tmp: &'tmp mut Vec<u8>,
     },
-    Ready {
-        raw: &'body [u8],
-        plain_ascii: bool,
-    },
+    Ready(LogText<'body>),
 }
 
 #[inline]
@@ -9321,18 +9516,14 @@ fn write_direct_typed_row(
     );
 
     if target.format == DirectDestFormat::SplunkHec {
-        let DirectBodyInput::Ready {
-            raw: masked_body,
-            plain_ascii,
-        } = body_in
-        else {
+        let DirectBodyInput::Ready(ready_body) = body_in else {
             return;
         };
         out.write_bytes(b"{\"time\":");
         out.write_seconds(ts_ns);
         out.write_padded_32(&middles[middle].encoded, 0, middles[middle].len);
         out.push(b'"');
-        let eid = splunk_event_id(batch_uid, row_id, ts_ns, sev_num, svc, masked_body);
+        let eid = splunk_event_id(batch_uid, row_id, ts_ns, sev_num, svc, ready_body.text);
         out.write_bytes(&eid);
         out.push(b'"');
         splunk_host.clear();
@@ -9371,10 +9562,10 @@ fn write_direct_typed_row(
             out.write_bytes(splunk_host);
         }
         out.write_bytes(b",\"event\":\"");
-        if plain_ascii {
-            out.write_bytes(masked_body);
+        if ready_body.plain_ascii {
+            out.write_bytes(ready_body.text);
         } else {
-            out.write_json_text(masked_body);
+            out.write_json_text_marked(ready_body, 0..ready_body.text.len());
         }
         out.write_bytes(b"\"}\n");
     } else {
@@ -9388,7 +9579,12 @@ fn write_direct_typed_row(
         match body_in {
             DirectBodyInput::MaskInline { mut body, pii, tmp } => {
                 let body_pos = out.pos();
-                let no_email_marks = if let Some((m, at)) = body.marks {
+                if let Some(plain) = meta.body_plain_ascii {
+                    body.plain_ascii |= plain;
+                }
+                let no_email_marks = if let Some(no_email) = meta.no_email_marks {
+                    no_email
+                } else if let Some((m, at)) = body.marks {
                     let end = at + body.text.len();
                     if body.plain_ascii {
                         !m.any::<EMAIL_MARK>(at, end)
@@ -9417,18 +9613,18 @@ fn write_direct_typed_row(
                         if body.plain_ascii {
                             out.write_bytes(body.text);
                         } else {
-                            out.write_json_text(body.text);
+                            out.write_json_text_marked(body, 0..body.text.len());
                         }
                     }
                     DirectBodyMask::Redacted => {}
                     DirectBodyMask::DropField => out.rewind(body_pos),
                 }
             }
-            DirectBodyInput::Ready { raw, plain_ascii } => {
-                if plain_ascii {
-                    out.write_bytes(raw);
+            DirectBodyInput::Ready(ready_body) => {
+                if ready_body.plain_ascii {
+                    out.write_bytes(ready_body.text);
                 } else {
-                    out.write_json_text(raw);
+                    out.write_json_text_marked(ready_body, 0..ready_body.text.len());
                 }
             }
         }
@@ -15496,7 +15692,11 @@ final_route = true
             .as_ref()
             .and_then(|p| p.engine.log_types())
             .map(crate::log_types::LogTypeRegistry::stats_snapshot);
-        assert_eq!(st_d, st_t, "{label}: log_types stats");
+        // (what was found has to be the same, but not how: a known layout saves some comparisons)
+        let found = |st: Option<crate::log_types::LogTypesStatsSnapshot>| {
+            st.map(|st| (st.parsed_total, st.unknown_total, st.ambiguous_total))
+        };
+        assert_eq!(found(st_d), found(st_t), "{label}: log_types stats");
     }
 
     fn load_all_log_type_fixtures() -> (Vec<String>, Vec<(String, String)>) {
@@ -15538,6 +15738,7 @@ final_route = true
         cfg.destinations.destinations = dests;
         cfg.log_types = crate::log_types::LogTypesConfig {
             enabled: true,
+            only_sure: false,
             allow,
             replace_body: false,
             ..Default::default()
@@ -16663,6 +16864,265 @@ final_route = true
             assert_direct_types_batches_equal(
                 label, cd, ct, &ready_d, &ready_t, &pii_d, &pii_t, &state_d, &state_t,
             );
+            router_d.shutdown().await;
+            router_t.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn direct_type_output_whole_layout_parity_and_edge_cases() {
+        let fg_base = r#"date=2025-05-10 time=12:00:00 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.1.2.3 srcport=54321 srcintf="lan1" dstip=198.51.100.10 dstport=443 dstintf="wan1" sessionid=713111 proto=6 action="close" policyid=10 service="HTTPS" duration=61 sentbyte=2190 rcvdbyte=4632 user="jdoe" msg="ok""#;
+        let fg_same_1 = r#"date=2025-05-10 time=12:00:01 devname="fw-02" devid="FG100F0000000002" logid="0000000013" type="traffic" subtype="forward" level="warning" vd="root" srcip=10.9.8.7 srcport=12345 srcintf="lan2" dstip=203.0.113.55 dstport=8443 dstintf="wan2" sessionid=999111 proto=17 action="deny" policyid=22 service="DNS" duration=12 sentbyte=512 rcvdbyte=1024 user="asmith" msg="allowed""#;
+        let fg_same_2 = r#"date=2025-05-10 time=12:00:02 devname="fw-03" devid="FG100F0000000003" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.2.3.4 srcport=49152 srcintf="lan1" dstip=198.51.100.20 dstport=80 dstintf="wan1" sessionid=713999 proto=6 action="accept" policyid=11 service="HTTP" duration=5 sentbyte=100 rcvdbyte=200 user="bwayne" msg="clean""#;
+        // Missing key (`dstport` and `user` removed).
+        let fg_missing = r#"date=2025-05-10 time=12:00:03 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.1.2.3 srcport=54321 srcintf="lan1" dstip=198.51.100.10 dstintf="wan1" sessionid=713111 proto=6 action="close" policyid=10 service="HTTPS" duration=61 sentbyte=2190 rcvdbyte=4632 msg="ok""#;
+        // Extra key (`extra_tag` and `extra_num` added).
+        let fg_extra = r#"date=2025-05-10 time=12:00:04 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.1.2.3 srcport=54321 srcintf="lan1" dstip=198.51.100.10 dstport=443 dstintf="wan1" sessionid=713111 proto=6 action="close" policyid=10 service="HTTPS" duration=61 sentbyte=2190 rcvdbyte=4632 user="jdoe" msg="ok" extra_tag="bonus" extra_num=77"#;
+        // Different key order (`dstip`/`srcip` and `level`/`action` swapped).
+        let fg_reordered = r#"date=2025-05-10 time=12:00:05 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" action="close" vd="root" dstip=198.51.100.10 srcport=54321 srcintf="lan1" srcip=10.1.2.3 dstport=443 dstintf="wan1" sessionid=713111 proto=6 level="notice" policyid=10 service="HTTPS" duration=61 sentbyte=2190 rcvdbyte=4632 user="jdoe" msg="ok""#;
+        // Empty values (both empty quoted `user=""` and empty unquoted `srcport= `).
+        let fg_empty_val = r#"date=2025-05-10 time=12:00:06 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.1.2.3 srcport= srcintf="" dstip=198.51.100.10 dstport=443 dstintf="wan1" sessionid=713111 proto=6 action="close" policyid=10 service="HTTPS" duration=61 sentbyte=2190 rcvdbyte=4632 user="" msg="""#;
+        // Quoted value with escaped quotes and backslashes.
+        let fg_escaped_quote = r#"date=2025-05-10 time=12:00:07 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.1.2.3 srcport=54321 srcintf="lan1" dstip=198.51.100.10 dstport=443 dstintf="wan1" sessionid=713111 proto=6 action="close" policyid=10 service="HTTPS" duration=61 sentbyte=2190 rcvdbyte=4632 user="jdoe" msg="say \"hello\" \\ world""#;
+        // Values with one email address (single-email fast splice) and two email addresses.
+        let fg_one_email = r#"date=2025-05-10 time=12:00:08 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.1.2.3 srcport=54321 srcintf="lan1" dstip=198.51.100.10 dstport=443 dstintf="wan1" sessionid=713111 proto=6 action="close" policyid=10 service="HTTPS" duration=61 sentbyte=2190 rcvdbyte=4632 user="alice@example.com" msg="login ok""#;
+        let fg_two_emails = r#"date=2025-05-10 time=12:00:09 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.1.2.3 srcport=54321 srcintf="lan1" dstip=198.51.100.10 dstport=443 dstintf="wan1" sessionid=713111 proto=6 action="close" policyid=10 service="HTTPS" duration=61 sentbyte=2190 rcvdbyte=4632 user="alice@example.com" msg="notify bob@corp.org now""#;
+        // Numbers that are not canonical integers (text, leading zero, overflow, float, +sign, -0).
+        let fg_bad_nums = r#"date=2025-05-10 time=12:00:10 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.1.2.3 srcport=notaport srcintf="lan1" dstip=198.51.100.10 dstport=08 dstintf="wan1" sessionid=999999999999999999999 proto=+6 action="close" policyid=-0 service="HTTPS" duration=1.5 sentbyte=1e5 rcvdbyte=4632 user="jdoe" msg="ok""#;
+        // Cut / truncated KV logs (mid-quote and mid-value).
+        let fg_cut_quote = r#"date=2025-05-10 time=12:00:11 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip=10.1.2.3 srcport=54321 msg="unterminated"#;
+        let fg_cut_val = r#"date=2025-05-10 time=12:00:12 devname="fw-01" devid="FG100F0000000001" logid="0000000013" type="traffic" subtype="forward" level="notice" vd="root" srcip="#;
+
+        // Suricata EVE JSON with nested objects (`alert`, `alert.metadata`, `http`, `flow`) and lists.
+        let suri_base = r#"{"timestamp":"2024-04-25T03:06:32.258446+0530","flow_id":2192789171815790,"in_iface":"ens160","event_type":"alert","src_ip":"10.10.10.10","src_port":39952,"dest_ip":"20.20.20.20","dest_port":80,"proto":"TCP","tx_id":0,"alert":{"action":"allowed","gid":1,"signature_id":2013504,"rev":6,"signature":"ET POLICY test","category":"Not Suspicious Traffic","severity":3,"metadata":{"updated_at":["2020_04_22"],"former_category":["POLICY"],"tags":["net","edge"]}},"http":{"hostname":"in.archive.ubuntu.com","url":"/pool/main/pkg.deb","http_user_agent":"APT-HTTP/1.3","http_content_type":"application/octet-stream","http_method":"GET","protocol":"HTTP/1.1","status":200,"length":1158},"flow":{"pkts_toserver":4,"pkts_toclient":10,"bytes_toserver":442,"bytes_toclient":12252,"start":"2024-04-25T03:06:31.576084+0530"}}"#;
+        let suri_same_1 = r#"{"timestamp":"2024-04-25T03:06:33.100000+0530","flow_id":2192789171815791,"in_iface":"ens161","event_type":"alert","src_ip":"10.10.10.11","src_port":40001,"dest_ip":"20.20.20.21","dest_port":443,"proto":"TCP","tx_id":1,"alert":{"action":"blocked","gid":1,"signature_id":2013505,"rev":7,"signature":"ET SCAN probe","category":"Attempted Recon","severity":1,"metadata":{"updated_at":["2021_01_01"],"former_category":["SCAN"],"tags":["ids","alert","high"]}},"http":{"hostname":"api.example.net","url":"/v1/check","http_user_agent":"curl/8.0","http_content_type":"text/plain","http_method":"POST","protocol":"HTTP/1.1","status":404,"length":64},"flow":{"pkts_toserver":2,"pkts_toclient":3,"bytes_toserver":120,"bytes_toclient":340,"start":"2024-04-25T03:06:33.000000+0530"}}"#;
+        // Same JSON layout with a different branch guard (`event_type` = `"http"`) and status 500.
+        let suri_same_diff_branch = r#"{"timestamp":"2024-04-25T03:06:34.200000+0530","flow_id":2192789171815792,"in_iface":"ens160","event_type":"http","src_ip":"10.10.10.12","src_port":40002,"dest_ip":"20.20.20.22","dest_port":8080,"proto":"TCP","tx_id":2,"alert":{"action":"allowed","gid":1,"signature_id":2013504,"rev":6,"signature":"ET POLICY test","category":"Not Suspicious Traffic","severity":2,"metadata":{"updated_at":["2022_02_02"],"former_category":["WEB"],"tags":["web"]}},"http":{"hostname":"svc.internal","url":"/health","http_user_agent":"probe/1.0","http_content_type":"application/json","http_method":"GET","protocol":"HTTP/1.1","status":500,"length":32},"flow":{"pkts_toserver":1,"pkts_toclient":1,"bytes_toserver":80,"bytes_toclient":90,"start":"2024-04-25T03:06:34.100000+0530"}}"#;
+        // JSON with missing key (`in_iface` removed).
+        let suri_missing = r#"{"timestamp":"2024-04-25T03:06:35.000000+0530","flow_id":2192789171815793,"event_type":"alert","src_ip":"10.10.10.10","src_port":39952,"dest_ip":"20.20.20.20","dest_port":80,"proto":"TCP","tx_id":0,"alert":{"action":"allowed","gid":1,"signature_id":2013504,"rev":6,"signature":"ET POLICY test","category":"Not Suspicious Traffic","severity":3,"metadata":{"updated_at":["2020_04_22"],"former_category":["POLICY"],"tags":["net","edge"]}},"http":{"hostname":"in.archive.ubuntu.com","url":"/pool/main/pkg.deb","http_user_agent":"APT-HTTP/1.3","http_content_type":"application/octet-stream","http_method":"GET","protocol":"HTTP/1.1","status":200,"length":1158},"flow":{"pkts_toserver":4,"pkts_toclient":10,"bytes_toserver":442,"bytes_toclient":12252,"start":"2024-04-25T03:06:31.576084+0530"}}"#;
+        // JSON with extra key.
+        let suri_extra = r#"{"timestamp":"2024-04-25T03:06:36.000000+0530","flow_id":2192789171815794,"in_iface":"ens160","event_type":"alert","src_ip":"10.10.10.10","src_port":39952,"dest_ip":"20.20.20.20","dest_port":80,"proto":"TCP","tx_id":0,"extra_field":"hello","alert":{"action":"allowed","gid":1,"signature_id":2013504,"rev":6,"signature":"ET POLICY test","category":"Not Suspicious Traffic","severity":3,"metadata":{"updated_at":["2020_04_22"],"former_category":["POLICY"],"tags":["net","edge"]}},"http":{"hostname":"in.archive.ubuntu.com","url":"/pool/main/pkg.deb","http_user_agent":"APT-HTTP/1.3","http_content_type":"application/octet-stream","http_method":"GET","protocol":"HTTP/1.1","status":200,"length":1158},"flow":{"pkts_toserver":4,"pkts_toclient":10,"bytes_toserver":442,"bytes_toclient":12252,"start":"2024-04-25T03:06:31.576084+0530"}}"#;
+        // JSON with reordered keys (`dest_ip` before `src_ip`).
+        let suri_reordered = r#"{"timestamp":"2024-04-25T03:06:37.000000+0530","flow_id":2192789171815795,"in_iface":"ens160","event_type":"alert","dest_ip":"20.20.20.20","src_port":39952,"src_ip":"10.10.10.10","dest_port":80,"proto":"TCP","tx_id":0,"alert":{"action":"allowed","gid":1,"signature_id":2013504,"rev":6,"signature":"ET POLICY test","category":"Not Suspicious Traffic","severity":3,"metadata":{"updated_at":["2020_04_22"],"former_category":["POLICY"],"tags":["net","edge"]}},"http":{"hostname":"in.archive.ubuntu.com","url":"/pool/main/pkg.deb","http_user_agent":"APT-HTTP/1.3","http_content_type":"application/octet-stream","http_method":"GET","protocol":"HTTP/1.1","status":200,"length":1158},"flow":{"pkts_toserver":4,"pkts_toclient":10,"bytes_toserver":442,"bytes_toclient":12252,"start":"2024-04-25T03:06:31.576084+0530"}}"#;
+        // JSON with empty string value + escaped quotes + email addresses.
+        let suri_empty_escaped_email = r#"{"timestamp":"2024-04-25T03:06:38.000000+0530","flow_id":2192789171815796,"in_iface":"","event_type":"alert","src_ip":"10.10.10.10","src_port":39952,"dest_ip":"20.20.20.20","dest_port":80,"proto":"TCP","tx_id":0,"alert":{"action":"allowed","gid":1,"signature_id":2013504,"rev":6,"signature":"ET \"QUOTED\" \\ slash","category":"Not Suspicious Traffic","severity":3,"metadata":{"updated_at":["2020_04_22"],"former_category":["POLICY"],"tags":["a","b"]}},"http":{"hostname":"alice@example.com","url":"/u?contact=bob@corp.org","http_user_agent":"APT-HTTP/1.3","http_content_type":"text/plain","http_method":"GET","protocol":"HTTP/1.1","status":200,"length":1158},"flow":{"pkts_toserver":4,"pkts_toclient":10,"bytes_toserver":442,"bytes_toclient":12252,"start":"2024-04-25T03:06:31.576084+0530"}}"#;
+        // JSON with single email address in same layout as `suri_base`.
+        let suri_one_email = r#"{"timestamp":"2024-04-25T03:06:39.000000+0530","flow_id":2192789171815797,"in_iface":"ens160","event_type":"alert","src_ip":"10.10.10.10","src_port":39952,"dest_ip":"20.20.20.20","dest_port":80,"proto":"TCP","tx_id":0,"alert":{"action":"allowed","gid":1,"signature_id":2013504,"rev":6,"signature":"ET POLICY test","category":"Not Suspicious Traffic","severity":3,"metadata":{"updated_at":["2020_04_22"],"former_category":["POLICY"],"tags":["net","edge"]}},"http":{"hostname":"in.archive.ubuntu.com","url":"/users/alice@example.com/profile","http_user_agent":"APT-HTTP/1.3","http_content_type":"application/octet-stream","http_method":"GET","protocol":"HTTP/1.1","status":200,"length":1158},"flow":{"pkts_toserver":4,"pkts_toclient":10,"bytes_toserver":442,"bytes_toclient":12252,"start":"2024-04-25T03:06:31.576084+0530"}}"#;
+        // JSON with non-canonical numbers (string in port slot, float in port slot, -0).
+        let suri_bad_nums = r#"{"timestamp":"2024-04-25T03:06:40.000000+0530","flow_id":-0,"in_iface":"ens160","event_type":"alert","src_ip":"10.10.10.10","src_port":"notaport","dest_ip":"20.20.20.20","dest_port":80.5,"proto":"TCP","tx_id":0,"alert":{"action":"allowed","gid":1,"signature_id":2013504,"rev":6,"signature":"ET POLICY test","category":"Not Suspicious Traffic","severity":3,"metadata":{"updated_at":["2020_04_22"],"former_category":["POLICY"],"tags":["net","edge"]}},"http":{"hostname":"in.archive.ubuntu.com","url":"/pool/main/pkg.deb","http_user_agent":"APT-HTTP/1.3","http_content_type":"application/octet-stream","http_method":"GET","protocol":"HTTP/1.1","status":200,"length":1158},"flow":{"pkts_toserver":4,"pkts_toclient":10,"bytes_toserver":442,"bytes_toclient":12252,"start":"2024-04-25T03:06:31.576084+0530"}}"#;
+        // JSON with nested object containing a list of objects (Suricata DNS).
+        let suri_nested_list_obj_1 = r#"{"timestamp":"2024-04-25T03:06:41.000000+0530","flow_id":2192789171815798,"in_iface":"ens160","event_type":"dns","src_ip":"10.10.10.10","src_port":53001,"dest_ip":"8.8.8.8","dest_port":53,"proto":"UDP","dns":{"version":2,"type":"answer","id":101,"flags":"8180","qr":true,"aa":false,"rd":true,"ra":true,"rrname":"example.org","rrtype":"A","rcode":"NOERROR","answers":[{"rrname":"example.org","rrtype":"A","ttl":300,"rdata":"93.184.216.34"}]}}"#;
+        let suri_nested_list_obj_2 = r#"{"timestamp":"2024-04-25T03:06:42.000000+0530","flow_id":2192789171815799,"in_iface":"ens161","event_type":"dns","src_ip":"10.10.10.11","src_port":53002,"dest_ip":"1.1.1.1","dest_port":53,"proto":"UDP","dns":{"version":2,"type":"answer","id":102,"flags":"8180","qr":true,"aa":false,"rd":true,"ra":true,"rrname":"corp.test","rrtype":"A","rcode":"NOERROR","answers":[{"rrname":"corp.test","rrtype":"A","ttl":60,"rdata":"198.51.100.77"}]}}"#;
+        // Cut / truncated JSON logs (mid-object and mid-string).
+        let suri_cut_obj = r#"{"timestamp":"2024-04-25T03:06:43.000000+0530","flow_id":2192789171815800,"event_type":"alert","src_ip":"10.10.10.10","alert":{"action":"allowed""#;
+        let suri_cut_str = r#"{"timestamp":"2024-04-25T03:06:44.000000+0530","flow_id":2192789171815801,"event_type":"ale"#;
+        // Interleaved IIS fallback row (exercises fast-buffer keep without memset truncation).
+        let iis_fallback = "2025-05-10 12:00:15 10.0.0.5 GET /api/v1/items id=42 443 - 198.51.100.2 Mozilla/5.0 - 200 0 0 18";
+
+        let bodies: &[&str] = &[
+            fg_base,
+            fg_same_1,
+            fg_same_2,
+            fg_one_email,
+            iis_fallback,
+            fg_same_1,
+            fg_missing,
+            fg_extra,
+            fg_reordered,
+            fg_empty_val,
+            fg_escaped_quote,
+            fg_two_emails,
+            fg_bad_nums,
+            fg_cut_quote,
+            fg_cut_val,
+            fg_same_2,
+            suri_base,
+            suri_same_1,
+            suri_same_diff_branch,
+            suri_one_email,
+            iis_fallback,
+            suri_same_1,
+            suri_missing,
+            suri_extra,
+            suri_reordered,
+            suri_empty_escaped_email,
+            suri_bad_nums,
+            suri_nested_list_obj_1,
+            suri_nested_list_obj_2,
+            suri_cut_obj,
+            suri_cut_str,
+            suri_same_diff_branch,
+        ];
+
+        // Long RFC 5424 headers (> 64 bytes, < 128 bytes) test both Route (generic app name) and
+        // ForType (source-named app name) scopes plus widened `usual_header_words`.
+        let hdr_route = "<134>1 2026-04-12T10:00:00.123456Z edge-fw-prod-01.internal.corp edge-sensor 42421 - - ";
+        let hdr_fg =
+            "<134>1 2026-04-12T10:00:01.654321Z edge-fw-prod-02.internal.corp fortigate 42422 - - ";
+        let hdr_suri = "<134>1 2026-04-12T10:00:02.987654Z ids-sensor-prod-01.internal.corp suricata 42423 - - ";
+
+        let email_mask = PiiConfig {
+            enabled: true,
+            default_action: PiiAction::Mask,
+            detect_email: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            ..Default::default()
+        };
+        let email_drop = PiiConfig {
+            enabled: true,
+            default_action: PiiAction::DropField,
+            detect_email: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            ..Default::default()
+        };
+
+        let mut ch = test_dest("ch", DestinationKind::Clickhouse, "http://127.0.0.1:1");
+        ch.format = "json_each_row".to_owned();
+        ch.attributes_field = Some("attributes".to_owned());
+
+        let scenarios: Vec<(&str, Vec<DestinationConfig>, PiiConfig, bool)> = vec![
+            (
+                "webhook_email_mask_marked",
+                vec![test_dest(
+                    "w",
+                    DestinationKind::Webhook,
+                    "http://127.0.0.1:1/w",
+                )],
+                email_mask.clone(),
+                true,
+            ),
+            (
+                "webhook_email_mask_unmarked",
+                vec![test_dest(
+                    "w",
+                    DestinationKind::Webhook,
+                    "http://127.0.0.1:1/w",
+                )],
+                email_mask.clone(),
+                false,
+            ),
+            (
+                "webhook_email_drop_marked",
+                vec![test_dest(
+                    "w",
+                    DestinationKind::Webhook,
+                    "http://127.0.0.1:1/w",
+                )],
+                email_drop,
+                true,
+            ),
+            (
+                "multi_splunk_ch_email_mask_marked",
+                vec![
+                    test_dest("sp", DestinationKind::SplunkHec, "http://127.0.0.1:1"),
+                    ch,
+                ],
+                email_mask,
+                true,
+            ),
+        ];
+
+        for (label, dests, pii_cfg, use_marks) in scenarios {
+            let cfg = make_direct_type_cfg(
+                dests,
+                vec![
+                    "fortinet-fortigate".to_owned(),
+                    "suricata".to_owned(),
+                    "iis".to_owned(),
+                ],
+                pii_cfg,
+            );
+            let pii_d = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let pii_t = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let router_d = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let router_t = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let state_d = state_for(&cfg, Arc::clone(&pii_d), Arc::clone(&router_d), None);
+            let state_t = state_for(&cfg, Arc::clone(&pii_t), Arc::clone(&router_t), None);
+            assert!(state_d.direct_types_eligible, "{label}");
+
+            let mut sess_d = DirectBatchSession::new(&state_d);
+            let mut sess_t = DirectBatchSession::new(&state_t);
+            sess_t.set_direct_type_output_disabled(true);
+
+            let mut ready_d = Vec::new();
+            let mut ready_t = Vec::new();
+            let mut marks = ByteMarks::default();
+            let mut now_d = 1_767_225_600_000_000_000u64;
+            let mut now_t = 1_767_225_600_000_000_000u64;
+            let mut uid_seq = 90_000u64;
+            let mut line = Vec::with_capacity(2048);
+
+            // Run both Route (generic header) and ForType (source-named header) scopes.
+            for scope_pass in 0..2 {
+                for &body in bodies {
+                    pin_empty_batch_uids(&mut sess_d, &mut sess_t, &mut uid_seq);
+                    let hdr = if scope_pass == 0 {
+                        hdr_route
+                    } else if body.starts_with('{') {
+                        hdr_suri
+                    } else if body.starts_with("date=") {
+                        hdr_fg
+                    } else {
+                        hdr_route
+                    };
+                    line.clear();
+                    line.extend_from_slice(hdr.as_bytes());
+                    line.extend_from_slice(body.as_bytes());
+                    let text = if use_marks {
+                        marks.keep(0);
+                        marks.cover(&line, line.len());
+                        LogText::marked(&line, 0..line.len(), &marks)
+                    } else {
+                        LogText::unmarked(&line)
+                    };
+                    sess_d.push_syslog_text_at(
+                        text,
+                        b"syslog",
+                        &state_d,
+                        10_000,
+                        &mut now_d,
+                        &mut ready_d,
+                    );
+                    sess_t.push_syslog_text_at(
+                        text,
+                        b"syslog",
+                        &state_t,
+                        10_000,
+                        &mut now_t,
+                        &mut ready_t,
+                    );
+                }
+            }
+
+            let layout_hits = sess_d.direct_layout_hits();
+            assert!(
+                layout_hits >= 10,
+                "{label}: expected whole-layout hits >= 10, got {layout_hits}"
+            );
+
+            let cd = sess_d.flush_all(&state_d, &mut ready_d);
+            let ct = sess_t.flush_all(&state_t, &mut ready_t);
+            assert_direct_types_batches_equal(
+                label, cd, ct, &ready_d, &ready_t, &pii_d, &pii_t, &state_d, &state_t,
+            );
+            for batch in &ready_d {
+                assert!(
+                    !batch.batch.body.windows(12).any(|w| w == b"@example.com")
+                        && !batch.batch.body.windows(9).any(|w| w == b"@corp.org"),
+                    "{label}: unmasked email leaked into output"
+                );
+            }
             router_d.shutdown().await;
             router_t.shutdown().await;
         }
