@@ -19,7 +19,7 @@ All notable changes to **Hallow** are documented in this file.
 - **Settings from the variable `HALLOW_CONFIG`:** For places where a file is hard to give, such as Amazon ECS and Google Cloud Run.
 
 ### Added (Search)
-- **Search, group and sort stored logs by any field:** For example `event_type=dns | stats count() by dest_ip | sort -count`. It works for the fields of a log and for those in a log that is JSON. Nothing has to be set up first.
+- **Search, group and sort stored logs by any field:** For example `event_type=dns | stats count() by dest_ip | sort -count`. It works for the fields of a log, for those in a log that is JSON, and for `action="deny"` in a log that is plain text. Nothing has to be set up first.
 
 ### Added (Sources)
 - **Live Windows events (`[sources.windows_events]`):** Reads Security, System, Application and any other channel as events arrive, with their full text. After a restart it goes on where it stopped. It reads more than 20,000 events a second. Until now, Hallow only read `.evtx` files.

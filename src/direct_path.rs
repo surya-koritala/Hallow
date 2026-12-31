@@ -12302,10 +12302,7 @@ final_route = true
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn only_new_always_send_works_on_direct_path_and_with_log_types() {
-        async fn run_direct(
-            cfg: &HallowConfig,
-            records: &[(&[u8], &[u8])],
-        ) -> (LogCounts, usize) {
+        async fn run_direct(cfg: &HallowConfig, records: &[(&[u8], &[u8])]) -> (LogCounts, usize) {
             let pii = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
             let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
             let state = state_for(cfg, pii, Arc::clone(&router), None);

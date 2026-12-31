@@ -995,7 +995,8 @@ impl Patterns {
         let tables = tables.max(1);
         let most = (cfg.max_templates / tables).max(64);
         let table = |_| Mutex::new(PatternTable::new(cfg, most));
-        let always_send = Arc::new(AlwaysSendFilters::compile(&cfg.always_send).unwrap_or_default());
+        let always_send =
+            Arc::new(AlwaysSendFilters::compile(&cfg.always_send).unwrap_or_default());
         Self {
             tables: (0..tables).map(table).collect(),
             proof,
@@ -1300,8 +1301,7 @@ fn eval_always_send(
     } else if let Some((tape, ev)) = tape {
         always_send.matches_tape(tape, ev, caches)
     } else {
-        let tape =
-            scratch_tape.get_or_insert_with(|| EventTape::with_capacity(4 * 1024, 64, 4));
+        let tape = scratch_tape.get_or_insert_with(|| EventTape::with_capacity(4 * 1024, 64, 4));
         always_send.matches_log_on_tape(log, tape, caches)
     }
 }
@@ -1937,7 +1937,11 @@ mod tests {
         assert_eq!(s_on.see(&shop_match), Seen::New);
         assert_eq!(s_on.see(&shop_match), Seen::New);
         drop(s_on);
-        let pay_row = with.top(10).into_iter().find(|r| r.service == "payments").unwrap();
+        let pay_row = with
+            .top(10)
+            .into_iter()
+            .find(|r| r.service == "payments")
+            .unwrap();
         assert_eq!(pay_row.sent, pay_row.logs);
     }
 

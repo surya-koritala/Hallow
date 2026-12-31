@@ -73,7 +73,7 @@ A log tool with one flat price for each gigabyte then costs 96.6% less. With a y
 </table>
 
 <p align="center">
-  <img alt="The Hallow web console: logs received, logs kept, share removed and personal values hidden" src="docs/assets/console.png" width="100%" />
+  <img alt="The home page of the Hallow console: what is saved a month, what comes in, what each tool gets and what needs a look" src="docs/assets/console.png" width="100%" />
 </p>
 
 ## 425 TB of logs a day, on two CPU cores

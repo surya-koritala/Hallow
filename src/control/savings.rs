@@ -570,11 +570,8 @@ impl Learned {
             return SavingsReport::default();
         };
         let whole = |n: f64| n.max(0.0).round() as u64;
-        let (mut all, mut archive_bytes, mut got) = (
-            Size::default(),
-            0u64,
-            vec![Size::default(); self.got.len()],
-        );
+        let (mut all, mut archive_bytes, mut got) =
+            (Size::default(), 0u64, vec![Size::default(); self.got.len()]);
         for hour in &self.hours {
             all.add(hour.all.logs, hour.all.bytes);
             archive_bytes = archive_bytes.saturating_add(hour.archive_bytes);
@@ -1190,7 +1187,10 @@ price_per_million = 0.5
         let off_report = off.lock().report(start + 3_600_000);
         assert!(!off_report.archived);
         assert_eq!(off_report.archive_bytes, 0);
-        assert_eq!(GroupSavings::of("prod", &[off_report]).archive_bytes_a_day, 0);
+        assert_eq!(
+            GroupSavings::of("prod", &[off_report]).archive_bytes_a_day,
+            0
+        );
 
         // Heartbeat from an older machine without `archive_bytes` is still accepted.
         let old_hb: crate::control::worker::WorkerHeartbeat = serde_json::from_str(

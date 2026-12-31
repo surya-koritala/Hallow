@@ -989,7 +989,12 @@ impl PiiFirewall {
             return Some(Cow::Borrowed(value));
         }
         let mut masked = Vec::new();
-        let res = self.redact_uncounted(value, &mut masked, &mut cache.scan, &mut cache.tally.by_kind);
+        let res = self.redact_uncounted(
+            value,
+            &mut masked,
+            &mut cache.scan,
+            &mut cache.tally.by_kind,
+        );
         cache.tally.count(&res);
         match res {
             RedactOutcome::Clean(text) => {
@@ -1488,8 +1493,12 @@ impl PiiFirewall {
         if cache.clean.has(value) {
             return DirectFieldMask::Clean;
         }
-        let res =
-            self.redact_uncounted(value, &mut cache.scratch, &mut cache.scan, &mut cache.tally.by_kind);
+        let res = self.redact_uncounted(
+            value,
+            &mut cache.scratch,
+            &mut cache.scan,
+            &mut cache.tally.by_kind,
+        );
         cache.tally.count(&res);
         match res {
             RedactOutcome::Clean(_) => {

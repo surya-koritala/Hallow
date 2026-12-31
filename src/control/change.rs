@@ -3,7 +3,7 @@
 //! A leader changes the settings of a group, a machine on its own changes its own. Both work out
 //! the same plan first, so the console can show it before anything is sent.
 
-use crate::config::{HallowConfig, LogsConfig};
+use crate::config::{ConfigError, HallowConfig, LogsConfig};
 use crate::control::api::json_resp;
 use crate::control::packs::{TelemetryPack, find_pack};
 use crate::control::secrets::is_reference;
@@ -248,13 +248,22 @@ impl ChangeRequest {
             doc
         };
         let after = after.to_string();
-        HallowConfig::from_toml_str(&after)
-            .map_err(|e| ChangeError::Wrong(format!("these settings do not work: {e}")))?;
+        HallowConfig::from_toml_str(&after).map_err(|e| {
+            ChangeError::Wrong(format!("These settings do not work. {}", plain(&e)))
+        })?;
         let mut plan = Plan::between(current, &after)?;
         plan.kept = kept;
         warnings.append(&mut plan.warnings);
         plan.warnings = warnings;
         Ok(plan)
+    }
+}
+
+/// What is wrong with the settings, on one line.
+fn plain(error: &ConfigError) -> String {
+    match error {
+        ConfigError::Validation(errors) => errors.join(". "),
+        other => other.to_string(),
     }
 }
 

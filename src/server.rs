@@ -3862,9 +3862,7 @@ fn process_log_shard_batch(
     let active = tx_ctx.is_active();
     let keeps_agents = tx_ctx.snap.agents.is_some();
     let reads_source = tx_ctx.snap.pipelines.reads_source()
-        || news
-            .as_ref()
-            .is_some_and(Session::always_send_reads_source);
+        || news.as_ref().is_some_and(Session::always_send_reads_source);
     let clock_ms = crate::sources::unix_now_ns() / 1_000_000;
     let (mut seen, mut stopped_at, mut count) = (0, None, 0);
     let mut send = |log: &LogRecordView<'_>,
@@ -6563,8 +6561,7 @@ name = "c1"
             // Without always_send: 1 per service sent, 4 per service held back.
             let pat_off = Arc::new(Patterns::new(&rules.logs, 1, Some(proof.clone())));
             let mut news_off = Some(Session::new(&pat_off, 13, false));
-            let [sent_off, rep_off] =
-                run_log_worker(&payload, &pii, &rules, None, &mut news_off);
+            let [sent_off, rep_off] = run_log_worker(&payload, &pii, &rules, None, &mut news_off);
             assert_eq!(
                 (count_otlp(&sent_off), count_otlp(&rep_off)),
                 (2, 8),
@@ -6583,8 +6580,7 @@ name = "c1"
                 };
                 let pat_on = Arc::new(Patterns::new(&logs_cfg, 1, Some(proof.clone())));
                 let mut news_on = Some(Session::new(&pat_on, 13, false));
-                let [sent_on, rep_on] =
-                    run_log_worker(&payload, &pii, &rules, None, &mut news_on);
+                let [sent_on, rep_on] = run_log_worker(&payload, &pii, &rules, None, &mut news_on);
                 assert_eq!(
                     (count_otlp(&sent_on), count_otlp(&rep_on)),
                     (6, 4),

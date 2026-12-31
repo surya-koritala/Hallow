@@ -3749,10 +3749,69 @@ fn fill_fields_from_json(raw: &[u8], names: &[String], slots: &mut [Option<Searc
         return;
     }
     let trimmed = raw.trim_ascii();
-    if !trimmed.starts_with(b"{") {
+    if trimmed.starts_with(b"{") {
+        fill_json_object(trimmed, "", names, slots, &mut remaining, 0);
         return;
     }
-    fill_json_object(trimmed, "", names, slots, &mut remaining, 0);
+    for (want, slot) in names.iter().zip(slots) {
+        if slot.is_none() {
+            *slot = pair_in_text(trimmed, want.as_bytes());
+        }
+    }
+}
+
+/// The value of `name=value` or `name="a value"` in a log that is plain text.
+fn pair_in_text(text: &[u8], name: &[u8]) -> Option<SearchFieldValue> {
+    if name.is_empty() {
+        return None;
+    }
+    memchr::memmem::find_iter(text, name).find_map(|at| {
+        let starts_here = at == 0 || is_between_pairs(text[at - 1]);
+        let value = text[at + name.len()..].strip_prefix(b"=")?;
+        if !starts_here {
+            return None;
+        }
+        if let Some(quoted) = value.strip_prefix(b"\"") {
+            return quoted_value(quoted).map(SearchFieldValue::Str);
+        }
+        let end = value
+            .iter()
+            .position(|b| is_between_pairs(*b))
+            .unwrap_or(value.len());
+        let value = &value[..end];
+        if value.is_empty() {
+            return None;
+        }
+        // An id such as 0100032001 stays text, so that its zeros are not lost.
+        let id = value.len() > 1 && value[0] == b'0' && value[1].is_ascii_digit();
+        let number = !id && value.iter().any(u8::is_ascii_digit);
+        number
+            .then(|| SearchFieldValue::from_json_slice(value))
+            .flatten()
+            .or_else(|| {
+                Some(SearchFieldValue::Str(
+                    String::from_utf8_lossy(value).into_owned(),
+                ))
+            })
+    })
+}
+
+const fn is_between_pairs(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'|' | b'(' | b')' | b'[' | b']')
+}
+
+/// The text up to the closing quote, without the backslash before a quote or a backslash.
+fn quoted_value(text: &[u8]) -> Option<String> {
+    let mut out = Vec::new();
+    let mut bytes = text.iter().copied().peekable();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'"' => return Some(String::from_utf8_lossy(&out).into_owned()),
+            b'\\' => out.push(bytes.next_if(|n| matches!(n, b'"' | b'\\')).unwrap_or(b)),
+            _ => out.push(b),
+        }
+    }
+    None
 }
 
 /// Cached extraction of requested dynamic fields per `raw_resource` dictionary entry.
@@ -15760,6 +15819,34 @@ mod tests {
         );
         assert_eq!(plain_storage_error(&format!("{plain}: <br>")), plain);
         assert_eq!(plain_storage_error("timed out"), "timed out");
+    }
+
+    #[test]
+    fn fields_are_read_from_plain_text() {
+        let log = br#"<189>date=2026-12-31 devname="FG 1" logid=0100032001 action="deny" subtype=forward srcip=10.0.0.7 sentbyte=1200,user=ann msg="say \"hi\"" crscore=5"#;
+        let names = [
+            "action", "type", "logid", "srcip", "sentbyte", "user", "msg", "score", "devname",
+            "crscore",
+        ]
+        .map(str::to_owned);
+        let mut slots = vec![None; names.len()];
+        fill_fields_from_json(log, &names, &mut slots);
+        let text = |s: &str| Some(SearchFieldValue::Str(s.to_owned()));
+        assert_eq!(
+            slots,
+            [
+                text("deny"),
+                None,
+                text("0100032001"),
+                text("10.0.0.7"),
+                Some(SearchFieldValue::Int(1200)),
+                text("ann"),
+                text("say \"hi\""),
+                None,
+                text("FG 1"),
+                Some(SearchFieldValue::Int(5)),
+            ]
+        );
     }
 
     #[tokio::test]

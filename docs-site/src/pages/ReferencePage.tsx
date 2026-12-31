@@ -307,8 +307,8 @@ export function ReferencePage() {
         <h2>Search by Any Field</h2>
         <p>
           Every field of a stored log can be searched, grouped and sorted by its name, in the console and with{' '}
-          <code>hallow search</code>. That works for the fields that came with a log, and for those in a log that is JSON,
-          such as <code>flow.bytes_toserver</code>. Nothing has to be set up or indexed first.
+          <code>hallow search</code>. That works for the fields that came with a log, for those in a log that is JSON,
+          such as <code>flow.bytes_toserver</code>, and for <code>action="deny"</code> in a log that is plain text. Nothing has to be set up or indexed first.
         </p>
         <CodeBlock code={REF_SEARCH_FIELDS_SH} lang="sh" label="Search stored logs" />
       </section>
