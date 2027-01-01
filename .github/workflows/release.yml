@@ -190,7 +190,7 @@ jobs:
           DIGEST: ${{ steps.manifest.outputs.digest }}
         run: cosign sign --yes "ghcr.io/surya-koritala/hallow@${DIGEST}"
       - name: Attest SLSA Build Provenance for multi-arch container image
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-name: ghcr.io/surya-koritala/hallow
           subject-digest: ${{ steps.manifest.outputs.digest }}
@@ -318,7 +318,7 @@ jobs:
           test "${SIGNED}" -gt 0
       - name: Attest SLSA Build Provenance for release archives and OS packages
         id: provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/hallow-*.tar.gz

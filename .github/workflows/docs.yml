@@ -29,7 +29,7 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: docs-site/package-lock.json
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
       - name: Install dependencies, typecheck, and build
         working-directory: docs-site
         run: |
@@ -40,7 +40,7 @@ jobs:
         run: |
           mkdir -p docs-site/dist/schema
           cp docs/schema/hallow-config.schema.json docs-site/dist/schema/hallow-config.schema.json
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: docs-site/dist
 
@@ -53,4 +53,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
