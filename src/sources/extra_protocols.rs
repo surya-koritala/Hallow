@@ -16,6 +16,7 @@
 //!    pure-Rust `XML` scanner handling standalone `<Event>`, `<Events>`, and `WinRM` `SOAP`
 //!    envelopes with entity-bomb rejection.
 
+use crate::accept;
 use crate::config::{ClientTlsConfig, LogLevel, ServerTlsConfig};
 use crate::destinations::push_json_str;
 use crate::obslog::RateLimitedLog;
@@ -32,8 +33,7 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -46,7 +46,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
@@ -94,26 +93,25 @@ where
             tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    let _ = stream.set_nodelay(true);
+                (stream, _, place) = accept::client(&listener) => {
                     let acceptor = tls.load();
                     let h = Arc::clone(&handler);
                     let mut conn_shutdown = shutdown_rx.clone();
                     conns.retain(|t| !t.is_finished());
                     conns.push(tokio::spawn(async move {
+                        let _place = place;
                         let svc = service_fn(move |req| {
                             let h = Arc::clone(&h);
                             async move { Ok::<_, Infallible>(h(req).await) }
                         });
                         if let Some(acc) = acceptor {
-                            if let Ok(tls_s) = acc.accept(stream).await {
-                                let builder = AutoServerBuilder::new(TokioExecutor::new());
+                            if let Some(tls_s) = accept::tls(&acc, stream, "sources").await {
+                                let builder = accept::http_server();
                                 let conn = builder.serve_connection(TokioIo::new(tls_s), svc);
                                 drive_http_conn(conn, &mut conn_shutdown).await;
                             }
                         } else {
-                            let builder = AutoServerBuilder::new(TokioExecutor::new());
+                            let builder = accept::http_server();
                             let conn = builder.serve_connection(TokioIo::new(stream), svc);
                             drive_http_conn(conn, &mut conn_shutdown).await;
                         }
@@ -330,11 +328,11 @@ async fn connect_nats(
     tls: &ClientTlsConfig,
     tls_enabled: bool,
 ) -> Result<NatsConn, String> {
-    let mut tcp = tokio::time::timeout(NATS_CONNECT_TIMEOUT, TcpStream::connect(addr))
+    let connect = crate::tls::connect_tcp(tls, addr);
+    let mut tcp = tokio::time::timeout(NATS_CONNECT_TIMEOUT, connect)
         .await
         .map_err(|_| format!("NATS connect timed out for '{addr}'"))?
         .map_err(|e| format!("NATS TCP connect failed for '{addr}': {e}"))?;
-    let _ = tcp.set_nodelay(true);
     if !tls_enabled {
         return Ok(NatsConn::new(Box::new(tcp)));
     }
@@ -747,6 +745,7 @@ pub(crate) struct NatsPublisher {
 pub(crate) struct NatsServer<'a> {
     pub(crate) addr: &'a str,
     pub(crate) tls: Option<&'a ClientTlsConfig>,
+    pub(crate) tls_enabled: bool,
     pub(crate) token: Option<&'a str>,
     pub(crate) user: &'a str,
     pub(crate) password: Option<&'a str>,
@@ -754,9 +753,9 @@ pub(crate) struct NatsServer<'a> {
 
 impl NatsPublisher {
     pub(crate) async fn connect(server: NatsServer<'_>) -> Result<Self, String> {
-        let no_tls = ClientTlsConfig::default();
-        let tls = server.tls.unwrap_or(&no_tls);
-        let mut conn = connect_nats(server.addr, tls, server.tls.is_some()).await?;
+        let usual = ClientTlsConfig::default();
+        let tls = server.tls.unwrap_or(&usual);
+        let mut conn = connect_nats(server.addr, tls, server.tls_enabled).await?;
         let max_payload =
             nats_handshake(&mut conn, server.token, server.user, server.password).await?;
         Ok(Self { conn, max_payload })
@@ -1392,9 +1391,7 @@ fn spawn_graphite_tcp(
             tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    let _ = stream.set_nodelay(true);
+                (stream, _, place) = accept::client(&listener) => {
                     let acceptor = tls.load();
                     let sink_c = Arc::clone(&sink);
                     let met_c = Arc::clone(&metrics);
@@ -1402,8 +1399,9 @@ fn spawn_graphite_tcp(
                     let conn_rx = shutdown_rx.clone();
                     conns.retain(|t| !t.is_finished());
                     conns.push(tokio::spawn(async move {
+                        let _place = place;
                         if let Some(acc) = acceptor {
-                            if let Ok(tls_s) = acc.accept(stream).await {
+                            if let Some(tls_s) = accept::tls(&acc, stream, "graphite").await {
                                 run_graphite_conn(tls_s, sink_c, met_c, svc_c, conn_rx).await;
                             }
                         } else {
@@ -1939,9 +1937,7 @@ fn spawn_gelf_tcp(
             tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    let _ = stream.set_nodelay(true);
+                (stream, _, place) = accept::client(&listener) => {
                     let acc = tls.load();
                     let s = Arc::clone(&sink);
                     let m = Arc::clone(&metrics);
@@ -1949,8 +1945,9 @@ fn spawn_gelf_tcp(
                     let rx = shutdown_rx.clone();
                     conns.retain(|t| !t.is_finished());
                     conns.push(tokio::spawn(async move {
+                        let _place = place;
                         if let Some(a) = acc {
-                            if let Ok(ts) = a.accept(stream).await {
+                            if let Some(ts) = accept::tls(&a, stream, "gelf").await {
                                 run_gelf_tcp_conn(ts, s, m, svc, max_bytes, rx).await;
                             }
                         } else {
@@ -2792,7 +2789,7 @@ mod tests {
     use std::io::Write;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
-    use tokio::net::{TcpListener, UdpSocket};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
     struct CaptureSink {
         logs: Mutex<Vec<Bytes>>,

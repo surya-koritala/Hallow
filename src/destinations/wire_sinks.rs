@@ -1,5 +1,4 @@
-//! Pure-safe streaming & binary wire destinations + multi-format lake encoders &
-//! decoupled Iceberg REST catalog registration (`#![forbid(unsafe_code)]`, 0 C deps):
+//! Destinations that are reached over TCP or UDP:
 //!
 //! 1. **Native Pure-Rust Kafka / Redpanda Producer:** batches go to the partitions of a topic in
 //!    turn and wait for all in-sync replicas, over TCP/TLS + optional SASL
@@ -10,11 +9,8 @@
 //!    RFC 6587 octet-counting (`<LEN> <MSG>`).
 //! 3. **Splunk S2S v3 Forwarder:** 128-byte `--splunk-cooked-mode-v3--` header + binary KV
 //!    event frames over TCP/TLS.
-//! 4. **Multi-Format Cold Lake Encoders:** `ndjson`, `csv`, `cef`, and `leef` with optional
-//!    Gzip/Zstd compression.
-//! 5. **Decoupled Apache Iceberg REST Catalog Registration (per ADR-0002):** Lightweight HTTP
-//!    commit payload registering written lake files without embedding `iceberg-rust`.
 
+use crate::control::operator::format_rfc3339_utc;
 use crate::destinations::answers::NotTaken;
 use crate::destinations::http_sinks::resolve_log_template;
 use crate::destinations::shape::{SPLUNK_SOURCE, SPLUNK_SOURCETYPE, logs_for};
@@ -25,12 +21,8 @@ use crate::destinations::{
 };
 use crate::kafka::{Access, Failure, Producer};
 use crate::sources::extra_protocols::{NatsPublisher, NatsServer, validate_nats_token};
-use crate::sources::resolve_secret;
-use crate::tls::{HallowHttpClient, read_body};
+use crate::sources::{resolve_secret, severity_of_syslog};
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
-use http::{Method, Request};
-use http_body_util::Full;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::ops::Range;
@@ -38,7 +30,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 
 const S2S_SIG_LEN: usize = 128;
 
@@ -226,8 +218,7 @@ pub(super) async fn connect_wire_tcp(
     cfg: &DestinationConfig,
     addr: &str,
 ) -> std::io::Result<Box<dyn WireIo>> {
-    let tcp = TcpStream::connect(addr).await?;
-    let _ = tcp.set_nodelay(true);
+    let tcp = crate::tls::connect_tcp(&cfg.tls, addr).await?;
     crate::tls::set_tcp_congestion(&tcp, &cfg.tcp_congestion);
     if cfg.tls_enabled {
         let tls_cfg = crate::tls::build_client_config(&cfg.tls)
@@ -322,7 +313,8 @@ impl KafkaSender {
         let access = Access {
             brokers: addresses(cfg),
             client_id: "hallow-prod".to_owned(),
-            tls: cfg.tls_enabled.then(|| cfg.tls.clone()),
+            tls: cfg.tls.clone(),
+            tls_enabled: cfg.tls_enabled,
             sasl: build_dest_sasl_config(cfg)?,
             timeout: Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000)),
         };
@@ -505,7 +497,8 @@ async fn connect_nats_publisher(
     for addr in addresses(cfg) {
         let server = NatsServer {
             addr: &addr,
-            tls: cfg.tls_enabled.then_some(&cfg.tls),
+            tls: Some(&cfg.tls),
+            tls_enabled: cfg.tls_enabled,
             token: token.as_deref(),
             user: cfg.username.trim(),
             password: password.as_deref(),
@@ -532,25 +525,78 @@ pub(super) fn addresses(cfg: &DestinationConfig) -> Vec<String> {
 // 2. Syslog Forwarder (RFC 5424 + optional RFC 6587 octet-counting, UDP/TCP/TLS)
 // ============================================================================
 
+/// The fields that the header of a syslog line is made of.
+pub(super) const SYSLOG_HEADER: [&str; 6] = [
+    "host",
+    "host.name",
+    "proc_id",
+    "msg_id",
+    "syslog.facility",
+    "syslog.severity",
+];
+
+/// `<PRI>1 TIME HOST APP PROCID MSGID`, as the log came or as its fields say.
+fn syslog_header(log: &ExtractedLog) -> String {
+    let field = |name: &str| {
+        let found = log.named.iter().find(|(known, _)| known == name);
+        found.map_or("", |(_, value)| value.as_str())
+    };
+    // (a part of a header has no spaces, and `-` stands for nothing)
+    let part = |text: &str, max: usize| -> String {
+        let text = text.trim().chars().take(max);
+        let text: String = text
+            .map(|c| if c.is_ascii_graphic() { c } else { '_' })
+            .collect();
+        if text.is_empty() {
+            "-".to_owned()
+        } else {
+            text
+        }
+    };
+    let severity = match log.severity_number {
+        21..=24 => 2u8, // crit
+        17..=20 => 3,   // err
+        13..=16 => 4,   // warn
+        9..=12 => 6,    // info
+        _ => 7,         // debug
+    };
+    // (unless a rule changed the severity since)
+    let own = field("syslog.severity").parse().ok();
+    let own = own.filter(|own| *own < 8 && severity_of_syslog(*own) == log.severity_number);
+    let facility = field("syslog.facility").parse().ok();
+    let facility = facility.filter(|number: &u8| *number < 24).unwrap_or(16);
+    let time = match log.timestamp_ns {
+        0 => "-".to_owned(),
+        ns => {
+            let time = format_rfc3339_utc(ns / 1_000_000_000);
+            let micros = ns % 1_000_000_000 / 1_000;
+            format!("{}.{micros:06}Z", time.trim_end_matches('Z'))
+        }
+    };
+    let host = match field("host") {
+        "" => field("host.name"),
+        host => host,
+    };
+    let app = match log.service_name.as_str() {
+        "" => "hallow",
+        name => name,
+    };
+    format!(
+        "<{}>1 {time} {} {} {} {}",
+        facility * 8 + own.unwrap_or(severity),
+        part(host, 255),
+        part(app, 48),
+        part(field("proc_id"), 128),
+        part(field("msg_id"), 32),
+    )
+}
+
 /// Encode logs into RFC 5424 Syslog frames (either newline-delimited or RFC 6587 octet-counted).
 pub fn encode_syslog_rfc5424_frames(logs: &[ExtractedLog], octet_counting: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(logs.len() * 160);
     for l in logs {
-        let sys_sev = match l.severity_number {
-            21..=24 => 2u8, // crit
-            17..=20 => 3u8, // err
-            13..=16 => 4u8, // warn
-            9..=12 => 6u8,  // info
-            _ => 7u8,       // debug
-        };
-        let pri = (16u8 * 8) + sys_sev; // local0 facility
-        let app = if l.service_name.is_empty() {
-            "hallow"
-        } else {
-            l.service_name.as_str()
-        };
         let clean_body = l.body.replace(['\r', '\n'], " ");
-        let frame = format!("<{pri}>1 - hallow {app} - - - {clean_body}");
+        let frame = format!("{} - {clean_body}", syslog_header(l));
         if octet_counting {
             let _ = write!(out, "{} {frame}", frame.len());
         } else {
@@ -566,7 +612,7 @@ pub async fn send_syslog_batch(
     cfg: &DestinationConfig,
     otlp_payload: &Bytes,
 ) -> WireDeliverOutcome {
-    let logs = extract_otlp_logs(otlp_payload);
+    let logs = logs_for(cfg, otlp_payload);
     if logs.is_empty() {
         return WireDeliverOutcome::Delivered {
             events: 0,
@@ -716,182 +762,6 @@ pub async fn send_splunk_s2s_batch(
     }
 }
 
-// ============================================================================
-// 4. Multi-Format Cold Lake Encoders (NDJSON, CSV, CEF, LEEF)
-// ============================================================================
-
-/// Supported non-Parquet cold-lake text/security archival formats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LakeExportFormat {
-    Ndjson,
-    Csv,
-    Cef,
-    Leef,
-}
-
-impl LakeExportFormat {
-    /// File extension suffix (without compression suffix).
-    pub const fn extension(self) -> &'static str {
-        match self {
-            Self::Ndjson => "ndjson",
-            Self::Csv => "csv",
-            Self::Cef => "cef",
-            Self::Leef => "leef",
-        }
-    }
-}
-
-/// Encode extracted logs into `ndjson`, `csv`, `cef`, or `leef` bytes with optional compression.
-pub fn encode_lake_format(
-    logs: &[ExtractedLog],
-    format: LakeExportFormat,
-    compression: &str,
-) -> Bytes {
-    let mut out = String::with_capacity(logs.len() * 140 + 64);
-    match format {
-        LakeExportFormat::Ndjson => {
-            for l in logs {
-                let _ = write!(
-                    out,
-                    "{{\"timestamp_ns\":{},\"severity_num\":{},\"severity\":",
-                    l.timestamp_ns, l.severity_number
-                );
-                push_json_str(&mut out, &l.severity_text);
-                out.push_str(",\"service\":");
-                push_json_str(&mut out, &l.service_name);
-                out.push_str(",\"body\":");
-                push_json_str(&mut out, &l.body);
-                out.push_str("}\n");
-            }
-        }
-        LakeExportFormat::Csv => {
-            out.push_str("timestamp_ns,severity,service,body\n");
-            for l in logs {
-                let _ = write!(out, "{},", l.timestamp_ns);
-                push_csv_field(&mut out, &l.severity_text);
-                out.push(',');
-                push_csv_field(&mut out, &l.service_name);
-                out.push(',');
-                push_csv_field(&mut out, &l.body);
-                out.push('\n');
-            }
-        }
-        LakeExportFormat::Cef => {
-            for l in logs {
-                let sev = (l.severity_number / 3).clamp(1, 10);
-                let msg = l.body.replace(['\r', '\n'], " ");
-                let _ = writeln!(
-                    out,
-                    "CEF:0|Hallow|TelemetryRouter|0.9|log|{}|{sev}|rt={} msg={}",
-                    l.service_name.replace('|', "\\|"),
-                    l.timestamp_ns / 1_000_000,
-                    msg
-                );
-            }
-        }
-        LakeExportFormat::Leef => {
-            for l in logs {
-                let msg = l.body.replace(['\r', '\n', '\t'], " ");
-                let _ = writeln!(
-                    out,
-                    "LEEF:2.0|Hallow|TelemetryRouter|0.9|{}|\tsev={}\tdevTime={}\tmsg={msg}",
-                    l.service_name.replace('|', "_"),
-                    l.severity_text,
-                    l.timestamp_ns / 1_000_000
-                );
-            }
-        }
-    }
-    compress_outbound(compression, Bytes::from(out)).0
-}
-
-fn push_csv_field(out: &mut String, val: &str) {
-    if val.contains([',', '"', '\n', '\r']) {
-        out.push('"');
-        for ch in val.chars() {
-            if ch == '"' {
-                out.push_str("\"\"");
-            } else {
-                out.push(ch);
-            }
-        }
-        out.push('"');
-    } else {
-        out.push_str(val);
-    }
-}
-
-// ============================================================================
-// 5. Decoupled Apache Iceberg REST Catalog Registration (0 extra crates, ADR-0002)
-// ============================================================================
-
-/// Metadata descriptor for one written Parquet file registered with an Iceberg REST catalog.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IcebergDataFile {
-    pub file_path: String,
-    pub record_count: u64,
-    pub file_size_bytes: u64,
-}
-
-/// Register one or more written Parquet files with an Apache Iceberg REST catalog
-/// (`POST {catalog_url}/v1/namespaces/{namespace}/tables/{table}`) without embedding
-/// the 322-crate `iceberg-rust` dependency tree.
-///
-/// # Errors
-/// Returns an error string if the catalog returns a non-2xx status or transport fails.
-pub async fn register_iceberg_files(
-    client: &HallowHttpClient,
-    catalog_url: &str,
-    namespace: &str,
-    table: &str,
-    bearer_token: Option<&str>,
-    files: &[IcebergDataFile],
-) -> Result<(), String> {
-    if files.is_empty() {
-        return Ok(());
-    }
-    let base = catalog_url.trim().trim_end_matches('/');
-    let url = format!("{base}/v1/namespaces/{namespace}/tables/{table}");
-    let mut payload = String::with_capacity(files.len() * 140 + 128);
-    payload.push_str("{\"requirements\":[],\"updates\":[{\"action\":\"add-snapshot\",\"snapshot\":{\"operation\":\"append\",\"summary\":{\"added-data-files\":\"");
-    let _ = write!(payload, "{}\"}},\"data-files\":[", files.len());
-    for (i, f) in files.iter().enumerate() {
-        if i > 0 {
-            payload.push(',');
-        }
-        payload.push_str("{\"file-format\":\"PARQUET\",\"file-path\":");
-        push_json_str(&mut payload, &f.file_path);
-        let _ = write!(
-            payload,
-            ",\"record-count\":{},\"file-size-in-bytes\":{}}}",
-            f.record_count, f.file_size_bytes
-        );
-    }
-    payload.push_str("]}}]}");
-
-    let mut rb = Request::builder()
-        .method(Method::POST)
-        .uri(&url)
-        .header(CONTENT_TYPE, "application/json")
-        .header(USER_AGENT, "hallow-iceberg-rest/0.9");
-    if let Some(tok) = bearer_token
-        && !tok.is_empty()
-    {
-        rb = rb.header(AUTHORIZATION, format!("Bearer {tok}"));
-    }
-    let req = rb
-        .body(Full::new(Bytes::from(payload)))
-        .map_err(|e| e.to_string())?;
-    let resp = client.request(req).await.map_err(|e| e.to_string())?;
-    let status = resp.status();
-    let _ = read_body(resp, 1024 * 1024, Duration::from_secs(10)).await;
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(format!("iceberg REST catalog returned HTTP {status}"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,18 +771,49 @@ mod tests {
         OtlpLogBatchEncoder, SourceMetrics, SourceSink, SplunkS2sSourceConfig, SyslogSourceConfig,
         spawn_splunk_s2s_source, spawn_syslog_source,
     };
-    use http::{Response, StatusCode};
-    use http_body_util::BodyExt as _;
-    use hyper::body::Incoming;
-    use hyper::service::service_fn;
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
-    use std::convert::Infallible;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
     use tokio::io::AsyncReadExt as _;
     use tokio::net::TcpListener;
     use tokio::sync::watch;
+
+    #[tokio::test]
+    async fn logs_over_tcp_go_through_the_proxy() {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = proxy.local_addr().unwrap();
+        let taken = tokio::spawn(async move {
+            let (mut tcp, _) = proxy.accept().await.unwrap();
+            let mut text = Vec::new();
+            while !text.ends_with(b"\r\n\r\n") {
+                text.push(tcp.read_u8().await.unwrap());
+            }
+            tcp.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            while !text.ends_with(b"!") {
+                text.push(tcp.read_u8().await.unwrap());
+            }
+            String::from_utf8(text).unwrap()
+        });
+        let mut cfg = DestinationConfig::default();
+        cfg.tls.proxy_url = format!("http://me:secret@{at}");
+        let mut stream = connect_wire_tcp(&cfg, "logs.example:6514").await.unwrap();
+        stream.write_all(b"hello!").await.unwrap();
+        stream.flush().await.unwrap();
+        let taken = taken.await.unwrap();
+        assert!(
+            taken.starts_with("CONNECT logs.example:6514 HTTP/1.1\r\n"),
+            "{taken}"
+        );
+        assert!(taken.contains("Proxy-Authorization: Basic bWU6c2VjcmV0\r\n"));
+        assert!(taken.ends_with("\r\n\r\nhello!"));
+
+        // Without the proxy, nothing goes out.
+        cfg.tls.proxy_url = "socks5://127.0.0.1:1".to_owned();
+        let failed = connect_wire_tcp(&cfg, "logs.example:6514").await;
+        assert!(failed.err().unwrap().to_string().contains("tls.proxy_url"));
+        cfg.kind = DestinationKind::Syslog;
+        cfg.syslog_protocol = "udp".to_owned();
+        assert_eq!(cfg.settings_in_vain().len(), 2);
+    }
 
     fn outcome(sent: WireSent) -> WireDeliverOutcome {
         if sent.not_taken.count() > 0 {
@@ -1156,94 +1057,7 @@ mod tests {
         assert_eq!(src_metrics.syslog_events.load(Ordering::Relaxed), 4);
         assert_eq!(src_metrics.splunk_s2s_events.load(Ordering::Relaxed), 2);
 
-        // 4. Multi-format Cold Lake encoders (NDJSON, CSV, CEF, LEEF)
-        let logs = extract_otlp_logs(&otlp_wire);
-        for (fmt, ext, needle) in [
-            (
-                LakeExportFormat::Ndjson,
-                "ndjson",
-                "\"service\":\"payments\"",
-            ),
-            (
-                LakeExportFormat::Csv,
-                "csv",
-                "\"charge \"\"declined\"\", retry\"",
-            ),
-            (
-                LakeExportFormat::Cef,
-                "cef",
-                "CEF:0|Hallow|TelemetryRouter|0.9|log|payments|",
-            ),
-            (
-                LakeExportFormat::Leef,
-                "leef",
-                "LEEF:2.0|Hallow|TelemetryRouter|0.9|payments|",
-            ),
-        ] {
-            assert_eq!(fmt.extension(), ext);
-            let encoded = encode_lake_format(&logs, fmt, "none");
-            let text = String::from_utf8(encoded.to_vec()).unwrap();
-            assert!(text.contains(needle), "{fmt:?}: {text}");
-        }
-
-        // 5. Live Apache Iceberg REST Catalog registration test
-        let ice_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ice_addr = ice_listener.local_addr().unwrap();
-        let ice_body = Arc::new(Mutex::new(String::new()));
-        let ib_c = Arc::clone(&ice_body);
-        let ice_srv = tokio::spawn(async move {
-            if let Ok((stream, _)) = ice_listener.accept().await {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let ib = Arc::clone(&ib_c);
-                    async move {
-                        let b = req
-                            .into_body()
-                            .collect()
-                            .await
-                            .map(http_body_util::Collected::to_bytes)
-                            .unwrap_or_default();
-                        *ib.lock().unwrap() = String::from_utf8_lossy(&b).into_owned();
-                        let mut r = Response::new(Full::new(Bytes::from_static(b"{}")));
-                        *r.status_mut() = StatusCode::OK;
-                        Ok::<_, Infallible>(r)
-                    }
-                });
-                let _ = AutoServerBuilder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            }
-        });
-        let http_cli =
-            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
-                .unwrap();
-        register_iceberg_files(
-            &http_cli,
-            &format!("http://{ice_addr}"),
-            "telemetry",
-            "logs",
-            Some("ice-tok"),
-            &[IcebergDataFile {
-                file_path: "s3://lake/logs/2026/part-0.parquet".to_owned(),
-                record_count: 5000,
-                file_size_bytes: 123_456,
-            }],
-        )
-        .await
-        .unwrap();
-        assert!(
-            ice_body
-                .lock()
-                .unwrap()
-                .contains("s3://lake/logs/2026/part-0.parquet")
-        );
-        assert!(
-            register_iceberg_files(&http_cli, "http://127.0.0.1:1", "ns", "t", None, &[])
-                .await
-                .is_ok()
-        );
-        ice_srv.abort();
-
-        // Edge cases: empty batches, missing endpoints, compressed lake formats, non-octet syslog & severities
+        // Edge cases: empty batches, missing endpoints, non-octet syslog & severities
         assert!(matches!(
             send_kafka_batch(&DestinationConfig::default(), &Bytes::new()).await,
             WireDeliverOutcome::Delivered { events: 0, .. }
@@ -1296,25 +1110,37 @@ mod tests {
         ];
         let plain_sys = encode_syslog_rfc5424_frames(&sev_logs, false);
         assert!(String::from_utf8_lossy(&plain_sys).contains("<130>1"));
-        assert!(!encode_lake_format(&sev_logs, LakeExportFormat::Ndjson, "gzip").is_empty());
-        assert!(!encode_lake_format(&sev_logs, LakeExportFormat::Cef, "zstd").is_empty());
-        assert!(!encode_lake_format(&sev_logs, LakeExportFormat::Leef, "none").is_empty());
-        assert!(
-            register_iceberg_files(
-                &http_cli,
-                "http://127.0.0.1:1",
-                "ns",
-                "t",
-                None,
-                &[IcebergDataFile {
-                    file_path: "s3://b/p.parquet".to_owned(),
-                    record_count: 1,
-                    file_size_bytes: 10,
-                }]
-            )
-            .await
-            .is_err()
+        let mut log = ExtractedLog {
+            timestamp_ns: 1_798_193_730_123_456_789,
+            severity_number: 18,
+            service_name: "order api".to_owned(),
+            body: "one\ntwo".to_owned(),
+            ..Default::default()
+        };
+        let line = |log: &ExtractedLog| {
+            let line = encode_syslog_rfc5424_frames(std::slice::from_ref(log), false);
+            String::from_utf8(line).unwrap()
+        };
+        let time = "2026-12-25T10:15:30.123456Z";
+        assert_eq!(
+            line(&log),
+            format!("<131>1 {time} - order_api - - - one two\n")
         );
+        for (name, value) in [
+            ("host.name", "web-1"),
+            ("proc_id", "42"),
+            ("syslog.facility", "4"),
+            ("syslog.severity", "2"),
+        ] {
+            log.named.push((name.to_owned(), value.to_owned()));
+        }
+        assert_eq!(
+            line(&log),
+            format!("<34>1 {time} web-1 order_api 42 - - one two\n")
+        );
+        // A rule gave it another severity.
+        log.severity_number = 9;
+        assert!(line(&log).starts_with("<38>1 "));
     }
 
     #[tokio::test]

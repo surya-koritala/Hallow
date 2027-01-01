@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust AWS `CloudWatch` Logs pull source (`[sources.cloudwatch_logs]`) and
-//! Unix Domain Socket (`SOCK_STREAM` / `SOCK_DGRAM`) ingress (`[sources.unix_socket]`)
-//! (`#![forbid(unsafe_code)]`, zero C deps).
+//! Unix Domain Socket (`SOCK_STREAM` / `SOCK_DGRAM`) ingress (`[sources.unix_socket]`).
 //!
 //! 1. **AWS `CloudWatch` Logs Pull Source (`[sources.cloudwatch_logs]`):**
 //!    Calls AWS `CloudWatch` Logs JSON-1.1 RPC `POST /` (`X-Amz-Target:
@@ -1120,8 +1119,9 @@ async fn run_unix_stream_loop(
                             shutdown_rx.clone(),
                         ));
                     }
-                    Err(_) => {
+                    Err(e) => {
                         metrics.unix_socket_errors.fetch_add(1, Ordering::Relaxed);
+                        crate::accept::after_error(&e).await;
                     }
                 }
             }

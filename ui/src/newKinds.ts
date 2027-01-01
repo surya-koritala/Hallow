@@ -197,6 +197,13 @@ export function problemWith(name: string, words: Word[], taken: Set<string>): st
   const fields = words.filter((w) => w.isField).map((w) => w.field);
   const bad = fields.find((f) => !/^[\w@-]+(\.[\w@-]+)*$/.test(f));
   if (bad !== undefined) return bad ? `"${bad}" cannot be the name of a field.` : 'A field has no name.';
+  if (fields.includes('_')) return '"_" cannot be the name of a field.';
+  const long = fields.find((f) => f.length > 100);
+  if (long) return 'The name of a field can have up to 100 letters.';
+  const same = patternOf(words).replace(/<<|<[^<>]*>/g, '');
+  if ((same.match(/\p{L}/gu) ?? []).length < 4) {
+    return 'At least four letters have to be the same in all of these logs.';
+  }
   const twice = fields.find((f, i) => fields.indexOf(f) !== i);
   if (twice) return `Two fields have the name ${twice}.`;
   const id = idOf(name);

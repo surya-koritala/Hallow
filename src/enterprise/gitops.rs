@@ -4,11 +4,13 @@
 
 #![forbid(unsafe_code)]
 
-use crate::config::{ClientTlsConfig, HallowConfig};
+use crate::config::{ClientTlsConfig, HallowConfig, LogLevel};
+use crate::control::change::{hide_secrets, restore_secrets};
 use crate::control::hex_encode;
 use crate::destinations::push_json_str;
-use crate::enterprise::auth::Principal;
-use crate::enterprise::fleet::FleetManager;
+use crate::enterprise::auth::{Principal, Role};
+use crate::enterprise::fleet::{BundleVersion, FleetManager};
+use crate::obslog::log_event;
 use crate::sources::collectors::encode_base64;
 use crate::sources::{mini_json, resolve_secret, unix_now_ns};
 use crate::tls::{HallowHttpClient, build_http_client};
@@ -92,7 +94,8 @@ pub struct GitOpsConfig {
     pub auto_deploy: bool,
     /// Rollout percentage (`1..=100`, default `100`) used when deploying synced bundles.
     pub canary_pct: u8,
-    /// Background poll interval hint in milliseconds (default `30_000`).
+    /// How often the leader looks for changes of `group`, in milliseconds. `0` is never, and the
+    /// default is `30_000`.
     pub poll_interval_ms: u64,
     /// Outbound TLS / mTLS settings for talking to the `GitOps` endpoint.
     pub tls: ClientTlsConfig,
@@ -329,6 +332,13 @@ struct GroupSnapshot {
     active_version: u64,
     latest_version: u64,
     active_sha256: String,
+    active: Option<BundleVersion>,
+    latest: Option<BundleVersion>,
+}
+
+/// Whether the settings in Git are those of `bundle`. Tokens and passwords are not in Git.
+fn is_same(remote: &str, bundle: &BundleVersion) -> bool {
+    bundle.config_toml == remote || hide_secrets(&bundle.config_toml) == remote
 }
 
 /// Thread-safe pure-Rust HTTPS `GitOps` synchronizer attached to a `hallow leader`.
@@ -465,7 +475,7 @@ impl GitOpsManager {
             }
         };
 
-        if let Err(e) = HallowConfig::from_toml_str(&remote.content) {
+        if let Err(e) = toml::from_str::<toml::Table>(&remote.content) {
             let err = format!("invalid remote TOML in '{file_path}': {e}");
             self.record_error(group, &err);
             return Err(err);
@@ -479,14 +489,29 @@ impl GitOpsManager {
                 return Err(e);
             }
         };
+        let now_there = snap.active.as_ref().or(snap.latest.as_ref());
+        let now_there = now_there.map_or("", |bundle| bundle.config_toml.as_str());
+        let restored =
+            restore_secrets(&remote.content, now_there).map_err(|e| e.message().to_owned());
+        let checked = restored.and_then(|settings: String| {
+            HallowConfig::from_toml_str(&settings).map_err(|e| e.to_string())?;
+            Ok(settings)
+        });
+        let settings = match checked {
+            Ok(settings) => settings,
+            Err(e) => {
+                let err = format!("invalid remote TOML in '{file_path}': {e}");
+                self.record_error(group, &err);
+                return Err(err);
+            }
+        };
 
         let now = unix_now_ns();
         let (state, local_sha256, active_version) = match self.apply_or_detect_drift(
             fleet,
             principal,
             group,
-            &remote.content,
-            &remote_sha,
+            (&remote.content, &settings),
             &snap,
             force_deploy,
         ) {
@@ -515,8 +540,45 @@ impl GitOpsManager {
         Ok(status)
     }
 
+    /// Look for changes in Git until `stop`, and deploy them with `auto_deploy`.
+    pub(super) async fn keep_in_sync(
+        &self,
+        fleet: &FleetManager,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) {
+        if !self.cfg.enabled || self.cfg.poll_interval_ms == 0 {
+            return;
+        }
+        let every = Duration::from_millis(self.cfg.poll_interval_ms.max(1_000));
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let git = Principal {
+            subject: "git".to_owned(),
+            role: Role::Admin,
+            groups: vec!["*".to_owned()],
+            auth_method: "gitops".to_owned(),
+        };
+        let mut last_error = String::new();
+        loop {
+            tokio::select! {
+                _ = stop.changed() => return,
+                _ = tick.tick() => {}
+            }
+            if fleet.ha.as_ref().is_some_and(|ha| !ha.is_active()) {
+                continue;
+            }
+            let error = self.pull_sync(fleet, &git, None, false).await.err();
+            let error = error.unwrap_or_default();
+            if !error.is_empty() && error != last_error {
+                log_event(LogLevel::Warn, "gitops_sync_failed", &[("error", &error)]);
+            }
+            last_error = error;
+        }
+    }
+
     /// Push the selected (or active / latest) bundle for `group` to the remote `GitOps` store
-    /// using HTTP `PUT` and record a `gitops.push` audit entry in `fleet.audit`.
+    /// using HTTP `PUT` and record a `gitops.push` audit entry in `fleet.audit`. Tokens and
+    /// passwords are written as `(hidden)`, and [`Self::pull_sync`] puts those of the group back.
     ///
     /// # Errors
     /// Returns a diagnostic string when disabled, when the group or bundle is missing, or when
@@ -573,8 +635,9 @@ impl GitOpsManager {
             message.trim().to_owned()
         };
 
+        let settings = hide_secrets(&bundle.config_toml);
         let remote_blob_sha = match self
-            .put_remote_file(&file_path, &bundle.config_toml, &commit_msg)
+            .put_remote_file(&file_path, &settings, &commit_msg)
             .await
         {
             Ok(sha) => sha,
@@ -584,7 +647,7 @@ impl GitOpsManager {
             }
         };
 
-        let content_sha = sha256_hex(bundle.config_toml.as_bytes());
+        let content_sha = sha256_hex(settings.as_bytes());
         let short_sha = content_sha.get(..12).unwrap_or(&content_sha);
         fleet.audit.record(
             principal,
@@ -636,29 +699,35 @@ impl GitOpsManager {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// `settings` are those in `remote`, with tokens and passwords.
     fn apply_or_detect_drift(
         &self,
         fleet: &FleetManager,
         principal: &Principal,
         group: &str,
-        remote_toml: &str,
-        remote_sha: &str,
+        (remote, settings): (&str, &str),
         snap: &GroupSnapshot,
         force_deploy: bool,
     ) -> Result<(&'static str, String, u64), String> {
-        if snap.active_version > 0 && snap.active_sha256 == remote_sha {
+        let is = |bundle: &Option<BundleVersion>| {
+            bundle
+                .as_ref()
+                .is_some_and(|bundle| is_same(remote, bundle))
+        };
+        if is(&snap.active) {
             return Ok(("in_sync", snap.active_sha256.clone(), snap.active_version));
         }
-        if !force_deploy && !self.cfg.auto_deploy {
+        // (these were deployed already: only some machines have them so far, or somebody went back)
+        let is_known = is(&snap.latest);
+        if !force_deploy && (!self.cfg.auto_deploy || is_known) {
             return Ok(("drifted", snap.active_sha256.clone(), snap.active_version));
         }
 
         let desc = format!("GitOps pull ({})", self.branch);
-        let bundle = fleet.upload_bundle(principal, group, remote_toml, &desc)?;
+        let bundle = fleet.upload_bundle(principal, group, settings, &desc)?;
         let (active_ver, _, _) =
             fleet.deploy_bundle(principal, group, bundle.version, self.cfg.canary_pct)?;
-        let short_sha = remote_sha.get(..12).unwrap_or(remote_sha);
+        let short_sha = bundle.sha256.get(..12).unwrap_or(&bundle.sha256);
         fleet.audit.record(
             principal,
             "gitops.pull",
@@ -672,7 +741,7 @@ impl GitOpsManager {
             ),
         );
         let local_sha = if active_ver == bundle.version {
-            remote_sha.to_owned()
+            bundle.sha256
         } else {
             snap.active_sha256.clone()
         };
@@ -923,8 +992,10 @@ impl GitOpsManager {
             url_encode(&self.repo),
             url_encode(file_path)
         );
+        // (GitLab only changes files that are there, and only makes those that are not)
+        let is_new = self.fetch_gitlab_file(file_path).await?.is_none();
         let mut builder = Request::builder()
-            .method(Method::PUT)
+            .method(if is_new { Method::POST } else { Method::PUT })
             .uri(&url)
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
@@ -1112,10 +1183,10 @@ fn read_group_snapshot(fleet: &FleetManager, group: &str) -> Result<GroupSnapsho
             "failed reading bundle metadata for group '{group}'"
         ));
     }
-    if snap.active_version > 0
-        && let Some(active) = fleet.get_bundle(group, snap.active_version)
-    {
-        snap.active_sha256 = active.sha256;
+    snap.active = fleet.get_bundle(group, snap.active_version);
+    snap.latest = fleet.get_bundle(group, snap.latest_version);
+    if let Some(active) = &snap.active {
+        snap.active_sha256.clone_from(&active.sha256);
     }
     Ok(snap)
 }
@@ -1127,7 +1198,6 @@ fn read_group_snapshot(fleet: &FleetManager, group: &str) -> Result<GroupSnapsho
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enterprise::auth::Role;
     use crate::enterprise::fleet::LeaderConfig;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -1559,7 +1629,8 @@ mod tests {
                 body.push('}');
                 return json_response(StatusCode::OK, body);
             }
-            if req.method == Method::PUT {
+            let is_there = st.files.contains_key(&encoded_path);
+            if req.method == if is_there { Method::PUT } else { Method::POST } {
                 let mut b64 = String::new();
                 let mut encoding = String::new();
                 let _ = mini_json::for_each_object_field(req.body.as_bytes(), |k, v| match k {
@@ -1631,6 +1702,40 @@ mod tests {
                 .0,
             v2_toml
         );
+
+        // A file that is not there yet is made, and has no passwords in it.
+        let with_key = "[pii]\nenabled = true\nhash_salt = 'salt-1' # ours\n";
+        fleet.create_group(&admin, "edge", "").unwrap();
+        let made = fleet.upload_bundle(&admin, "edge", with_key, "").unwrap();
+        fleet
+            .deploy_bundle(&admin, "edge", made.version, 100)
+            .unwrap();
+        let push = mgr.push_bundle(&fleet, &admin, "edge", None, "");
+        assert_eq!(push.await.unwrap().state, "in_sync");
+        let in_git = |text: Option<&str>| {
+            let mut state = state.lock().unwrap();
+            let file = state.files.get_mut("groups%2Fedge.toml").unwrap();
+            if let Some(text) = text {
+                text.clone_into(&mut file.0);
+            }
+            file.0.clone()
+        };
+        assert!(!in_git(None).contains("salt-1"), "{}", in_git(None));
+        // They are not lost when it comes back from there.
+        let pull = async || mgr.pull_sync(&fleet, &admin, Some("edge"), false).await;
+        assert_eq!(pull().await.unwrap().state, "in_sync");
+        in_git(Some(&in_git(None).replace("true", "false")));
+        assert_eq!(pull().await.unwrap().active_version, 2);
+        let now = fleet.get_bundle("edge", 2).unwrap().config_toml;
+        assert!(
+            now.contains("salt-1") && now.contains("enabled = false"),
+            "{now}"
+        );
+        assert_eq!(pull().await.unwrap().active_version, 2);
+        // What somebody took back is not deployed again until it changes in Git.
+        fleet.deploy_bundle(&admin, "edge", 1, 100).unwrap();
+        let back = pull().await.unwrap();
+        assert_eq!((back.state.as_str(), back.active_version), ("drifted", 1));
 
         srv.abort();
     }

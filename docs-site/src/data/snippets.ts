@@ -30,7 +30,7 @@ hallow version`,
     filename: 'Ubuntu 22.04+ · Debian 12+ (amd64 / arm64)',
     note: 'Installs the signed .deb package with a hardened systemd unit and default /etc/hallow/hallow.toml.',
     code: `ARCH="$(dpkg --print-architecture)"
-VER="0.29.0"
+VER="$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/surya-koritala/Hallow/releases/latest | sed 's|.*/v||')"
 curl -fsSLO "https://github.com/surya-koritala/Hallow/releases/download/v\${VER}/hallow_\${VER}_\${ARCH}.deb"
 sudo dpkg -i "hallow_\${VER}_\${ARCH}.deb"
 hallow version`,
@@ -42,7 +42,7 @@ hallow version`,
     filename: 'RHEL 9 · Rocky 9 · Amazon Linux 2023 (x86_64 / aarch64)',
     note: 'Installs the .rpm package with systemd unit (/usr/lib/systemd/system/hallow.service) and /etc/hallow/hallow.toml.',
     code: `ARCH="$(uname -m)"
-VER="0.29.0"
+VER="$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/surya-koritala/Hallow/releases/latest | sed 's|.*/v||')"
 curl -fsSLO "https://github.com/surya-koritala/Hallow/releases/download/v\${VER}/hallow-\${VER}.\${ARCH}.rpm"
 sudo dnf install -y "./hallow-\${VER}.\${ARCH}.rpm"
 hallow version`,
@@ -309,7 +309,7 @@ database = "observability"
 table = "hallow_logs"
 format = "row_binary"          # "row_binary" (LEB128) or "json_each_row"
 compression = "gzip"           # "none" | "gzip" | "zstd" | "snappy"
-token_env = "CLICKHOUSE_TOKEN" # supports env://, file://, aws-sm://, aws-kms://, k8s-secret://
+token_env = "CLICKHOUSE_TOKEN" # the name of a variable; token = "aws-sm://..." reads a secret store
 concurrency = 0                # requests at a time; 0 adapts to the destination, 1 keeps the order
 queue_capacity = 1024
 max_queue_bytes = 33554432     # 32 MiB integer byte cap isolating slow sinks

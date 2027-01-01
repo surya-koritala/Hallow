@@ -9,6 +9,7 @@ import {
   formFromSource,
   sourceEntryFrom,
   validateForm,
+  withAllTargets,
   type ConnectorShape,
 } from '../src/connectionForm.ts';
 
@@ -138,6 +139,49 @@ test('kafka source preserves multiple topics on edit', () => {
   assert.equal(loaded.resource, 'app-logs, audit-logs');
   const parsed = sourceEntryFrom(buildToml(KAFKA_SRC, loaded, true), 'kafka');
   assert.deepEqual(parsed.topics, ['app-logs', 'audit-logs']);
+});
+
+const source = (id: string): ConnectorShape => ({
+  ...KAFKA_SRC,
+  id,
+  isKafka: false,
+  defaultEndpoint: '0.0.0.0:1',
+});
+
+test('a GELF source stays on its protocol', () => {
+  const gelf = source('src_gelf');
+  for (const key of ['udp_addr', 'tcp_addr', 'http_addr']) {
+    const raw = { enabled: true, [key]: '0.0.0.0:12201' };
+    const form = { ...formFromSource(gelf, raw), endpoint: '0.0.0.0:12202' };
+    const after = sourceEntryFrom(buildToml(gelf, form, true), 'gelf');
+    assert.equal(after[key], '0.0.0.0:12202');
+    assert.equal(Object.keys(after).filter((k) => k.endsWith('_addr')).length, 1);
+  }
+});
+
+test('Prometheus keeps the places that the form does not show', () => {
+  const prom = source('src_prometheus_scrape');
+  const raw = {
+    enabled: true,
+    targets: [
+      { url: 'http://a/metrics', job: 'a', metrics_path: '/m' },
+      { url: 'http://b/metrics', job: 'b' },
+    ],
+  };
+  const initial = formFromSource(prom, raw);
+  const table = (form: typeof initial) =>
+    sourceEntryFrom(buildToml(prom, form, true), 'prometheus_scrape');
+  const [before, after] = withAllTargets(
+    raw,
+    table(initial),
+    table({ ...initial, endpoint: 'http://c/metrics' }),
+  );
+  assert.deepEqual(edited(raw, before, after).targets, [
+    { url: 'http://c/metrics', job: 'a', metrics_path: '/m' },
+    { url: 'http://b/metrics', job: 'b' },
+  ]);
+  const [same, still] = withAllTargets(raw, table(initial), table(initial));
+  assert.deepEqual(edited(raw, same, still), raw);
 });
 
 test('validation points to the tab that holds the invalid field', () => {

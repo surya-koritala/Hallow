@@ -946,17 +946,14 @@ where
                 break;
             }
             tokio::select! {
-                accepted = listener.accept() => {
-                    let Ok((mut stream, peer)) = accepted else {
-                        break;
-                    };
-                    let _ = stream.set_nodelay(true);
+                (mut stream, peer, place) = crate::accept::client(&listener) => {
                     stats.tcp_connections.fetch_add(1, Ordering::Relaxed);
                     let c_stats = Arc::clone(&stats);
                     let mut c_handler = factory(peer);
                     let mut c_shutdown = shutdown_rx.clone();
                     conn_tasks.retain(|t| !t.is_finished());
                     conn_tasks.push(tokio::spawn(async move {
+                        let _place = place;
                         let mut buf = vec![0u8; buf_len];
                         loop {
                             if *c_shutdown.borrow() {
@@ -1033,17 +1030,14 @@ where
                 break;
             }
             tokio::select! {
-                accepted = listener.accept() => {
-                    let Ok((mut stream, _peer)) = accepted else {
-                        break;
-                    };
-                    let _ = stream.set_nodelay(true);
+                (mut stream, _peer, place) = crate::accept::client(&listener) => {
                     stats.tcp_connections.fetch_add(1, Ordering::Relaxed);
                     let c_stats = Arc::clone(&stats);
                     let c_handler = Arc::clone(&handler);
                     let mut c_shutdown = shutdown_rx.clone();
                     conn_tasks.retain(|t| !t.is_finished());
                     conn_tasks.push(tokio::spawn(async move {
+                        let _place = place;
                         let mut buf = vec![0u8; buf_len];
                         let mut acc = LineAccumulator::new(max_line_bytes);
                         let mut emit = |line: &[u8]| c_handler(line);
@@ -1970,14 +1964,10 @@ where
             accepted = listener.accept() => {
                 let (stream, peer) = match accepted {
                     Ok(pair) => pair,
-                    Err(err) if matches!(
-                        err.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::WouldBlock
-                    ) => continue,
-                    Err(_) => break,
+                    Err(err) => {
+                        crate::accept::after_error(&err).await;
+                        continue;
+                    }
                 };
                 let _ = stream.set_nodelay(true);
                 stats.tcp_connections.fetch_add(1, Ordering::Relaxed);
@@ -2129,14 +2119,10 @@ where
             accepted = listener.accept() => {
                 let (stream, _peer) = match accepted {
                     Ok(pair) => pair,
-                    Err(err) if matches!(
-                        err.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::WouldBlock
-                    ) => continue,
-                    Err(_) => break,
+                    Err(err) => {
+                        crate::accept::after_error(&err).await;
+                        continue;
+                    }
                 };
                 let _ = stream.set_nodelay(true);
                 stats.tcp_connections.fetch_add(1, Ordering::Relaxed);
@@ -2287,7 +2273,7 @@ fn bind_tcp_listener(
     #[cfg(not(unix))]
     let _ = reuse_port;
     let _ = sock.set_tcp_nodelay(true);
-    crate::sources::limit_network_buffers(&sock);
+    crate::sources::prepare_listener(&sock);
     sock.set_nonblocking(nonblocking)?;
     sock.bind(&addr.into())?;
     sock.listen(TCP_LISTEN_BACKLOG)?;

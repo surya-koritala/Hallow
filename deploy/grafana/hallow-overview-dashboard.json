@@ -2153,7 +2153,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(hallow_source_prometheus_scrape_samples_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "expr": "sum(rate(hallow_source_prometheus_scrape_samples_scraped_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
           "legendFormat": "Prom Scrape Samples/s",
           "refId": "A"
         },
@@ -2162,7 +2162,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(hallow_source_host_metrics_datapoints_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "expr": "sum(rate(hallow_edge_host_metrics_datapoints_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
           "legendFormat": "Host Metrics Datapoints/s",
           "refId": "B"
         },
@@ -2171,7 +2171,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(hallow_source_prometheus_scrape_errors_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "expr": "sum(rate(hallow_source_prometheus_scrape_scrapes_total{result=\"failed\",job=~\"$job\",instance=~\"$instance\"}[1m]))",
           "legendFormat": "Prom Scrape Errors/s",
           "refId": "C"
         }
@@ -2216,7 +2216,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(hallow_source_journald_records_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "expr": "sum(rate(hallow_edge_journald_records_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
           "legendFormat": "journald Records/s",
           "refId": "A"
         },
@@ -2225,7 +2225,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(hallow_source_k8s_events_emitted_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "expr": "sum(rate(hallow_edge_k8s_events_emitted_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
           "legendFormat": "K8s Events Emitted/s",
           "refId": "B"
         },
@@ -2234,7 +2234,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(hallow_source_file_cri_unwrapped_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "expr": "sum(rate(hallow_edge_container_logs_unwrapped_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
           "legendFormat": "CRI/Docker Unwrapped/s",
           "refId": "C"
         }

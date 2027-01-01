@@ -6,21 +6,28 @@ use super::router::next_batch_uid;
 use super::shape::has_time;
 use super::wire_sinks::{WireIo, WireSent, addresses, connect_wire_tcp, name_for_log};
 use super::{DestinationConfig, DestinationKind, ExtractedLog, compress_outbound};
-use crate::cold::{hour_folder, open_object_store};
+use crate::cloud_auth::{AwsAuthEndpoints, AwsCredentials, assume_role};
+use crate::cold::{StoreAccess, hour_folder, open_object_store};
 use crate::config::ColdTapConfig;
 use crate::sources::{resolve_secret, unix_now_ns};
-use crate::tls::full_error;
+use crate::tls::{HallowHttpClient, build_http_client, connect_tcp, full_error};
 use bytes::Bytes;
+use object_store::aws::AwsCredential;
 use object_store::path::{Path as ObjPath, PathPart};
-use object_store::{ObjectStore, ObjectStoreExt as _};
+use object_store::{
+    Certificate, ClientOptions, CredentialProvider, ObjectStore, ObjectStoreExt as _,
+};
 use std::borrow::Cow;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio_postgres::config::SslMode;
+use tokio::net::TcpStream;
+use tokio_postgres::config::{Host, SslMode};
+use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Statement};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -100,6 +107,76 @@ fn fixed_part(address: &str) -> (&str, &str) {
     address.split_at(end)
 }
 
+/// The address of the proxy of a destination, if its settings name one.
+fn proxy(cfg: &DestinationConfig) -> Option<&str> {
+    let proxy = Some(cfg.tls.proxy_url.trim());
+    proxy.filter(|proxy| !proxy.is_empty() && !proxy.eq_ignore_ascii_case("none"))
+}
+
+/// How to connect to a bucket, when the settings say more than the usual.
+fn bucket_client(cfg: &DestinationConfig) -> Result<Option<ClientOptions>, String> {
+    let (proxy, authority) = (proxy(cfg), cfg.tls.ca_path.trim());
+    if proxy.is_none() && authority.is_empty() {
+        return Ok(None);
+    }
+    let mut client = ClientOptions::new();
+    if let Some(proxy) = proxy {
+        let scheme = if proxy.contains("://") { "" } else { "http://" };
+        client = client.with_proxy_url(format!("{scheme}{proxy}"));
+    }
+    if !authority.is_empty() {
+        let pem = std::fs::read(authority).map_err(|e| format!("{authority}: {e}"))?;
+        let all = Certificate::from_pem_bundle(&pem).map_err(|e| format!("{authority}: {e}"))?;
+        client = all
+            .into_iter()
+            .fold(client, ClientOptions::with_root_certificate);
+    }
+    Ok(Some(client))
+}
+
+/// The keys of the role that writes into a bucket.
+struct RoleKeys {
+    client: HallowHttpClient,
+    endpoints: AwsAuthEndpoints,
+    /// Who assumes it, if it is not this machine.
+    base: Option<AwsCredentials>,
+    region: String,
+    role: String,
+}
+
+impl fmt::Debug for RoleKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.role)
+    }
+}
+
+type Given<'a> =
+    Pin<Box<dyn Future<Output = object_store::Result<Arc<AwsCredential>>> + Send + 'a>>;
+
+impl CredentialProvider for RoleKeys {
+    type Credential = AwsCredential;
+
+    fn get_credential<'a, 'b>(&'a self) -> Given<'b>
+    where
+        'a: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            let (base, region) = (self.base.clone(), &self.region);
+            let keys = assume_role(&self.client, &self.endpoints, base, region, &self.role).await;
+            let keys = keys.map_err(|reason| object_store::Error::Generic {
+                store: "S3",
+                source: reason.into(),
+            })?;
+            Ok(Arc::new(AwsCredential {
+                key_id: keys.access_key_id,
+                secret_key: keys.secret_access_key,
+                token: keys.session_token,
+            }))
+        })
+    }
+}
+
 impl Stores {
     fn files(&self, cfg: &DestinationConfig) -> Result<Files, String> {
         let account = [
@@ -118,7 +195,27 @@ impl Stores {
             ..ColdTapConfig::default()
         };
         let keys = account[0].as_deref().zip(account[1].as_deref());
-        let (store, folder) = open_object_store(&place, keys).map_err(|e| e.to_string())?;
+        let mut access = StoreAccess {
+            account: keys,
+            client: bucket_client(cfg)?,
+            ..StoreAccess::default()
+        };
+        if !cfg.aws_role_arn.trim().is_empty() {
+            access.role = Some(Arc::new(RoleKeys {
+                client: build_http_client(&cfg.tls, false).map_err(|e| e.to_string())?,
+                endpoints: AwsAuthEndpoints::default(),
+                base: keys.map(|(key, secret)| AwsCredentials {
+                    access_key_id: key.to_owned(),
+                    secret_access_key: secret.to_owned(),
+                    session_token: None,
+                    region: None,
+                    expires_at_epoch_secs: None,
+                }),
+                region: cfg.region.clone(),
+                role: cfg.aws_role_arn.clone(),
+            }));
+        }
+        let (store, folder) = open_object_store(&place, access).map_err(|e| e.to_string())?;
         let files = Files {
             account,
             store,
@@ -263,6 +360,48 @@ fn refuses_logs(e: &tokio_postgres::Error) -> bool {
     matches!(class, Some("22" | "23" | "54"))
 }
 
+/// Connect to the database, through the proxy of the destination if it has one.
+async fn connect(
+    cfg: &DestinationConfig,
+    to: &tokio_postgres::Config,
+    mut tls: MakeRustlsConnect,
+) -> Result<Client, String> {
+    if proxy(cfg).is_none() {
+        let (client, connection) = to.connect(tls).await.map_err(|e| why(&e))?;
+        tokio::spawn(connection);
+        return Ok(client);
+    }
+    let mut failed = "a proxy needs the name of the server".to_owned();
+    for (n, host) in to.get_hosts().iter().enumerate() {
+        let Host::Tcp(host) = host else { continue };
+        let ports = to.get_ports();
+        let port = *ports.get(n).or(ports.first()).unwrap_or(&5432);
+        let brackets = if host.contains(':') {
+            ("[", "]")
+        } else {
+            ("", "")
+        };
+        let address = format!("{}{host}{}:{port}", brackets.0, brackets.1);
+        let stream = match connect_tcp(&cfg.tls, &address).await {
+            Ok(stream) => stream,
+            Err(e) => {
+                failed = e.to_string();
+                continue;
+            }
+        };
+        let tls = MakeTlsConnect::<TcpStream>::make_tls_connect(&mut tls, host);
+        let tls = tls.map_err(|e| e.to_string())?;
+        match to.connect_raw(stream, tls).await {
+            Ok((client, connection)) => {
+                tokio::spawn(connection);
+                return Ok(client);
+            }
+            Err(e) => failed = why(&e),
+        }
+    }
+    Err(failed)
+}
+
 impl Table {
     async fn open(cfg: &DestinationConfig, name: String) -> Result<Self, String> {
         let address = cfg.endpoint.trim();
@@ -278,11 +417,7 @@ impl Table {
         }
         to.application_name("hallow");
         let tls = crate::tls::build_client_config(&cfg.tls).map_err(|e| e.to_string())?;
-        let (client, connection) = to
-            .connect(MakeRustlsConnect::new(tls))
-            .await
-            .map_err(|e| why(&e))?;
-        tokio::spawn(connection);
+        let client = connect(cfg, &to, MakeRustlsConnect::new(tls)).await?;
 
         let table = quoted(&name);
         let columns = client
@@ -711,6 +846,78 @@ mod tests {
     }
 
     /// A Redis that answers each command with the next of `answers` and says what it got.
+    #[tokio::test]
+    async fn a_role_writes_into_a_bucket_through_a_proxy() {
+        use crate::cloud_auth::tests::{fake_sts, spawn_mock_http, test_http_client};
+        use http_body_util::Full;
+        let (endpoints, asked) = fake_sts(9).await;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let (proxy, _) = spawn_mock_http(move |request| {
+            let header = |name: &str| {
+                let value = request.headers().get(name);
+                value.map_or("", |value| value.to_str().unwrap()).to_owned()
+            };
+            let session = header("x-amz-security-token");
+            let key = header("authorization").contains("Credential=KEY-");
+            let line = format!("{} {} {session} {key}", request.method(), request.uri());
+            seen.lock().unwrap().push(line);
+            async move {
+                let answer = http::Response::builder().header("etag", "\"1\"");
+                answer.body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+
+        let mut cfg = DestinationConfig::default();
+        assert!(bucket_client(&cfg).unwrap().is_none());
+        cfg.tls.proxy_url = "none".to_owned();
+        assert!(bucket_client(&cfg).unwrap().is_none());
+        // (without a scheme, as the other destinations take it)
+        proxy
+            .trim_start_matches("http://")
+            .clone_into(&mut cfg.tls.proxy_url);
+        let role = RoleKeys {
+            client: test_http_client(),
+            endpoints,
+            base: Some(AwsCredentials {
+                access_key_id: "BASE".to_owned(),
+                secret_access_key: "s".to_owned(),
+                session_token: None,
+                region: None,
+                expires_at_epoch_secs: None,
+            }),
+            region: String::new(),
+            role: "arn:aws:iam::1:role/writes".to_owned(),
+        };
+        assert_eq!(format!("{role:?}"), role.role);
+        let access = StoreAccess {
+            role: Some(Arc::new(role)),
+            client: bucket_client(&cfg).unwrap(),
+            ..StoreAccess::default()
+        };
+        let place = ColdTapConfig {
+            destination: "s3://our-logs/web".to_owned(),
+            region: "eu-west-1".to_owned(),
+            endpoint: "http://buckets.example".to_owned(),
+            allow_http: true,
+            ..ColdTapConfig::default()
+        };
+        let (store, folder) = open_object_store(&place, access).unwrap();
+        let path = ObjPath::from(folder).join("one");
+        store.put(&path, "text".into()).await.unwrap();
+        let wrote = "PUT http://buckets.example/our-logs/web/one role-session true";
+        assert_eq!(*requests.lock().unwrap(), [wrote]);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        cfg.tls.ca_path = "/nowhere/ca.pem".to_owned();
+        assert!(
+            bucket_client(&cfg)
+                .unwrap_err()
+                .starts_with("/nowhere/ca.pem")
+        );
+    }
+
     async fn fake_redis(answers: &'static [&'static str]) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();

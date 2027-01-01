@@ -7,7 +7,14 @@ import {
   type PreviewReport,
 } from '../../api';
 import { group } from '../../changes';
-import { ListSetting, PartHead, PickSetting, Setting, SwitchSetting } from '../../components/ui';
+import {
+  ListSetting,
+  PartHead,
+  PickSetting,
+  Setting,
+  SwitchSetting,
+  TextSetting,
+} from '../../components/ui';
 import type { Path } from '../../edits';
 import { can, needs } from '../../session';
 import { put, putAll, setting, staged } from '../../settings';
@@ -144,6 +151,18 @@ export default function PersonalPart(props: { leader: boolean; overview: Overvie
             hint={needs('editor')}
             onChange={(v) => put('personal-data', at('default_action'), v, 'mask', 'How personal data is hidden')}
           />
+          <Show when={setting(at('default_action'), 'mask') === 'ff1_encrypt'}>
+            <TextSetting
+              title="Key"
+              text="The name of the variable that has it on each machine, with 32 or 64 hex digits."
+              mono
+              value={setting(at('ff1_key_env'), '')}
+              placeholder="HALLOW_FF1_KEY"
+              disabled={!can('editor') || !isOn()}
+              hint={needs('editor')}
+              onChange={(v) => put('personal-data', at('ff1_key_env'), v, '', 'Key for personal data')}
+            />
+          </Show>
         </div>
 
         <div class="card">

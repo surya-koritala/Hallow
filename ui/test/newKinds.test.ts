@@ -66,6 +66,10 @@ test('what is missing is said', () => {
   assert.match(problemWith('a', renamed(''), taken), /no name/);
   assert.match(problemWith('a', renamed('b c'), taken), /cannot be/);
   assert.match(problemWith('a', renamed('client.ip'), taken), /Two fields/);
+  assert.match(problemWith('a', renamed('_'), taken), /cannot be/);
+  assert.match(problemWith('a', renamed('x'.repeat(101)), taken), /up to 100/);
+  const numbers = wordsOf(['12 ab 7', '13 ab 8']);
+  assert.match(problemWith('a', numbers, taken), /four letters/);
 });
 
 test('own types are read and written', () => {

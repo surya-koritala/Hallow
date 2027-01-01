@@ -1,5 +1,4 @@
-//! Pure-safe enterprise telemetry destination connectors, multi-destination fan-out,
-//! failover pools, and Dead-Letter Queue (`#![forbid(unsafe_code)]`, 0 C deps).
+//! Destinations, routes to several of them, failover pools, and the Dead-Letter Queue.
 //!
 //! Every destination receives OTLP wire batches after Hallow's compiled pipelines, PII FF1
 //! redaction firewall, CSV/`GeoIP2`/IOC lookups, Drain log folding, and HLL cardinality
@@ -565,7 +564,9 @@ pub struct DestinationConfig {
     pub oauth_extensions: BTreeMap<String, String>,
     /// Optional cloud region (e.g. `us-east-1` for AWS `OpenSearch` / Kinesis `SigV4` / `AWS_MSK_IAM`).
     pub region: String,
-    /// Optional AWS IAM role ARN to assume via STS `AssumeRole` (e.g. for `AWS_MSK_IAM`).
+    /// Optional AWS role to use, which the keys of this destination or of this machine may assume. For
+    /// `kinesis`, `firehose`, `sqs`, `cloudwatch_logs`, `opensearch` at AWS, `object_storage` in S3
+    /// and `kafka` with `AWS_MSK_IAM`.
     pub aws_role_arn: String,
     /// Outbound HTTP/Kafka compression: `none`, `gzip`, `zstd`, or `snappy` (`PromRW`).
     pub compression: String,
@@ -1133,6 +1134,47 @@ impl DestinationConfig {
         };
         let in_vain = all.into_iter().filter(in_vain);
         in_vain.map(DestSignal::as_str).collect()
+    }
+
+    /// Those of its settings that change nothing, and why.
+    pub(crate) fn settings_in_vain(&self) -> Vec<&'static str> {
+        let tls = &self.tls;
+        let is_bucket = self.kind == DestinationKind::ObjectStorage;
+        let uses_role = match self.kind {
+            DestinationKind::ObjectStorage => self.endpoint.trim().starts_with("s3://"),
+            DestinationKind::Kafka => {
+                let mechanism = crate::kafka_auth::SaslMechanism::parse(&self.sasl_mechanism);
+                mechanism == Ok(crate::kafka_auth::SaslMechanism::AwsMskIam)
+            }
+            _ => http_sinks::signs_for_aws(self),
+        };
+        let is_udp = self.kind == DestinationKind::Syslog
+            && self.syslog_protocol.trim().eq_ignore_ascii_case("udp");
+        let proxy = tls.proxy_url.trim();
+        let names_proxy = !proxy.is_empty() && !proxy.eq_ignore_ascii_case("none");
+        let has_certificate = !tls.cert_path.trim().is_empty();
+        let trusts_one = !tls.trusted_cert_sha256.trim().is_empty();
+        let all = [
+            (
+                !self.aws_role_arn.trim().is_empty() && !uses_role,
+                "aws_role_arn is only for requests that are signed with AWS keys",
+            ),
+            (names_proxy && is_udp, "tls.proxy_url is not for UDP"),
+            (
+                names_proxy && crate::tls::parse_proxy_url(proxy).is_none(),
+                "tls.proxy_url is not the address of an HTTP proxy",
+            ),
+            (
+                is_bucket && has_certificate,
+                "tls.cert_path does not work with a bucket",
+            ),
+            (
+                is_bucket && trusts_one,
+                "tls.trusted_cert_sha256 does not work with a bucket, but tls.ca_path does",
+            ),
+        ];
+        let in_vain = all.into_iter().filter(|(is_so, _)| *is_so);
+        in_vain.map(|(_, why)| why).collect()
     }
 
     /// Whether this is an SQS queue that keeps the order of its messages.
@@ -1755,6 +1797,8 @@ pub struct ExtractedMetric {
     pub timestamp_ns: u64,
     pub value: f64,
     pub is_sum: bool,
+    /// A counter with all it has counted since its start, and not only what changed.
+    pub is_total: bool,
     pub labels: Vec<(String, String)>,
 }
 
@@ -1867,136 +1911,178 @@ fn parse_scope_metrics(sm: &[u8], svc: &str, out: &mut Vec<ExtractedMetric>) {
     }
 }
 
-fn parse_metric_msg(metric: &[u8], svc: &str, out: &mut Vec<ExtractedMetric>) {
-    let mut name = String::new();
-    let mut dp_containers: Vec<(bool, &[u8])> = Vec::new();
-    let mut pos = 0usize;
-    while pos < metric.len() {
-        let Some((tag, n1)) = read_proto_varint(&metric[pos..]) else {
-            break;
-        };
-        pos += n1;
-        let fnum = tag >> 3;
-        let wt = (tag & 0x07) as u8;
-        if matches!(fnum, 1 | 5 | 7) && wt == 2 {
-            let Some((len, n2)) = read_proto_varint(&metric[pos..]) else {
-                break;
-            };
-            pos += n2;
-            let Ok(len) = usize::try_from(len) else {
-                break;
-            };
-            let Some(sub) = metric.get(pos..pos.saturating_add(len)) else {
-                break;
-            };
-            pos += len;
-            match fnum {
-                1 => name = String::from_utf8_lossy(sub).into_owned(),
-                5 => dp_containers.push((false, sub)), // Gauge
-                7 => dp_containers.push((true, sub)),  // Sum
-                _ => {}
-            }
-        } else {
-            let Some(next) = skip_proto(metric, pos, wt) else {
-                break;
-            };
-            pos = next;
+#[derive(Clone, Copy)]
+enum ProtoValue<'a> {
+    Number(u64),
+    Bytes(&'a [u8]),
+}
+
+impl<'a> ProtoValue<'a> {
+    const fn number(self) -> u64 {
+        match self {
+            Self::Number(number) => number,
+            Self::Bytes(_) => 0,
         }
     }
+
+    const fn float(self) -> f64 {
+        f64::from_bits(self.number())
+    }
+
+    const fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Number(_) => &[],
+            Self::Bytes(bytes) => bytes,
+        }
+    }
+
+    /// Numbers of 8 bytes one after the other.
+    fn numbers(self) -> impl Iterator<Item = u64> + 'a {
+        let parts = self.bytes().as_chunks::<8>().0.iter();
+        parts.map(|part| u64::from_le_bytes(*part))
+    }
+}
+
+/// The fields of a message, up to the first that is broken.
+fn proto_fields(message: &[u8]) -> impl Iterator<Item = (u64, ProtoValue<'_>)> {
+    let mut pos = 0usize;
+    std::iter::from_fn(move || {
+        let (tag, n) = read_proto_varint(message.get(pos..)?)?;
+        let start = pos + n;
+        let wire_type = (tag & 0x07) as u8;
+        pos = skip_proto(message, start, wire_type).filter(|end| *end <= message.len())?;
+        let raw = message.get(start..pos)?;
+        let value = match wire_type {
+            0 => ProtoValue::Number(read_proto_varint(raw)?.0),
+            1 => ProtoValue::Number(u64::from_le_bytes(raw.try_into().ok()?)),
+            2 => ProtoValue::Bytes(&raw[read_proto_varint(raw)?.1..]),
+            _ => ProtoValue::Number(0),
+        };
+        Some((tag >> 3, value))
+    })
+}
+
+fn parse_metric_msg(metric: &[u8], svc: &str, out: &mut Vec<ExtractedMetric>) {
+    let field = |wanted: u64| proto_fields(metric).filter(move |(field, _)| *field == wanted);
+    let name = field(1).map(|(_, name)| utf8_lossy(name.bytes()).into_owned());
+    let name = name.last().unwrap_or_default();
     if name.is_empty() {
         return;
     }
-    for (is_sum, container) in dp_containers {
-        let mut cpos = 0usize;
-        while cpos < container.len() {
-            let Some((tag, n1)) = read_proto_varint(&container[cpos..]) else {
-                break;
+    for (kind, container) in proto_fields(metric).filter(|(field, _)| matches!(field, 5..=11)) {
+        let container = container.bytes();
+        let temporality = proto_fields(container).filter(|(field, _)| *field == 2);
+        // (a summary has always counted since its start)
+        let is_total = kind == 11 || temporality.last().is_some_and(|(_, t)| t.number() == 2);
+        for (_, point) in proto_fields(container).filter(|(field, _)| *field == 1) {
+            let of = MetricPoint {
+                name: &name,
+                svc,
+                is_total,
+                point: point.bytes(),
             };
-            cpos += n1;
-            let fnum = tag >> 3;
-            let wt = (tag & 0x07) as u8;
-            if fnum == 1 && wt == 2 {
-                let Some((len, n2)) = read_proto_varint(&container[cpos..]) else {
-                    break;
-                };
-                cpos += n2;
-                let Ok(len) = usize::try_from(len) else {
-                    break;
-                };
-                let Some(dp) = container.get(cpos..cpos.saturating_add(len)) else {
-                    break;
-                };
-                cpos += len;
-                if let Some(m) = parse_number_datapoint(dp, &name, svc, is_sum) {
-                    out.push(m);
-                }
-            } else {
-                let Some(next) = skip_proto(container, cpos, wt) else {
-                    break;
-                };
-                cpos = next;
+            match kind {
+                5 | 7 => out.extend(of.number(kind == 7)),
+                9..=11 => of.distribution(kind, out),
+                _ => {}
             }
         }
     }
 }
 
-fn parse_number_datapoint(
-    dp: &[u8],
-    name: &str,
-    svc: &str,
-    is_sum: bool,
-) -> Option<ExtractedMetric> {
-    let mut ts_ns = 0u64;
-    let mut val = 0.0f64;
-    let mut labels = Vec::new();
-    let mut pos = 0usize;
-    while pos < dp.len() {
-        let (tag, n1) = read_proto_varint(&dp[pos..])?;
-        pos += n1;
-        let fnum = tag >> 3;
-        let wt = (tag & 0x07) as u8;
-        match (fnum, wt) {
-            (3, 1) => {
-                let b = dp.get(pos..pos.checked_add(8)?)?;
-                pos += 8;
-                ts_ns = u64::from_le_bytes(b.try_into().ok()?);
-            }
-            (4, 1) => {
-                let b = dp.get(pos..pos.checked_add(8)?)?;
-                pos += 8;
-                val = f64::from_le_bytes(b.try_into().ok()?);
-            }
-            (6, 1) => {
-                let b = dp.get(pos..pos.checked_add(8)?)?;
-                pos += 8;
-                #[allow(clippy::cast_precision_loss)]
-                {
-                    val = i64::from_le_bytes(b.try_into().ok()?) as f64;
-                }
-            }
-            (7, 2) => {
-                let (len, n2) = read_proto_varint(&dp[pos..])?;
-                pos += n2;
-                let len = usize::try_from(len).ok()?;
-                let kv = dp.get(pos..pos.checked_add(len)?)?;
-                pos += len;
-                if let Some((k, v)) = parse_single_kv(kv) {
-                    labels.push((k, v));
-                }
-            }
-            _ => {
-                pos = skip_proto(dp, pos, wt)?;
+/// One point of a metric.
+struct MetricPoint<'a> {
+    name: &'a str,
+    svc: &'a str,
+    is_total: bool,
+    point: &'a [u8],
+}
+
+impl MetricPoint<'_> {
+    /// The metric with its time and its labels, which are in the field `attributes`.
+    fn start(&self, attributes: u64) -> ExtractedMetric {
+        let mut metric = ExtractedMetric {
+            name: self.name.to_owned(),
+            service_name: self.svc.to_owned(),
+            timestamp_ns: 0,
+            value: 0.0,
+            is_sum: false,
+            is_total: false,
+            labels: Vec::new(),
+        };
+        for (field, value) in proto_fields(self.point) {
+            if field == attributes {
+                metric.labels.extend(parse_single_kv(value.bytes()));
+            } else if field == 3 {
+                metric.timestamp_ns = value.number();
             }
         }
+        metric
     }
-    Some(ExtractedMetric {
-        name: name.to_owned(),
-        service_name: svc.to_owned(),
-        timestamp_ns: ts_ns,
-        value: val,
-        is_sum,
-        labels,
-    })
+
+    /// Nothing if the point has no number, which means that there was none to measure.
+    fn number(&self, is_sum: bool) -> Option<ExtractedMetric> {
+        #[allow(clippy::cast_precision_loss)]
+        let value = proto_fields(self.point).filter_map(|(field, value)| match field {
+            4 => Some(value.float()),
+            6 => Some(value.number().cast_signed() as f64),
+            _ => None,
+        });
+        Some(ExtractedMetric {
+            value: value.last()?,
+            is_sum,
+            is_total: is_sum && self.is_total,
+            ..self.start(7)
+        })
+    }
+
+    /// A histogram (9), one with exponential buckets (10) or a summary (11), as Prometheus writes them:
+    /// `name_count`, `name_sum`, and `name_bucket` with `le` or `name` with `quantile`.
+    #[allow(clippy::cast_precision_loss)]
+    fn distribution(&self, kind: u64, out: &mut Vec<ExtractedMetric>) {
+        let start = self.start(match kind {
+            9 => 9,
+            10 => 1,
+            _ => 7,
+        });
+        let mut add = |end: &str, label: Option<(&str, String)>, value: f64| {
+            let is_sum = kind != 11 || label.is_none();
+            let mut metric = ExtractedMetric {
+                name: format!("{}{end}", self.name),
+                value,
+                is_sum,
+                is_total: is_sum && self.is_total,
+                ..start.clone()
+            };
+            let label = label.map(|(name, value)| (name.to_owned(), value));
+            metric.labels.extend(label);
+            out.push(metric);
+        };
+        let (mut counts, mut bounds) = (Vec::new(), Vec::new());
+        for (field, value) in proto_fields(self.point) {
+            match (field, kind) {
+                (4, _) => add("_count", None, value.number() as f64),
+                (5, _) => add("_sum", None, value.float()),
+                (6, 9) => counts.extend(value.numbers()),
+                (7, 9) => bounds.extend(value.numbers().map(f64::from_bits)),
+                (6, 11) => {
+                    let part = |wanted: u64| {
+                        let found = proto_fields(value.bytes()).find(|(field, _)| *field == wanted);
+                        found.map_or(0.0, |(_, value)| value.float())
+                    };
+                    add("", Some(("quantile", part(1).to_string())), part(2));
+                }
+                _ => {}
+            }
+        }
+        // (each bucket has all below it too, and the last one everything)
+        let bounds = bounds.iter().map(ToString::to_string);
+        let mut below = 0u64;
+        for (count, le) in counts.into_iter().zip(bounds.chain(["+Inf".to_owned()])) {
+            below = below.saturating_add(count);
+            add("_bucket", Some(("le", le)), below as f64);
+        }
+    }
 }
 
 /// Concatenate multiple OTLP protobuf batches (which consist of repeated field-1
@@ -2087,7 +2173,7 @@ pub fn encode_extracted_metrics_otlp(mets: &[ExtractedMetric]) -> Bytes {
         append_len_field(1, &dp, &mut data_body);
         if m.is_sum {
             encode_varint(2u64 << 3, &mut data_body);
-            encode_varint(1, &mut data_body);
+            encode_varint(1 + u64::from(m.is_total), &mut data_body);
             encode_varint(3u64 << 3, &mut data_body);
             encode_varint(1, &mut data_body);
         }
@@ -3637,6 +3723,7 @@ circuit_breaker_cooldown_ms = 2500
                 timestamp_ns: 1_700_000_000_000_000_000,
                 value: 12.5,
                 is_sum: false,
+                is_total: false,
                 labels: vec![("env".to_owned(), "prod".to_owned())],
             },
             ExtractedMetric {
@@ -3645,6 +3732,7 @@ circuit_breaker_cooldown_ms = 2500
                 timestamp_ns: 1_700_000_001_000_000_000,
                 value: 42.0,
                 is_sum: true,
+                is_total: false,
                 labels: vec![
                     ("method".to_owned(), "POST".to_owned()),
                     ("code".to_owned(), "201".to_owned()),
@@ -3731,5 +3819,97 @@ circuit_breaker_cooldown_ms = 2500
         assert_eq!(parse_any_value_str(&[3 << 3, 0x80]), ""); // truncated int varint
         assert_eq!(parse_any_value_str(&[(4 << 3) | 1, 0, 1, 2]), ""); // truncated double
         assert_eq!(parse_any_value_str(&[0x80]), ""); // truncated tag
+    }
+
+    /// Number, float or message fields of a message.
+    fn message(fields: &[(u32, ProtoValue<'_>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (field, value) in fields {
+            match value {
+                ProtoValue::Number(number) => {
+                    encode_varint(u64::from((field << 3) | 1), &mut out);
+                    out.extend_from_slice(&number.to_le_bytes());
+                }
+                ProtoValue::Bytes(bytes) => append_len_field(*field, bytes, &mut out),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn histograms_and_summaries_are_sent_as_their_series() {
+        use ProtoValue::{Bytes, Number};
+        let float = |value: f64| Number(value.to_bits());
+        let any = message(&[(1, Bytes(b"eu"))]);
+        let region = message(&[(1, Bytes(b"region")), (2, Bytes(&any))]);
+        let counts = [3u64, 2, 1].map(u64::to_le_bytes).concat();
+        let bounds = [0.5f64, 1.0].map(f64::to_le_bytes).concat();
+        let point = message(&[
+            (3, Number(7)),
+            (4, Number(6)),
+            (5, float(4.5)),
+            (6, Bytes(&counts)),
+            (7, Bytes(&bounds)),
+            (9, Bytes(&region)),
+        ]);
+        let mut total = message(&[(1, Bytes(&point))]);
+        total.extend([2 << 3, 2]);
+        let took = message(&[(1, Bytes(b"took")), (9, Bytes(&total))]);
+
+        let median = message(&[(1, float(0.5)), (2, float(0.2))]);
+        let point = message(&[
+            (3, Number(8)),
+            (4, Number(9)),
+            (5, float(1.5)),
+            (6, Bytes(&median)),
+            (7, Bytes(&region)),
+        ]);
+        let size = message(&[
+            (1, Bytes(b"size")),
+            (11, Bytes(&message(&[(1, Bytes(&point))]))),
+        ]);
+        let point = message(&[(1, Bytes(&region)), (4, Number(2)), (5, float(3.0))]);
+        let wide = message(&[
+            (1, Bytes(b"wide")),
+            (10, Bytes(&message(&[(1, Bytes(&point))]))),
+        ]);
+
+        let scope = message(&[(2, Bytes(&took)), (2, Bytes(&size)), (2, Bytes(&wide))]);
+        let batch = message(&[(1, Bytes(&message(&[(2, Bytes(&scope))])))]);
+        let found = extract_otlp_metrics(&batch);
+        let text = |metric: &ExtractedMetric| {
+            let labels = metric
+                .labels
+                .iter()
+                .map(|(name, value)| format!(" {name}={value}"));
+            let kind = match (metric.is_sum, metric.is_total) {
+                (true, true) => "total",
+                (true, false) => "change",
+                _ => "gauge",
+            };
+            let labels = labels.collect::<String>();
+            format!("{}{labels} {} {kind}", metric.name, metric.value)
+        };
+        assert_eq!(
+            found.iter().map(text).collect::<Vec<_>>(),
+            [
+                "took_count region=eu 6 total",
+                "took_sum region=eu 4.5 total",
+                "took_bucket region=eu le=0.5 3 total",
+                "took_bucket region=eu le=1 5 total",
+                "took_bucket region=eu le=+Inf 6 total",
+                "size_count region=eu 9 total",
+                "size_sum region=eu 1.5 total",
+                "size region=eu quantile=0.5 0.2 gauge",
+                "wide_count region=eu 2 change",
+                "wide_sum region=eu 3 change",
+            ]
+        );
+        assert_eq!(found[0].timestamp_ns, 7);
+        assert_eq!(found[7].timestamp_ns, 8);
+
+        // A batch that was too large is cut in two, and its counters stay what they are.
+        let again = extract_otlp_metrics(&encode_extracted_metrics_otlp(&found));
+        assert!(again.iter().map(text).eq(found.iter().map(text)));
     }
 }

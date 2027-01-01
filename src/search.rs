@@ -3031,6 +3031,10 @@ fn parse_pipe_filter_stage(stage: &str) -> Result<PipeFilterSpec, String> {
             let quoted = is_quoted_pipe_value(raw_val);
             let val = unquote_pipe_value(raw_val);
             let key_low = key.to_ascii_lowercase();
+            if key_low == "severity" && op == CompareOp::Eq && filter.min_severity.is_none() {
+                // (the condition below says the rest, and this leaves out whole files)
+                filter.min_severity = Some(parse_severity_threshold(&val)?);
+            }
             match (key_low.as_str(), op) {
                 ("service" | "service_name", CompareOp::Eq) if filter.service.is_none() => {
                     if val.trim().is_empty() {
@@ -3054,7 +3058,7 @@ fn parse_pipe_filter_stage(stage: &str) -> Result<PipeFilterSpec, String> {
                     }
                     filter.trace_id_hex = Some(start.to_ascii_lowercase());
                 }
-                ("severity" | "min_severity", CompareOp::Ge | CompareOp::Eq)
+                ("severity", CompareOp::Ge) | ("min_severity", CompareOp::Ge | CompareOp::Eq)
                     if filter.min_severity.is_none() =>
                 {
                     filter.min_severity = Some(parse_severity_threshold(&val)?);
@@ -3065,8 +3069,15 @@ fn parse_pipe_filter_stage(stage: &str) -> Result<PipeFilterSpec, String> {
                     }
                     filter.words.push(val);
                 }
-                ("body" | "regex" | "body_regex", CompareOp::Regex | CompareOp::Eq) => {
+                ("body", CompareOp::Regex)
+                | ("regex" | "body_regex", CompareOp::Regex | CompareOp::Eq) => {
                     append_pipe_regex(&mut filter, val)?;
+                }
+                // The text itself, where `*` without quotes is anything.
+                ("body", CompareOp::Eq) => {
+                    let parts = val.split(|c| c == '*' && !quoted).map(regex_syntax::escape);
+                    let parts: Vec<String> = parts.collect();
+                    append_pipe_regex(&mut filter, parts.join(".*"))?;
                 }
                 _ => {
                     if !is_valid_field_name(key) {
@@ -4102,10 +4113,16 @@ impl CompiledFieldCondition {
     }
 
     fn matches_severity_num(&self, sev_num: u8) -> bool {
-        let Some(rhs) = self.severity_val else {
+        let Some(first) = self.severity_val else {
             return self.matches(Some(&SearchFieldValue::Int(i64::from(sev_num))));
         };
-        let ord = sev_num.cmp(&rhs);
+        // (each name stands for four numbers)
+        let last = first + if self.int_val.is_some() { 0 } else { 3 };
+        let ord = if (first..=last).contains(&sev_num) {
+            std::cmp::Ordering::Equal
+        } else {
+            sev_num.cmp(&first)
+        };
         match self.op {
             CompareOp::Eq => ord.is_eq(),
             CompareOp::Ne => ord.is_ne(),
@@ -10137,7 +10154,7 @@ fn scan_ndjson_file_local(
     filter: &CompiledSearchFilter,
     out: &mut NdjsonLocalCollector,
 ) -> Result<(), String> {
-    let data = decompress_bounded(lower_path, raw)?;
+    let data = decompress_bounded(lower_path, raw, MAX_DECOMPRESSED_BYTES)?;
     let path_is_traces = path_has_segment(source_file, "traces");
     let sort_text_field = out.hit_sort.as_ref().and_then(|s| {
         let low = s.field.to_ascii_lowercase();
@@ -12002,29 +12019,34 @@ fn status_col_at(batch: &RecordBatch, col_name: &str, row: usize) -> u8 {
     0
 }
 
-fn decompress_bounded<'a>(lower_path: &str, raw: &'a [u8]) -> Result<Cow<'a, [u8]>, String> {
+/// A stored file as it was before it was packed, of up to `most` bytes.
+pub(crate) fn decompress_bounded<'a>(
+    lower_path: &str,
+    raw: &'a [u8],
+    most: usize,
+) -> Result<Cow<'a, [u8]>, String> {
     let ext = Path::new(lower_path).extension().and_then(|e| e.to_str());
-    let limit = (MAX_DECOMPRESSED_BYTES as u64).saturating_add(1);
+    let limit = (most as u64).saturating_add(1);
     if ext.is_some_and(|e| e.eq_ignore_ascii_case("gz")) {
         let mut dec = MultiGzDecoder::new(raw);
-        let mut buf = Vec::with_capacity((raw.len().saturating_mul(3)).min(MAX_DECOMPRESSED_BYTES));
+        let mut buf = Vec::with_capacity((raw.len().saturating_mul(3)).min(most));
         dec.by_ref()
             .take(limit)
             .read_to_end(&mut buf)
             .map_err(|e| format!("gzip decompression failed: {e}"))?;
-        if buf.len() > MAX_DECOMPRESSED_BYTES {
+        if buf.len() > most {
             return Err("gzip payload exceeds max decompressed size".to_owned());
         }
         Ok(Cow::Owned(buf))
     } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("zst")) {
         let mut dec = zstd::stream::read::Decoder::new(raw)
             .map_err(|e| format!("zstd decoder init failed: {e}"))?;
-        let mut buf = Vec::with_capacity((raw.len().saturating_mul(3)).min(MAX_DECOMPRESSED_BYTES));
+        let mut buf = Vec::with_capacity((raw.len().saturating_mul(3)).min(most));
         dec.by_ref()
             .take(limit)
             .read_to_end(&mut buf)
             .map_err(|e| format!("zstd decompression failed: {e}"))?;
-        if buf.len() > MAX_DECOMPRESSED_BYTES {
+        if buf.len() > most {
             return Err("zstd payload exceeds max decompressed size".to_owned());
         }
         Ok(Cow::Owned(buf))
@@ -12040,7 +12062,7 @@ fn scan_ndjson_file(
     filter: &CompiledSearchFilter,
     acc: &mut SearchAccumulator,
 ) -> Result<(), String> {
-    let data = decompress_bounded(lower_path, raw)?;
+    let data = decompress_bounded(lower_path, raw, MAX_DECOMPRESSED_BYTES)?;
     let path_is_traces = path_has_segment(source_file, "traces");
 
     for line in data.split(|&b| b == b'\n') {
@@ -18617,6 +18639,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_severity_is_exact_and_a_text_is_no_pattern() {
+        let takes = |stage: &str, number: u8| {
+            let filter = parse_pipe_filter_stage(stage).unwrap();
+            let least = filter.min_severity.unwrap_or(0);
+            let conditions = filter.field_conditions.iter();
+            let mut conditions = conditions.map(|c| CompiledFieldCondition::compile(c).unwrap());
+            number >= least && conditions.all(|c| c.matches_severity_num(number))
+        };
+        for (stage, numbers) in [
+            ("severity=WARN", 13..=16),
+            ("severity=error", 17..=20),
+            ("severity=14", 14..=14),
+            ("severity>=WARN", 13..=24),
+            ("severity>WARN", 17..=24),
+            ("severity<=INFO", 1..=12),
+            ("severity<INFO", 1..=8),
+            ("min_severity=WARN", 13..=24),
+        ] {
+            let all: Vec<u8> = (1..=24).filter(|number| takes(stage, *number)).collect();
+            assert_eq!(all, numbers.collect::<Vec<u8>>(), "{stage}");
+        }
+        assert!(!takes("severity!=WARN", 15) && takes("severity!=WARN", 17));
+
+        let finds = |stage: &str, text: &str| {
+            let filter = parse_pipe_filter_stage(stage).unwrap();
+            let pattern = Regex::new(&filter.body_regex.unwrap()).unwrap();
+            pattern.is_match(text)
+        };
+        assert!(finds(r#"body="a[0].b""#, "x a[0].b y"));
+        assert!(!finds(r#"body="a[0].b""#, "x a0xb y"));
+        assert!(finds("body=user*failed", "the user ann failed"));
+        assert!(!finds(r#"body="user*failed""#, "the user ann failed"));
+        assert!(finds(r#"body~"a[0-9]""#, "a7") && finds(r#"regex="a[0-9]""#, "a7"));
     }
 
     #[test]

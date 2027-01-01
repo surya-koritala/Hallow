@@ -15,6 +15,7 @@
 use crate::config::{ClientTlsConfig, LogLevel};
 use crate::destinations::push_json_str;
 use crate::obslog::log_event;
+use crate::sources::streaming::percent_encode_form;
 use crate::sources::{
     API_TIMEOUT, OtlpLogBatchEncoder, SourceMetrics, SourceSink, mini_json, resolve_secret,
 };
@@ -26,8 +27,8 @@ use http_body_util::Full;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -455,9 +456,12 @@ fn load_collector_cursor(path: &str, name: &str) -> Option<String> {
 }
 
 fn save_collector_cursor(path: &str, name: &str, cursor: &str) {
+    // Several collectors can have the same file.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     if path.trim().is_empty() {
         return;
     }
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let mut map: HashMap<String, String> = HashMap::new();
     if let Ok(raw) = std::fs::read(path) {
         let _ = mini_json::for_each_object_field(&raw, |k, v| {
@@ -504,11 +508,12 @@ async fn acquire_oauth2_token(
     let secret = resolve_secret(&cfg.oauth_client_secret_env, &cfg.oauth_client_secret)?;
     let mut form = format!(
         "grant_type=client_credentials&client_id={}&client_secret={}",
-        cfg.oauth_client_id.trim(),
-        secret
+        percent_encode_form(cfg.oauth_client_id.trim()),
+        percent_encode_form(&secret)
     );
     if !cfg.oauth_scope.trim().is_empty() {
-        let _ = write!(form, "&scope={}", cfg.oauth_scope.trim());
+        let scope = percent_encode_form(cfg.oauth_scope.trim());
+        let _ = write!(form, "&scope={scope}");
     }
     let req = Request::builder()
         .method(Method::POST)
@@ -542,11 +547,57 @@ async fn acquire_oauth2_token(
     Some(access_token)
 }
 
+/// Where the next page is.
+struct Page {
+    url: String,
+    /// For the body of a `POST`, which is where most servers look for it then.
+    cursor: Option<String>,
+}
+
+impl Page {
+    fn first(url: String) -> Self {
+        Self { url, cursor: None }
+    }
+
+    fn after(cfg: &RestCollectorConfig, preset: &EffectivePreset, cursor: &str) -> Self {
+        let param = &preset.cursor_query_param;
+        if cfg.method.eq_ignore_ascii_case("POST") && !cursor.contains("://") {
+            return Self {
+                url: append_query_param(cfg.url.trim(), param, cursor),
+                cursor: Some(cursor.to_owned()),
+            };
+        }
+        Self::first(resolve_next_url(cfg.url.trim(), cursor, param))
+    }
+}
+
+/// `body` with the place of the next page: among the `variables` of a GraphQL query, or else in the
+/// object itself.
+fn with_cursor(body: &str, name: &str, cursor: &str) -> String {
+    let parsed = serde_json::from_str(body.trim());
+    let Ok(serde_json::Value::Object(mut object)) = parsed else {
+        return body.to_owned();
+    };
+    let cursor = serde_json::Value::from(cursor);
+    let is_graphql = object.contains_key("query");
+    if is_graphql && !object.contains_key("variables") {
+        object.insert("variables".to_owned(), serde_json::json!({}));
+    }
+    match object
+        .get_mut("variables")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        Some(variables) => variables.insert(name.to_owned(), cursor),
+        None => object.insert(name.to_owned(), cursor),
+    };
+    serde_json::Value::Object(object).to_string()
+}
+
 async fn build_collector_request(
     client: &crate::tls::HallowHttpClient,
     cfg: &RestCollectorConfig,
     preset: &EffectivePreset,
-    url: &str,
+    page: &Page,
     oauth_cache: &mut Option<OAuthTokenCache>,
 ) -> Result<Request<Full<Bytes>>, String> {
     let method = if cfg.method.eq_ignore_ascii_case("POST") {
@@ -554,10 +605,13 @@ async fn build_collector_request(
     } else {
         Method::GET
     };
-    let mut req_b = Request::builder().method(method.clone()).uri(url).header(
-        USER_AGENT,
-        concat!("hallow-collector/", env!("CARGO_PKG_VERSION")),
-    );
+    let mut req_b = Request::builder()
+        .method(method.clone())
+        .uri(&page.url)
+        .header(
+            USER_AGENT,
+            concat!("hallow-collector/", env!("CARGO_PKG_VERSION")),
+        );
     if let Some((hk, hv)) = preset.extra_header {
         req_b = req_b.header(hk, hv);
     }
@@ -599,7 +653,10 @@ async fn build_collector_request(
 
     let body_bytes = if method == Method::POST {
         req_b = req_b.header(CONTENT_TYPE, "application/json");
-        Bytes::from(cfg.request_body.clone())
+        Bytes::from(match &page.cursor {
+            Some(cursor) => with_cursor(&cfg.request_body, &preset.cursor_query_param, cursor),
+            None => cfg.request_body.clone(),
+        })
     } else {
         Bytes::new()
     };
@@ -770,7 +827,8 @@ pub async fn dry_run_collector(
     } else {
         cfg.url.trim().to_owned()
     };
-    let req = match build_collector_request(&client, cfg, &preset, &url, &mut oauth_cache).await {
+    let page = Page::first(url);
+    let req = match build_collector_request(&client, cfg, &preset, &page, &mut oauth_cache).await {
         Ok(r) => r,
         Err(msg) => return mk_err(0, msg),
     };
@@ -863,18 +921,18 @@ async fn run_single_poll_cycle(
     };
     let max_pages = cfg.max_pages_per_run.clamp(1, 200);
     let mut page_num = 1usize;
-    let mut next_url = match saved_cursor.as_deref() {
-        Some(c) if preset.pagination_mode != "page_number" => {
-            resolve_next_url(cfg.url.trim(), c, &preset.cursor_query_param)
-        }
+    let numbered = |number: usize| {
+        let url = append_query_param(cfg.url.trim(), &cfg.page_query_param, &number.to_string());
+        Page::first(url)
+    };
+    let mut next = match saved_cursor.as_deref() {
+        Some(c) if preset.pagination_mode != "page_number" => Page::after(cfg, preset, c),
         Some(c) => {
             page_num = c.parse::<usize>().unwrap_or(1).max(1);
-            append_query_param(cfg.url.trim(), &cfg.page_query_param, &page_num.to_string())
+            numbered(page_num)
         }
-        None if preset.pagination_mode == "page_number" => {
-            append_query_param(cfg.url.trim(), &cfg.page_query_param, "1")
-        }
-        None => cfg.url.trim().to_owned(),
+        None if preset.pagination_mode == "page_number" => numbered(1),
+        None => Page::first(cfg.url.trim().to_owned()),
     };
 
     for _page in 0..max_pages {
@@ -882,16 +940,15 @@ async fn run_single_poll_cycle(
             break;
         }
         // The token is only for the server in the settings.
-        if server_of(&next_url) != server_of(cfg.url.trim()) {
+        if server_of(&next.url) != server_of(cfg.url.trim()) {
             log_event(
                 LogLevel::Error,
                 "collector_page_on_other_server",
-                &[("collector", cfg.name.as_str()), ("url", &next_url)],
+                &[("collector", cfg.name.as_str()), ("url", &next.url)],
             );
             break;
         }
-        let Ok(req) = build_collector_request(client, cfg, preset, &next_url, oauth_cache).await
-        else {
+        let Ok(req) = build_collector_request(client, cfg, preset, &next, oauth_cache).await else {
             if preset.auth_mode == "oauth2_client_credentials" {
                 metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
             }
@@ -963,7 +1020,7 @@ async fn run_single_poll_cycle(
                 if let Some(url) = link_next {
                     *saved_cursor = Some(url.clone());
                     save_collector_cursor(&cfg.checkpoint_path, &cfg.name, &url);
-                    next_url = url;
+                    next = Page::first(url);
                 } else {
                     break;
                 }
@@ -972,7 +1029,7 @@ async fn run_single_poll_cycle(
                 if let Some(cur) = extract_json_string_path(&body, &preset.next_cursor_field) {
                     *saved_cursor = Some(cur.clone());
                     save_collector_cursor(&cfg.checkpoint_path, &cfg.name, &cur);
-                    next_url = resolve_next_url(cfg.url.trim(), &cur, &preset.cursor_query_param);
+                    next = Page::after(cfg, preset, &cur);
                 } else {
                     break;
                 }
@@ -985,19 +1042,19 @@ async fn run_single_poll_cycle(
                 let ps = page_num.to_string();
                 *saved_cursor = Some(ps.clone());
                 save_collector_cursor(&cfg.checkpoint_path, &cfg.name, &ps);
-                next_url = append_query_param(cfg.url.trim(), &cfg.page_query_param, &ps);
+                next = numbered(page_num);
             }
             _ => {
                 // "auto": try Link header first, then JSON cursor field
                 if let Some(url) = link_next {
                     *saved_cursor = Some(url.clone());
                     save_collector_cursor(&cfg.checkpoint_path, &cfg.name, &url);
-                    next_url = url;
+                    next = Page::first(url);
                 } else if let Some(cur) = extract_json_string_path(&body, &preset.next_cursor_field)
                 {
                     *saved_cursor = Some(cur.clone());
                     save_collector_cursor(&cfg.checkpoint_path, &cfg.name, &cur);
-                    next_url = resolve_next_url(cfg.url.trim(), &cur, &preset.cursor_query_param);
+                    next = Page::after(cfg, preset, &cur);
                 } else {
                     break;
                 }
@@ -1407,6 +1464,34 @@ mod tests {
         ] {
             assert_ne!(own, server_of(other), "{other}");
         }
+        let query = r#"{"query":"{ issues }","variables":{"first":2}}"#;
+        for (body, with) in [
+            (
+                query,
+                r#"{"query":"{ issues }","variables":{"after":"c/1=","first":2}}"#,
+            ),
+            (
+                r#"{"query":"q"}"#,
+                r#"{"query":"q","variables":{"after":"c/1="}}"#,
+            ),
+            (r#"{"limit":5}"#, r#"{"after":"c/1=","limit":5}"#),
+            ("not json", "not json"),
+        ] {
+            assert_eq!(with_cursor(body, "after", "c/1="), with);
+        }
+        let mut cfg = RestCollectorConfig {
+            preset: "wiz".to_owned(),
+            url: "https://api.example.com/graphql".to_owned(),
+            method: "POST".to_owned(),
+            ..Default::default()
+        };
+        let preset = resolve_preset(&cfg);
+        let page = Page::after(&cfg, &preset, "/c1=");
+        assert_eq!(page.url, format!("{}?after=%2Fc1%3D", cfg.url));
+        assert_eq!(page.cursor.as_deref(), Some("/c1="));
+        cfg.method = "GET".to_owned();
+        let page = Page::after(&cfg, &preset, "c1=");
+        assert!(page.cursor.is_none() && page.url.ends_with("?after=c1%3D"));
         assert_eq!(
             resolve_next_url("https://sf.example.com/q", "/services/next/2", "c"),
             "https://sf.example.com/services/next/2"

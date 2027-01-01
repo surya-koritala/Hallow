@@ -618,7 +618,7 @@ exporters:
     Name custom_sink
 ";
     let fb_rep = migrate_config(MigrateSource::FluentBit, fb_unknown).unwrap();
-    assert_eq!(fb_rep.warnings.len(), 3);
+    assert_eq!(fb_rep.warnings.len(), 4);
     HallowConfig::from_toml_str(&fb_rep.toml).unwrap();
 }
 
@@ -1557,7 +1557,7 @@ del(.secret_token)
     assert!(rep.toml.contains("expr = \"to_int(code)\""));
     assert!(rep.toml.contains("expr = \"to_float(latency)\""));
     assert!(rep.toml.contains("expr = \"to_string(code)\""));
-    assert!(rep.toml.contains("expr = \"now_ms()\""));
+    assert!(rep.toml.contains("expr = \"format_epoch_iso(now_ms())\""));
     assert!(rep.toml.contains("expr = \"coalesce(nick, \\\"anon\\\")\""));
     assert!(rep.toml.contains(
         "expr = \"if(status >= 500, \\\"crit\\\", if(status >= 400, \\\"warn\\\", \\\"ok\\\"))\""
@@ -1570,11 +1570,12 @@ del(.secret_token)
             .contains("type = \"copy_field\", from = \"my-field\", to = \"copied_dash\"")
     );
 
-    // Unsupported VRL constructs fall back cleanly to migration warning (2 lines: bad_sha & unsupported)
+    // Unsupported VRL constructs fall back cleanly to migration warning (json_esc, which may be an
+    // object, bad_sha and unsupported)
     assert!(
         rep.warnings
             .iter()
-            .any(|w| w.contains("2 VRL statement(s) requiring manual Hallow-QL review")),
+            .any(|w| w.contains("3 VRL statement(s) requiring manual Hallow-QL review")),
         "warnings: {:?}",
         rep.warnings
     );
@@ -1757,7 +1758,7 @@ fn vector_logs_go_where_they_went() {
     let to_loki = orders.filter(|got| names(got) == ["loki", "s3"]).count();
     assert!((50..200).contains(&to_loki), "{to_loki}");
 
-    assert_eq!(warnings.len(), 4, "{warnings:?}");
+    assert_eq!(warnings.len(), 5, "{warnings:?}");
 }
 
 #[test]

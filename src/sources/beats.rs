@@ -9,6 +9,7 @@
 //! - `2A`: Mandatory sequence ACK (`[b'2', b'A', max_seq: u32 BE]`) emitted only after
 //!   `SourceSink::send_logs` succeeds.
 
+use crate::accept;
 use crate::config::ServerTlsConfig;
 use crate::sources::records::{Around, Records, Sender};
 use crate::sources::{
@@ -460,9 +461,7 @@ pub fn spawn_beats_source(
             tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    let _ = stream.set_nodelay(true);
+                (stream, _, place) = accept::client(&listener) => {
                     let acceptor = tls.load();
                     let svc = Arc::clone(&default_service);
                     let sink_c = Arc::clone(&sink);
@@ -470,8 +469,9 @@ pub fn spawn_beats_source(
                     let mut conn_shutdown = shutdown_rx.clone();
                     conns.retain(|h| !h.is_finished());
                     conns.push(tokio::spawn(async move {
+                        let _place = place;
                         if let Some(acc) = acceptor {
-                            if let Ok(tls_stream) = acc.accept(stream).await {
+                            if let Some(tls_stream) = accept::tls(&acc, stream, "beats").await {
                                 serve_beats_stream(
                                     tls_stream,
                                     &svc,

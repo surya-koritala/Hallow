@@ -1486,6 +1486,13 @@ impl HallowConfig {
                     in_vain.join(" and ")
                 ));
             }
+            for reason in dest.settings_in_vain() {
+                out.push(format!(
+                    "A setting of the destination '{}' ({}) does nothing: {reason}.",
+                    dest.name.trim(),
+                    dest.kind.as_str()
+                ));
+            }
         }
         if self.destinations.sends_only_new() && !self.cold_tap.keeps_all() {
             out.push(

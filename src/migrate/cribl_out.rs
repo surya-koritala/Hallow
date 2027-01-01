@@ -1,13 +1,13 @@
 //! The outputs of Cribl Stream.
 
-use super::cribl::{add_steps, cribl_is_disabled, name_in_rules, pipeline_steps};
+use super::cribl::{add_steps, cribl_is_disabled, name_in_rules, pipeline_steps, tell_unread};
 use super::cribl_js::{cribl_eval_value_to_step, is_simple_field_ident, text_of};
 use super::looks::place;
-use super::tree::Val;
+use super::tree::{Opts, Val};
 use super::vrl::Names;
 use super::{
-    MigratedConfig, MigratedDest, MigratedStep, ensure_http_scheme, normalize_compression,
-    sanitize_ident, toml_quote, unquote_single_js_literal,
+    MigratedConfig, MigratedDest, MigratedStep, bytes_in, ensure_http_scheme,
+    normalize_compression, sanitize_ident, toml_quote, unquote_single_js_literal,
 };
 
 /// What an output of Cribl does with each log that it sends, as steps.
@@ -137,10 +137,9 @@ fn place_of(names: &Names, field: &str) -> String {
 }
 
 /// A secret that is not written in a way that only Cribl can read.
-fn secret(id: &str, cfg: &Val, keys: &[&str], ir: &mut MigratedConfig) -> Option<String> {
-    let inside = cfg.get("auth");
-    let get = |key: &&str| cfg.get_str(key).or_else(|| inside?.get_str(key));
-    let text = keys.iter().find_map(get).filter(|text| !text.is_empty())?;
+fn secret(id: &str, cfg: &Opts<'_>, keys: &[&str], ir: &mut MigratedConfig) -> Option<String> {
+    let get = |key: &&str| cfg.text(key).or_else(|| cfg.text(&format!("auth.{key}")));
+    let text = keys.iter().find_map(get)?;
     if !text.starts_with("#42:") {
         return Some(text);
     }
@@ -152,9 +151,8 @@ fn secret(id: &str, cfg: &Val, keys: &[&str], ir: &mut MigratedConfig) -> Option
     Some(format!("${{{name}}}"))
 }
 
-fn user(id: &str, cfg: &Val, dest: &mut MigratedDest, ir: &mut MigratedConfig) {
-    let inside = cfg.get("auth").and_then(|auth| auth.get_str("username"));
-    if let Some(name) = cfg.get_str("username").or(inside) {
+fn user(id: &str, cfg: &Opts<'_>, dest: &mut MigratedDest, ir: &mut MigratedConfig) {
+    if let Some(name) = cfg.text_of(&["username", "auth.username"]) {
         dest.username = name;
         if let Some(password) = secret(id, cfg, &["password"], ir) {
             dest.set_password(&password, id, ir);
@@ -163,12 +161,12 @@ fn user(id: &str, cfg: &Val, dest: &mut MigratedDest, ir: &mut MigratedConfig) {
 }
 
 /// The address of an output, or the first of many.
-fn address(id: &str, cfg: &Val, usual: &str, ir: &mut MigratedConfig) -> String {
+fn address(id: &str, cfg: &Opts<'_>, usual: &str, ir: &mut MigratedConfig) -> String {
     let all = cfg.get("urls").and_then(Val::as_seq).unwrap_or_default();
     let url = |one: &Val| one.get_str("url").or_else(|| one.text());
     let mut all = all.iter().filter_map(url);
-    let set = cfg.get_str("url").or_else(|| cfg.get_str("endpoint"));
-    let is_one = set.is_some() && cfg.get_str("loadBalanced").as_deref() != Some("true");
+    let set = cfg.text("url").or_else(|| cfg.text("endpoint"));
+    let is_one = set.is_some() && cfg.text("loadBalanced").as_deref() != Some("true");
     let first = if is_one { set } else { all.next().or(set) };
     if !is_one && all.next().is_some() {
         ir.warnings.push(format!(
@@ -221,11 +219,11 @@ fn names_in_a_table(columns: &[(String, String)], names: &Names, dest: &mut Migr
 }
 
 /// The names of what is in each log there.
-fn look(id: &str, cfg: &Val, names: &Names, dest: &mut MigratedDest, ir: &mut MigratedConfig) {
+fn look(id: &str, cfg: &Opts<'_>, names: &Names, dest: &mut MigratedDest, ir: &mut MigratedConfig) {
     let mut names = names.clone();
     let is_text = match dest.kind {
-        "loki" => cfg.get_str("message").is_some(),
-        "kafka" | "object_storage" => cfg.get_str("format").as_deref() == Some("raw"),
+        "loki" => cfg.text("message").is_some(),
+        "kafka" | "object_storage" => cfg.text("format").as_deref() == Some("raw"),
         _ => false,
     };
     let source = names.of("source");
@@ -262,7 +260,7 @@ fn look(id: &str, cfg: &Val, names: &Names, dest: &mut MigratedDest, ir: &mut Mi
             dest.keep_names_of_fields(&names);
         }
         "datadog_logs" => names_in_datadog(&mut names, dest),
-        "clickhouse" => names_in_a_table(&columns(cfg), &names, dest),
+        "clickhouse" => names_in_a_table(&columns(cfg.val()), &names, dest),
         "webhook" | "kafka" | "object_storage" | "loki" => {
             if dest.kind != "webhook" {
                 let format = if is_text { "text" } else { "json" };
@@ -276,7 +274,7 @@ fn look(id: &str, cfg: &Val, names: &Names, dest: &mut MigratedDest, ir: &mut Mi
             }
             dest.keep_names(&names, "_time");
             dest.more.push(("time_format", toml_quote("seconds")));
-            let form = cfg.get_str("format").unwrap_or_default();
+            let form = cfg.text("format").unwrap_or_default();
             if dest.kind == "webhook" && form != "json_array" {
                 ir.warnings.push(format!(
                     "Cribl output '{id}' sends lines of JSON; Hallow sends a list of JSON objects"
@@ -292,8 +290,8 @@ fn look(id: &str, cfg: &Val, names: &Names, dest: &mut MigratedDest, ir: &mut Mi
 }
 
 /// The folder of a storage like S3.
-fn lake(id: &str, cfg: &Val, names: &Names, ir: &mut MigratedConfig) {
-    let raw_bucket = cfg.get_str("bucket").unwrap_or_default();
+fn lake(id: &str, cfg: &Opts<'_>, names: &Names, ir: &mut MigratedConfig) -> Option<MigratedDest> {
+    let raw_bucket = cfg.text("bucket").unwrap_or_default();
     // (there it is a piece of JavaScript, such as `'logs'`)
     let bucket = unquote_single_js_literal(raw_bucket.trim());
     let bucket = bucket.unwrap_or_else(|| raw_bucket.trim().to_owned());
@@ -307,10 +305,10 @@ fn lake(id: &str, cfg: &Val, names: &Names, ir: &mut MigratedConfig) {
         ir.warnings.push(format!(
             "Cribl s3 output '{id}' has missing or dynamic bucket '{raw_bucket}'; set up a destination of the kind object_storage by hand"
         ));
-        return;
+        return None;
     }
     let mut folders = vec![bucket];
-    let folder = cfg.get_str("destPath").or_else(|| cfg.get_str("prefix"));
+    let folder = cfg.text("destPath").or_else(|| cfg.text("prefix"));
     if let Some(js) = folder.filter(|js| !js.trim().is_empty()) {
         // (at least what comes before the part that is not known)
         let start = js.split("${").next().unwrap_or_default();
@@ -330,7 +328,7 @@ fn lake(id: &str, cfg: &Val, names: &Names, ir: &mut MigratedConfig) {
         ));
     }
     let usual = "C.Time.strftime(_time, '%Y/%m/%d')";
-    let parts = cfg.get_str("partitionExpr");
+    let parts = cfg.text("partitionExpr");
     let parts = parts.unwrap_or_else(|| usual.to_owned());
     if !parts.trim().is_empty() {
         folders.push(filled(id, "folder", parts.trim(), "", names, ir));
@@ -345,54 +343,122 @@ fn lake(id: &str, cfg: &Val, names: &Names, ir: &mut MigratedConfig) {
         endpoint: format!("s3://{}", folders.join("/")),
         // (it does so if nothing is set)
         compression: normalize_compression(
-            &cfg.get_str("compress").unwrap_or_else(|| "gzip".to_owned()),
+            &cfg.text("compress").unwrap_or_else(|| "gzip".to_owned()),
         ),
         ..MigratedDest::default()
     };
-    let endpoint = cfg.get_str("endpoint");
+    let endpoint = cfg.text("endpoint");
     let endpoint = endpoint.map_or_else(String::new, |e| ensure_http_scheme(&e, true));
-    let region = cfg.get_str("region").unwrap_or_default();
+    let region = cfg.text("region").unwrap_or_default();
     for (key, value) in [("region", region), ("storage_endpoint", endpoint)] {
         if !value.is_empty() {
             dest.more.push((key, toml_quote(&value)));
         }
     }
-    look(id, cfg, names, &mut dest, ir);
-    ir.destinations.push(dest);
-    ir.mapped_destinations += 1;
+    if let Some(key) = cfg.text("awsApiKey") {
+        dest.username = key;
+        if let Some(secret) = secret(id, cfg, &["awsSecretKey"], ir) {
+            dest.set_password(&secret, id, ir);
+        }
+    }
+    let role = cfg.text("assumeRoleArn");
+    if let Some(role) = role.filter(|_| cfg.is_on("enableAssumeRole")) {
+        dest.more.push(("aws_role_arn", toml_quote(&role)));
+    }
+    Some(dest)
 }
 
-/// Passwords and certificates of Kafka.
-fn kafka_sign_in(id: &str, cfg: &Val, dest: &mut MigratedDest, ir: &mut MigratedConfig) {
-    let is_on = |part: &Val| part.get_str("disabled").as_deref() == Some("false");
-    if let Some(sasl) = cfg.get("sasl").filter(|sasl| is_on(sasl)) {
-        let mechanism = sasl
-            .get_str("mechanism")
-            .unwrap_or_else(|| "plain".to_owned());
-        let mechanism = mechanism.to_ascii_uppercase();
-        dest.more.push(("sasl_mechanism", toml_quote(&mechanism)));
-        dest.username = sasl.get_str("username").unwrap_or_default();
-        if let Some(password) = secret(id, sasl, &["password"], ir) {
-            dest.set_password(&password, id, ir);
+/// A user with a password, or a token.
+fn sign_in(id: &str, cfg: &Opts<'_>, dest: &mut MigratedDest, ir: &mut MigratedConfig) {
+    user(id, cfg, dest, ir);
+    if dest.username.is_empty()
+        && let Some(token) = secret(id, cfg, &["token"], ir)
+    {
+        dest.set_token(&token, id, ir);
+    }
+}
+
+/// Passwords of Kafka.
+fn kafka_sign_in(id: &str, cfg: &Opts<'_>, dest: &mut MigratedDest, ir: &mut MigratedConfig) {
+    if cfg.text("sasl.disabled").as_deref() != Some("false") {
+        return;
+    }
+    let mechanism = cfg.text("sasl.mechanism");
+    let mechanism = mechanism.unwrap_or_else(|| "plain".to_owned());
+    let mechanism = mechanism.to_ascii_uppercase();
+    dest.more.push(("sasl_mechanism", toml_quote(&mechanism)));
+    dest.username = cfg.text("sasl.username").unwrap_or_default();
+    if let Some(password) = secret(id, cfg, &["sasl.password"], ir) {
+        dest.set_password(&password, id, ir);
+    }
+}
+
+/// What all outputs can have: headers, certificates, and logs that wait on the disk.
+fn in_common(id: &str, cfg: &Opts<'_>, dest: &mut MigratedDest, ir: &mut MigratedConfig) {
+    for (list, name) in [("extraHttpHeaders", "name"), ("metadata", "key")] {
+        for one in cfg.seq(list) {
+            if let (Some(name), Some(value)) = (one.get_str(name), one.get_str("value")) {
+                let value = unquote_single_js_literal(&value).unwrap_or(value);
+                dest.set_header(&name, &value, id, ir);
+            }
         }
     }
-    if let Some(tls) = cfg.get("tls").filter(|tls| is_on(tls)) {
-        dest.more.push(("tls_enabled", "true".to_owned()));
+    if cfg.text("tls.disabled").as_deref() == Some("false") {
+        if matches!(dest.kind, "kafka" | "syslog" | "splunk_s2s") {
+            dest.more.push(("tls_enabled", "true".to_owned()));
+        }
         for (theirs, ours) in [
-            ("caPath", "ca_path"),
-            ("certPath", "cert_path"),
-            ("privKeyPath", "key_path"),
+            ("tls.caPath", "ca_path"),
+            ("tls.certPath", "cert_path"),
+            ("tls.privKeyPath", "key_path"),
         ] {
-            dest.tls
-                .extend(tls.get_str(theirs).map(|path| (ours, path)));
+            dest.tls.extend(cfg.text(theirs).map(|path| (ours, path)));
         }
     }
+    let checks = ["rejectUnauthorized", "tls.rejectUnauthorized"].map(|name| cfg.text(name));
+    if checks.iter().any(|set| set.as_deref() == Some("false")) {
+        ir.warnings.push(format!(
+            "Cribl output '{id}' does not check certificates; Hallow always does, so give it the certificate in tls.ca_path"
+        ));
+    }
+    let waits = cfg.is_on("pqEnabled") || cfg.text("onBackpressure").as_deref() == Some("queue");
+    if waits && dest.wal_mode.is_empty() {
+        let size = cfg.text("pqMaxSize").and_then(|size| bytes_in(&size));
+        dest.keep_on_disk(size);
+    }
+    if cfg.text("onBackpressure").as_deref() == Some("drop") {
+        dest.more.push(("on_backpressure", toml_quote("drop")));
+    }
+}
+
+/// `host:port` of an output that has one, or of the first of many.
+fn host_and_port(id: &str, cfg: &Opts<'_>, port: &str, ir: &mut MigratedConfig) -> String {
+    let hosts = cfg.seq("hosts");
+    let one = cfg.text("host");
+    let first = match (hosts, one) {
+        ([first, ..], None) => first,
+        ([first, ..], Some(_)) if cfg.is_on("loadBalanced") => first,
+        (_, one) => {
+            let host = one.unwrap_or_else(|| "127.0.0.1".to_owned());
+            let port = cfg.text("port").unwrap_or_else(|| port.to_owned());
+            return format!("{host}:{port}");
+        }
+    };
+    if hosts.len() > 1 {
+        ir.warnings.push(format!(
+            "Cribl output '{id}' has several addresses; Hallow uses the first one"
+        ));
+    }
+    let _ = (cfg.text("loadBalanced"), cfg.text("port"));
+    let host = first.get_str("host").unwrap_or_default();
+    let port = first.get_str("port").unwrap_or_else(|| port.to_owned());
+    format!("{host}:{port}")
 }
 
 /// The address where Datadog takes logs.
-fn datadog_address(cfg: &Val) -> String {
-    let site = cfg.get_str("site").unwrap_or_else(|| "us".to_owned());
-    let own = cfg.get_str("customUrl").unwrap_or_default();
+fn datadog_address(cfg: &Opts<'_>) -> String {
+    let site = cfg.text("site").unwrap_or_else(|| "us".to_owned());
+    let own = cfg.text("customUrl").unwrap_or_default();
     let site = match site.as_str() {
         "us" => "datadoghq.com",
         "us3" => "us3.datadoghq.com",
@@ -404,7 +470,7 @@ fn datadog_address(cfg: &Val) -> String {
         site => site,
     }
     .to_owned();
-    let url = cfg.get_str("url").unwrap_or(site);
+    let url = cfg.text("url").unwrap_or(site);
     if url.contains("://") {
         url
     } else {
@@ -412,13 +478,33 @@ fn datadog_address(cfg: &Val) -> String {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn migrate_cribl_output(id: &str, cfg: &Val, names: &Names, ir: &mut MigratedConfig) {
     if cribl_is_disabled(cfg) {
         return;
     }
+    let cfg = &Opts::new(cfg);
+    if let Some(mut dest) = output(id, cfg, names, ir) {
+        // (the steps of its logs have these already)
+        for name in ["columnMappings", "message", "service", "source", "tags"] {
+            let _ = cfg.get(name);
+        }
+        in_common(id, cfg, &mut dest, ir);
+        look(id, cfg, names, &mut dest, ir);
+        ir.destinations.push(dest);
+        ir.mapped_destinations += 1;
+        tell_unread("output", id, cfg, ir);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn output(
+    id: &str,
+    cfg: &Opts<'_>,
+    names: &Names,
+    ir: &mut MigratedConfig,
+) -> Option<MigratedDest> {
     let kind = cfg
-        .get_str("type")
+        .text("type")
         .unwrap_or_else(|| id.to_owned())
         .to_ascii_lowercase();
 
@@ -428,17 +514,17 @@ pub(super) fn migrate_cribl_output(id: &str, cfg: &Val, names: &Names, ir: &mut 
 
     if kind == "open_telemetry" || kind == "otlp" {
         let raw_ep = cfg
-            .get_str("endpoint")
-            .or_else(|| cfg.get_str("url"))
+            .text("endpoint")
+            .or_else(|| cfg.text("url"))
             .unwrap_or_else(|| "http://127.0.0.1:4317".to_owned());
-        let endpoint = ensure_http_scheme(&raw_ep, false);
+        let is_tls = cfg.text("tls.disabled").as_deref() == Some("false");
+        let endpoint = ensure_http_scheme(&raw_ep, is_tls);
         let proto = cfg
-            .get_str("protocol")
+            .text("protocol")
             .unwrap_or_else(|| "grpc".to_owned())
             .to_ascii_lowercase();
-        let dest_name = ir.unique_dest_name(id);
-        ir.destinations.push(MigratedDest {
-            name: dest_name,
+        let mut dest = MigratedDest {
+            name: ir.unique_dest_name(id),
             kind: if proto == "http" {
                 "otlp_http"
             } else {
@@ -446,9 +532,9 @@ pub(super) fn migrate_cribl_output(id: &str, cfg: &Val, names: &Names, ir: &mut 
             },
             endpoint,
             ..MigratedDest::default()
-        });
-        ir.mapped_destinations += 1;
-        return;
+        };
+        sign_in(id, cfg, &mut dest, ir);
+        return Some(dest);
     }
 
     let dest_name = ir.unique_dest_name(id);
@@ -457,17 +543,8 @@ pub(super) fn migrate_cribl_output(id: &str, cfg: &Val, names: &Names, ir: &mut 
         ..MigratedDest::default()
     };
 
-    if let Some(comp) = cfg
-        .get_str("compress")
-        .or_else(|| cfg.get_str("compression"))
-    {
+    if let Some(comp) = cfg.text("compress").or_else(|| cfg.text("compression")) {
         dest.compression = normalize_compression(&comp);
-    }
-    if cfg
-        .get_str("pqEnabled")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
-        dest.keep_on_disk(None);
     }
 
     match kind.as_str() {
@@ -475,7 +552,7 @@ pub(super) fn migrate_cribl_output(id: &str, cfg: &Val, names: &Names, ir: &mut 
             dest.kind = "splunk_hec";
             let url = address(id, cfg, "https://127.0.0.1:8088", ir);
             dest.endpoint = ensure_http_scheme(&url, true);
-            let index = cfg.get_str("index").filter(|index| !index.is_empty());
+            let index = cfg.text("index").filter(|index| !index.is_empty());
             dest.index = index.map_or_else(
                 || place("splunk.index"),
                 |index| filled(id, "index", &index, "main", names, ir),
@@ -486,22 +563,16 @@ pub(super) fn migrate_cribl_output(id: &str, cfg: &Val, names: &Names, ir: &mut 
         }
         "splunk" | "splunk_lb" => {
             dest.kind = "splunk_s2s";
-            let host = cfg
-                .get_str("host")
-                .unwrap_or_else(|| "127.0.0.1".to_owned());
-            let port = cfg.get_str("port").unwrap_or_else(|| "9997".to_owned());
-            dest.endpoint = format!("{host}:{port}");
+            dest.endpoint = host_and_port(id, cfg, "9997", ir);
         }
         "click_house" | "clickhouse" => {
             dest.kind = "clickhouse";
             let url = address(id, cfg, "http://127.0.0.1:8123", ir);
             dest.endpoint = ensure_http_scheme(&url, false);
-            dest.database = cfg
-                .get_str("database")
-                .unwrap_or_else(|| "default".to_owned());
+            dest.database = cfg.text("database").unwrap_or_else(|| "default".to_owned());
             dest.table = cfg
-                .get_str("tableName")
-                .or_else(|| cfg.get_str("table"))
+                .text("tableName")
+                .or_else(|| cfg.text("table"))
                 .unwrap_or_else(|| "hallow_logs".to_owned());
             user(id, cfg, &mut dest, ir);
         }
@@ -509,7 +580,7 @@ pub(super) fn migrate_cribl_output(id: &str, cfg: &Val, names: &Names, ir: &mut 
             dest.kind = "elastic_bulk";
             let url = address(id, cfg, "http://127.0.0.1:9200", ir);
             dest.endpoint = ensure_http_scheme(&url, false);
-            let index = cfg.get_str("index").unwrap_or_default();
+            let index = cfg.text("index").unwrap_or_default();
             dest.index = filled(id, "index", &index, "hallow-logs", names, ir);
             user(id, cfg, &mut dest, ir);
             if dest.username.is_empty()
@@ -527,10 +598,10 @@ pub(super) fn migrate_cribl_output(id: &str, cfg: &Val, names: &Names, ir: &mut 
         }
         "loki" | "grafana_cloud" => {
             dest.kind = "loki";
-            let url = cfg.get_str("lokiUrl");
+            let url = cfg.text("lokiUrl");
             let url = url.unwrap_or_else(|| address(id, cfg, "http://127.0.0.1:3100", ir));
             dest.endpoint = ensure_http_scheme(&url, false);
-            user(id, cfg, &mut dest, ir);
+            sign_in(id, cfg, &mut dest, ir);
             let labels = cfg.get("labels").and_then(Val::as_seq);
             let labels = labels.unwrap_or_default().iter().filter_map(|label| {
                 let name = label.get_str("name")?;
@@ -542,26 +613,22 @@ pub(super) fn migrate_cribl_output(id: &str, cfg: &Val, names: &Names, ir: &mut 
         }
         "kafka" | "confluent_cloud" | "msk" => {
             dest.kind = "kafka";
-            let brokers = cfg.get_str_list("brokers");
+            let brokers = cfg.list("brokers");
             dest.brokers = if brokers.is_empty() {
                 vec!["127.0.0.1:9092".to_owned()]
             } else {
                 brokers
             };
             dest.topic = cfg
-                .get_str("topic")
+                .text("topic")
                 .unwrap_or_else(|| "hallow-events".to_owned());
             kafka_sign_in(id, cfg, &mut dest, ir);
         }
         "syslog" => {
             dest.kind = "syslog";
-            let host = cfg
-                .get_str("host")
-                .unwrap_or_else(|| "127.0.0.1".to_owned());
-            let port = cfg.get_str("port").unwrap_or_else(|| "514".to_owned());
-            dest.endpoint = format!("{host}:{port}");
+            dest.endpoint = host_and_port(id, cfg, "514", ir);
             let proto = cfg
-                .get_str("protocol")
+                .text("protocol")
                 .unwrap_or_else(|| "tcp".to_owned())
                 .to_ascii_lowercase();
             dest.syslog_protocol = if proto == "udp" {
@@ -573,28 +640,27 @@ pub(super) fn migrate_cribl_output(id: &str, cfg: &Val, names: &Names, ir: &mut 
         "prometheus" => {
             dest.kind = "prom_remote_write";
             let raw_url = cfg
-                .get_str("url")
-                .or_else(|| cfg.get_str("endpoint"))
+                .text("url")
+                .or_else(|| cfg.text("endpoint"))
                 .unwrap_or_else(|| "http://127.0.0.1:9090/api/v1/write".to_owned());
             dest.endpoint = ensure_http_scheme(&raw_url, false);
+            sign_in(id, cfg, &mut dest, ir);
         }
         "webhook" | "http" => {
             dest.kind = "webhook";
             let raw_url = cfg
-                .get_str("url")
-                .or_else(|| cfg.get_str("endpoint"))
+                .text("url")
+                .or_else(|| cfg.text("endpoint"))
                 .unwrap_or_else(|| "http://127.0.0.1:8080".to_owned());
             dest.endpoint = ensure_http_scheme(&raw_url, false);
+            sign_in(id, cfg, &mut dest, ir);
         }
         other => {
             ir.warnings.push(format!(
                 "Cribl output '{id}' (type='{other}') has no automatic mapping; configure manually"
             ));
-            return;
+            return None;
         }
     }
-    look(id, cfg, names, &mut dest, ir);
-
-    ir.destinations.push(dest);
-    ir.mapped_destinations += 1;
+    Some(dest)
 }

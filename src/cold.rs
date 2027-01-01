@@ -44,12 +44,12 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow_select::filter::filter_record_batch;
 use bytes::Bytes;
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, AwsCredentialProvider};
 use object_store::azure::MicrosoftAzureBuilder;
 use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_writer::{ArrowColumnWriter, compute_leaves};
 use parquet::basic::{
@@ -4261,15 +4261,31 @@ fn unix_secs_to_utc_ymdh(unix_secs: u64) -> (i64, u32, u32, u32) {
 pub fn build_object_store(
     cfg: &ColdTapConfig,
 ) -> Result<(Arc<dyn ObjectStore>, String), ColdTapError> {
-    open_object_store(cfg, None)
+    open_object_store(cfg, StoreAccess::default())
 }
 
-/// [`build_object_store`] with the access key and secret of S3, or the name and key of an Azure
-/// account. Without them, the ones of this machine count.
+/// Who opens a store, and how it is reached.
+#[derive(Default)]
+pub(crate) struct StoreAccess<'a> {
+    /// The access key and secret of S3, or the name and key of an Azure account. Without them, the
+    /// ones of this machine count.
+    pub(crate) account: Option<(&'a str, &'a str)>,
+    /// Gives the keys of a role, which then count for S3.
+    pub(crate) role: Option<AwsCredentialProvider>,
+    /// How to connect, when it is not the usual way.
+    pub(crate) client: Option<ClientOptions>,
+}
+
+/// [`build_object_store`] for someone else than this machine.
 pub(crate) fn open_object_store(
     cfg: &ColdTapConfig,
-    account: Option<(&str, &str)>,
+    access: StoreAccess<'_>,
 ) -> Result<(Arc<dyn ObjectStore>, String), ColdTapError> {
+    let StoreAccess {
+        account,
+        role,
+        client,
+    } = access;
     let dest = cfg.destination.trim();
     if let Some(raw_path) = crate::config::local_path(dest) {
         let dir = PathBuf::from(raw_path);
@@ -4291,6 +4307,9 @@ pub(crate) fn open_object_store(
         }
 
         let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+        if let Some(client) = client {
+            builder = builder.with_client_options(client);
+        }
         if !cfg.region.trim().is_empty() {
             builder = builder.with_region(cfg.region.trim());
         }
@@ -4304,6 +4323,9 @@ pub(crate) fn open_object_store(
             builder = builder
                 .with_access_key_id(key)
                 .with_secret_access_key(secret);
+        }
+        if let Some(role) = role {
+            builder = builder.with_credentials(role);
         }
         let s3 = builder
             .build()
@@ -4321,6 +4343,9 @@ pub(crate) fn open_object_store(
             )));
         }
         let mut builder = GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
+        if let Some(client) = client {
+            builder = builder.with_client_options(client);
+        }
         if !cfg.endpoint.trim().is_empty() {
             builder = builder.with_url(cfg.endpoint.trim());
         }
@@ -4340,6 +4365,9 @@ pub(crate) fn open_object_store(
             )));
         }
         let mut builder = MicrosoftAzureBuilder::from_env().with_container_name(container);
+        if let Some(client) = client {
+            builder = builder.with_client_options(client);
+        }
         if !cfg.endpoint.trim().is_empty() {
             builder = builder.with_endpoint(cfg.endpoint.trim().to_owned());
         }
@@ -8544,8 +8572,12 @@ mod tests {
             allow_http: true,
             ..Default::default()
         };
+        let keys = |name, key| StoreAccess {
+            account: Some((name, key)),
+            ..StoreAccess::default()
+        };
         let (_, s3_prefix) =
-            open_object_store(&s3_cfg, Some(("AKIAEXAMPLE", "secret-example"))).unwrap();
+            open_object_store(&s3_cfg, keys("AKIAEXAMPLE", "secret-example")).unwrap();
         assert_eq!(s3_prefix, "logs");
 
         let az_cfg = ColdTapConfig {
@@ -8555,7 +8587,7 @@ mod tests {
             ..Default::default()
         };
         let (_, az_prefix) =
-            open_object_store(&az_cfg, Some(("devstoreaccount1", "dGVzdGtleQ=="))).unwrap();
+            open_object_store(&az_cfg, keys("devstoreaccount1", "dGVzdGtleQ==")).unwrap();
         assert_eq!(az_prefix, "archive");
 
         // 5. Event counting across signals + >512-byte metric head deduplication after first point.

@@ -15,7 +15,8 @@
 //!    reassembly) and Docker JSON-file log envelopes plus `/var/log/pods/...` path metadata.
 //! 5. **Lock-free `EdgeSourcesMetrics`:** Atomic Prometheus counters for all edge collectors.
 
-use crate::config::ClientTlsConfig;
+use crate::config::{ClientTlsConfig, LogLevel};
+use crate::obslog::RateLimitedLog;
 use crate::sources::{
     OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SOURCE_DROP_LOG, SourceSink, StreamStop,
     cloud_streams::{load_string_map_checkpoint, save_string_map_checkpoint},
@@ -51,6 +52,7 @@ const DEFAULT_JOURNALD_FLUSH_MS: u64 = 500;
 const MAX_JOURNALD_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_JOURNALD_BYTE_ARRAY_LEN: usize = 1024 * 1024;
 const JOURNALD_RESTART_BACKOFF: Duration = Duration::from_millis(500);
+static JOURNALD_LOG: RateLimitedLog = RateLimitedLog::new();
 
 const DEFAULT_K8S_API_URL: &str = "https://kubernetes.default.svc";
 const DEFAULT_K8S_TOKEN_FILE: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
@@ -1557,6 +1559,8 @@ pub fn build_journalctl_args(cfg: &JournaldSourceConfig, cursor: Option<&str>) -
         "--follow".to_owned(),
         "--output=json".to_owned(),
         "--no-pager".to_owned(),
+        // (without it, texts over 4 KB are left out)
+        "--all".to_owned(),
     ];
     if let Some(c) = cursor {
         let c = c.trim();
@@ -1758,7 +1762,7 @@ async fn flush_journald_batch(
             if cursor_store.path().is_none() {
                 metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
                 SOURCE_DROP_LOG.emit(
-                    crate::config::LogLevel::Error,
+                    LogLevel::Error,
                     "source_events_dropped",
                     &[
                         ("source", "journald"),
@@ -1822,15 +1826,31 @@ pub fn spawn_journald_source(
             cmd.args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null());
+                .stderr(Stdio::piped());
 
-            let Ok(mut child) = cmd.spawn() else {
-                metrics.journald_errors.fetch_add(1, Ordering::Relaxed);
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    () = tokio::time::sleep(JOURNALD_RESTART_BACKOFF) => continue,
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    metrics.journald_errors.fetch_add(1, Ordering::Relaxed);
+                    let why = format!("{} does not start: {e}", cfg.journalctl_bin.trim());
+                    JOURNALD_LOG.emit(LogLevel::Error, "journald_failed", &[("error", &why)]);
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        () = tokio::time::sleep(JOURNALD_RESTART_BACKOFF) => continue,
+                    }
                 }
             };
+            // (such as that there are no files, while it goes on waiting for some)
+            if let Some(stderr) = child.stderr.take() {
+                let metrics = Arc::clone(&metrics);
+                tokio::task::spawn_blocking(move || {
+                    let lines = std::io::BufRead::lines(std::io::BufReader::new(stderr));
+                    for line in lines.map_while(Result::ok).filter(|line| !line.is_empty()) {
+                        metrics.journald_errors.fetch_add(1, Ordering::Relaxed);
+                        JOURNALD_LOG.emit(LogLevel::Warn, "journald_failed", &[("error", &line)]);
+                    }
+                });
+            }
             if let Some(mut stdout) = child.stdout.take() {
                 let (mut writer, reader) = tokio::io::duplex(64 * 1024);
                 let rt_handle = tokio::runtime::Handle::current();
@@ -1886,7 +1906,8 @@ pub fn spawn_journald_source(
 // 3. Kubernetes Events Collector (EventList JSON + Bounded FIFO Deduper -> OTLP)
 // ============================================================================
 
-/// Declarative `[sources.k8s_events]` configuration for Kubernetes `EventList` polling.
+/// Declarative `[sources.k8s_events]` configuration for Kubernetes `EventList` polling. Each Hallow
+/// that has it on sends all events, so it belongs on one only and not on every node.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct K8sEventsSourceConfig {
@@ -2363,7 +2384,8 @@ pub async fn fetch_k8s_events_once(
     client: &HallowHttpClient,
     cfg: &K8sEventsSourceConfig,
 ) -> Result<Vec<K8sEventRecord>, String> {
-    let url = cfg.events_endpoint_url();
+    // (from the memory of the API server, and not from its database)
+    let url = format!("{}?resourceVersion=0", cfg.events_endpoint_url());
     let token = resolve_k8s_events_token(cfg)?;
 
     let mut req_builder = Request::builder().method(Method::GET).uri(&url);
@@ -3732,6 +3754,7 @@ Inter-|   Receive                                                |  Transmit
                 "--follow",
                 "--output=json",
                 "--no-pager",
+                "--all",
                 "--after-cursor=s=abc;i=2",
                 "--directory",
                 "/hostfs/var/log/journal",

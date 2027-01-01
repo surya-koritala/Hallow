@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod accept;
 pub mod agents;
 pub mod arena;
 pub mod async_enrich;
@@ -231,8 +232,9 @@ struct OperatorCliArgs {
     /// Reconciliation polling interval in milliseconds (`>= 100`, default `5000`).
     #[arg(long, default_value_t = 5_000)]
     poll_interval_ms: u64,
-    /// Optional Bearer token for authenticating with the Hallow Fleet Leader API.
-    #[arg(long)]
+    /// Optional Bearer token for authenticating with the Hallow Fleet Leader API. Others can see the
+    /// arguments of a program, so better set the variable.
+    #[arg(long, env = "HALLOW_LEADER_TOKEN", hide_env_values = true)]
     leader_token: Option<String>,
     /// Optional explicit Kubernetes API Bearer token (overrides projected `ServiceAccount` token).
     #[arg(long)]
@@ -998,7 +1000,8 @@ fn run_migrate_cli<W: Write, E: Write>(
         }
     };
     if let Some(out_path) = output {
-        if let Err(err) = std::fs::write(out_path, &report.toml) {
+        // (it can have a value of a variable in it, such as a token)
+        if let Err(err) = control::secrets::save_private(out_path, report.toml.as_bytes()) {
             let _ = writeln!(stderr, "failed to write '{}': {err}", out_path.display());
             return ExitCode::FAILURE;
         }

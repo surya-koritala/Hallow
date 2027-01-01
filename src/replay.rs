@@ -16,6 +16,7 @@ use crate::destinations::wire_sinks::Wires;
 use crate::destinations::{DestSignal, DestinationConfig, DestinationKind};
 use crate::framer::TraceBatchFramer;
 use crate::logs::{EmittedLog, LogBatchFramer};
+use crate::search::decompress_bounded;
 use crate::sources::{OtlpLogBatchEncoder, mini_json};
 use crate::tls::build_http_client;
 use crate::wire::append_len_field;
@@ -23,19 +24,20 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{Array, BinaryArray, FixedSizeBinaryArray, RecordBatch, StringArray, UInt8Array};
 use bytes::Bytes;
-use flate2::read::MultiGzDecoder;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use regex_automata::meta::Regex;
 use serde::Deserialize;
-use std::io::Read as _;
 use std::time::{Duration, Instant};
 
 mod stored;
 
 pub(crate) use self::stored::RuledLogs;
 pub use self::stored::{SendStored, StoredReport, StoredSender};
+
+/// How large a packed file may be in memory.
+const MAX_UNPACKED: usize = 1024 * 1024 * 1024;
 
 /// Declarative cold-to-hot replay job accepted by `hallow replay` CLI and `POST /-/replay`.
 #[derive(Debug, Clone, Deserialize)]
@@ -854,25 +856,6 @@ fn extract_parquet_trace_batches(
     out
 }
 
-fn decompress_if_needed<'a>(lower_path: &str, raw: &'a [u8]) -> Option<std::borrow::Cow<'a, [u8]>> {
-    let ext = std::path::Path::new(lower_path)
-        .extension()
-        .and_then(|e| e.to_str());
-    if ext.is_some_and(|e| e.eq_ignore_ascii_case("gz")) {
-        let mut dec = MultiGzDecoder::new(raw);
-        let mut buf = Vec::with_capacity(raw.len() * 3);
-        dec.read_to_end(&mut buf).ok()?;
-        Some(std::borrow::Cow::Owned(buf))
-    } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("zst")) {
-        let mut dec = zstd::stream::read::Decoder::new(raw).ok()?;
-        let mut buf = Vec::with_capacity(raw.len() * 3);
-        dec.read_to_end(&mut buf).ok()?;
-        Some(std::borrow::Cow::Owned(buf))
-    } else {
-        Some(std::borrow::Cow::Borrowed(raw))
-    }
-}
-
 fn extract_ndjson_log_batches(
     lower_path: &str,
     raw: &[u8],
@@ -880,7 +863,7 @@ fn extract_ndjson_log_batches(
     batch_size: usize,
     report: &mut ReplayReport,
 ) -> Vec<(Bytes, usize)> {
-    let Some(data) = decompress_if_needed(lower_path, raw) else {
+    let Ok(data) = decompress_bounded(lower_path, raw, MAX_UNPACKED) else {
         report.failures += 1;
         return Vec::new();
     };

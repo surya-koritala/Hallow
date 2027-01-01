@@ -1148,3 +1148,126 @@ enabled = false
     sink_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn a_machine_starts_with_what_its_leader_said_while_that_is_away() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    fn texts(dir: &std::path::Path) -> String {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let text = |path: std::path::PathBuf| {
+            if path.is_dir() {
+                texts(&path)
+            } else {
+                std::fs::read_to_string(path).unwrap_or_default()
+            }
+        };
+        entries.map(|entry| text(entry.path())).collect()
+    }
+
+    let root = std::env::temp_dir().join(format!("hallow-away-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (state, out) = (root.join("state"), root.join("out"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let leader = start_leader(LeaderConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        auth: AuthConfig::no_sign_in(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let person = Principal {
+        subject: "ana".to_owned(),
+        role: Role::Admin,
+        groups: vec!["*".to_owned()],
+        auth_method: "test".to_owned(),
+    };
+    let settings = format!(
+        r#"
+[destinations]
+enabled = true
+destinations = [{{ name = "folder", kind = "object_storage", endpoint = "file://{}", format = "text", compression = "none", batch_max_wait_ms = 100 }}]
+"#,
+        out.display()
+    );
+    let fleet = &leader.fleet;
+    let made = fleet
+        .upload_bundle(&person, "default", &settings, "")
+        .unwrap();
+    fleet
+        .deploy_bundle(&person, "default", made.version, 100)
+        .unwrap();
+
+    let config = root.join("hallow.toml");
+    let own = format!(
+        r#"
+ingress = {{ grpc_addr = "127.0.0.1:0", http_addr = "127.0.0.1:0", admin_addr = "127.0.0.1:0" }}
+hot_export.enabled = false
+[control_plane]
+enabled = true
+leader_url = "http://{}"
+worker_id = "web-1"
+heartbeat_interval_ms = 100
+"#,
+        leader.addr
+    );
+    std::fs::write(&config, own).unwrap();
+    let start = || -> (Child, SocketAddr) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hallow"))
+            .args(["run", "-c", config.to_str().unwrap()])
+            .env("STATE_DIRECTORY", &state)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut banner = String::new();
+        let mut lines = BufReader::new(child.stdout.take().unwrap());
+        lines.read_line(&mut banner).unwrap();
+        let (_, http) = banner.split_once("http=").unwrap();
+        let http = http.split_once(',').unwrap().0.parse().unwrap();
+        (child, http)
+    };
+
+    let (mut child, _) = start();
+    let kept = state.join("leader_settings.json");
+    assert!(wait_until(Duration::from_secs(10), || kept.exists()).await);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let address = leader.addr.to_string();
+    leader.shutdown().await;
+    let rights = kept.metadata().unwrap().permissions();
+    let rights = std::os::unix::fs::PermissionsExt::mode(&rights);
+    assert_eq!(rights & 0o777, 0o600);
+
+    let (mut child, http) = start();
+    let client = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+    send_otlp_log(&client, http, "shop", "the leader is away").await;
+    let arrives = || texts(&out).contains("the leader is away");
+    assert!(wait_until(Duration::from_secs(10), arrives).await);
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    // Those of another leader are not used.
+    let text = std::fs::read_to_string(&kept).unwrap();
+    std::fs::write(&kept, text.replace(&address, "192.0.2.1:1")).unwrap();
+    let (mut child, http) = start();
+    send_otlp_log(&client, http, "shop", "from another leader").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!texts(&out).contains("from another leader"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    // Settings that somebody changed are not used.
+    std::fs::write(&kept, text.replace("folder", "other1")).unwrap();
+    let (mut child, http) = start();
+    send_otlp_log(&client, http, "shop", "changed by hand").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!texts(&out).contains("changed by hand"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

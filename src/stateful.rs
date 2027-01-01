@@ -541,6 +541,25 @@ impl CorrelatedSession {
     }
 }
 
+/// Where a session goes on when it ends without a last log: in the route of its logs, after the step
+/// that collected them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct AfterStep {
+    pub route_idx: usize,
+    pub op_idx: usize,
+    pub is_copy: bool,
+}
+
+/// Which sessions end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// Those that made room for others.
+    Evicted,
+    /// Those too that got nothing for `window_ms`.
+    Expired,
+    All,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveSession {
     session: CorrelatedSession,
@@ -552,7 +571,10 @@ struct ActiveSession {
 #[derive(Debug, Clone)]
 pub struct SessionCorrelator {
     spec: CorrelateSpec,
-    sessions: BTreeMap<String, ActiveSession>,
+    /// By the route of their logs, which may go through the same step in more than one.
+    sessions: BTreeMap<(AfterStep, String), ActiveSession>,
+    /// Those that made room for others.
+    evicted: Vec<(AfterStep, CorrelatedSession)>,
     seq: u64,
 }
 
@@ -568,6 +590,7 @@ impl SessionCorrelator {
         Self {
             spec,
             sessions: BTreeMap::new(),
+            evicted: Vec::new(),
             seq: 0,
         }
     }
@@ -580,13 +603,24 @@ impl SessionCorrelator {
     /// Ingest one event from `tape` into its session keyed by `spec.key_field`.
     ///
     /// Returns a completed session immediately when `end_field == end_value` or
-    /// `event_count >= max_events_per_session`, or returns the `LRU`-evicted oldest session when
-    /// inserting a new open session while at `max_sessions`.
+    /// `event_count >= max_events_per_session`. A new open session while at `max_sessions` takes
+    /// the place of the one without logs for the longest time, which has nothing to do with this
+    /// event and comes with the next [`Self::flush_expired`].
     pub fn ingest_event(
         &mut self,
         tape: &EventTape,
         event_idx: usize,
         now_ms: u64,
+    ) -> Option<CorrelatedSession> {
+        self.ingest_at(tape, event_idx, now_ms, AfterStep::default())
+    }
+
+    pub(crate) fn ingest_at(
+        &mut self,
+        tape: &EventTape,
+        event_idx: usize,
+        now_ms: u64,
+        after: AfterStep,
     ) -> Option<CorrelatedSession> {
         let ev = tape.event(event_idx)?;
         if ev.dropped || self.spec.key_field.is_empty() {
@@ -607,8 +641,9 @@ impl SessionCorrelator {
         let service = (!ev.service.is_empty())
             .then(|| String::from_utf8_lossy(tape.slice(ev.service)).into_owned());
 
+        let id = (after, key.clone());
         // Fast path: brand-new session that completes immediately does not evict live sessions.
-        if !self.sessions.contains_key(&key) && (end_matched || max_events <= 1) {
+        if !self.sessions.contains_key(&id) && (end_matched || max_events <= 1) {
             let mut session = CorrelatedSession {
                 key,
                 first_ts_ns: ev_ts_ns,
@@ -627,22 +662,19 @@ impl SessionCorrelator {
             return Some(session);
         }
 
-        let evicted =
-            if !self.sessions.contains_key(&key) && self.sessions.len() >= self.spec.max_sessions {
-                self.evict_lru()
-            } else {
-                None
-            };
+        if !self.sessions.contains_key(&id) && self.sessions.len() >= self.spec.max_sessions {
+            self.evict_lru();
+        }
 
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
 
         let entry = self
             .sessions
-            .entry(key.clone())
+            .entry(id.clone())
             .or_insert_with(|| ActiveSession {
                 session: CorrelatedSession {
-                    key: key.clone(),
+                    key,
                     first_ts_ns: ev_ts_ns,
                     last_ts_ns: ev_ts_ns,
                     duration_ms: 0,
@@ -678,37 +710,51 @@ impl SessionCorrelator {
         merge_event_fields(&mut session.merged_fields, tape, event_idx);
 
         if end_matched || session.event_count >= max_events {
-            let mut completed = self.sessions.remove(&key)?.session;
+            let mut completed = self.sessions.remove(&id)?.session;
             completed.completed_by_end_marker = end_matched;
             return Some(completed);
         }
-        evicted
+        None
     }
 
-    /// Evict and return all sessions where `now_ms.saturating_sub(last_seen_ms) >= window_ms`.
+    /// Evict and return all sessions where `now_ms.saturating_sub(last_seen_ms) >= window_ms`, and
+    /// those that had to make room.
     pub fn flush_expired(&mut self, now_ms: u64) -> Vec<CorrelatedSession> {
-        let expired_keys: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|(_, entry)| now_ms.saturating_sub(entry.last_seen_ms) >= self.spec.window_ms)
-            .map(|(k, _)| k.clone())
-            .collect();
-        let mut drained = Vec::with_capacity(expired_keys.len());
-        for key in expired_keys {
-            if let Some(entry) = self.sessions.remove(&key) {
-                drained.push(entry);
-            }
-        }
-        drained.sort_by_key(|e| (e.last_seen_ms, e.last_seq));
-        drained.into_iter().map(|e| e.session).collect()
+        let ended = self.end(Ending::Expired, now_ms).into_iter();
+        ended.map(|(_, session)| session).collect()
     }
 
     /// Drain all remaining active sessions ordered from oldest to newest activity.
     pub fn flush_all(&mut self) -> Vec<CorrelatedSession> {
-        let sessions = std::mem::take(&mut self.sessions);
-        let mut drained: Vec<ActiveSession> = sessions.into_values().collect();
-        drained.sort_by_key(|e| (e.last_seen_ms, e.last_seq));
-        drained.into_iter().map(|e| e.session).collect()
+        let ended = self.end(Ending::All, 0).into_iter();
+        ended.map(|(_, session)| session).collect()
+    }
+
+    /// The sessions that end, from oldest to newest activity.
+    pub(crate) fn end(
+        &mut self,
+        ending: Ending,
+        now_ms: u64,
+    ) -> Vec<(AfterStep, CorrelatedSession)> {
+        let mut ended = std::mem::take(&mut self.evicted);
+        if ending == Ending::Evicted {
+            return ended;
+        }
+        let window_ms = self.spec.window_ms;
+        let ends = |entry: &ActiveSession| {
+            ending == Ending::All || now_ms.saturating_sub(entry.last_seen_ms) >= window_ms
+        };
+        let mut drained = self
+            .sessions
+            .extract_if(.., |_, entry| ends(entry))
+            .collect::<Vec<_>>();
+        drained.sort_by_key(|(_, e)| (e.last_seen_ms, e.last_seq));
+        ended.extend(
+            drained
+                .into_iter()
+                .map(|((after, _), e)| (after, e.session)),
+        );
+        ended
     }
 
     /// Write merged session fields and canonical `correlation.*` metadata onto `event_idx`.
@@ -756,13 +802,15 @@ impl SessionCorrelator {
             .is_some_and(|v| v == self.spec.end_value)
     }
 
-    fn evict_lru(&mut self) -> Option<CorrelatedSession> {
-        let oldest_key = self
+    fn evict_lru(&mut self) {
+        let oldest = self
             .sessions
             .iter()
             .min_by_key(|(_, entry)| (entry.last_seen_ms, entry.last_seq))
-            .map(|(k, _)| k.clone())?;
-        self.sessions.remove(&oldest_key).map(|entry| entry.session)
+            .map(|(id, _)| id.clone());
+        if let Some(((after, _), entry)) = oldest.and_then(|id| self.sessions.remove_entry(&id)) {
+            self.evicted.push((after, entry.session));
+        }
     }
 }
 
@@ -1448,9 +1496,11 @@ mod tests {
         // New ongoing session s3 evicts LRU s1!
         let c = push_test_event(&mut tape, 200_000_000, 9, "c", "3");
         tape.set_str(c, b"sid", b"s3");
-        let evicted = corr.ingest_event(&tape, c, 200).unwrap();
-        assert_eq!(evicted.key, "s1");
-        assert!(!evicted.completed_by_end_marker);
+        assert!(corr.ingest_event(&tape, c, 200).is_none());
+        let evicted = corr.end(Ending::Evicted, 200);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].1.key, "s1");
+        assert!(!evicted[0].1.completed_by_end_marker);
 
         // Second event on s2 hits max_events_per_session = 2 and completes it.
         let b2 = push_test_event(&mut tape, 250_000_000, 12, "b", "2b");

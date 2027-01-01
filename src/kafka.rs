@@ -9,7 +9,6 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 const MAX_ANSWER_BYTES: usize = 100 * 1024 * 1024;
 
@@ -406,7 +405,8 @@ pub(crate) fn has_records(answer: &[u8], zstd: bool) -> bool {
 pub(crate) struct Access {
     pub(crate) brokers: Vec<String>,
     pub(crate) client_id: String,
-    pub(crate) tls: Option<ClientTlsConfig>,
+    pub(crate) tls: ClientTlsConfig,
+    pub(crate) tls_enabled: bool,
     pub(crate) sasl: Option<KafkaSaslConfig>,
     /// How long a connection, or an answer, may take.
     pub(crate) timeout: Duration,
@@ -433,10 +433,10 @@ impl Access {
 
     async fn connect(&self, broker: &str) -> io::Result<Link> {
         let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidInput, e);
-        let tcp = TcpStream::connect(broker).await?;
-        let _ = tcp.set_nodelay(true);
-        let mut stream: Box<dyn KafkaIo> = if let Some(tls) = &self.tls {
-            let tls = crate::tls::build_client_config(tls).map_err(|e| invalid(e.to_string()))?;
+        let tcp = crate::tls::connect_tcp(&self.tls, broker).await?;
+        let mut stream: Box<dyn KafkaIo> = if self.tls_enabled {
+            let tls =
+                crate::tls::build_client_config(&self.tls).map_err(|e| invalid(e.to_string()))?;
             let name = crate::tls::server_name(broker)?;
             let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
             Box::new(connector.connect(name, tcp).await?)

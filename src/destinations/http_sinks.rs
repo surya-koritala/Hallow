@@ -15,6 +15,7 @@
 //! - **Snowflake / `BigQuery` / Microsoft Sentinel / `CrowdStrike` `LogScale` / Google `SecOps` /
 //!   Slack / `PagerDuty` / Generic Webhook / OTLP HTTP**.
 
+use crate::cloud_auth::{AwsAuthEndpoints, AwsCredentials, assume_role};
 use crate::destinations::answers::{self, NotTaken};
 use crate::destinations::fields::RECORD_ATTRIBUTES;
 use crate::destinations::router::count_otlp_batch_events;
@@ -1521,12 +1522,14 @@ pub fn encode_splunk_hec_ndjson_from_otlp(
 pub fn encode_datadog_series_json(mets: &[ExtractedMetric]) -> String {
     let mut out = String::with_capacity(mets.len() * 140 + 16);
     out.push_str("{\"series\":[");
-    for (i, m) in mets.iter().enumerate() {
+    // (JSON has no NaN, and one would make all of it invalid)
+    for (i, m) in mets.iter().filter(|m| m.value.is_finite()).enumerate() {
         if i > 0 {
             out.push(',');
         }
         let ts_sec = m.timestamp_ns / 1_000_000_000;
-        let mtype = if m.is_sum { 1 } else { 3 };
+        // A count is added up there, which only works for what changed.
+        let mtype = if m.is_sum && !m.is_total { 1 } else { 3 };
         out.push_str("{\"metric\":");
         push_json_str(&mut out, &m.name);
         let _ = write!(
@@ -1628,6 +1631,18 @@ pub fn encode_clickhouse_json_each_row(logs: &[ExtractedLog]) -> String {
     out
 }
 
+/// `name` as Prometheus takes it: letters, digits and `_`, and `:` in the name of a metric.
+fn prom_name(name: &str, is_metric: bool) -> Cow<'_, str> {
+    let is_known = |c: char| c.is_ascii_alphanumeric() || c == '_' || (is_metric && c == ':');
+    let has_digit = name.starts_with(|c: char| c.is_ascii_digit());
+    if !has_digit && name.chars().all(is_known) {
+        return Cow::Borrowed(name);
+    }
+    let start = if has_digit { "_" } else { "" };
+    let clean = name.chars().map(|c| if is_known(c) { c } else { '_' });
+    Cow::Owned(start.chars().chain(clean).collect())
+}
+
 /// Encode metrics as raw `prompb.WriteRequest` protobuf bytes (ready for Snappy compression).
 pub fn encode_prom_write_request(mets: &[ExtractedMetric]) -> Vec<u8> {
     let mut wr = Vec::with_capacity(mets.len() * 72);
@@ -1637,21 +1652,20 @@ pub fn encode_prom_write_request(mets: &[ExtractedMetric]) -> Vec<u8> {
 
     for m in mets {
         ts_buf.clear();
-        // __name__ label
-        lbl_buf.clear();
-        append_len_field(1, b"__name__", &mut lbl_buf);
-        append_len_field(2, m.name.as_bytes(), &mut lbl_buf);
-        append_len_field(1, &lbl_buf, &mut ts_buf);
-
-        // service label if absent
-        if !m.service_name.is_empty() && !m.labels.iter().any(|(k, _)| k == "service") {
-            lbl_buf.clear();
-            append_len_field(1, b"service", &mut lbl_buf);
-            append_len_field(2, m.service_name.as_bytes(), &mut lbl_buf);
-            append_len_field(1, &lbl_buf, &mut ts_buf);
-        }
-
-        for (k, v) in &m.labels {
+        let name = prom_name(&m.name, true);
+        let labels = m
+            .labels
+            .iter()
+            .map(|(k, v)| (prom_name(k, false), v.as_str()));
+        let service = (Cow::Borrowed("service"), m.service_name.as_str());
+        let first = [(Cow::Borrowed("__name__"), &*name)];
+        let all = first.into_iter().chain(labels).chain([service]);
+        // (an empty label is the same as none)
+        let mut all: Vec<_> = all.filter(|(_, value)| !value.is_empty()).collect();
+        // Receivers want them in order, and each only once.
+        all.sort_by(|(a, _), (b, _)| a.cmp(b));
+        all.dedup_by(|(a, _), (b, _)| a == b);
+        for (k, v) in &all {
             lbl_buf.clear();
             append_len_field(1, k.as_bytes(), &mut lbl_buf);
             append_len_field(2, v.as_bytes(), &mut lbl_buf);
@@ -2286,6 +2300,66 @@ async fn resolve_cloud_bearer_token(
     }
 }
 
+/// Whether the requests of a destination are signed with AWS keys.
+pub(super) fn signs_for_aws(cfg: &DestinationConfig) -> bool {
+    let mode = cfg.auth_mode.trim();
+    let has_json_api = aws_json_service(cfg.kind).is_some();
+    let is_opensearch = cfg.kind == DestinationKind::Opensearch;
+    if mode.eq_ignore_ascii_case("aws_sigv4") {
+        return has_json_api || is_opensearch;
+    }
+    // (without a region, `OpenSearch` is not the one of AWS)
+    let is_at_aws = has_json_api
+        || is_opensearch && !cfg.region.trim().is_empty() && cfg.username.trim().is_empty();
+    is_at_aws && (mode.is_empty() || mode.eq_ignore_ascii_case("auto"))
+}
+
+/// The keys of the role that a destination uses, and its settings without the keys that assumed it.
+async fn as_role(
+    client: &HallowHttpClient,
+    cfg: &DestinationConfig,
+    machine: AwsEnvCreds,
+    endpoints: &AwsAuthEndpoints,
+) -> Result<(DestinationConfig, AwsEnvCreds), String> {
+    let region = resolve_aws_region(cfg, &machine);
+    let secret = resolve_secret(&cfg.password_env, &cfg.password)
+        .or_else(|| resolve_secret(&cfg.token_env, &cfg.token));
+    let own = Some(cfg.username.trim().to_owned()).filter(|key| !key.is_empty());
+    let (key, secret, session_token) = match own {
+        Some(key) => (Some(key), secret, None),
+        None => (
+            machine.access_key,
+            machine.secret_key,
+            machine.session_token,
+        ),
+    };
+    let base = key
+        .zip(secret)
+        .map(|(access_key_id, secret_access_key)| AwsCredentials {
+            access_key_id,
+            secret_access_key,
+            session_token,
+            region: None,
+            expires_at_epoch_secs: None,
+        });
+    let role = assume_role(client, endpoints, base, &region, &cfg.aws_role_arn).await?;
+    let cfg = DestinationConfig {
+        username: String::new(),
+        password: String::new(),
+        password_env: String::new(),
+        token: String::new(),
+        token_env: String::new(),
+        ..cfg.clone()
+    };
+    let keys = AwsEnvCreds {
+        access_key: Some(role.access_key_id),
+        secret_key: Some(role.secret_access_key),
+        session_token: role.session_token,
+        region: Some(region),
+    };
+    Ok((cfg, keys))
+}
+
 /// Transmit an encoded batch to an HTTP or `HTTP/2` gRPC destination with bounded timeout and
 /// exponential backoff.
 pub async fn send_http_destination_batch(
@@ -2306,18 +2380,11 @@ pub(super) async fn send_http_destination_parts(
     shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> HttpDeliverOutcome {
     let mut aws_env = AwsEnvCreds::from_env();
-    let mode_trim = cfg.auth_mode.trim();
-    let is_auto_or_sigv4 = mode_trim.is_empty()
-        || mode_trim.eq_ignore_ascii_case("auto")
-        || mode_trim.eq_ignore_ascii_case("aws_sigv4");
-    let needs_aws_chain = (aws_env.access_key.is_none() || aws_env.secret_key.is_none())
-        && (mode_trim.eq_ignore_ascii_case("aws_sigv4")
-            || (is_auto_or_sigv4
-                // (without a region, `OpenSearch` is not the one of AWS)
-                && (cfg.kind == DestinationKind::Opensearch && !cfg.region.trim().is_empty()
-                    || aws_json_service(cfg.kind).is_some())))
-        && cfg.username.trim().is_empty();
-    if needs_aws_chain
+    let signs_for_aws = signs_for_aws(cfg);
+    let has_keys = aws_env.access_key.is_some() && aws_env.secret_key.is_some();
+    if signs_for_aws
+        && !has_keys
+        && cfg.username.trim().is_empty()
         && let Some(resolved) = crate::cloud_auth::global_aws_provider()
             .get_credentials(client)
             .await
@@ -2328,6 +2395,23 @@ pub(super) async fn send_http_destination_parts(
         if aws_env.region.is_none() {
             aws_env.region = resolved.region;
         }
+    }
+    if signs_for_aws && !cfg.aws_role_arn.trim().is_empty() {
+        return match as_role(client, cfg, aws_env, &AwsAuthEndpoints::default()).await {
+            Ok((cfg, keys)) => {
+                send_http_destination_batch_with_auth(
+                    client, &cfg, batch, parts, &keys, None, shutdown,
+                )
+                .await
+            }
+            Err(reason) => HttpDeliverOutcome::Failed {
+                reason,
+                retries: 0,
+                class: HttpFailureClass::Auth,
+                ack_timeouts: 0,
+                status_code: None,
+            },
+        };
     }
     let explicit_token = resolve_secret(&cfg.token_env, &cfg.token);
     let cloud_bearer =
@@ -2925,6 +3009,9 @@ fn apply_dest_auth_or_sigv4(
     let mode_trim = cfg.auth_mode.trim();
     let is_auto = mode_trim.is_empty() || mode_trim.eq_ignore_ascii_case("auto");
     let is_explicit_sigv4 = mode_trim.eq_ignore_ascii_case("aws_sigv4");
+    // (the session of this machine belongs to its own keys)
+    let session_token = aws_env.session_token.as_deref();
+    let session_token = session_token.filter(|_| cfg.username.trim().is_empty());
 
     if cfg.kind == DestinationKind::Opensearch {
         let should_sigv4 = is_explicit_sigv4
@@ -2953,7 +3040,7 @@ fn apply_dest_auth_or_sigv4(
                     payload: &batch.body,
                     access_key: &ak,
                     secret_key: &sk,
-                    session_token: aws_env.session_token.as_deref(),
+                    session_token,
                 });
                 for (hk, hv) in signed {
                     if hk == "host" {
@@ -2981,7 +3068,7 @@ fn apply_dest_auth_or_sigv4(
             .or_else(|| aws_env.secret_key.clone());
         if let (Some(ak), Some(sk)) = (access_key, secret_key) {
             let region = resolve_aws_region(cfg, aws_env);
-            let keys = (&*ak, &*sk, aws_env.session_token.as_deref());
+            let keys = (&*ak, &*sk, session_token);
             let signed =
                 sign_aws_json_headers(service, &region, batch, keys, &format_amz_date_now());
             for (name, value) in signed {
@@ -4477,6 +4564,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn requests_are_signed_with_the_keys_of_the_role() {
+        use crate::cloud_auth::tests::{fake_sts, test_http_client};
+        let (endpoints, _) = fake_sts(1).await;
+        let client = test_http_client();
+        let own = DestinationConfig {
+            name: "q".to_owned(),
+            kind: DestinationKind::Sqs,
+            endpoint: "https://sqs.eu-west-1.amazonaws.com/1/q".to_owned(),
+            username: "OWNKEY".to_owned(),
+            password: "own-secret".to_owned(),
+            aws_role_arn: "arn:aws:iam::1:role/signs".to_owned(),
+            ..DestinationConfig::default()
+        };
+        let machine = || AwsEnvCreds {
+            access_key: Some("MACHINE".to_owned()),
+            secret_key: Some("machine-secret".to_owned()),
+            session_token: Some("machine-session".to_owned()),
+            region: None,
+        };
+        let batch = EncodedHttpBatch {
+            uri: own.endpoint.clone(),
+            content_type: "application/x-amz-json-1.0",
+            content_encoding: None,
+            extra_header: None,
+            body: Bytes::from_static(b"{}"),
+            raw_encoded_bytes: 2,
+            event_count: 1,
+        };
+        let signed = |cfg: &DestinationConfig, keys: &AwsEnvCreds| {
+            let password = resolve_secret("", &cfg.password);
+            let request = Request::post(&batch.uri);
+            let request =
+                apply_dest_auth_or_sigv4(request, cfg, &batch, None, password.as_deref(), keys);
+            let request = request.body(()).unwrap();
+            let header = |name: &str| {
+                let value = request.headers().get(name);
+                value.map(|value| value.to_str().unwrap().to_owned())
+            };
+            let signature = header("authorization").unwrap();
+            let key = signature.split("Credential=").nth(1).unwrap();
+            let key = key.split('/').next().unwrap().to_owned();
+            (key, header("x-amz-security-token"))
+        };
+        // (the session of the machine is not the one of the own keys)
+        assert!(signs_for_aws(&own));
+        assert_eq!(signed(&own, &machine()), ("OWNKEY".to_owned(), None));
+
+        let (cfg, keys) = as_role(&client, &own, machine(), &endpoints).await.unwrap();
+        assert_eq!(keys.region.as_deref(), Some("eu-west-1"));
+        let session = Some("role-session".to_owned());
+        assert_eq!(signed(&cfg, &keys), ("KEY-1".to_owned(), session));
+
+        // A role that nobody may assume is a reason to wait, not to send without it.
+        let other = DestinationConfig {
+            aws_role_arn: "arn:aws:iam::1:role/refused".to_owned(),
+            ..own
+        };
+        let refused = as_role(&client, &other, machine(), &endpoints).await;
+        assert!(refused.unwrap_err().contains("role/refused"));
+        let hook = DestinationConfig {
+            kind: DestinationKind::Webhook,
+            ..other
+        };
+        assert!(!signs_for_aws(&hook));
+        assert_eq!(hook.settings_in_vain().len(), 1);
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn live_opensearch_bulk_ndjson_auth_modes_and_aws_sigv4_es_and_aoss() {
         let log_wire = build_rich_otlp_log_wire();
@@ -5752,6 +5907,7 @@ mod tests {
                     timestamp_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000_000_000,
                     value: f64::from(u32::try_from(i).unwrap_or(0)) + 1.5,
                     is_sum: false,
+                    is_total: false,
                     labels: vec![("pad".to_owned(), pad)],
                 });
             }

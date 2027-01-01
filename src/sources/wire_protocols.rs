@@ -11,6 +11,7 @@
 //! 5. **`NetFlow` v5 / v9 & `IPFIX`** (UDP): v5 fixed 48-byte records + bounded template-cached
 //!    v9/IPFIX data decoding -> structured JSON flow logs ready for IOC/OCSF pipelines.
 
+use crate::accept;
 use crate::config::{LogLevel, ServerTlsConfig};
 use crate::io_uring_transport::{
     IoUringConfig, IoUringMetrics, TcpChunkEvent, TcpStreamHandler, TransportBackend,
@@ -29,7 +30,7 @@ use memchr::memchr;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -689,14 +690,14 @@ pub fn spawn_statsd_source_with_transport(
                     tokio::select! {
                         biased;
                         _ = srx.changed() => break,
-                        acc = listener.accept() => {
-                            let Ok((mut stream, _)) = acc else { continue };
+                        (mut stream, _, place) = accept::client(&listener) => {
                             let svc_c = Arc::clone(&svc);
                             let sink_c = Arc::clone(&sink);
                             let metrics_c = Arc::clone(&metrics);
                             let mut crx = srx.clone();
                             conns.retain(|h| !h.is_finished());
                             conns.push(tokio::spawn(async move {
+                                let _place = place;
                                 let mut enc = OtlpMetricBatchEncoder::new("hallow.source.statsd", &svc_c);
                                 let mut read_buf = [0u8; 8192];
                                 let mut acc_buf = Vec::with_capacity(8192);
@@ -1623,19 +1624,19 @@ fn msgpack_array(raw: &[u8]) -> Option<(usize, &[u8])> {
 
 /// What a sender put into one message.
 #[derive(Debug, Default)]
-struct FluentMessage {
+pub struct FluentMessage {
     /// As OTLP, and how many there are.
-    logs: Option<(Bytes, usize)>,
+    pub logs: Option<(Bytes, usize)>,
     /// Logs that are broken or far too large.
-    bad: u64,
+    pub bad: u64,
     /// The sender wants to hear this when its logs are here.
-    ack: Option<String>,
+    pub ack: Option<String>,
 }
 
 /// Read a message of Fluent Forward v1: one log (`Message`), a list (`Forward`), or logs one after
 /// the other in a binary value (`PackedForward`), which can be compressed. Each log is read for itself,
 /// so that one that is broken does not take the others with it.
-fn read_fluent_message(
+pub fn read_fluent_message(
     message: &[u8],
     default_service: &str,
     max_decompressed: usize,
@@ -1768,9 +1769,7 @@ pub fn spawn_fluent_source(
             tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => break,
-                acc = listener.accept() => {
-                    let Ok((stream, _)) = acc else { continue };
-                    let _ = stream.set_nodelay(true);
+                (stream, _, place) = accept::client(&listener) => {
                     let acceptor = tls.load();
                     let svc = Arc::clone(&default_svc);
                     let sink_c = Arc::clone(&sink);
@@ -1778,8 +1777,9 @@ pub fn spawn_fluent_source(
                     let mut crx = shutdown_rx.clone();
                     conns.retain(|h| !h.is_finished());
                     conns.push(tokio::spawn(async move {
+                        let _place = place;
                         if let Some(acc) = acceptor {
-                            if let Ok(ts) = acc.accept(stream).await {
+                            if let Some(ts) = accept::tls(&acc, stream, "fluent").await {
                                 serve_fluent_stream(ts, &svc, max_frame, &sink_c, &metrics_c, &mut crx).await;
                             }
                         } else {
@@ -2067,9 +2067,7 @@ pub fn spawn_splunk_s2s_source(
             tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => break,
-                acc = listener.accept() => {
-                    let Ok((stream, _)) = acc else { continue };
-                    let _ = stream.set_nodelay(true);
+                (stream, _, place) = accept::client(&listener) => {
                     let acceptor = tls.load();
                     let svc = Arc::clone(&default_svc);
                     let sink_c = Arc::clone(&sink);
@@ -2077,8 +2075,9 @@ pub fn spawn_splunk_s2s_source(
                     let mut crx = shutdown_rx.clone();
                     conns.retain(|h| !h.is_finished());
                     conns.push(tokio::spawn(async move {
+                        let _place = place;
                         if let Some(acc) = acceptor {
-                            if let Ok(ts) = acc.accept(stream).await {
+                            if let Some(ts) = accept::tls(&acc, stream, "splunk_s2s").await {
                                 serve_s2s_stream(ts, &svc, max_frame, &sink_c, &metrics_c, &mut crx).await;
                             }
                         } else {
@@ -2258,30 +2257,32 @@ impl NetflowSourceHandle {
 /// Bounded template cache shared by `NetFlow` v9 (RFC 3954) and `IPFIX` (RFC 7011).
 #[derive(Debug, Default)]
 pub struct NetflowTemplateCache {
-    templates: HashMap<(u32, u16), Vec<(u16, u16)>>,
+    templates: HashMap<TemplateOf, Vec<(u16, u16)>>,
 }
 
+/// Each device numbers its templates for itself: its address, its domain, and the number.
+type TemplateOf = (Option<IpAddr>, u32, u16);
+
 impl NetflowTemplateCache {
-    fn insert(&mut self, domain_id: u32, template_id: u16, fields: Vec<(u16, u16)>) {
-        if self.templates.len() >= MAX_NETFLOW_TEMPLATES
-            && !self.templates.contains_key(&(domain_id, template_id))
+    fn insert(&mut self, template: TemplateOf, fields: Vec<(u16, u16)>) {
+        if self.templates.len() >= MAX_NETFLOW_TEMPLATES && !self.templates.contains_key(&template)
         {
             self.templates.clear();
         }
-        self.templates.insert((domain_id, template_id), fields);
+        self.templates.insert(template, fields);
     }
 
-    fn get(&self, domain_id: u32, template_id: u16) -> Option<&[(u16, u16)]> {
-        self.templates
-            .get(&(domain_id, template_id))
-            .map(Vec::as_slice)
+    fn get(&self, template: TemplateOf) -> Option<&[(u16, u16)]> {
+        self.templates.get(&template).map(Vec::as_slice)
     }
 }
 
 /// Decode one UDP datagram carrying `NetFlow` v5, `NetFlow` v9, or `IPFIX` flow records
-/// into structured JSON OTLP logs. Returns the number of flow records decoded.
+/// into structured JSON OTLP logs. `from` is the device that sent it. Returns the number of flow
+/// records decoded.
 pub fn decode_netflow_packet(
     pkt: &[u8],
+    from: Option<IpAddr>,
     default_service: &str,
     cache: &mut NetflowTemplateCache,
     enc: &mut OtlpLogBatchEncoder,
@@ -2292,8 +2293,7 @@ pub fn decode_netflow_packet(
     let version = u16::from_be_bytes([pkt[0], pkt[1]]);
     match version {
         5 => decode_netflow_v5(pkt, default_service, enc),
-        9 => decode_netflow_v9_or_ipfix(pkt, 9, default_service, cache, enc),
-        10 => decode_netflow_v9_or_ipfix(pkt, 10, default_service, cache, enc),
+        9 | 10 => decode_netflow_v9_or_ipfix(pkt, from, version, default_service, cache, enc),
         _ => 0,
     }
 }
@@ -2343,6 +2343,7 @@ fn decode_netflow_v5(pkt: &[u8], svc: &str, enc: &mut OtlpLogBatchEncoder) -> us
 
 fn decode_netflow_v9_or_ipfix(
     pkt: &[u8],
+    from: Option<IpAddr>,
     version: u16,
     svc: &str,
     cache: &mut NetflowTemplateCache,
@@ -2376,19 +2377,13 @@ fn decode_netflow_v9_or_ipfix(
         off += set_len;
 
         if set_id == template_set_id {
-            parse_netflow_templates(set_body, version == 10, domain_id, cache);
+            parse_netflow_templates(set_body, version == 10, (from, domain_id), cache);
         } else if set_id >= 256
-            && let Some(fields) = cache.get(domain_id, set_id)
+            && let Some(fields) = cache.get((from, domain_id, set_id))
         {
-            let rec_len: usize = fields.iter().map(|&(_, flen)| usize::from(flen)).sum();
-            if rec_len == 0 {
-                continue;
-            }
-            let mut roff = 0usize;
-            while roff + rec_len <= set_body.len() {
-                let rec = &set_body[roff..roff + rec_len];
-                roff += rec_len;
-                let body = format_template_flow_json(version, fields, rec);
+            let mut rest = set_body;
+            while let Some(values) = take_flow_record(fields, &mut rest) {
+                let body = format_template_flow_json(version, &values);
                 let proto_tag: &[u8] = if version == 9 {
                     b"netflow_v9"
                 } else {
@@ -2409,10 +2404,43 @@ fn decode_netflow_v9_or_ipfix(
     emitted
 }
 
+/// The values of the next record in `rest`, with their types. Nothing if it has no whole one.
+fn take_flow_record<'a>(
+    fields: &[(u16, u16)],
+    rest: &mut &'a [u8],
+) -> Option<Vec<(u16, &'a [u8])>> {
+    /// The record says itself how long this field is.
+    const ANY_LENGTH: u16 = 65535;
+    let mut left = *rest;
+    let mut take = |len: usize| {
+        let (value, after) = left.split_at_checked(len)?;
+        left = after;
+        Some(value)
+    };
+    let mut values = Vec::with_capacity(fields.len());
+    for &(kind, len) in fields {
+        let len = match len {
+            ANY_LENGTH => match take(1)?[0] {
+                255 => take(2)?.iter().fold(0, |all, b| all << 8 | usize::from(*b)),
+                len => usize::from(len),
+            },
+            len => usize::from(len),
+        };
+        values.push((kind, take(len)?));
+    }
+    // (a record of nothing would never end)
+    let is_some = left.len() < rest.len();
+    *rest = left;
+    is_some.then_some(values)
+}
+
+/// An enterprise has its own meaning for the number of a field.
+const OF_ENTERPRISE: u16 = 0x8000;
+
 fn parse_netflow_templates(
     body: &[u8],
     is_ipfix: bool,
-    domain_id: u32,
+    (from, domain_id): (Option<IpAddr>, u32),
     cache: &mut NetflowTemplateCache,
 ) {
     let mut pos = 0usize;
@@ -2431,28 +2459,24 @@ fn parse_netflow_templates(
             let raw_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
             let flen = u16::from_be_bytes([body[pos + 2], body[pos + 3]]);
             pos += 4;
-            if is_ipfix && (raw_type & 0x8000) != 0 {
+            if is_ipfix && raw_type & OF_ENTERPRISE != 0 {
                 // Skip 4-byte IPFIX enterprise number
                 if pos + 4 > body.len() {
                     return;
                 }
                 pos += 4;
             }
-            fields.push((raw_type & 0x7FFF, flen));
+            fields.push((raw_type, flen));
         }
-        cache.insert(domain_id, tid, fields);
+        cache.insert((from, domain_id, tid), fields);
     }
 }
 
-fn format_template_flow_json(version: u16, fields: &[(u16, u16)], rec: &[u8]) -> String {
+fn format_template_flow_json(version: u16, values: &[(u16, &[u8])]) -> String {
     let mut out = String::with_capacity(192);
     let _ = write!(out, "{{\"netflow_version\":{version}");
-    let mut pos = 0usize;
-    for &(ftype, flen) in fields {
-        let n = usize::from(flen);
-        let val = &rec[pos..pos + n];
-        pos += n;
-        match (ftype, n) {
+    for &(ftype, val) in values {
+        match (ftype, val.len()) {
             (8, 4) => {
                 let ip = Ipv4Addr::new(val[0], val[1], val[2], val[3]);
                 let _ = write!(out, ",\"src_ip\":\"{ip}\"");
@@ -2494,8 +2518,30 @@ fn format_template_flow_json(version: u16, fields: &[(u16, u16)], rec: &[u8]) ->
             (2, 4 | 8) => {
                 let _ = write!(out, ",\"packets\":{}", read_be_uint(val));
             }
-            _ => {
-                let _ = write!(out, ",\"ie_{ftype}\":{}", read_be_uint(val));
+            (_, len) => {
+                let own = if version == 10 && ftype & OF_ENTERPRISE != 0 {
+                    "enterprise_"
+                } else {
+                    ""
+                };
+                let _ = write!(out, ",\"{own}ie_{}\":", ftype & !OF_ENTERPRISE);
+                // (a number has up to 8 bytes, and what is longer is a name or an address)
+                let text = std::str::from_utf8(val).map(|text| text.trim_end_matches('\0'));
+                match text {
+                    _ if len <= 8 => {
+                        let _ = write!(out, "{}", read_be_uint(val));
+                    }
+                    Ok(text) if !text.contains(char::is_control) => {
+                        write_json_escaped(text, &mut out, usize::MAX);
+                    }
+                    _ => {
+                        out.push('"');
+                        for byte in val {
+                            let _ = write!(out, "{byte:02x}");
+                        }
+                        out.push('"');
+                    }
+                }
             }
         }
     }
@@ -2578,9 +2624,10 @@ pub fn spawn_netflow_source_with_transport(
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
-                res = sock.recv(&mut buf) => {
-                    let Ok(n) = res else { continue };
-                    let count = decode_netflow_packet(&buf[..n], &svc, &mut cache, &mut enc);
+                res = sock.recv_from(&mut buf) => {
+                    let Ok((n, from)) = res else { continue };
+                    let from = Some(from.ip());
+                    let count = decode_netflow_packet(&buf[..n], from, &svc, &mut cache, &mut enc);
                     if count > 0 {
                         flush_log_enc(&mut enc, &sink, &metrics, &metrics.netflow_records);
                     }
@@ -2621,7 +2668,7 @@ fn spawn_netflow_udp_transport(
             let w_metrics = Arc::clone(&metrics);
             move |ev: UdpWorkerEvent<'_>| match ev {
                 UdpWorkerEvent::Datagram(pkt) => {
-                    let count = decode_netflow_packet(pkt, &w_svc, &mut cache, &mut enc);
+                    let count = decode_netflow_packet(pkt, None, &w_svc, &mut cache, &mut enc);
                     if count > 0 {
                         flush_log_enc(&mut enc, &w_sink, &w_metrics, &w_metrics.netflow_records);
                     }
@@ -3016,6 +3063,62 @@ mod tests {
         assert_eq!(texts(&fluent_message(&broken, true)), ("one".to_owned(), 1));
     }
 
+    /// An IPFIX packet with sets, each with its number.
+    fn ipfix(sets: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut packet = vec![0u8; 16];
+        packet[..2].copy_from_slice(&10u16.to_be_bytes());
+        for (id, body) in sets {
+            packet.extend_from_slice(&id.to_be_bytes());
+            packet.extend_from_slice(&u16::try_from(body.len() + 4).unwrap().to_be_bytes());
+            packet.extend_from_slice(body);
+        }
+        packet
+    }
+
+    #[test]
+    fn every_device_has_its_own_templates_and_fields_can_have_any_length() {
+        let template = |fields: &[(u16, u16)]| -> Vec<u8> {
+            let count = u16::try_from(fields.len()).unwrap();
+            let all = [256, count].into_iter();
+            let all = all.chain(fields.iter().flat_map(|(kind, len)| [*kind, *len]));
+            all.flat_map(u16::to_be_bytes).collect()
+        };
+        let (mut cache, mut enc) = (
+            NetflowTemplateCache::default(),
+            OtlpLogBatchEncoder::new("t"),
+        );
+        let device = |n: u8| Some(IpAddr::from([10, 0, 0, n]));
+        // The same number, and another meaning
+        let one = ipfix(&[(2, &template(&[(7, 2), (11, 2)]))]);
+        let two = ipfix(&[(2, &template(&[(82, 65535), (7, 2)]))]);
+        decode_netflow_packet(&one, device(1), "f", &mut cache, &mut enc);
+        decode_netflow_packet(&two, device(2), "f", &mut cache, &mut enc);
+        let long = "x".repeat(300);
+        let mut values = b"\x09GigEth0/1\0\x50\xFF\x01\x2C".to_vec();
+        values.extend_from_slice(long.as_bytes());
+        values.extend_from_slice(b"\0\x51\0");
+        let mut read = |packet: &[u8], from| {
+            let count = decode_netflow_packet(packet, from, "f", &mut cache, &mut enc);
+            let logs = enc.finish().map(|(otlp, _)| {
+                let logs = crate::destinations::extract_otlp_logs(&otlp);
+                logs.into_iter().map(|log| log.body).collect::<Vec<_>>()
+            });
+            assert_eq!(count, logs.as_ref().map_or(0, Vec::len));
+            logs.unwrap_or_default().join(" ")
+        };
+        assert_eq!(
+            read(&ipfix(&[(256, &[0, 80, 0, 81])]), device(1)),
+            r#"{"netflow_version":10,"src_port":80,"dst_port":81}"#
+        );
+        assert_eq!(
+            read(&ipfix(&[(256, &values)]), device(2)),
+            format!(
+                r#"{{"netflow_version":10,"ie_82":"GigEth0/1","src_port":80}} {{"netflow_version":10,"ie_82":"{long}","src_port":81}}"#
+            )
+        );
+        assert_eq!(read(&ipfix(&[(256, &[0, 80, 0, 81])]), device(3)), "");
+    }
+
     #[tokio::test]
     async fn fluent_bit_can_send_many_logs_in_one_message() {
         let (sink, metrics) = (
@@ -3326,11 +3429,14 @@ mod tests {
 
         let mut cache = NetflowTemplateCache::default();
         for tid in 0..=MAX_NETFLOW_TEMPLATES {
-            cache.insert(1, u16::try_from(tid).unwrap(), vec![(99, 2)]);
+            cache.insert((None, 1, u16::try_from(tid).unwrap()), vec![(99, 2)]);
         }
-        assert_eq!(decode_netflow_packet(b"hi", "nf", &mut cache, &mut lenc), 0);
         assert_eq!(
-            decode_netflow_packet(&[0, 1, 0, 0], "nf", &mut cache, &mut lenc),
+            decode_netflow_packet(b"hi", None, "nf", &mut cache, &mut lenc),
+            0
+        );
+        assert_eq!(
+            decode_netflow_packet(&[0, 1, 0, 0], None, "nf", &mut cache, &mut lenc),
             0
         );
         // IPFIX enterprise field flag (0x8000) + unknown IE fallback
@@ -3347,7 +3453,7 @@ mod tests {
         ipfix_ent.extend_from_slice(&6u16.to_be_bytes());
         ipfix_ent.extend_from_slice(&77u16.to_be_bytes());
         assert_eq!(
-            decode_netflow_packet(&ipfix_ent, "nf", &mut cache, &mut lenc),
+            decode_netflow_packet(&ipfix_ent, None, "nf", &mut cache, &mut lenc),
             1
         );
 

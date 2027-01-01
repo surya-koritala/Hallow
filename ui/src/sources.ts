@@ -80,6 +80,11 @@ const SECTIONS: Record<string, { id: string; name: string }> = {
   snmp: { id: 'src_snmp', name: 'SNMP traps' },
   windows_events: { id: 'src_windows_events', name: 'Windows Event Log' },
   fluent: { id: 'src_fluent', name: 'Fluentd and Fluent Bit' },
+  statsd: { id: 'src_statsd', name: 'StatsD' },
+  splunk_s2s: { id: 'src_splunk_s2s', name: 'Splunk forwarders' },
+  netflow: { id: 'src_netflow', name: 'NetFlow and IPFIX' },
+  s3_sqs: { id: 'src_s3_sqs', name: 'Amazon S3 with SQS' },
+  evtx: { id: 'src_evtx', name: 'Windows event files' },
 };
 
 /** Port number when an address listens on every interface, such as `0.0.0.0:5514`. */
@@ -167,7 +172,14 @@ function sourceAddress(section: string, t: TomlTable): string {
     case 'gelf':
       return formatPorts([str(t.udp_addr), str(t.tcp_addr), str(t.http_addr)]);
     case 'snmp':
+    case 'netflow':
       return formatAddr(str(t.udp_addr));
+    case 'statsd':
+      return formatPorts([str(t.udp_addr), str(t.tcp_addr)]);
+    case 's3_sqs':
+      return str(t.sqs_queue_url);
+    case 'evtx':
+      return summarizeList(listStr(t.paths), 'paths');
     case 'windows_events':
       return listStr(t.channels).join(', ');
     default:

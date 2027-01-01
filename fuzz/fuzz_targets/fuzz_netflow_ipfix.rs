@@ -9,7 +9,7 @@ fuzz_target!(|data: &[u8]| {
     let mut cache = NetflowTemplateCache::default();
 
     // 1. Single-datagram decode (NetFlow v5, v9, or IPFIX).
-    let _ = std::hint::black_box(decode_netflow_packet(data, "netflow", &mut cache, &mut enc));
+    let _ = std::hint::black_box(decode_netflow_packet(data, None, "netflow", &mut cache, &mut enc));
 
     // 2. Multi-datagram sequence sharing one NetflowTemplateCache so v9/IPFIX
     //    template packets can install definitions consumed by subsequent data packets.
@@ -23,7 +23,7 @@ fuzz_target!(|data: &[u8]| {
         }
         let pkt = &rest[..len];
         rest = &rest[len..];
-        let _ = std::hint::black_box(decode_netflow_packet(pkt, "netflow", &mut cache, &mut enc));
+        let _ = std::hint::black_box(decode_netflow_packet(pkt, None, "netflow", &mut cache, &mut enc));
         packets += 1;
     }
 

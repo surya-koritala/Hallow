@@ -619,7 +619,7 @@ outputs:
             r#"{ type = "parse_json", into = "parsed" }"#,
             r#"{ type = "parse_kv" }"#,
             r#"{ type = "parse_csv", headers = ["a", "b"] }"#,
-            r#"{ type = "serialize_json" }"#,
+            r#"{ type = "serialize_json", nested = true }"#,
             r#"{ type = "auto_timestamp", field = "ts" }"#,
             r#"{ type = "auto_timestamp", field = "event_ts" }"#,
             r#"{ type = "auto_timestamp", field = "created_at" }"#,
@@ -756,7 +756,7 @@ outputs:
             r#"name = "cribl_route_6""#,
             r#"filter = "(hallow.source == \"syslog\" || hallow.source == \"webhook\") && level == \"error\"""#,
             r#"filter = "hallow.source == \"syslog:ghost\"""#,
-            r#"filter = "exists(__inputId)""#,
+            r#"filter = "(exists(__inputId) && __inputId != \"\" && __inputId != 0 && __inputId != false)""#,
             r#"{ type = "filter", expr = "!(hallow.source == \"syslog\")", drop_on_false = true }"#,
             r#"{ type = "eval", field = "is_s1", expr = "hallow.source == \"syslog\" ? \"y\" : \"n\"" }"#,
             r#"{ type = "drop_fields", fields = ["__*"] }"#,
@@ -959,7 +959,7 @@ outputs:
         &[
             r#"{ type = "eval", field = "empty_tpl", expr = "\"\"" }"#,
             r#"{ type = "eval", field = "mask_sha", expr = "sha256(email)" }"#,
-            r#"{ type = "eval", field = "has_host", expr = "exists(host)" }"#,
+            r#"{ type = "eval", field = "has_host", expr = "!!(host)" }"#,
             r#"{ type = "eval", field = "nested_recv", expr = "trim(((a + b) + c))" }"#,
             r#"{ type = "eval", field = "quoted_paren_recv", expr = "trim((\"a)b\" + host))" }"#,
             r#"{ type = "eval", field = "escaped_str_recv", expr = "lower(\"a\\\"b\")" }"#,
@@ -1020,4 +1020,219 @@ conf:
     let (_, cfg, warnings) = check_cribl(&hash);
     assert!(cfg.pii.enabled && cfg.pii.custom_rules.len() == 1);
     assert_warns(&warnings, &["is under [pii] now"]);
+}
+
+#[test]
+fn a_filter_that_is_not_known_does_not_keep_logs_from_the_next_routes() {
+    let (_, cfg, warnings) = check_cribl(
+        r#"
+inputs:
+  hec: {type: splunk_hec, port: 8088, token: "${T}"}
+outputs:
+  one: {type: webhook, url: "http://one"}
+  two: {type: webhook, url: "http://two"}
+routes:
+  routes:
+    - {id: odd, filter: "C.Lookup('x.csv', 'a').match(host)", output: one, final: true}
+    - {id: nothing, filter: "C.Lookup('x.csv', 'b').match(host)", output: devnull, final: true}
+    - {id: rest, filter: "true", output: two, final: true}
+"#,
+    );
+    let got = sent(&cfg, &[("hallow.source", "splunk_hec")], "hi");
+    assert_eq!(names(&got), ["one", "two"]);
+    assert_warns(&warnings, &["and the next routes get these logs too"]);
+}
+
+#[test]
+fn conditions_ask_what_javascript_asks() {
+    let (toml, cfg, _) = check_cribl(
+        r#"
+inputs:
+  hec: {type: splunk_hec, port: 8088, token: "${T}"}
+outputs:
+  out: {type: webhook, url: "http://out"}
+pipelines:
+  main:
+    conf:
+      functions:
+        - {id: drop, filter: "Boolean(debug)"}
+        - {id: drop, filter: "!tenant || (trace && !keep)"}
+        - {id: drop, filter: "note=='say Boolean(x) or a.includes(b)'"}
+        - {id: regex_filter, filter: "kind=='web'", conf: {regex: "/^GET/", field: _raw, invert: true}}
+        - {id: filter, filter: "true", conf: {filter: "level!='trivial'"}}
+routes:
+  routes:
+    - {id: all, filter: "true", pipeline: main, output: out}
+"#,
+    );
+    let passes = |fields: &[(&str, &str)], body: &str| {
+        let all = [&[("hallow.source", "splunk_hec"), ("tenant", "t")], fields].concat();
+        !sent(&cfg, &all, body).is_empty()
+    };
+    assert!(passes(&[], "x"), "{toml}");
+    assert!(!passes(&[("debug", "yes")], "x"));
+    for nothing in ["", "0", "false"] {
+        assert!(passes(&[("debug", nothing)], "x"), "{nothing:?}");
+    }
+    assert!(!passes(&[("trace", "1")], "x"));
+    assert!(passes(&[("trace", "1"), ("keep", "1")], "x"));
+    assert!(!passes(&[("note", "say Boolean(x) or a.includes(b)")], "x"));
+    assert!(passes(&[("kind", "web")], "GET /"));
+    assert!(!passes(&[("kind", "web")], "POST /"));
+    assert!(passes(&[("kind", "api")], "POST /"));
+    assert!(!passes(&[("level", "trivial")], "x"));
+    let without = sent(&cfg, &[("hallow.source", "splunk_hec")], "x");
+    assert!(without.is_empty());
+}
+
+#[test]
+fn outputs_keep_their_keys_headers_and_certificates() {
+    let (toml, cfg, warnings) = check_cribl(
+        r#"
+inputs:
+  sys: {type: syslog, udpPort: 5140, tls: {disabled: false, certPath: /c}, breakerRulesets: [Java]}
+outputs:
+  lb:
+    type: splunk_lb
+    hosts: [{host: idx1, port: 9997}, {host: idx2, port: 9998}]
+    tls: {disabled: false, caPath: /ca.pem, rejectUnauthorized: false, servername: idx}
+    onBackpressure: queue
+    pqMaxSize: 5GB
+  sys_out:
+    type: syslog
+    protocol: tcp
+    loadBalanced: false
+    host: siem
+    port: 6514
+    tls: {disabled: false, certPath: /c.pem, privKeyPath: /k.pem}
+    onBackpressure: drop
+  hook:
+    type: webhook
+    url: https://hook
+    authType: token
+    token: "${HOOK_TOKEN}"
+    extraHttpHeaders: [{name: X-Team, value: web}]
+    rejectUnauthorized: true
+    compress: true
+    customSourceExpression: "__httpOut"
+  lake:
+    type: s3
+    bucket: "'our-logs'"
+    region: eu-west-1
+    awsAuthenticationMethod: manual
+    awsApiKey: AKIA
+    awsSecretKey: "${AWS_SECRET}"
+    enableAssumeRole: true
+    assumeRoleArn: arn:aws:iam::1:role/logs
+    partitionExpr: ""
+    streamtags: []
+    maxFileSizeMB: 32
+  otel:
+    type: open_telemetry
+    endpoint: collector:4317
+    tls: {disabled: false}
+    metadata: [{key: authorization, value: "'Bearer abc'"}]
+routes:
+  routes:
+    - {id: all, filter: "true", output: lb, final: false}
+"#,
+    );
+    let lb = dest(&cfg, "lb");
+    assert_eq!(lb.endpoint, "idx1:9997");
+    assert!(lb.tls_enabled);
+    assert_eq!(lb.tls.ca_path, "/ca.pem");
+    assert_eq!(lb.wal_mode, "on_backpressure");
+    assert_eq!(lb.wal_max_bytes.as_u64(), 5 << 30);
+    let syslog = dest(&cfg, "sys_out");
+    assert_eq!(syslog.endpoint, "siem:6514");
+    assert!(syslog.tls_enabled);
+    assert_eq!(
+        (&*syslog.tls.cert_path, &*syslog.tls.key_path),
+        ("/c.pem", "/k.pem")
+    );
+    assert_eq!(syslog.on_backpressure, "drop");
+    let hook = dest(&cfg, "hook");
+    assert_eq!(hook.token_env, "HOOK_TOKEN");
+    assert_eq!(hook.extra_headers["X-Team"], "web");
+    let lake = dest(&cfg, "lake");
+    assert_eq!(
+        (&*lake.username, &*lake.password_env),
+        ("AKIA", "AWS_SECRET")
+    );
+    assert_eq!(lake.aws_role_arn, "arn:aws:iam::1:role/logs");
+    let otel = dest(&cfg, "otel");
+    assert_eq!(
+        (&*otel.endpoint, &*otel.token),
+        ("https://collector:4317", "abc")
+    );
+    assert!(otel.settings_in_vain().is_empty(), "{toml}");
+    assert_warns(
+        &warnings,
+        &[
+            "Cribl input 'sys': not taken over: tls, breakerRulesets",
+            "Cribl output 'lb' has several addresses",
+            "Cribl output 'lb' does not check certificates",
+            "Cribl output 'lb': not taken over: tls.servername",
+            "Cribl output 'hook': not taken over: customSourceExpression",
+        ],
+    );
+    let quiet = |id: &str| {
+        !warnings
+            .iter()
+            .any(|w| w.contains(&format!("'{id}': not taken")))
+    };
+    assert!(
+        quiet("lake") && quiet("sys_out") && quiet("otel"),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_group_is_moved_without_the_others_and_without_its_packs() {
+    let file = |path: &str, text: &str| (PathBuf::from(path), text.to_owned());
+    let routes = |output: &str| format!("routes:\n  - {{id: a, filter: 'true', output: {output}}}");
+    let outputs = "outputs:\n  hook: {type: webhook, url: 'http://a'}";
+    let one = [
+        file("c/groups/a/default/cribl/outputs.yml", outputs),
+        file(
+            "c/groups/a/default/cribl/pipelines/route.yml",
+            &routes("hook"),
+        ),
+        file(
+            "c/groups/a/default/HelloPack/package.json",
+            "{\"name\": \"HelloPack\"}",
+        ),
+        file(
+            "c/groups/a/default/HelloPack/default/pipelines/route.yml",
+            &routes("nowhere"),
+        ),
+        file(
+            "c/groups/a/local/cribl/pipelines/route.yml",
+            &routes("hook"),
+        ),
+        file("c/groups/groups.yml", "a: 1"),
+    ];
+    let report = migrate_files(MigrateSource::Cribl, &one).unwrap();
+    assert_eq!(
+        report.toml.matches("[[pipelines.routes]]").count(),
+        1,
+        "{}",
+        report.toml
+    );
+    assert_warns(
+        &report.warnings,
+        &["the Cribl pack 'HelloPack' has routes of its own"],
+    );
+    assert!(!report.toml.contains("nowhere"));
+
+    // The folder of a pack is moved by itself.
+    let pack = migrate_files(MigrateSource::Cribl, &one[2..4]).unwrap();
+    assert!(pack.toml.contains("nowhere"), "{}", pack.toml);
+
+    let two = [
+        file("groups/a/cribl/outputs.yml", outputs),
+        file("groups/b/cribl/outputs.yml", outputs),
+    ];
+    let refused = migrate_files(MigrateSource::Cribl, &two).unwrap_err();
+    assert!(refused.contains("the groups a, b"), "{refused}");
 }

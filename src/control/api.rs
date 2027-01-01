@@ -83,42 +83,64 @@ impl SavedQueryStore {
         {
             let raw = fs::read_to_string(path)
                 .map_err(|e| format!("failed reading saved queries '{}': {e}", path.display()))?;
-            let _ = mini_json::for_each_object_field(raw.as_bytes(), |k, v| {
-                if k == "queries" {
-                    let _ = mini_json::for_each_array_item(v, |item| {
-                        if loaded.len() >= MAX_SAVED_QUERIES {
-                            return;
-                        }
-                        let mut q = SavedLakeQuery {
-                            id: String::new(),
-                            name: String::new(),
-                            query: String::new(),
-                            source: String::new(),
-                            signal: "logs".to_owned(),
-                            distributed: false,
-                            created_at_ms: 0,
-                        };
-                        let _ = mini_json::for_each_object_field(item, |fk, fv| match fk {
-                            "id" => q.id = mini_json::value_as_string(fv),
-                            "name" => q.name = mini_json::value_as_string(fv),
-                            "query" => q.query = mini_json::value_as_string(fv),
-                            "source" => q.source = mini_json::value_as_string(fv),
-                            "signal" => q.signal = mini_json::value_as_string(fv),
-                            "distributed" => q.distributed = fv == b"true",
-                            "created_at_ms" => q.created_at_ms = parse_u64_slice(fv),
-                            _ => {}
-                        });
-                        if !q.id.is_empty() && !q.name.is_empty() {
-                            loaded.push(q);
-                        }
-                    });
-                }
-            });
+            loaded = Self::parse(&raw);
         }
         Ok(Self {
             persist_path,
             items: RwLock::new(loaded),
         })
+    }
+
+    fn parse(raw: &str) -> Vec<SavedLakeQuery> {
+        let mut loaded = Vec::new();
+        let _ = mini_json::for_each_object_field(raw.as_bytes(), |k, v| {
+            if k == "queries" {
+                let _ = mini_json::for_each_array_item(v, |item| {
+                    if loaded.len() >= MAX_SAVED_QUERIES {
+                        return;
+                    }
+                    let mut q = SavedLakeQuery {
+                        id: String::new(),
+                        name: String::new(),
+                        query: String::new(),
+                        source: String::new(),
+                        signal: "logs".to_owned(),
+                        distributed: false,
+                        created_at_ms: 0,
+                    };
+                    let _ = mini_json::for_each_object_field(item, |fk, fv| match fk {
+                        "id" => q.id = mini_json::value_as_string(fv),
+                        "name" => q.name = mini_json::value_as_string(fv),
+                        "query" => q.query = mini_json::value_as_string(fv),
+                        "source" => q.source = mini_json::value_as_string(fv),
+                        "signal" => q.signal = mini_json::value_as_string(fv),
+                        "distributed" => q.distributed = fv == b"true",
+                        "created_at_ms" => q.created_at_ms = parse_u64_slice(fv),
+                        _ => {}
+                    });
+                    if !q.id.is_empty() && !q.name.is_empty() {
+                        loaded.push(q);
+                    }
+                });
+            }
+        });
+        loaded
+    }
+
+    /// Take the searches of another leader, in the form of [`Self::list_json`].
+    ///
+    /// # Errors
+    /// Returns a message if they cannot be saved.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn replace(&self, raw: &str) -> Result<(), String> {
+        let items = Self::parse(raw);
+        let mut now = self
+            .items
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.persist_locked(&items)?;
+        *now = items;
+        Ok(())
     }
 
     fn format_list_json(items: &[SavedLakeQuery]) -> String {
@@ -235,9 +257,12 @@ impl SavedQueryStore {
             .items
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = guard.iter_mut().find(|existing| {
-            existing.id == saved.id || existing.name.eq_ignore_ascii_case(&saved.name)
-        }) {
+        // (two archives can each have one with the same name)
+        let is_same = |old: &SavedLakeQuery| {
+            old.id == saved.id
+                || old.source == saved.source && old.name.eq_ignore_ascii_case(&saved.name)
+        };
+        if let Some(slot) = guard.iter_mut().find(|old| is_same(old)) {
             *slot = saved.clone();
         } else {
             if guard.len() >= MAX_SAVED_QUERIES {

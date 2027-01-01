@@ -6,7 +6,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::config::ClientTlsConfig;
+use crate::config::{ClientTlsConfig, LogLevel};
+use crate::obslog::RateLimitedLog;
 use crate::sources::mini_json;
 use crate::tape::{EventTape, MAX_KEY_BYTES};
 use crate::tls::{HallowHttpClient, build_http_client};
@@ -16,6 +17,7 @@ use http::{Method, Request};
 use http_body_util::{BodyExt, Full, Limited};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -33,6 +35,7 @@ const K8S_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOUD_META_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_K8S_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CLOUD_META_BYTES: usize = 1024 * 1024;
+static PODS_LOG: RateLimitedLog = RateLimitedLog::new();
 
 const AWS_IMDS_DEFAULT_BASE: &str = "http://169.254.169.254";
 const GCP_META_DEFAULT_BASE: &str = "http://metadata.google.internal";
@@ -55,6 +58,9 @@ pub struct K8sEnrichConfig {
     pub static_pods_path: String,
     /// Optional namespace filter; empty queries `/api/v1/pods` across all namespaces.
     pub namespace: String,
+    /// Only ask for the pods of the node in the variable `NODE_NAME`. This is for Hallow on every
+    /// node with the logs of that node, where each asking for all pods is a lot for a large cluster.
+    pub own_node_only: bool,
     /// Polling interval in milliseconds (default: `15_000`).
     pub poll_interval_ms: u64,
     /// Outbound TLS / mTLS configuration for connecting to the Kubernetes API server.
@@ -70,6 +76,7 @@ impl Default for K8sEnrichConfig {
             ca_path: DEFAULT_K8S_CA_PATH.to_owned(),
             static_pods_path: String::new(),
             namespace: String::new(),
+            own_node_only: false,
             poll_interval_ms: DEFAULT_K8S_POLL_INTERVAL_MS,
             tls: ClientTlsConfig::default(),
         }
@@ -539,6 +546,27 @@ impl CloudMetadata {
     }
 }
 
+fn pods_url(cfg: &K8sEnrichConfig, node: &str) -> Result<String, String> {
+    let base = cfg.api_server.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("k8s api_server must not be empty".to_owned());
+    }
+    let pods = match cfg.namespace.trim() {
+        "" => "pods".to_owned(),
+        namespace => format!("namespaces/{namespace}/pods"),
+    };
+    // (from the memory of the API server, and not from its database)
+    let mut url = format!("{base}/api/v1/{pods}?resourceVersion=0");
+    if cfg.own_node_only {
+        if node.trim().is_empty() {
+            return Err("own_node_only needs the variable NODE_NAME".to_owned());
+        }
+        let node = crate::expr::percent_encode(node.trim());
+        let _ = write!(url, "&fieldSelector=spec.nodeName%3D{node}");
+    }
+    Ok(url)
+}
+
 /// Perform a single fetch of Kubernetes pods (from `static_pods_path` when set, else HTTP/HTTPS API).
 ///
 /// # Errors
@@ -550,16 +578,7 @@ pub async fn fetch_k8s_pods_once(cfg: &K8sEnrichConfig) -> Result<K8sPodIndex, S
         return K8sPodIndex::from_file(Path::new(static_path));
     }
 
-    let base = cfg.api_server.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err("k8s api_server must not be empty".to_owned());
-    }
-    let ns = cfg.namespace.trim();
-    let url = if ns.is_empty() {
-        format!("{base}/api/v1/pods")
-    } else {
-        format!("{base}/api/v1/namespaces/{ns}/pods")
-    };
+    let url = pods_url(cfg, &std::env::var("NODE_NAME").unwrap_or_default())?;
 
     let tls_cfg = effective_k8s_tls_config(cfg);
     let client = build_http_client(&tls_cfg, false)
@@ -691,8 +710,13 @@ pub fn spawn_k8s_pod_poller(
                     if *shutdown_rx.borrow() || tx.is_closed() {
                         break;
                     }
-                    if let Ok(next) = fetch_k8s_pods_once(&cfg).await {
-                        let _ = tx.send(Arc::new(next));
+                    match fetch_k8s_pods_once(&cfg).await {
+                        Ok(next) => {
+                            let _ = tx.send(Arc::new(next));
+                        }
+                        Err(error) => {
+                            PODS_LOG.emit(LogLevel::Warn, "k8s_pods_not_read", &[("error", &error)]);
+                        }
                     }
                 }
                 changed = shutdown_rx.changed() => {
@@ -1209,6 +1233,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn k8s_http_fetch_and_poller_update_snapshot() {
         let dir = std::env::temp_dir().join(format!("hallow-k8s-http-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -1279,6 +1304,17 @@ mod tests {
             poll_interval_ms: 25,
             ..K8sEnrichConfig::default()
         };
+        assert_eq!(
+            pods_url(&all_cfg, "").unwrap(),
+            format!("{base_url}/api/v1/pods?resourceVersion=0")
+        );
+        let own = K8sEnrichConfig {
+            own_node_only: true,
+            ..all_cfg.clone()
+        };
+        let url = pods_url(&own, "node-1").unwrap();
+        assert!(url.ends_with("&fieldSelector=spec.nodeName%3Dnode-1"));
+        assert!(pods_url(&own, " ").is_err());
         let all_idx = fetch_k8s_pods_once(&all_cfg).await.unwrap();
         assert!(all_idx.lookup_by_pod_name("all-pod").is_some());
 

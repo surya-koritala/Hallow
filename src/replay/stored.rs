@@ -7,8 +7,8 @@ use super::{
 };
 use crate::cold::{Arrived, build_object_store};
 use crate::config::{ColdTapConfig, HumanDuration};
-use crate::destinations::router::{Gets, count_otlp_batch_events};
-use crate::destinations::{DestSignal, DestinationRouter};
+use crate::destinations::DestinationRouter;
+use crate::destinations::router::Gets;
 use crate::expr::percent_encode;
 use crate::logs::{EmittedLog, LogBatchFramer};
 use crate::patterns::AlwaysSent;
@@ -17,7 +17,7 @@ use bytes::Bytes;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -130,8 +130,11 @@ pub(crate) struct RuledLogs {
 /// again gets what is new since then and nothing twice.
 #[derive(Debug, Default)]
 pub struct StoredSender {
-    sent: tokio::sync::Mutex<BTreeMap<String, BTreeSet<ObjPath>>>,
+    /// How many logs of a file are done for each subject, [`ALL`] when it was sent to its end.
+    sent: tokio::sync::Mutex<BTreeMap<String, BTreeMap<ObjPath, usize>>>,
 }
+
+const ALL: usize = usize::MAX;
 
 impl StoredSender {
     const MAX_SUBJECTS: usize = 256;
@@ -177,7 +180,7 @@ impl StoredSender {
             is_recent && file.filename().is_some_and(|name| tap.wrote(name))
         });
         files.sort_by_cached_key(|file| Reverse((written_ns(file.as_ref()), file.clone())));
-        sent.retain(|file| files.contains(file));
+        sent.retain(|file, _| files.contains(file));
 
         let mut sending = Sending {
             router,
@@ -185,10 +188,13 @@ impl StoredSender {
             ask,
             always: AlwaysSent::new(logs),
             arrived: None,
+            done: 0,
+            at: 0,
             report: StoredReport::default(),
         };
         for file in files {
-            if sent.contains(&file) && !ask.all {
+            let done = sent.get(&file).copied().unwrap_or_default();
+            if done == ALL && !ask.all {
                 continue;
             }
             if sending.report.sent >= ask.limit {
@@ -201,14 +207,21 @@ impl StoredSender {
             };
             sending.arrived = Arrived::read(&raw);
             let batches = extract_parquet_log_batches(raw, &filter, BATCH, &mut scan);
-            sent.insert(file);
-            for (logs, _) in batches {
+            sending.done = if ask.all { 0 } else { done };
+            sending.at = 0;
+            let mut is_all = true;
+            'file: for (logs, _) in batches {
                 for made in rules(&logs) {
                     if !sending.send(&made).await {
-                        sending.report.unreadable = scan.failures;
-                        return Ok(sending.report);
+                        is_all = false;
+                        break 'file;
                     }
                 }
+            }
+            // (the next time goes on where this one had to stop)
+            sent.insert(file, if is_all { ALL } else { done.max(sending.done) });
+            if !is_all {
+                break;
             }
         }
         sending.report.unreadable = scan.failures;
@@ -227,6 +240,9 @@ struct Sending<'a> {
     always: AlwaysSent,
     /// Where the logs of this file went, if it says so.
     arrived: Option<Arrived>,
+    /// How many logs of this file need nothing more, and how many were looked at.
+    done: usize,
+    at: usize,
     report: StoredReport,
 }
 
@@ -251,17 +267,20 @@ impl Sending<'_> {
     async fn send(&mut self, made: &RuledLogs) -> bool {
         for (service, part) in self.router.parts(&made.logs) {
             let got = self.got(service, &made.outputs);
-            if got == Gets::All {
-                self.report.already_sent += count_otlp_batch_events(DestSignal::Logs, &part);
-                continue;
-            }
             let room = self.ask.limit.saturating_sub(self.report.sent);
             let (mut count, mut framer) = (0, LogBatchFramer::new(usize::MAX));
             let _ = scan_export_logs_request(&part, |log: LogRecordView<'_>| {
-                if got == Gets::New && self.always.has(&log) {
+                if self.report.limit_reached {
+                    return;
+                }
+                self.at += 1;
+                if self.at <= self.done {
+                    // (an earlier time sent it, or saw that it need not)
+                } else if got == Gets::All || (got == Gets::New && self.always.has(&log)) {
                     self.report.already_sent += 1;
                 } else if count >= room {
                     self.report.limit_reached = true;
+                    self.at -= 1;
                 } else {
                     count += 1;
                     framer.push(&EmittedLog {
@@ -272,15 +291,18 @@ impl Sending<'_> {
                     });
                 }
             });
-            let Some((logs, _)) = framer.take_batch() else {
-                continue;
-            };
-            let sent = self.router.send_logs_to(self.to, &logs);
-            if !matches!(tokio::time::timeout(MAX_WAIT, sent).await, Ok(true)) {
-                self.report.failed += count;
+            if let Some((logs, _)) = framer.take_batch() {
+                let sent = self.router.send_logs_to(self.to, &logs);
+                if !matches!(tokio::time::timeout(MAX_WAIT, sent).await, Ok(true)) {
+                    self.report.failed += count;
+                    return false;
+                }
+                self.report.sent += count;
+            }
+            self.done = self.done.max(self.at);
+            if self.report.limit_reached {
                 return false;
             }
-            self.report.sent += count;
         }
         true
     }

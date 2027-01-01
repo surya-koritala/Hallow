@@ -637,6 +637,9 @@ pub(super) fn parts_in(fields: &[String], texts: &[&str]) -> Vec<MigratedStep> {
 /// `x` of `string!(x)`, `to_string(x)` and `x ?? "other"`.
 fn plain_text(value: &str) -> &str {
     let value = value.trim();
+    if let Some(inner) = strip_outer_parens(value) {
+        return plain_text(inner);
+    }
     if let Some((first, "??", _)) = split_vrl_binary(value) {
         return plain_text(first);
     }
@@ -820,7 +823,7 @@ fn plain_rule(vrl: &str, depth: usize) -> Option<String> {
         "exists" => Some(format!("exists({})", field(0)?)),
         // (true for a field that is not there and for one that is null)
         "is_null" => Some(format!("{} == null", field(0)?)),
-        "is_json" => Some(format!("{} starts_with \"{{\"", field(0)?)),
+        "is_json" => Some(format!("json_type({}) != \"invalid\"", field(0)?)),
         "is_nullish" | "is_empty" => {
             let field = field(0)?;
             Some(format!("(!exists({field}) || {field} == \"\")"))
@@ -879,6 +882,34 @@ fn regex_literal(vrl: &str) -> Option<String> {
     Some(pattern.replace("\\'", "'"))
 }
 
+/// What stands after the `??` of `string(.level) ?? "info"`.
+fn other_value(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let value = strip_outer_parens(value).unwrap_or(value);
+    if let Some((_, "??", other)) = split_vrl_binary(value) {
+        return Some(other.trim());
+    }
+    let inner = call_of(value, "string").or_else(|| call_of(value, "to_string"));
+    inner.and_then(other_value)
+}
+
+/// Whether two values that are known fit together.
+fn fits(left: &str, op: &str, right: &str) -> Option<bool> {
+    let order = match (left.parse::<f64>(), right.parse::<f64>()) {
+        (Ok(left), Ok(right)) => left.partial_cmp(&right)?,
+        _ => literal(left)?.cmp(&literal(right)?),
+    };
+    Some(match op {
+        "==" => order.is_eq(),
+        "!=" => order.is_ne(),
+        ">" => order.is_gt(),
+        "<" => order.is_lt(),
+        ">=" => order.is_ge(),
+        "<=" => order.is_le(),
+        _ => return None,
+    })
+}
+
 fn compare(left: &str, op: &str, right: &str) -> Option<String> {
     let (left, right) = (left.trim(), right.trim());
     let is_value = |text: &str| {
@@ -916,6 +947,12 @@ fn compare(left: &str, op: &str, right: &str) -> Option<String> {
         .iter()
         .find_map(|name| call_of(left, name))
         .unwrap_or(left);
+    // (a log without the field has the other value, and with that it may fit)
+    if let Some(other) = other_value(left)
+        && fits(other, op, right) != Some(op == "!=")
+    {
+        return None;
+    }
     let field = clean_vrl_path(plain_text(left))?;
     let facility = literal(right).filter(|_| field == "syslog.facility");
     if let Some(number) = facility.and_then(|name| FACILITIES.iter().position(|f| *f == name)) {
@@ -987,7 +1024,13 @@ fn translate_vrl_expr(raw: &str, depth: usize) -> Option<String> {
     }
     if let Some(inner) = strip_outer_parens(s) {
         let translated = translate_vrl_expr(inner, depth + 1)?;
-        return Some(format!("({translated})"));
+        // (a condition cannot start with a call in brackets)
+        let is_call = split_vrl_call(&translated).is_some();
+        return Some(if is_call {
+            translated
+        } else {
+            format!("({translated})")
+        });
     }
     if s.starts_with("if")
         && s.as_bytes()
@@ -1124,7 +1167,22 @@ fn translate_vrl_call(fn_name: &str, arg_str: &str, depth: usize) -> Option<Stri
         return Some(format!("{target_fn}({a0}, {a1}, {a2})"));
     }
     if fn_name == "now" {
-        return raw_args.is_empty().then(|| "now_ms()".to_owned());
+        // (a time is a text like 2026-12-01T08:00:00Z when it is sent)
+        return raw_args
+            .is_empty()
+            .then(|| "format_epoch_iso(now_ms())".to_owned());
+    }
+    if fn_name == "encode_json" {
+        // (of a field that is no text, Hallow would put the JSON into quotes)
+        let arg = raw_args.first()?.trim();
+        let is_text = ["string", "to_string", "downcase", "upcase"]
+            .iter()
+            .any(|name| call_of(arg, name).is_some())
+            || matches!(arg, ".message" | "body" | ".body")
+            || literal(arg).is_some();
+        if raw_args.len() != 1 || !is_text {
+            return None;
+        }
     }
     let mapped = match fn_name {
         "downcase" => "lower",
@@ -1401,8 +1459,8 @@ pub(super) fn split_top_level_commas(s: &str) -> Vec<String> {
             b'"' if !in_single => in_double = !in_double,
             b'(' if !in_single && !in_double => paren += 1,
             b')' if !in_single && !in_double => paren = paren.saturating_sub(1),
-            b'{' if !in_single && !in_double => brace += 1,
-            b'}' if !in_single && !in_double => brace = brace.saturating_sub(1),
+            b'{' | b'[' if !in_single && !in_double => brace += 1,
+            b'}' | b']' if !in_single && !in_double => brace = brace.saturating_sub(1),
             b',' if !in_single && !in_double && paren == 0 && brace == 0 => {
                 out.push(trimmed[start..i].trim().to_owned());
                 start = i + 1;
