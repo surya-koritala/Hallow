@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="https://github.com/surya-koritala/Hallow/actions/workflows/ci.yml"><img src="https://github.com/surya-koritala/Hallow/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.31.0-ffc42e.svg" alt="Release v0.31.0" /></a>
+  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.31.1-ffc42e.svg" alt="Release v0.31.1" /></a>
   <a href="LICENSING.md"><img src="https://img.shields.io/badge/license-AGPL_v3-111111.svg" alt="License: AGPL v3" /></a>
 </p>
 
@@ -183,11 +183,11 @@ hallow run --config hallow.toml
 
 ```bash
 docker run -v "$PWD/hallow.toml:/etc/hallow.toml" -p 5140:5140/tcp \
-  ghcr.io/surya-koritala/hallow:0.31.0 run --config /etc/hallow.toml
+  ghcr.io/surya-koritala/hallow:0.31.1 run --config /etc/hallow.toml
 ```
 
 ```bash
-helm install hallow oci://ghcr.io/surya-koritala/charts/hallow --version 0.31.0
+helm install hallow oci://ghcr.io/surya-koritala/charts/hallow --version 0.31.1
 ```
 
 </details>
