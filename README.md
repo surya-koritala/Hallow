@@ -198,6 +198,8 @@ helm install hallow oci://ghcr.io/surya-koritala/charts/hallow --version 0.30.0
 
 **Logs go to** Splunk, Datadog, Elasticsearch, OpenSearch, Microsoft Sentinel, Grafana Loki, ClickHouse, Snowflake, BigQuery, Databricks, Amazon S3, Google SecOps, SentinelOne, Sumo Logic, Azure Monitor, Kafka, Postgres, Slack, PagerDuty, any webhook and more.
 
+**It reads** JSON, key=value, CSV, syslog, CEF, LEEF and XML, and takes the time, level and fields out of 240 types of logs, such as nginx and Cisco firewalls. A log that it does not know goes through as it came.
+
 [See every connection](https://hallow.to/connections/)
 
 ## Guides
