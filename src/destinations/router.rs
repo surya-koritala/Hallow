@@ -3157,20 +3157,25 @@ impl Iterator for Parts<'_> {
 }
 
 /// Sends what is in the disk buffer of a destination, while new batches go on coming in.
-struct Drain<'a> {
-    dest: &'a DestRuntime,
+struct Drain {
+    runtimes: Arc<[DestRuntime]>,
+    idx: usize,
     /// Shared with the batches that do not go through the disk.
-    requests: &'a Semaphore,
-    dlq_seq: &'a AtomicU64,
+    requests: Arc<Semaphore>,
+    dlq_seq: Arc<AtomicU64>,
     shutdown_rx: watch::Receiver<bool>,
     /// The destination did not take something.
     is_blocked: AtomicBool,
 }
 
-impl Drain<'_> {
+impl Drain {
+    fn dest(&self) -> &DestRuntime {
+        &self.runtimes[self.idx]
+    }
+
     /// Send all there is, the oldest first. Returns `false` if the destination does not take it now.
-    async fn run(&self) -> bool {
-        let dest = self.dest;
+    async fn run(self: &Arc<Self>) -> bool {
+        let dest = self.dest();
         let Some(buffer) = &dest.wal else {
             return true;
         };
@@ -3197,7 +3202,7 @@ impl Drain<'_> {
                 if let Some((id, parts)) = &mut parts
                     && let Some(part) = parts.next()
                 {
-                    sending.push(self.send_part(*id, part));
+                    sending.push(self.start_part(*id, part));
                     continue;
                 }
                 // A little waits for more while others are on their way.
@@ -3239,10 +3244,10 @@ impl Drain<'_> {
     }
 
     fn requests_at_once(&self) -> usize {
-        if self.dest.cfg.wal_drain_max_bps > 0 {
+        if self.dest().cfg.wal_drain_max_bps > 0 {
             1
         } else {
-            self.dest.requests.at_once()
+            self.dest().requests.at_once()
         }
     }
 
@@ -3255,7 +3260,7 @@ impl Drain<'_> {
     }
 
     async fn take_next(&self, buffer: &Arc<DiskBuffer>) -> Option<Taken> {
-        let dest = self.dest;
+        let dest = self.dest();
         match buffer.take().await {
             Ok(taken) => {
                 let taken = taken?;
@@ -3280,7 +3285,7 @@ impl Drain<'_> {
     /// Whether the next request may go out, as soon as the pace allows it.
     async fn may_send(&self) -> bool {
         let pacer = self
-            .dest
+            .dest()
             .pacer
             .lock()
             .map_or_else(|e| *e.into_inner(), |p| *p);
@@ -3289,7 +3294,7 @@ impl Drain<'_> {
     }
 
     fn note_failure(&self, signal: DestSignal, err: &DeliverError, took_some: bool) {
-        let dest = self.dest;
+        let dest = self.dest();
         dest.metrics.note_failure(&err.reason);
         match err.class {
             HttpFailureClass::Auth => emit_auth_error_alert(dest, signal, &err.reason, true),
@@ -3305,16 +3310,34 @@ impl Drain<'_> {
         }
     }
 
-    /// Returns the frames of segment `id` that need not be sent again.
-    async fn send_part(&self, id: u64, part: Part) -> (u64, Vec<usize>) {
-        let Ok(_permit) = self.requests.acquire().await else {
-            return (id, Vec::new());
-        };
-        (id, self.deliver(part).await)
+    /// Send `part` in a task of its own, so that more than one core can pack what goes out. Returns
+    /// the frames of segment `id` that need not be sent again.
+    fn start_part(
+        self: &Arc<Self>,
+        id: u64,
+        part: Part,
+    ) -> impl Future<Output = (u64, Vec<usize>)> + use<> {
+        let drain = Arc::clone(self);
+        let task = tokio::spawn({
+            let drain = Arc::clone(self);
+            async move {
+                let Ok(_permit) = drain.requests.acquire().await else {
+                    return Vec::new();
+                };
+                drain.deliver(part).await
+            }
+        });
+        async move {
+            let arrived = task.await.unwrap_or_else(|_| {
+                drain.block();
+                Vec::new()
+            });
+            (id, arrived)
+        }
     }
 
     async fn deliver(&self, part: Part) -> Vec<usize> {
-        let dest = self.dest;
+        let dest = self.dest();
         let Part {
             signal,
             items,
@@ -3341,7 +3364,7 @@ impl Drain<'_> {
             let raw_bytes: usize = batch_items.iter().map(|b| b.payload.byte_len()).sum();
             let send_started = Instant::now();
             let (sent, mut result) = deliver_batch_items(dest, signal, &batch_items).await;
-            sent.settle(dest, signal, self.dlq_seq).await;
+            sent.settle(dest, signal, &self.dlq_seq).await;
             took_some |= !sent.is_none();
             taken |= !sent.is_none();
             if let Err(err) = &mut result {
@@ -3385,7 +3408,7 @@ impl Drain<'_> {
                     took_some = true;
                     for (_, item) in &chunk {
                         let (uid, payload) = (item.batch_uid, &item.payload);
-                        let (reason, seq) = (&err.reason, self.dlq_seq);
+                        let (reason, seq) = (&err.reason, &*self.dlq_seq);
                         route_permanent_rejection(dest, signal, uid, reason, payload, seq).await;
                     }
                 }
@@ -3423,18 +3446,15 @@ fn spawn_drain(
     dlq_seq: &Arc<AtomicU64>,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> JoinHandle<bool> {
-    let (requests, runtimes) = (Arc::clone(requests), Arc::clone(runtimes));
-    let (dlq_seq, shutdown_rx) = (Arc::clone(dlq_seq), shutdown_rx.clone());
-    tokio::spawn(async move {
-        let drain = Drain {
-            dest: &runtimes[idx],
-            requests: &requests,
-            dlq_seq: &dlq_seq,
-            shutdown_rx,
-            is_blocked: AtomicBool::new(false),
-        };
-        drain.run().await
-    })
+    let drain = Arc::new(Drain {
+        runtimes: Arc::clone(runtimes),
+        idx,
+        requests: Arc::clone(requests),
+        dlq_seq: Arc::clone(dlq_seq),
+        shutdown_rx: shutdown_rx.clone(),
+        is_blocked: AtomicBool::new(false),
+    });
+    tokio::spawn(async move { drain.run().await })
 }
 
 /// Waits forever if there is none.
