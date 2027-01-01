@@ -2,8 +2,8 @@ apiVersion: v2
 name: hallow
 description: Ultra-fast router and collector for logs, metrics, traces and security. Cuts log bills by up to 96.6%.
 type: application
-version: 0.31.0
-appVersion: "0.31.0"
+version: 0.31.1
+appVersion: "0.31.1"
 home: https://github.com/surya-koritala/Hallow
 sources:
   - https://github.com/surya-koritala/Hallow

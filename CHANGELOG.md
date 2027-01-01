@@ -2,7 +2,7 @@
 
 All notable changes to **Hallow** are documented in this file.
 
-## [Unreleased]
+## [0.31.1] - 2027-01-01
 > **Action required if people or programs sign in with a token of your own sign-in service (JWT):** A token needs an end (`exp`) now, and its role has to be one that Hallow knows. One without is refused.
 >
 > **Look at your filters if they compare a number with `==` or `!=`:** `status == "500"`, `status == 500` and `status == 500.0` now mean the same, whether the log has a number or a text. Before, a rule such as `status != "500"` was true for the number 500.
