@@ -152,7 +152,7 @@ pub(super) fn parse_bsd_syslog_ms(s: &str, received_ms: i64) -> Option<i64> {
     if b.len() < 15 || b[3] != b' ' || b[6] != b' ' || b[9] != b':' || b[12] != b':' {
         return None;
     }
-    let month = match s[..3].to_ascii_lowercase().as_str() {
+    let month = match s.get(..3)?.to_ascii_lowercase().as_str() {
         "jan" => 1,
         "feb" => 2,
         "mar" => 3,
@@ -167,10 +167,10 @@ pub(super) fn parse_bsd_syslog_ms(s: &str, received_ms: i64) -> Option<i64> {
         "dec" => 12,
         _ => return None,
     };
-    let day = s[4..6].trim().parse::<u32>().ok()?;
-    let hour = s[7..9].parse::<u32>().ok()?;
-    let minute = s[10..12].parse::<u32>().ok()?;
-    let second = s[13..15].parse::<u32>().ok()?;
+    // (a letter of more than one byte may be where a digit should)
+    let number = |at: std::ops::Range<usize>| s.get(at)?.trim().parse::<u32>().ok();
+    let (day, hour) = (number(4..6)?, number(7..9)?);
+    let (minute, second) = (number(10..12)?, number(13..15)?);
     resolve_yearless_date_ms(month, day, hour, minute, second, 0, 0, received_ms)
 }
 
@@ -574,5 +574,38 @@ pub(super) fn value_as_template_str(v: &Value) -> Option<String> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_date_without_a_year_is_near_the_time_the_log_came() {
+        const JAN_2_2026: i64 = 1_767_312_000_000;
+        const DAY: i64 = 86_400_000;
+        let of = |text: &str| parse_bsd_syslog_ms(text, JAN_2_2026).map(|ms| ms - JAN_2_2026);
+        assert_eq!(of("Jan  1 00:00:00"), Some(-DAY));
+        assert_eq!(of("jan 02 10:20:30 host"), Some(37_230_000));
+        assert_eq!(of("Dec 31 00:00:00"), Some(-2 * DAY));
+        let months = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        for month in months {
+            assert!(of(&format!("{month} 15 00:00:00")).is_some(), "{month}");
+        }
+        for wrong in [
+            "",
+            "Jan  1",
+            "Foo  1 00:00:00",
+            "Jan xx 00:00:00",
+            "Jan  1 00-00-00",
+            "Jan 01 10:00:€",
+            "€ 01 10:00:000",
+            "Jan € 0:00:00 0",
+        ] {
+            assert_eq!(of(wrong), None, "{wrong}");
+        }
     }
 }

@@ -14,7 +14,6 @@ import {
   whichLogs,
   whichText,
   withEntry,
-  withLogTypes,
   withWhich,
   type Which,
 } from '../src/connections.ts';
@@ -128,14 +127,6 @@ test('stop and start', () => {
 });
 
 const at = (config_toml: string): Settings => ({ ...from, config_toml });
-
-test('log types on and off', () => {
-  const turn = (text: string, on: boolean) => withLogTypes(at(text), on).config_toml!;
-  assert.equal(turn('', true).trim(), '[log_types]\nenabled = true');
-  const own = '# Web team\n[log_types]\nenabled = true # since May\nallow = ["nginx"]\n';
-  assert.equal(turn(own, true), own);
-  assert.equal(turn(own, false), own.replace('true', 'false'));
-});
 
 const ALL: Which = { only: 'all', names: '', onlyNew: false };
 const which = (only: Which['only'], names: string): Which => ({ ...ALL, only, names });

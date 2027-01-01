@@ -769,7 +769,7 @@ fn sink(id: &str, opts: &Opts<'_>, names: &Names, ir: &mut MigratedConfig) {
     let kind = opts.text("type").unwrap_or_default().to_ascii_lowercase();
     if matches!(kind.as_str(), "console" | "blackhole") {
         ir.warnings.push(format!(
-            "vector sink '{id}' (type='{kind}') is left out; Hallow shows logs on the page Live Logs"
+            "vector sink '{id}' (type='{kind}') is left out; Hallow shows live logs on the page Logs"
         ));
         return;
     }

@@ -388,6 +388,7 @@ fn ocsf_can_be_left_out() {
     let types = |ocsf| {
         let cfg = LogTypesConfig {
             enabled: true,
+            only_sure: false,
             ocsf,
             ..LogTypesConfig::default()
         };
@@ -552,6 +553,7 @@ fn config_disabled_by_default_and_allow_list() {
 
     let allow_cfg = LogTypesConfig {
         enabled: true,
+        only_sure: false,
         allow: vec!["nginx".to_owned()],
         ..LogTypesConfig::default()
     };
@@ -562,6 +564,7 @@ fn config_disabled_by_default_and_allow_list() {
     // Full built-in registry with empty allow list compiles cleanly and recognizes logs.
     let all_cfg = LogTypesConfig {
         enabled: true,
+        only_sure: false,
         ..LogTypesConfig::default()
     };
     let reg_all = LogTypeRegistry::compile(&all_cfg).unwrap();

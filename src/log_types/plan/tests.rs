@@ -283,6 +283,7 @@ fn run_pair(
 fn all_fixtures_and_builtins_match_reference_three_times() {
     let reg = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         ..Default::default()
     })
     .unwrap();
@@ -335,6 +336,7 @@ fn all_fixtures_and_builtins_match_reference_three_times() {
 fn changed_values_and_edge_cases_match_reference() {
     let reg = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         allow: vec!["fortinet-fortigate".to_owned(), "suricata".to_owned()],
         ..Default::default()
     })
@@ -507,6 +509,7 @@ fn changed_values_and_edge_cases_match_reference() {
 fn fortigate_traffic_and_suricata_flow_use_plan_on_second_call() {
     let reg = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         allow: vec!["fortinet-fortigate".to_owned(), "suricata".to_owned()],
         ..Default::default()
     })
@@ -1353,6 +1356,7 @@ fn twenty_thousand_mutated_logs_match_reference() {
 
     let reg = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         allow: loaded_ids.clone(),
         replace_body: false,
         ..Default::default()
@@ -1360,6 +1364,7 @@ fn twenty_thousand_mutated_logs_match_reference() {
     .unwrap();
     let reg_replace = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         allow: loaded_ids,
         replace_body: true,
         ..Default::default()
@@ -1500,6 +1505,7 @@ fn kv_bitmask_scanner_matches_reference() {
     // 1. All built-in log type fixtures that have a KV rule (and assert FortiGate stays on fast path).
     let reg = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         ..Default::default()
     })
     .unwrap();
@@ -1756,6 +1762,7 @@ fn json_bitmask_scanner_and_plan_prediction_match_reference() {
     // 4. Verify predicted-plan hits and misses on FortiGate KV and Suricata JSON.
     let reg = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         allow: vec!["fortinet-fortigate".to_owned(), "suricata".to_owned()],
         ..Default::default()
     })
@@ -1835,6 +1842,7 @@ fn positional_patterns_and_plans_match_reference() {
 
     let reg = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         allow: vec!["iis".to_owned(), "nginx".to_owned(), "apache".to_owned()],
         ..Default::default()
     })
@@ -2019,6 +2027,7 @@ fn positional_patterns_and_plans_match_reference() {
     //    whose only plain-text literal (`HTTP/`) is generic and intentionally never auto-detected.
     let reg_apache = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         allow: vec!["apache".to_owned()],
         ..Default::default()
     })
@@ -2124,6 +2133,7 @@ fn structure_signature_predicts_interleaved_suricata_and_fortigate_layouts() {
     let dir = Path::new("tests/fixtures/log_types");
     let reg = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         allow: vec!["fortinet-fortigate".to_owned(), "suricata".to_owned()],
         ..Default::default()
     })
@@ -2454,6 +2464,7 @@ fn block_copy_phase2_matches_reference_across_batch_and_collisions() {
     let dir = Path::new("tests/fixtures/log_types");
     let reg = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         allow: vec![
             "fortinet-fortigate".to_owned(),
             "suricata".to_owned(),
@@ -2553,6 +2564,7 @@ fn reused_cache_resets_when_registry_settings_change() {
 
     let reg_both_ocsf = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         allow: vec!["fortinet-fortigate".to_owned(), "suricata".to_owned()],
         ocsf: true,
         ..Default::default()
@@ -2560,6 +2572,7 @@ fn reused_cache_resets_when_registry_settings_change() {
     .unwrap();
     let reg_suri_no_ocsf = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
+        only_sure: false,
         allow: vec!["suricata".to_owned()],
         ocsf: false,
         ..Default::default()
@@ -2658,11 +2671,27 @@ fn reused_cache_resets_when_registry_settings_change() {
         );
     }
     assert!(matches!(
-        reg_suri_no_ocsf.eval_direct(b"", fg.as_bytes(), None, &[], RECV_MS, &mut direct_cache),
+        reg_suri_no_ocsf.eval_direct(
+            b"",
+            fg.as_bytes(),
+            None,
+            None,
+            &[],
+            RECV_MS,
+            &mut direct_cache
+        ),
         DirectEval::NotMatched
     ));
     assert!(matches!(
-        reg_suri_no_ocsf.eval_direct(b"", suri.as_bytes(), None, &[], RECV_MS, &mut direct_cache),
+        reg_suri_no_ocsf.eval_direct(
+            b"",
+            suri.as_bytes(),
+            None,
+            None,
+            &[],
+            RECV_MS,
+            &mut direct_cache
+        ),
         DirectEval::Fallback
     ));
     let before = reg_both_ocsf.stats_snapshot();

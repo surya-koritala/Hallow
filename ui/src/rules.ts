@@ -318,7 +318,7 @@ export const STEP_TYPES: readonly StepType[] = [
     ],
   }),
   ...inGroup('Protect', {
-    redact_pii: ['Hide personal data', [], 'Hides everything switched on under Everywhere.'],
+    redact_pii: ['Hide personal data', [], 'Hides everything switched on in Settings under Personal data.'],
     normalize_schema: [
       'Convert to a security format',
       [
@@ -544,4 +544,312 @@ export function writeModel(m: VisualModel): TomlTable {
     if (Object.keys(next[key]).length === 0 && !(key in m.all)) delete next[key];
   }
   return next;
+}
+
+// ============================================================================
+// Pure helpers for the Rules screen
+// ============================================================================
+
+/** The list with the entry at `index` one place further up or down. */
+export function moved<T>(list: readonly T[], index: number, by: -1 | 1): T[] {
+  return movedTo(list, index, index + by);
+}
+
+/** The list with the entry at `from` placed at `to`. */
+export function movedTo<T>(list: readonly T[], from: number, to: number): T[] {
+  if (from === to || from < 0 || from >= list.length || to < 0 || to >= list.length) {
+    return [...list];
+  }
+  const next = [...list];
+  next.splice(to, 0, ...next.splice(from, 1));
+  return next;
+}
+
+/** Outputs that the connections ask for, and the one that drops a log. */
+export function outputNames(all: TomlTable): string[] {
+  const to = isTable(all.destinations) ? tablesIn(all.destinations.routes) : [];
+  const asked = to
+    .map((r) => r.match_output)
+    .filter((o): o is string => typeof o === 'string' && o !== '');
+  return [...new Set(['default', 'null', ...asked])];
+}
+
+const listValue = (v: TomlValue | undefined): string[] =>
+  Array.isArray(v) ? v.map(String).filter((s) => s !== '') : [];
+
+const lowerStart = (text: string): string =>
+  /^[A-Z][a-z]/.test(text) && !/^(Kubernetes|Redis|Avro)\b/.test(text)
+    ? text.charAt(0).toLowerCase() + text.slice(1)
+    : text;
+
+/** What one step does, in a few plain words. */
+export function describeStep(step: StepModel): string {
+  const v = step.values;
+  switch (step.type) {
+    case 'drop_event':
+      return 'Drop';
+    case 'sample': {
+      const rate = Number(v.rate);
+      return Number.isFinite(rate) && rate >= 1 ? `Keep 1 of ${Math.round(rate)}` : 'Keep 1 in N';
+    }
+    case 'suppress':
+      return 'Drop repeats';
+    case 'filter':
+      return v.drop_on_false === true ? 'Keep if matching' : 'Stop if not matching';
+    case 'when':
+      if (step.steps.length === 1 && step.otherwise.length === 0) return describeStep(step.steps[0]);
+      return 'Only for some logs';
+    case 'drop_fields': {
+      const fields = listValue(v.fields);
+      if (fields.length === 1) return `Drop ${fields[0]}`;
+      return fields.length > 1 ? `Drop ${fields.length} fields` : 'Drop fields';
+    }
+    case 'keep_fields': {
+      const fields = listValue(v.fields);
+      if (fields.length === 1) return `Keep only ${fields[0]}`;
+      return fields.length > 1 ? `Keep ${fields.length} fields` : 'Keep fields';
+    }
+    case 'rename':
+      return v.from ? `Rename ${String(v.from)}` : 'Rename field';
+    case 'copy_field':
+      return v.from ? `Copy ${String(v.from)}` : 'Copy field';
+    case 'set':
+      return v.field ? `Set ${String(v.field)}` : 'Set field';
+    case 'eval':
+      return v.field ? `Compute ${String(v.field)}` : 'Compute field';
+    case 'truncate':
+      return v.field ? `Shorten ${String(v.field)}` : 'Shorten field';
+    case 'unwind':
+      return v.field ? `Split ${String(v.field)}` : 'Split list';
+    case 'flatten':
+      return 'Flatten fields';
+    case 'unflatten':
+      return 'Unflatten fields';
+    case 'redact_pii':
+      return 'Hide personal data';
+    case 'normalize_schema':
+      return v.schema ? `Convert to ${String(v.schema).toUpperCase()}` : 'Convert format';
+    case 'aggregate_metric':
+      return v.metric_name ? `Count ${String(v.metric_name)}` : 'Count as metric';
+    case 'window_aggregate':
+      return 'Summarise over time';
+    case 'correlate':
+      return 'Join related logs';
+    default:
+      return stepType(step.type)?.label ?? step.type;
+  }
+}
+
+/** What a rule does, in a few plain words for the list row. */
+export function describeRule(route: RouteModel, pipeline: PipelineModel | undefined): string {
+  const dropsByOutput = route.output === 'null';
+  if (!pipeline) return dropsByOutput ? 'Drop' : 'Missing steps';
+  const parts: string[] = [];
+  for (const step of pipeline.steps) {
+    const label = describeStep(step);
+    if (!parts.includes(label)) parts.push(label);
+  }
+  if (dropsByOutput && !parts.includes('Drop')) parts.push('Drop');
+  if (parts.length === 0) {
+    return route.output && route.output !== 'default' ? `Send to ${route.output}` : 'Pass through';
+  }
+  if (parts.length === 1) return parts[0];
+  if (parts.length === 2) return `${parts[0]}, ${lowerStart(parts[1])}`;
+  return `${parts[0]}, +${parts.length - 1} more`;
+}
+
+function uniqueName(taken: Set<string>, base: string, startNumbered: boolean): string {
+  if (!startNumbered && !taken.has(base)) return base;
+  let n = startNumbered ? 1 : 2;
+  while (taken.has(`${base}-${n}`)) n += 1;
+  return `${base}-${n}`;
+}
+
+/** Adds a new rule with its own pipeline and switches rules on. */
+export function addRule(model: VisualModel): { model: VisualModel; routeId: number } {
+  const taken = new Set([
+    ...model.routes.map((r) => r.name),
+    ...model.pipelines.map((p) => p.name),
+  ]);
+  const name = uniqueName(taken, 'rule', true);
+  const pipeline: PipelineModel = {
+    id: newId(),
+    name,
+    steps: [newStep('drop_fields')],
+  };
+  const route: RouteModel = {
+    id: newId(),
+    name,
+    filter: 'true',
+    pipeline: name,
+    output: 'default',
+    then: 'stop',
+  };
+  return {
+    routeId: route.id,
+    model: {
+      ...model,
+      pipelinesEnabled: true,
+      routes: [...model.routes, route],
+      pipelines: [...model.pipelines, pipeline],
+    },
+  };
+}
+
+/** Removes a rule, and removes its pipeline too when no other rule uses it. */
+export function removeRule(model: VisualModel, routeId: number): VisualModel {
+  const target = model.routes.find((r) => r.id === routeId);
+  if (!target) return model;
+  const routes = model.routes.filter((r) => r.id !== routeId);
+  const stillUsed = routes.some((r) => r.pipeline === target.pipeline);
+  const pipelines = stillUsed
+    ? model.pipelines
+    : model.pipelines.filter((p) => p.name !== target.pipeline);
+  return { ...model, routes, pipelines };
+}
+
+function cloneStep(step: StepModel): StepModel {
+  return {
+    id: newId(),
+    type: step.type,
+    values: structuredClone(step.values),
+    steps: step.steps.map(cloneStep),
+    otherwise: step.otherwise.map(cloneStep),
+  };
+}
+
+/** Gives a rule its own editable copy of a shared pipeline. */
+export function duplicatePipelineForRoute(model: VisualModel, routeId: number): VisualModel {
+  const route = model.routes.find((r) => r.id === routeId);
+  const source = route ? model.pipelines.find((p) => p.name === route.pipeline) : undefined;
+  if (!route || !source) return model;
+  const taken = new Set(model.pipelines.map((p) => p.name));
+  const base = route.name || `${source.name}-copy`;
+  const name = uniqueName(taken, base, false);
+  const copy: PipelineModel = {
+    id: newId(),
+    name,
+    steps: source.steps.map(cloneStep),
+  };
+  return {
+    ...model,
+    pipelines: [...model.pipelines, copy],
+    routes: model.routes.map((r) => (r.id === routeId ? { ...r, pipeline: name } : r)),
+  };
+}
+
+/** Renames a pipeline and keeps every rule pointing to it. */
+export function renamePipelineInModel(
+  model: VisualModel,
+  pipelineId: number,
+  nextName: string,
+): VisualModel {
+  const target = model.pipelines.find((p) => p.id === pipelineId);
+  if (!target || target.name === nextName) return model;
+  return {
+    ...model,
+    pipelines: model.pipelines.map((p) => (p.id === pipelineId ? { ...p, name: nextName } : p)),
+    routes: model.routes.map((r) => (r.pipeline === target.name ? { ...r, pipeline: nextName } : r)),
+  };
+}
+
+export type DiffKind = 'dropped' | 'changed' | 'same';
+
+export interface DiffFields {
+  dropped: boolean;
+  /** Whether any rule took it. Fields that log types add are not the work of rules. */
+  matched_any_route?: boolean;
+  pii_redactions: number;
+  before_body: string;
+  after_body: string;
+  before_service: string;
+  after_service: string;
+  before_severity: number;
+  after_severity: number;
+  before_fields: Record<string, string>;
+  after_fields: Record<string, string>;
+}
+
+export interface FieldChange {
+  key: string;
+  before?: string;
+  after?: string;
+}
+
+/** Fields that were added, changed, or removed by the rules. */
+export function changedFields(
+  before: Record<string, string>,
+  after: Record<string, string>,
+): FieldChange[] {
+  const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+  const out: FieldChange[] = [];
+  for (const key of keys) {
+    if (before[key] !== after[key]) {
+      out.push({ key, before: before[key], after: after[key] });
+    }
+  }
+  return out;
+}
+
+/** Whether a log was dropped, changed, or left the same by the rules. */
+export function diffKind(d: DiffFields): DiffKind {
+  if (d.dropped) return 'dropped';
+  if (
+    d.pii_redactions > 0 ||
+    d.before_body !== d.after_body ||
+    (d.matched_any_route !== false &&
+      (d.before_service !== d.after_service ||
+        d.before_severity !== d.after_severity ||
+        changedFields(d.before_fields, d.after_fields).length > 0))
+  ) {
+    return 'changed';
+  }
+  return 'same';
+}
+
+/** Sentence-case severity label and colour tone. */
+export function severityText(sev: number): { label: string; tone: string } {
+  if (sev >= 21) return { label: 'Fatal', tone: 'danger' };
+  if (sev >= 17) return { label: 'Error', tone: 'danger' };
+  if (sev >= 13) return { label: 'Warning', tone: 'warn' };
+  if (sev >= 9) return { label: 'Info', tone: 'info' };
+  return { label: 'Debug', tone: 'muted' };
+}
+
+export const PACK_CATEGORIES = [
+  'Cloud',
+  'Network',
+  'Security',
+  'Kubernetes',
+  'Compliance',
+  'Observability',
+] as const;
+
+/** Categories to offer in the filter, keeping the known order plus any new ones. */
+export function packCategories(packs: readonly { category: string }[]): string[] {
+  const known = new Set<string>(PACK_CATEGORIES);
+  const present = new Set(packs.map((p) => p.category).filter(Boolean));
+  const ordered = PACK_CATEGORIES.filter((c) => present.size === 0 || present.has(c));
+  const extra = [...present].filter((c) => !known.has(c)).sort();
+  return [...ordered, ...extra];
+}
+
+/** Ready-made packs matching the chosen kind and search words. */
+export function filterPacks<
+  T extends { name: string; category: string; summary: string; tags?: string[] },
+>(packs: readonly T[], category: string, query: string): T[] {
+  const cat = category.trim().toLowerCase();
+  const q = query.trim().toLowerCase();
+  return packs.filter((p) => {
+    if (cat && cat !== 'all' && p.category.toLowerCase() !== cat) return false;
+    if (!q) return true;
+    const text = [p.name, p.category, p.summary, ...(p.tags ?? [])].join(' ').toLowerCase();
+    return text.includes(q);
+  });
+}
+
+/** Short sentence for what a ready-made pack saves on its sample logs. */
+export function packCutText(pct: number): string {
+  if (Number.isFinite(pct) && pct > 0) return `About ${Math.round(pct)}% less on its sample logs`;
+  return 'Hides personal data on its sample logs';
 }

@@ -163,6 +163,7 @@ fn run() -> Result<(), String> {
     let rss_before_bytes = current_rss_bytes();
     let cfg = LogTypesConfig {
         enabled: true,
+        only_sure: false,
         ..LogTypesConfig::default()
     };
     let t0 = Instant::now();

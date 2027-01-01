@@ -42,6 +42,7 @@ use crate::enterprise::upgrades::{Upgrades, UpgradesConfig};
 use crate::enterprise::{MAX_API_BODY_BYTES, read_body_bounded};
 use crate::expr::percent_encode;
 use crate::obslog::log_event;
+use crate::pii::PiiByKind;
 use crate::replay::SendStored;
 use crate::sources::collectors::parse_collector_dry_run_request;
 use crate::sources::{mini_json, resolve_secret, unix_now_ns};
@@ -1372,6 +1373,7 @@ impl FleetManager {
         let mut logs_held_back = 0u64;
         let mut traces_dropped = 0u64;
         let mut pii_redactions = 0u64;
+        let mut pii_by_kind = PiiByKind::default();
         let mut dest_sent = 0u64;
         let mut dest_failures = 0u64;
         let mut dest_dlq = 0u64;
@@ -1391,12 +1393,13 @@ impl FleetManager {
             logs_held_back = logs_held_back.saturating_add(rec.hb.logs_folded);
             traces_dropped = traces_dropped.saturating_add(rec.hb.traces_dropped);
             pii_redactions = pii_redactions.saturating_add(rec.hb.pii_redactions);
+            pii_by_kind = pii_by_kind.saturating_add(rec.hb.pii_by_kind);
             dest_sent = dest_sent.saturating_add(rec.hb.dest_events_sent);
             dest_failures = dest_failures.saturating_add(rec.hb.dest_failures);
             dest_dlq = dest_dlq.saturating_add(rec.hb.dest_dlq_written);
         }
         format!(
-            "{{\"mode\":\"leader\",\"version\":\"{}\",\"workers_total\":{},\"workers_healthy\":{},\"workers_stopped\":{},\"workers_stale\":{},\"groups_total\":{},\"active_alerts\":{},\"logs_ingested\":{},\"spans_ingested\":{},\"logs_held_back\":{logs_held_back},\"logs_folded\":{logs_held_back},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"events_received\":{},\"events_removed\":{},\"hot_reduction_pct\":{:.2}}}",
+            "{{\"mode\":\"leader\",\"version\":\"{}\",\"workers_total\":{},\"workers_healthy\":{},\"workers_stopped\":{},\"workers_stale\":{},\"groups_total\":{},\"active_alerts\":{},\"logs_ingested\":{},\"spans_ingested\":{},\"logs_held_back\":{logs_held_back},\"logs_folded\":{logs_held_back},\"traces_dropped\":{},\"pii_redactions\":{},\"pii_by_kind\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"events_received\":{},\"events_removed\":{},\"hot_reduction_pct\":{:.2}}}",
             crate::VERSION,
             healthy + stopped + stale,
             healthy,
@@ -1408,6 +1411,7 @@ impl FleetManager {
             spans_in,
             traces_dropped,
             pii_redactions,
+            pii_by_kind.to_json(),
             dest_sent,
             dest_failures,
             dest_dlq,
@@ -4061,6 +4065,91 @@ mod tests {
         assert!(VolumeCut::default().percent().abs() < f64::EPSILON);
         let back = WorkerHeartbeat::from_json(hb.to_json().as_bytes());
         assert!(back.is_ok_and(|b| b.logs_summaries == 2_680 && b.rules_dropped == 5_639));
+    }
+
+    #[test]
+    fn leader_overview_sums_pii_by_kind_and_accepts_old_heartbeats() {
+        let fm = FleetManager::open(&LeaderConfig::default()).unwrap();
+        let hb_a = WorkerHeartbeat {
+            worker_id: "w-a".to_owned(),
+            group: "prod".to_owned(),
+            pii_redactions: 6,
+            pii_by_kind: PiiByKind {
+                email: 2,
+                credit_card: 1,
+                aws_key: 1,
+                github_token: 1,
+                custom: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let hb_b = WorkerHeartbeat {
+            worker_id: "w-b".to_owned(),
+            group: "prod".to_owned(),
+            pii_redactions: 5,
+            pii_by_kind: PiiByKind {
+                email: 1,
+                ssn: 1,
+                jwt: 1,
+                gcp_key: 1,
+                phone: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Heartbeat from an older worker without `pii_by_kind` is accepted with zeros.
+        let hb_old = WorkerHeartbeat::from_json(
+            br#"{"worker_id":"w-old","group":"prod","pii_redactions":3}"#,
+        )
+        .unwrap();
+        assert_eq!(hb_old.pii_by_kind, PiiByKind::default());
+
+        let hb_other = WorkerHeartbeat {
+            worker_id: "w-other".to_owned(),
+            group: "staging".to_owned(),
+            pii_redactions: 10,
+            pii_by_kind: PiiByKind {
+                ipv4: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        fm.record_heartbeat(hb_a);
+        fm.record_heartbeat(hb_b);
+        fm.record_heartbeat(hb_old);
+        fm.record_heartbeat(hb_other);
+
+        let all: serde_json::Value =
+            serde_json::from_str(&fm.overview_json(&admin_principal())).unwrap();
+        assert_eq!(all["pii_redactions"], 24);
+        assert_eq!(
+            all["pii_by_kind"],
+            serde_json::json!({
+                "email": 3,
+                "credit_card": 1,
+                "ssn": 1,
+                "jwt": 1,
+                "aws_key": 1,
+                "gcp_key": 1,
+                "github_token": 1,
+                "ipv4": 10,
+                "phone": 1,
+                "custom": 1
+            })
+        );
+
+        let prod_only = Principal {
+            subject: "prod-viewer".to_owned(),
+            role: Role::Viewer,
+            auth_method: "token".to_owned(),
+            groups: vec!["prod".to_owned()],
+        };
+        let scoped: serde_json::Value =
+            serde_json::from_str(&fm.overview_json(&prod_only)).unwrap();
+        assert_eq!(scoped["pii_redactions"], 14);
+        assert_eq!(scoped["pii_by_kind"]["ipv4"], 0);
+        assert_eq!(scoped["pii_by_kind"]["email"], 3);
     }
 
     /// A server that says yes to everything and counts how often it was asked.

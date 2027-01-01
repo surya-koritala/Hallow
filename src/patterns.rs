@@ -18,12 +18,15 @@ use crate::logs::{
     MAX_LOG_TOKENS, TokenKind, WILDCARD_HASH, classify_token, each_word, hash_bytes,
     hash_without_values, mix64,
 };
-use crate::pipeline::utf8_floor_boundary;
+use crate::pipeline::{AlwaysSendFilters, utf8_floor_boundary};
+use crate::tape::EventTape;
 use crate::wire::LogRecordView;
+use regex_automata::meta::Cache as MetaCache;
 use std::borrow::Cow;
 use std::collections::{HashMap, hash_map};
+use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Instant;
 
 /// So many patterns may be alike before a word in which they differ no longer counts.
@@ -45,6 +48,7 @@ const SECOND: u64 = 1_000_000_000;
 pub(crate) struct LogOf<'a> {
     pub service: &'a [u8],
     pub severity: u8,
+    pub timestamp_ns: u64,
     pub text: &'a [u8],
     pub fields: &'a LogFields<'a>,
     /// The outputs of rules that it has, one bit for each.
@@ -977,6 +981,7 @@ pub struct Patterns {
     origin: Instant,
     /// What sessions that have no logs now know.
     idle: Mutex<Vec<Known>>,
+    always_send: RwLock<Arc<AlwaysSendFilters>>,
 }
 
 fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -990,16 +995,24 @@ impl Patterns {
         let tables = tables.max(1);
         let most = (cfg.max_templates / tables).max(64);
         let table = |_| Mutex::new(PatternTable::new(cfg, most));
+        let always_send =
+            Arc::new(AlwaysSendFilters::compile(&cfg.always_send).unwrap_or_default());
         Self {
             tables: (0..tables).map(table).collect(),
             proof,
             origin: Instant::now(),
             idle: Mutex::default(),
+            always_send: RwLock::new(always_send),
         }
     }
 
     /// Take other settings. `is_on` says whether a route asks for new logs only.
     pub fn configure(&self, cfg: &LogsConfig, is_on: bool) {
+        let compiled = Arc::new(AlwaysSendFilters::compile(&cfg.always_send).unwrap_or_default());
+        *self
+            .always_send
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = compiled;
         for table in &self.tables {
             let mut table = lock(table);
             table.configure(cfg);
@@ -1007,6 +1020,22 @@ impl Patterns {
                 table.clear();
             }
         }
+    }
+
+    pub(crate) fn always_send(&self) -> Arc<AlwaysSendFilters> {
+        Arc::clone(
+            &self
+                .always_send
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    pub(crate) fn always_send_reads_fields(&self) -> bool {
+        self.always_send
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reads_fields()
     }
 
     /// How many patterns there are, and how many had to make room for others.
@@ -1091,7 +1120,7 @@ struct Entry {
 }
 
 /// The patterns that a session knows, so that it does not have to lock a table for each log.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Known {
     entries: Vec<Entry>,
     /// The first entry for some of the bits of a hash.
@@ -1099,6 +1128,19 @@ struct Known {
     /// The entries that hold their place in the table.
     held: Vec<usize>,
     key: LogKey,
+    always_id: u64,
+    always_caches: Vec<MetaCache>,
+    tape: Option<EventTape>,
+}
+
+impl fmt::Debug for Known {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Known")
+            .field("entries", &self.entries.len())
+            .field("held", &self.held.len())
+            .field("always_id", &self.always_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Known {
@@ -1180,34 +1222,87 @@ pub(crate) enum Seen {
 }
 
 /// Tells logs that are never held back from the others.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct AlwaysSent {
     /// Logs with at least this severity are. 0 = none for that.
     from: u8,
+    always_send: AlwaysSendFilters,
+    always_id: u64,
+    always_caches: Vec<MetaCache>,
+    tape: Option<EventTape>,
     key: LogKey,
 }
 
+impl fmt::Debug for AlwaysSent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlwaysSent")
+            .field("from", &self.from)
+            .field("always_send", &self.always_send)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AlwaysSent {
-    pub(crate) fn new(from: u8) -> Self {
+    pub(crate) fn new(cfg: &LogsConfig) -> Self {
         Self {
-            from,
+            from: cfg.always_send_severity,
+            always_send: AlwaysSendFilters::compile(&cfg.always_send).unwrap_or_default(),
+            always_id: 0,
+            always_caches: Vec::new(),
+            tape: None,
             key: LogKey::default(),
         }
     }
 
     pub(crate) fn has(&mut self, log: &LogRecordView<'_>) -> bool {
-        self.key.read(&LogOf {
+        let fields = LogFields::of(log);
+        let of = LogOf {
             service: log.service_name,
             severity: log.severity_number,
+            timestamp_ns: log.time_unix_nano,
             text: log.body,
-            fields: &LogFields::of(log),
+            fields: &fields,
             outputs: 0,
-        });
+        };
+        self.key.read(&of);
         let is_problem = match (log.severity_number, self.key.level) {
             (0, 0) => sounds_bad(log.body),
             (0, level) | (level, _) => level >= self.from,
         };
-        self.key.is_new || (self.from > 0 && is_problem)
+        self.key.is_new
+            || (self.from > 0 && is_problem)
+            || (!self.always_send.is_empty()
+                && eval_always_send(
+                    &self.always_send,
+                    &mut self.always_id,
+                    &mut self.always_caches,
+                    &mut self.tape,
+                    &of,
+                    None,
+                ))
+    }
+}
+
+#[inline(never)]
+fn eval_always_send(
+    always_send: &AlwaysSendFilters,
+    always_id: &mut u64,
+    caches: &mut Vec<MetaCache>,
+    scratch_tape: &mut Option<EventTape>,
+    log: &LogOf<'_>,
+    tape: Option<(&EventTape, usize)>,
+) -> bool {
+    if *always_id != always_send.id() {
+        *caches = always_send.create_caches();
+        *always_id = always_send.id();
+    }
+    if always_send.can_eval_direct() {
+        always_send.matches_log(log, caches)
+    } else if let Some((tape, ev)) = tape {
+        always_send.matches_tape(tape, ev, caches)
+    } else {
+        let tape = scratch_tape.get_or_insert_with(|| EventTape::with_capacity(4 * 1024, 64, 4));
+        always_send.matches_log_on_tape(log, tape, caches)
     }
 }
 
@@ -1216,6 +1311,7 @@ impl AlwaysSent {
 pub(crate) struct Session {
     patterns: Arc<Patterns>,
     known: Known,
+    always_send: Arc<AlwaysSendFilters>,
     now_ns: u64,
     /// Logs with at least this severity are always new. 0 = none are.
     always_from: u8,
@@ -1228,18 +1324,38 @@ impl Session {
     pub(crate) fn new(patterns: &Arc<Patterns>, always_from: u8, refusable: bool) -> Self {
         let mut known = lock(&patterns.idle).pop().unwrap_or_default();
         known.make_room();
+        let always_send = patterns.always_send();
+        if always_send.is_empty() && (known.always_id != 0 || known.tape.is_some()) {
+            known.always_id = 0;
+            known.always_caches.clear();
+            known.tape = None;
+        }
         Self {
             now_ns: patterns.now_ns(),
             is_proven: patterns.is_safe(),
             patterns: Arc::clone(patterns),
             known,
+            always_send,
             always_from,
             refusable,
         }
     }
 
+    pub(crate) fn always_send_reads_source(&self) -> bool {
+        self.always_send.reads_source()
+    }
+
     #[inline]
     pub(crate) fn see(&mut self, log: &LogOf<'_>) -> Seen {
+        self.see_with_tape(log, None)
+    }
+
+    #[inline]
+    pub(crate) fn see_with_tape(
+        &mut self,
+        log: &LogOf<'_>,
+        tape: Option<(&EventTape, usize)>,
+    ) -> Seen {
         let always_from = self.always_from;
         let is_high = |severity: u8| always_from > 0 && severity >= always_from;
         if !self.is_proven || is_high(log.severity) {
@@ -1256,25 +1372,53 @@ impl Session {
             let entry = &known.entries[at];
             !entry.is_gone && entry.head == *head && fits(&entry.words, words)
         });
-        if let Some(at) = found
-            && let entry = &mut known.entries[at]
-            && entry.left > 0
-            && (entry.is_bad || entry.changing.as_ref().is_none_or(|all| all.know(words)))
-        {
-            entry.left -= 1;
-            entry.more += 1;
-            return if entry.is_bad {
-                Seen::New
-            } else {
-                Seen::Repeat
+        if let Some(at) = found {
+            let fast_hit = {
+                let entry = &self.known.entries[at];
+                entry.left > 0
+                    && (entry.is_bad
+                        || entry
+                            .changing
+                            .as_ref()
+                            .is_none_or(|all| all.know(self.known.key.words())))
             };
+            if fast_hit {
+                if self.known.entries[at].is_bad {
+                    let entry = &mut self.known.entries[at];
+                    entry.left -= 1;
+                    entry.more += 1;
+                    return Seen::New;
+                }
+                if !self.always_send.is_empty()
+                    && eval_always_send(
+                        &self.always_send,
+                        &mut self.known.always_id,
+                        &mut self.known.always_caches,
+                        &mut self.known.tape,
+                        log,
+                        tape,
+                    )
+                {
+                    return Seen::New;
+                }
+                let entry = &mut self.known.entries[at];
+                entry.left -= 1;
+                entry.more += 1;
+                return Seen::Repeat;
+            }
         }
-        self.look_up(hash, found, log)
+        self.look_up(hash, found, log, tape)
     }
 
     /// Ask the table about a log.
     #[inline(never)]
-    fn look_up(&mut self, hash: u64, found: Option<usize>, log: &LogOf<'_>) -> Seen {
+    fn look_up(
+        &mut self,
+        hash: u64,
+        found: Option<usize>,
+        log: &LogOf<'_>,
+        tape: Option<(&EventTape, usize)>,
+    ) -> Seen {
         let known = &mut self.known;
         let mut table = lock(self.patterns.table_of(hash));
         let found = found.filter(|&at| {
@@ -1310,6 +1454,7 @@ impl Session {
         entry.counted += more + 1;
         slot.total += more + 1;
         slot.run.add(more, self.now_ns);
+        let run_before = slot.run;
         entry.is_bad &= self.always_from > 0;
         if entry.is_bad {
             slot.sent += more + 1;
@@ -1336,6 +1481,23 @@ impl Session {
                 jump,
             }),
         };
+        if seen == Seen::Repeat
+            && !self.always_send.is_empty()
+            && eval_always_send(
+                &self.always_send,
+                &mut known.always_id,
+                &mut known.always_caches,
+                &mut known.tape,
+                log,
+                tape,
+            )
+        {
+            slot.run = run_before;
+            slot.total -= 1;
+            entry.counted -= 1;
+            entry.left = slot.run.due.saturating_sub(slot.run.count + 1);
+            return Seen::New;
+        }
         entry.left = slot.run.due.saturating_sub(slot.run.count + 1);
         if seen != Seen::Repeat {
             entry.was_sent = true;
@@ -1411,6 +1573,7 @@ mod tests {
             self.0.see(&LogOf {
                 service: b"shop",
                 severity,
+                timestamp_ns: 0,
                 text: text.as_bytes(),
                 fields: &LogFields::default(),
                 outputs: 0,
@@ -1431,6 +1594,7 @@ mod tests {
         LogOf {
             service: b"shop",
             severity: 0,
+            timestamp_ns: 0,
             text: text.as_bytes(),
             fields,
             outputs: 0,
@@ -1715,6 +1879,70 @@ mod tests {
         look.0.always_from = 0;
         assert_eq!(look.at(1).see(17, "disk is gone"), Seen::New);
         assert_eq!(look.at(1).see(17, "disk is gone"), Seen::Repeat);
+    }
+
+    #[test]
+    fn always_send_filters_never_hold_back_matching_logs() {
+        let without = patterns(&LogsConfig::default(), 1);
+        let mut s_off = Session::new(&without, 13, false);
+        let pay = LogOf {
+            service: b"payments",
+            severity: 9,
+            timestamp_ns: 1,
+            text: b"charged order 1",
+            fields: &LogFields::default(),
+            outputs: 0,
+        };
+        assert_eq!(s_off.see(&pay), Seen::New);
+        assert_eq!(s_off.see(&pay), Seen::Repeat);
+
+        let with = patterns(
+            &LogsConfig {
+                always_send: vec![
+                    r#"service == "payments""#.to_owned(),
+                    r#"lower(host) == "edge-1""#.to_owned(),
+                ],
+                ..Default::default()
+            },
+            1,
+        );
+        let mut s_on = Session::new(&with, 13, false);
+        for n in 0..15 {
+            if n == 5 {
+                s_on = Session::new(&with, 13, false);
+            }
+            assert_eq!(s_on.see(&pay), Seen::New, "log {n}");
+        }
+        // Non-matching service is still held back, unless another filter matches.
+        let other_fields = LogFields {
+            list: &[(b"host", b"EDGE-2")],
+            ..Default::default()
+        };
+        let match_fields = LogFields {
+            list: &[(b"host", b"EDGE-1")],
+            ..Default::default()
+        };
+        let shop_other = LogOf {
+            service: b"shop",
+            fields: &other_fields,
+            ..pay
+        };
+        let shop_match = LogOf {
+            service: b"shop",
+            fields: &match_fields,
+            ..pay
+        };
+        assert_eq!(s_on.see(&shop_other), Seen::New);
+        assert_eq!(s_on.see(&shop_other), Seen::Repeat);
+        assert_eq!(s_on.see(&shop_match), Seen::New);
+        assert_eq!(s_on.see(&shop_match), Seen::New);
+        drop(s_on);
+        let pay_row = with
+            .top(10)
+            .into_iter()
+            .find(|r| r.service == "payments")
+            .unwrap();
+        assert_eq!(pay_row.sent, pay_row.logs);
     }
 
     #[test]

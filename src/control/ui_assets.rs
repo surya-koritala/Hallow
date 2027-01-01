@@ -1,12 +1,11 @@
 //! Embedded `SolidJS` + `TypeScript` Control Plane static web console assets
-//! (`#![forbid(unsafe_code)]`, zero `Node.js` runtime in production). Fonts and artwork are embedded too,
-//! so the console makes no request to any other site and works on closed networks.
+//! (`#![forbid(unsafe_code)]`, zero `Node.js` runtime in production). The fonts are embedded too, so
+//! the console makes no request to any other site and works on closed networks.
 
 const INDEX_HTML: &[u8] = include_bytes!("../../ui/dist/index.html");
 const APP_JS: &[u8] = include_bytes!("../../ui/dist/assets/hallow-ui.js");
 const APP_CSS: &[u8] = include_bytes!("../../ui/dist/assets/hallow-ui.css");
 const LOGO_SVG: &[u8] = include_bytes!("../../docs/assets/hallow-mark.svg");
-const RING_WEBP: &[u8] = include_bytes!("../../ui/dist/assets/ring.webp");
 const SANS_WOFF2: &[u8] = include_bytes!("../../ui/dist/assets/mona-sans.woff2");
 const MONO_WOFF2: &[u8] = include_bytes!("../../ui/dist/assets/martian-mono.woff2");
 
@@ -17,7 +16,6 @@ pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/assets/hallow-ui.js" => Some(("text/javascript; charset=utf-8", APP_JS)),
         "/assets/hallow-ui.css" => Some(("text/css; charset=utf-8", APP_CSS)),
         "/assets/logo.svg" => Some(("image/svg+xml", LOGO_SVG)),
-        "/assets/ring.webp" => Some(("image/webp", RING_WEBP)),
         "/assets/mona-sans.woff2" => Some(("font/woff2", SANS_WOFF2)),
         "/assets/martian-mono.woff2" => Some(("font/woff2", MONO_WOFF2)),
         _ => None,

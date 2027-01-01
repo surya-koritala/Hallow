@@ -118,14 +118,6 @@ export function switched(now: Settings, name: string, kind: string, on: boolean)
   return withEntry(now, name, isMark ? null : rest);
 }
 
-/** Look for known log types, or stop. Other settings of theirs stay. */
-export function withLogTypes(now: Settings, on: boolean): Change {
-  const settings = readToml(now.config_toml);
-  const { log_types: had } = settings;
-  settings.log_types = { ...(isTable(had) ? had : {}), enabled: on };
-  return { mode: 'replace', config_toml: writeToml(now.config_toml, settings) };
-}
-
 /** The values of `entry`, with what someone changed in a form from `before` to `after`. */
 export function edited(entry: TomlTable, before: TomlTable, after: TomlTable): TomlTable {
   const out = { ...entry };

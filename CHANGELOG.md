@@ -5,15 +5,26 @@ All notable changes to **Hallow** are documented in this file.
 ## [Unreleased]
 
 ### Added (Savings)
+- **Filters that are never held back (`always_send` under `[logs]`):** List filters in the same language as `[[pipelines.routes]]`, such as `'service == "payments"'`, and matching logs are always sent on `only_new` routes even when nothing about them is new.
 - **A test of what `only_new` saves, which anyone can repeat (`benchmarks/savings`):** It sends public logs of real systems through Hallow and counts what a log tool still gets.
 - **A new word can make a log news:** Where words are seldom new, a log with a word that none before it had is sent. Before, rare problems could stay in the full copy only, when many logs of the same form came before them.
+
+### Changed (Console)
+- **A new console:** All settings are in one place, with one bar to look at the changes and save them. Home shows the money saved first, and what needs a look. Live logs and search are one page. A connection opens next to the list, with its test. Press ⌘K or Ctrl+K to find a page, a setting, a connection or a machine. Old addresses still work.
+- **Personal data shows what it hides:** How many values of each kind were hidden, and how the logs that come in now look with other settings.
+- **Search shows the newest logs first,** and its chart counts all logs that it finds, not only those on the page.
+
+### Changed (Log Types)
+- **A type is only used when it is sure:** When a field or the name of the service says the type, or the log has its maker's mark such as `%ASA-`, it is used at once. A log that only looks like a type now stays as it is, and **Settings > Log types** asks about it. You see one of the logs and what a yes adds, and say yes, choose another type, or leave it without one. Set `only_sure = false` under `[log_types]` to use every type at once as before.
+- **Give logs that Hallow does not know a name:** The console shows them by service, with what changes from log to log already marked: email addresses, IP addresses, times, numbers and words. Name the parts and the type, and every such log gets these fields. In the settings it is one line, such as `pattern = "charge failed for <user.email> after <duration_ms:number> ms"` under `[[log_types.own]]`.
+- **A search for `hallow.log_type` in stored logs says why it finds nothing:** They are stored as they came, without a type.
 
 ### Added (Ways to Run)
 - **Hallow next to an app on Kubernetes (`sidecar.enabled` in the Helm chart):** Every new pod with the label `hallow.to/sidecar: "true"` gets it. It needs Kubernetes 1.36 or later and no extra service.
 - **Settings from the variable `HALLOW_CONFIG`:** For places where a file is hard to give, such as Amazon ECS and Google Cloud Run.
 
 ### Added (Search)
-- **Search, group and sort stored logs by any field:** For example `event_type=dns | stats count() by dest_ip | sort -count`. It works for the fields of a log and for those in a log that is JSON. Nothing has to be set up first.
+- **Search, group and sort stored logs by any field:** For example `event_type=dns | stats count() by dest_ip | sort -count`. It works for the fields of a log, for those in a log that is JSON, and for `action="deny"` in a log that is plain text. Nothing has to be set up first.
 
 ### Added (Sources)
 - **Live Windows events (`[sources.windows_events]`):** Reads Security, System, Application and any other channel as events arrive, with their full text. After a restart it goes on where it stopped. It reads more than 20,000 events a second. Until now, Hallow only read `.evtx` files.
@@ -25,11 +36,12 @@ All notable changes to **Hallow** are documented in this file.
 - **Databricks (`kind = "databricks"`):** Logs, traces and metrics go straight into your Delta tables with Zerobus Ingest, without files or jobs in between.
 
 ### Performance
-- **Log types are found and read four times faster:** With `[log_types]` on, two cores now take 0.72 million real firewall and network logs a second (0.18 before; Vector does 0.09 with the same work). Hallow learns how the logs of a type are built, and then writes their fields straight into the output. The output is the same as before, byte for byte.
+- **Log types are found and read almost six times faster:** With `[log_types]` on, two cores now take 1.02 million real firewall and network logs a second (0.17 before; Vector does 0.09 with the same work). Hallow learns how the logs of a type are built, and then writes their fields straight into the output. The output is the same as before, byte for byte.
 - **The full copy is written up to 50% faster and needs 120 MB less memory:** With it on, two cores now take 0.71 million real firewall and network logs a second (0.47 before), and 0.41 million of 1 KB (0.32). Its files have the same format.
 - **Compressed logs are sent up to 54% faster on Intel and AMD, and are about 20% smaller:** The Linux downloads and the Docker image now compress with ISA-L, the open source library of Intel. On two cores with gzip on, 1 KB logs go from 0.70 to 1.08 million a second, and real firewall and network logs from 1.29 to 1.70 million. Building from source uses zlib as before, unless you add `--features fast-gzip`.
 
 ### Fixed
+- **A broken date in a log no longer stops the program that reads it:** With `[log_types]` on, a date such as `Jan 01 10:00:€`, with a sign where a digit belongs, was read past its end.
 - **A stop right after the start loses nothing:** What waited for a destination that had not begun yet was dropped without a word.
 - **`trace_id=abc*` finds the traces that start with `abc`:** It found nothing before, only `trace_id=abc` did.
 - **Folders work on Windows:** The full copy and files as a destination failed with an address such as `file:///C:/logs`.

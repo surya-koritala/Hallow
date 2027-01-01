@@ -625,6 +625,139 @@ impl ByteMarks {
         }
         (a != 0, b != 0)
     }
+
+    /// Block slice and boundary masks covering `from..end` for walking `SPECIAL` bits directly.
+    #[inline]
+    pub(crate) fn block_span(
+        &self,
+        from: usize,
+        end: usize,
+    ) -> Option<(usize, u64, u64, &[[u64; 4]])> {
+        if from >= end {
+            return Some((0, 0, 0, &[]));
+        }
+        if end > self.covered {
+            return None;
+        }
+        let first = from / 64;
+        let last = (end - 1) / 64;
+        let blocks = self.blocks.get(first..=last)?;
+        let head_mask = u64::MAX << (from % 64);
+        let tail_mask = u64::MAX >> (0usize.wrapping_sub(end) & 63);
+        Some((first, head_mask, tail_mask, blocks))
+    }
+}
+
+/// Kinds of [`TextMarks`]: what [`SPECIAL`] and [`SEPARATOR`] stand for, bytes that are no digit, and
+/// three single letters.
+pub(crate) mod kind {
+    pub(crate) const SPECIAL: usize = 0;
+    pub(crate) const SEPARATOR: usize = 1;
+    pub(crate) const NO_DIGIT: usize = 2;
+    pub(crate) const EQUALS: usize = 3;
+    pub(crate) const COMMA: usize = 4;
+    pub(crate) const DOT: usize = 5;
+    pub(crate) const COUNT: usize = 6;
+}
+
+/// The longest text that [`TextMarks`] are for.
+const MARKED_TEXT_BYTES: usize = 16 * 1024;
+
+/// The marks of one text. All of a kind are in one piece, so one read gives those of the next bytes.
+#[derive(Debug)]
+pub(crate) struct TextMarks {
+    kinds: Box<[[u8; MARKED_TEXT_BYTES / 8 + 16]; kind::COUNT]>,
+}
+
+impl Default for TextMarks {
+    fn default() -> Self {
+        Self {
+            kinds: Box::new([[0; MARKED_TEXT_BYTES / 8 + 16]; kind::COUNT]),
+        }
+    }
+}
+
+impl TextMarks {
+    /// How many marks one read gives for sure.
+    pub(crate) const READ: usize = 57;
+
+    /// Mark `text`. `false` when it is too long.
+    #[inline]
+    pub(crate) fn set(&mut self, text: &[u8]) -> bool {
+        if text.len() > MARKED_TEXT_BYTES {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(simd) = pulp::x86::V4::try_new() {
+            simd.vectorize(wide_x86::MarkText {
+                simd,
+                text,
+                marks: self,
+            });
+            return true;
+        }
+        let (whole, rest) = text.as_chunks::<64>();
+        for (at, block) in whole.iter().enumerate() {
+            self.put(at, text_marks_of(block));
+        }
+        let mut last = [0u8; 64];
+        last[..rest.len()].copy_from_slice(rest);
+        self.put(whole.len(), text_marks_of(&last));
+        true
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn put(&mut self, block: usize, marks: [u64; kind::COUNT]) {
+        for (kind, marks) in self.kinds.iter_mut().zip(marks) {
+            if let Some(to) = kind.get_mut(block * 8..block * 8 + 8) {
+                to.copy_from_slice(&marks.to_le_bytes());
+            }
+        }
+    }
+
+    /// The marks from `at` on, at least [`Self::READ`] of them.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn from<const KIND: usize>(&self, at: usize) -> u64 {
+        self.kinds[KIND]
+            .get(at / 8..)
+            .and_then(|marks| marks.first_chunk::<8>())
+            .map_or(0, |marks| u64::from_le_bytes(*marks) >> (at % 8))
+    }
+
+    /// Where the first mark in `at..end` is, or `end`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn next<const KIND: usize>(&self, mut at: usize, end: usize) -> usize {
+        loop {
+            let marks = self.from::<KIND>(at);
+            if marks != 0 {
+                return (at + marks.trailing_zeros() as usize).min(end);
+            }
+            at += Self::READ;
+            if at >= end {
+                return end;
+            }
+        }
+    }
+}
+
+fn text_marks_of(block: &[u8; 64]) -> [u64; kind::COUNT] {
+    let text = u8x64::from(*block);
+    let is = |b: u8| text.simd_eq(u8x64::splat(b));
+    let mut digits = 0u64;
+    for (at, byte) in block.iter().enumerate() {
+        digits |= u64::from(byte.is_ascii_digit()) << at;
+    }
+    [
+        (text | text.simd_lt(u8x64::splat(0x20)) | is(b'"') | is(b'\\')).to_bitmask(),
+        (is(b'\n') | is(b' ') | is(b'\t')).to_bitmask(),
+        !digits,
+        is(b'=').to_bitmask(),
+        is(b',').to_bitmask(),
+        is(b'.').to_bitmask(),
+    ]
 }
 
 /// Copy bytes from `src` to `dst` while they are plain JSON ASCII (not `< 0x20`, `>= 0x80`, `"`,
@@ -823,6 +956,56 @@ mod wide_x86 {
         pub(super) simd: V4,
         pub(super) text: &'a [[u8; 64]],
         pub(super) marks: &'a mut [Block],
+    }
+
+    pub(super) struct MarkText<'a> {
+        pub(super) simd: V4,
+        pub(super) text: &'a [u8],
+        pub(super) marks: &'a mut super::TextMarks,
+    }
+
+    impl pulp::NullaryFnOnce for MarkText<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn call(self) {
+            let (all, bytes) = (self.simd.avx512f, self.simd.avx512bw);
+            let [
+                newline,
+                space,
+                tab,
+                quote,
+                backslash,
+                equals,
+                comma,
+                dot,
+                first_plain,
+                zero,
+                nine,
+            ] = [
+                b'\n', b' ', b'\t', b'"', b'\\', b'=', b',', b'.', 0x20, b'0', 9,
+            ]
+            .map(|b: u8| all._mm512_set1_epi8(b.cast_signed()));
+            let (whole, rest) = self.text.as_chunks::<64>();
+            let mut last = [0u8; 64];
+            last[..rest.len()].copy_from_slice(rest);
+            // (no closures here, because they are not made for these registers)
+            for (at, block) in whole.iter().chain([&last]).enumerate() {
+                let text: __m512i = pulp::cast(*block);
+                let marks = [
+                    bytes._mm512_cmplt_epi8_mask(text, first_plain)
+                        | bytes._mm512_cmpeq_epi8_mask(text, quote)
+                        | bytes._mm512_cmpeq_epi8_mask(text, backslash),
+                    bytes._mm512_cmpeq_epi8_mask(text, newline)
+                        | bytes._mm512_cmpeq_epi8_mask(text, space)
+                        | bytes._mm512_cmpeq_epi8_mask(text, tab),
+                    bytes._mm512_cmpgt_epu8_mask(bytes._mm512_sub_epi8(text, zero), nine),
+                    bytes._mm512_cmpeq_epi8_mask(text, equals),
+                    bytes._mm512_cmpeq_epi8_mask(text, comma),
+                    bytes._mm512_cmpeq_epi8_mask(text, dot),
+                ];
+                self.marks.put(at, marks);
+            }
+        }
     }
 
     impl pulp::NullaryFnOnce for Avx512<'_> {
@@ -1611,6 +1794,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_marks_of_a_text_are_those_of_its_bytes() {
+        fn check<const KIND: usize>(marks: &TextMarks, text: &[u8], is: impl Fn(u8) -> bool) {
+            for at in 0..text.len() {
+                let want = text[at..].iter().position(|b| is(*b));
+                let want = want.map_or(text.len(), |next| at + next);
+                assert_eq!(marks.next::<KIND>(at, text.len()), want, "{KIND} from {at}");
+            }
+        }
+        let every_byte: Vec<u8> = (0..=255u8).chain(0..=255).collect();
+        let log = b"date=2026-12-31,time=10:00:01 msg=\"a \\ b\"\t10.0.0.7 caf\xc3\xa9\n".repeat(5);
+        let mut marks = TextMarks::default();
+        for text in [&every_byte[..], &log] {
+            for len in (0..=130).chain([text.len()]) {
+                let text = &text[..len];
+                assert!(marks.set(text));
+                check::<{ kind::SPECIAL }>(&marks, text, |b| {
+                    b < 0x20 || !b.is_ascii() || b == b'"' || b == b'\\'
+                });
+                check::<{ kind::SEPARATOR }>(&marks, text, |b| matches!(b, b' ' | b'\t' | b'\n'));
+                check::<{ kind::NO_DIGIT }>(&marks, text, |b| !b.is_ascii_digit());
+                check::<{ kind::EQUALS }>(&marks, text, |b| b == b'=');
+                check::<{ kind::COMMA }>(&marks, text, |b| b == b',');
+                check::<{ kind::DOT }>(&marks, text, |b| b == b'.');
+                for (at, block) in text.as_chunks::<64>().0.iter().enumerate() {
+                    let simple = text_marks_of(block);
+                    for (kind, want) in simple.into_iter().enumerate() {
+                        let from = &marks.kinds[kind][at * 8..at * 8 + 8];
+                        assert_eq!(from, want.to_le_bytes(), "kind {kind} in block {at}");
+                    }
+                }
+            }
+        }
+        assert!(!marks.set(&vec![b'a'; MARKED_TEXT_BYTES + 1]));
     }
 
     /// Rules of [`starts_in`], byte by byte.

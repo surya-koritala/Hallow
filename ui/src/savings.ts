@@ -34,6 +34,8 @@ export interface GroupSavings {
   logs_a_day: number;
   bytes_a_day: number;
   archived: boolean;
+  /** What the full copy takes. Machines before 0.31 do not say it. */
+  archive_bytes_a_day?: number;
   destinations: Got[];
   kinds: Kind[];
 }

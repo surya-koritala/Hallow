@@ -1,3 +1,6 @@
+import type { NewKind } from './newKinds';
+import type { Asked } from './types';
+
 export type Role = 'machine' | 'viewer' | 'operator' | 'editor' | 'admin';
 
 export interface PasskeyInfo {
@@ -79,6 +82,8 @@ export interface OverviewStats {
   logs_held_back: number;
   traces_dropped: number;
   pii_redactions: number;
+  /** The same for each kind, such as "email". Machines before 0.31 do not say it. */
+  pii_by_kind?: Record<string, number>;
   dest_events_sent: number;
   dest_failures: number;
   dest_dlq_written: number;
@@ -230,6 +235,12 @@ export interface LogTypes {
   /** Logs of no known type, and those that fit more than one */
   unknown: number;
   unclear: number;
+  /** Logs that look like a type, which nobody confirmed. Older machines do not say. */
+  asked?: Asked[];
+  /** Logs of no known type that may get a name */
+  new?: NewKind[];
+  /** The types that come with Hallow */
+  names?: { id: string; name: string }[];
   known_types: number;
   machines: number;
   machines_on: number;
@@ -518,6 +529,8 @@ export interface SearchReport {
   buckets: SearchBucket[];
   stats_rows: SearchStatsRow[];
   timeline: SearchTimechartBucket[];
+  /** What to know about the result */
+  notes?: string[];
 }
 
 export interface SavedLakeQuery {

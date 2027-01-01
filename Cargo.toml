@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/hgzip", "crates/hnet", "crates/winevents"]
+members = ["crates/hgzip", "crates/hnet", "crates/hwide", "crates/winevents"]
 exclude = ["fuzz", "examples"]
 
 [package]
@@ -30,6 +30,7 @@ own-net = ["dep:hnet"]
 fast-gzip = ["dep:hgzip"]
 
 [dependencies]
+hwide = { package = "hallow-wide", version = "0.1.0", path = "crates/hwide" }
 hnet = { package = "hallow-net", version = "0.1.0", path = "crates/hnet", optional = true }
 winevents = { package = "hallow-winevents", version = "0.1.0", path = "crates/winevents" }
 ahash = { version = "0.8", default-features = false }

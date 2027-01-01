@@ -732,13 +732,19 @@ impl JsonMarkPredWalk<'_> {
                     else {
                         return PredWalkResult::Invalid;
                     };
+                    let Ok(vs) = u32::try_from(tok_start) else {
+                        return PredWalkResult::Invalid;
+                    };
+                    let Ok(vl) = u32::try_from(tok_end - tok_start) else {
+                        return PredWalkResult::Invalid;
+                    };
                     let layout_tag = json_scalar_layout_tag(kind);
                     let res = self.emit_predicted(
                         spans,
                         child_seg_len,
                         obj_id,
-                        0,
-                        0,
+                        vs,
+                        vl,
                         kind,
                         plain,
                         layout_tag,
@@ -1027,8 +1033,17 @@ impl JsonMarkHashWalk<'_> {
                     let (kind, int_val, float_val, plain) =
                         parse_json_scalar_in_buf(self.src, tok_start, tok_end)?;
                     self.emit_span(
-                        seg_stack, seg_hashes, span_segs, spans, obj_id, 0, 0, kind, plain,
-                        int_val, float_val,
+                        seg_stack,
+                        seg_hashes,
+                        span_segs,
+                        spans,
+                        obj_id,
+                        u32::try_from(tok_start).ok()?,
+                        u32::try_from(tok_end - tok_start).ok()?,
+                        kind,
+                        plain,
+                        int_val,
+                        float_val,
                     )?;
                     val_mark
                 }
@@ -1341,6 +1356,7 @@ impl JsonScanner<'_> {
                 )
             }
             b't' | b'f' | b'n' => {
+                let start = self.pos;
                 let (lit, kind, plain) = match self.src[self.pos] {
                     b't' => (b"true".as_slice(), JsonKind::Bool(true), true),
                     b'f' => (b"false".as_slice(), JsonKind::Bool(false), true),
@@ -1349,11 +1365,32 @@ impl JsonScanner<'_> {
                 if !self.eat(lit) {
                     return None;
                 }
-                self.emit_span(scratch, obj_id, 0, 0, kind, false, plain, 0, 0.0)
+                self.emit_span(
+                    scratch,
+                    obj_id,
+                    u32::try_from(start).ok()?,
+                    u32::try_from(lit.len()).ok()?,
+                    kind,
+                    false,
+                    plain,
+                    0,
+                    0.0,
+                )
             }
             b'-' | b'0'..=b'9' => {
+                let start = self.pos;
                 let (kind, int_val, float_val) = self.scan_number()?;
-                self.emit_span(scratch, obj_id, 0, 0, kind, false, true, int_val, float_val)
+                self.emit_span(
+                    scratch,
+                    obj_id,
+                    u32::try_from(start).ok()?,
+                    u32::try_from(self.pos - start).ok()?,
+                    kind,
+                    false,
+                    true,
+                    int_val,
+                    float_val,
+                )
             }
             _ => None,
         }

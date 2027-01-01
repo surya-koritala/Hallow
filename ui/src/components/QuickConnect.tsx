@@ -27,6 +27,7 @@ import {
 import { can, needs, whoami } from '../session';
 import type { TomlTable } from '../toml';
 import { ConnectorIcon } from './ConnectorIcon';
+import { Icon, ICONS } from './ui';
 
 interface Props {
   tool: Tool | null;
@@ -204,7 +205,7 @@ export default function QuickConnect(props: Props) {
                 aria-label="Close"
                 onClick={() => dialog?.close()}
               >
-                ×
+                <Icon path={ICONS.close} size={14} />
               </button>
             </div>
             <div class="dlg-body">

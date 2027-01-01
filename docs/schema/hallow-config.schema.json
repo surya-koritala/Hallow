@@ -757,6 +757,14 @@
           "default": 13,
           "description": "Logs with at least this OTLP severity are always new (13 = warnings and errors, 17 = errors). 0 = the level does not matter."
         },
+        "always_send": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Logs that one of these filters takes are always sent, also when nothing about them is new. The filters are written like those of [[pipelines.routes]], such as 'service == \"payments\"'."
+        },
         "quiet_after": {
           "$ref": "#/$defs/HumanDuration",
           "default": "10m",
@@ -1113,6 +1121,61 @@
           "type": "boolean",
           "default": false,
           "description": "Also write a copy of the fields under the names of the Open Cybersecurity Schema Framework, for the types that have them."
+        },
+        "only_sure": {
+          "type": "boolean",
+          "default": true,
+          "description": "Only logs that say their type themselves get one, and those that you confirmed. Others that look like a type stay as they are, and the console asks about them. When this is off, they get it at once, which can be wrong."
+        },
+        "confirmed": {
+          "type": "array",
+          "description": "What you said about logs that look like a type.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["looks_like"],
+            "properties": {
+              "service": {
+                "type": "string",
+                "default": "",
+                "description": "The service of the logs. Empty means all."
+              },
+              "looks_like": {
+                "type": "string",
+                "description": "The type that they look like."
+              },
+              "type": {
+                "type": "string",
+                "default": "",
+                "description": "The type that they are of, or `none`. Without it, it is the one they look like."
+              }
+            }
+          }
+        },
+        "own": {
+          "type": "array",
+          "description": "Types of your own, for logs that Hallow does not know.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "pattern"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9._-]{1,64}$",
+                "description": "Its name, which its logs get as hallow.log_type."
+              },
+              "service": {
+                "type": "string",
+                "default": "",
+                "description": "The service of its logs. Empty means all."
+              },
+              "pattern": {
+                "type": "string",
+                "description": "How its logs are written, such as `charge of <user.email> took <duration_ms:number> ms`. `<name>` is one word, `<name:number>` a number, and `<name:text>` may have spaces. A part with the name `_` is not kept. `<<` stands for `<` itself."
+              }
+            }
+          }
         }
       }
     },

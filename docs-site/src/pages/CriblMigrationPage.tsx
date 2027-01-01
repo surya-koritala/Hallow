@@ -90,7 +90,7 @@ export function CriblMigrationPage() {
             </tr>
             <tr>
               <th scope="row">Live Data Capture &amp; Preview</th>
-              <td>Live logs and Rules in the console</td>
+              <td>Logs and Rules in the console</td>
               <td>Live logs from all machines on one page, with personal data hidden, and a before and after view of your rules.</td>
             </tr>
           </tbody>

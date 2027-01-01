@@ -1899,6 +1899,66 @@ mod tests {
 
     #[cfg(feature = "enterprise")]
     #[test]
+    fn a_running_leader_makes_the_sign_in_link() {
+        use std::io::{Read, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let answers = [
+            ("200 OK", r#"{"link":"https://hallow.example/#/start/abc"}"#),
+            (
+                "404 Not Found",
+                r#"{"error":"there is no user with this name"}"#,
+            ),
+            ("500 Internal Server Error", "broken"),
+        ];
+        let leader = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for (status, body) in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (mut request, mut part) = (Vec::new(), [0; 1024]);
+                while !request.ends_with(br#"{"name":"ann"}"#) {
+                    let read = stream.read(&mut part).unwrap();
+                    assert!(read > 0, "the request ended early");
+                    request.extend_from_slice(&part[..read]);
+                }
+                asked.push(String::from_utf8(request).unwrap().to_ascii_lowercase());
+                let length = body.len();
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {length}");
+                write!(stream, "{head}\r\nConnection: close\r\n\r\n{body}").unwrap();
+            }
+            asked
+        });
+        let ask = |url: &str| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut args = vec!["hallow", "leader", "sign-in-link", "--name", "ann"];
+            args.extend(["--url", url, "--admin-token", "only-a-test"]);
+            let code = run(os_args(&args), &mut out, &mut err);
+            let said = String::from_utf8([out, err].concat()).unwrap();
+            (code, said)
+        };
+        let (code, said) = ask(&format!("{url}/"));
+        assert_eq!(code, ExitCode::SUCCESS, "{said}");
+        assert!(
+            said.contains("https://hallow.example/#/start/abc"),
+            "{said}"
+        );
+        for wanted in ["there is no user with this name", "HTTP 500"] {
+            let (code, said) = ask(&url);
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(said.contains(wanted), "{said}");
+        }
+        for request in leader.join().unwrap() {
+            assert!(request.starts_with("post /api/v1/users/link http/1.1"));
+            assert!(request.contains("authorization: bearer only-a-test"));
+        }
+        let (code, said) = ask(&url);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(said.contains("cannot reach leader"), "{said}");
+        assert_eq!(ask("http://not a url").0, ExitCode::from(2));
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
     fn leader_sign_in_link_cli_creates_one_time_link_and_validates_args() {
         let dir = std::env::temp_dir().join(format!("hallow-cli-link-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

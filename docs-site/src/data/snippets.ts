@@ -484,7 +484,10 @@ only_new = true
 
 [logs]                                    # optional, these are the defaults
 always_send_severity = 13                 # warnings and errors always go
-quiet_after = "10m"                       # after 10 quiet minutes, a log is new again`;
+quiet_after = "10m"                       # after 10 quiet minutes, a log is new again
+always_send = [                           # never hold back logs that match one of these
+  'service == "payments"',
+]`;
 
 export const REF_SIDECAR_SH = `helm upgrade --install hallow oci://ghcr.io/surya-koritala/charts/hallow \\
   --namespace observability --create-namespace \\

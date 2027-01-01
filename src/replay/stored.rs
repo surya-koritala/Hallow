@@ -137,13 +137,13 @@ impl StoredSender {
     const MAX_SUBJECTS: usize = 256;
 
     /// Send what `ask` wants from the archive `tap`, after `rules` made of it what they make of new
-    /// logs. Logs with the severity `always_from` were never held back.
+    /// logs. Logs with the severity or filter in `logs` were never held back.
     pub(crate) async fn send(
         &self,
         ask: &SendStored,
         tap: &ColdTapConfig,
         router: &DestinationRouter,
-        always_from: u8,
+        logs: &crate::config::LogsConfig,
         mut rules: impl FnMut(&Bytes) -> Vec<RuledLogs>,
     ) -> Result<StoredReport, String> {
         let name = &ask.destination;
@@ -183,7 +183,7 @@ impl StoredSender {
             router,
             to,
             ask,
-            always: AlwaysSent::new(always_from),
+            always: AlwaysSent::new(logs),
             arrived: None,
             report: StoredReport::default(),
         };
