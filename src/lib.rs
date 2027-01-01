@@ -1957,6 +1957,7 @@ mod tests {
         assert_eq!(ask("http://not a url").0, ExitCode::from(2));
     }
 
+    #[cfg(feature = "enterprise")]
     #[test]
     fn leader_sign_in_link_cli_creates_one_time_link_and_validates_args() {
         let dir = std::env::temp_dir().join(format!("hallow-cli-link-{}", std::process::id()));
