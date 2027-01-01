@@ -2023,7 +2023,7 @@ fn positional_patterns_and_plans_match_reference() {
     }
 
     // 3. Verify auto-detected positional route hits (`try_apply_pos_route`) without hints.
-    //    `apache` carries a unique non-generic detect literal (`apache/`), unlike plain-text `iis`
+    //    `apache` carries a unique non-generic detect literal (`.apache.`), unlike plain-text `iis`
     //    whose only plain-text literal (`HTTP/`) is generic and intentionally never auto-detected.
     let reg_apache = LogTypeRegistry::compile(&LogTypesConfig {
         enabled: true,
@@ -2036,11 +2036,11 @@ fn positional_patterns_and_plans_match_reference() {
     let mut route_off = LogShapeCache::default();
     route_off.set_plans_disabled(true);
     let apache_route_samples = [
-        r#"127.0.0.1 - frank [13/Jul/2016:10:55:36 +0000] "GET /apache/home HTTP/1.1" 200 2326"#,
-        r#"127.0.0.2 - alice [13/Jul/2016:10:55:37 +0000] "POST /apache/save HTTP/1.1" 201 1024"#,
-        r#"127.0.0.3 - bob [13/Jul/2016:10:55:38 +0000] "GET /apache/item HTTP/1.1" 404 512"#,
-        r#"127.0.0.4 - - [13/Jul/2016:10:55:39 +0000] "GET /apache/public HTTP/1.1" 200 256"#,
-        r#"127.0.0.5 - - [13/Jul/2016:10:55:40 +0000] "GET /apache/health HTTP/1.1" 200 128"#,
+        r#"127.0.0.1 - frank [13/Jul/2016:10:55:36 +0000] "GET /www.apache.org/home HTTP/1.1" 200 2326"#,
+        r#"127.0.0.2 - alice [13/Jul/2016:10:55:37 +0000] "POST /www.apache.org/save HTTP/1.1" 201 1024"#,
+        r#"127.0.0.3 - bob [13/Jul/2016:10:55:38 +0000] "GET /www.apache.org/item HTTP/1.1" 404 512"#,
+        r#"127.0.0.4 - - [13/Jul/2016:10:55:39 +0000] "GET /www.apache.org/public HTTP/1.1" 200 256"#,
+        r#"127.0.0.5 - - [13/Jul/2016:10:55:40 +0000] "GET /www.apache.org/health HTTP/1.1" 200 128"#,
     ];
     let mut t_on = EventTape::default();
     let mut t_off = EventTape::default();

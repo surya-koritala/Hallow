@@ -1143,7 +1143,7 @@ impl LogTypeRegistry {
         cache.sync_registry(self.id);
         let may = self.is_name(service, cache)
             || self.has_name(fields, cache)
-            || self.detector.may_find(text)
+            || self.detector.may_find(text, &mut cache.scratch)
             || self.own_types_of(service).next().is_some();
         if !may {
             cache.counts.add_unknown(service, text);
@@ -1276,7 +1276,7 @@ impl LogTypeRegistry {
             }
         }
 
-        if !self.detector.may_find(text.as_bytes()) {
+        if !self.detector.may_find(text.as_bytes(), &mut cache.scratch) {
             cache.counts.add_unknown(service, text.as_bytes());
             return None;
         }
@@ -1396,22 +1396,13 @@ impl LogTypeRegistry {
         if let Some(number) = self.asked_before(service, text.as_bytes(), is_json, cache) {
             return Err(Known::Asked(number));
         }
-        self.detector
-            .find(text, is_json, &self.types, &mut cache.scratch);
-        // No steps can make up for text that is missing.
-        let may_be = |found: &Found| found.has_enough(is_json, self.types[found.type_idx].least);
-        if !cache.scratch.found.iter().any(may_be) {
-            return Err(Known::Unknown);
+        if let Some((known, is_skipped)) = self.without_trying(text, is_json, cache) {
+            cache.is_skipped = is_skipped;
+            return Err(known);
         }
-        // To try all types takes long. When it was in vain for many logs with the same texts, only
-        // one of many is tried.
         let texts = cache.scratch.all_texts;
-        if let Some((known, count)) = cache.no_type.get_mut(&texts) {
+        if let Some((_, count)) = cache.no_type.get_mut(&texts) {
             *count = count.wrapping_add(1);
-            if *count > IN_VAIN && !count.is_multiple_of(IN_VAIN) {
-                cache.is_skipped = true;
-                return Err(*known);
-            }
         }
         let result = self.try_types(text, is_json, received_ms, cache);
         match &result {
@@ -1663,7 +1654,7 @@ impl LogTypeRegistry {
             DirectRouteOutcome::Miss => {}
         }
 
-        if !self.detector.may_find(body) {
+        if !self.detector.may_find(body, &mut cache.scratch) {
             cache.counts.add_unknown(service, body);
             return DirectEval::NotMatched;
         }
@@ -1777,13 +1768,51 @@ impl LogTypeRegistry {
                 Err(PlanExec::Fallback | PlanExec::Applied) => return DirectEval::Fallback,
             }
         }
-        if let Ok(text) = std::str::from_utf8(body)
-            && let Some(number) = self.asked_before(service, body, is_json, cache)
-        {
+        let Ok(text) = std::str::from_utf8(body) else {
+            return DirectEval::Fallback;
+        };
+        if let Some(number) = self.asked_before(service, body, is_json, cache) {
             Self::count_asked(service, number, text, cache);
             return DirectEval::NotMatched;
         }
-        DirectEval::Fallback
+        // Most logs that get here are of no type.
+        let Some((known, is_skipped)) = self.without_trying(text, is_json, cache) else {
+            return DirectEval::Fallback;
+        };
+        if !is_skipped {
+            cache.insert(shape, known);
+        }
+        match known {
+            Known::Unclear => cache.counts.unclear += 1,
+            _ => cache.counts.add_unknown(service, body),
+        }
+        DirectEval::NotMatched
+    }
+
+    /// Looks for the texts of all types in a log. What is known about it at once, because no type
+    /// has enough of them, or because all types were tried in vain for many logs with the same
+    /// texts. The second part of the answer says that it is for the latter.
+    fn without_trying(
+        &self,
+        text: &str,
+        is_json: bool,
+        cache: &mut LogShapeCache,
+    ) -> Option<(Known, bool)> {
+        self.detector
+            .find(text, is_json, &self.types, &mut cache.scratch);
+        // No steps can make up for text that is missing.
+        let may_be = |found: &Found| found.has_enough(is_json, self.types[found.type_idx].least);
+        if !cache.scratch.found.iter().any(may_be) {
+            return Some((Known::Unknown, false));
+        }
+        // To try all types takes long, so only one of many is tried then.
+        let (known, count) = cache.no_type.get_mut(&cache.scratch.all_texts)?;
+        let next = count.wrapping_add(1);
+        if next <= IN_VAIN || next.is_multiple_of(IN_VAIN) {
+            return None;
+        }
+        *count = next;
+        Some((*known, true))
     }
 
     /// Commit caches and counters for an accepted [`DirectMatched`] result.
@@ -1991,7 +2020,8 @@ impl LogTypeRegistry {
             return true;
         }
 
-        if !self.detector.may_find(tape.slice(meta.body)) {
+        let body = tape.slice(meta.body);
+        if !self.detector.may_find(body, &mut cache.scratch) {
             cache
                 .counts
                 .add_unknown(tape.slice(meta.service), tape.slice(meta.body));
@@ -2581,6 +2611,49 @@ mod tests {
         let asa = "<190>2025-11-25T07:19:27Z: %ASA-6-109005: Authentication succeeded for user 'james.anderson' from 192.0.2.2/1194 to 192.0.2.1/1194 on interface tap0";
         assert_eq!(kind_of(&reg, "fw", asa).as_deref(), Some("cisco-asa"));
         assert!(reg.report().asked.is_empty());
+    }
+
+    #[test]
+    fn a_folder_with_the_name_of_a_program_is_not_the_program() {
+        let guess = LogTypeRegistry::compile(&LogTypesConfig {
+            enabled: true,
+            only_sure: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let sure = sure(&[]);
+        for log in [
+            "[info] probe checked /release/vault/123 and cache saved",
+            "GET /opt/kafka/config took 12 ms, image docker.io/redis/redis-stack",
+            r#"{"path":"/srv/haproxy/maps","took":12}"#,
+        ] {
+            assert_eq!(kind_of(&guess, "shop", log), None, "{log}");
+            assert_eq!(kind_of(&sure, "shop", log), None, "{log}");
+        }
+        assert!(sure.report().asked.is_empty());
+        let proxy = r#"Feb  1 18:34:10 localhost haproxy[42471]: 73.18.215.121:50886 [01/Feb/2018:18:34:10.200] fr_proxy bk_shop/bk_mp01 0/0/0/121/122 200 938 - - --VN 4/4/3/3/0 0/0 "GET /cart?id=7 HTTP/1.1""#;
+        assert_eq!(kind_of(&guess, "shop", proxy).as_deref(), Some("haproxy"));
+    }
+
+    #[test]
+    fn one_known_field_in_json_is_not_enough() {
+        let guess = LogTypeRegistry::compile(&LogTypesConfig {
+            enabled: true,
+            only_sure: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut cache = LogShapeCache::default();
+        for n in 0..200 {
+            let word = ["alpha", "beta", "gamma", "delta"][n % 4];
+            let log =
+                format!(r#"{{"level":"info","took_ms":{n},"what":"{word} {n}","flow_id":7}}"#);
+            assert!(!guess.detector.may_find(log.as_bytes(), &mut cache.scratch));
+            let direct = guess.eval_direct(b"shop", log.as_bytes(), None, None, &[], 0, &mut cache);
+            assert!(matches!(direct, DirectEval::NotMatched), "{log}");
+        }
+        guess.flush_counts(&mut cache);
+        assert_eq!(guess.stats_snapshot().unknown_total, 200);
     }
 
     #[test]
