@@ -4,6 +4,7 @@
 //! Passwords are stored as Argon2id hashes. Keys and sessions are stored as SHA-256 hashes, so
 //! the saved file lets nobody sign in.
 
+use crate::control::secrets::save_private;
 use crate::control::{base64url_decode, base64url_encode, hex_encode};
 use crate::enterprise::auth::{Principal, Role};
 use crate::enterprise::passkeys::{
@@ -18,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +31,8 @@ const DAY_NS: u64 = 86_400 * SECOND_NS;
 const MIN_PASSWORD: usize = 12;
 const MAX_PASSWORD: usize = 1_024;
 const FREE_TRIES: u32 = 5;
+const MOST_TRIES: usize = 10_000;
+const REMEMBER_TRIES_NS: u64 = 15 * 60 * SECOND_NS;
 const MAX_WAIT_SECS: u64 = 60;
 const MAX_LINKS: usize = 1_024;
 /// Key in the wrong-try map for one-time sign-in links (cannot collide with any user name).
@@ -145,6 +147,7 @@ pub enum SignInError {
 struct Tries {
     count: u32,
     until_ns: u64,
+    last_ns: u64,
 }
 
 /// A change to one person. Fields that are left out stay as they are.
@@ -487,10 +490,13 @@ impl Accounts {
             return;
         }
         let now = unix_now_ns();
-        if tries.len() > 10_000 {
-            tries.retain(|_, t| t.until_ns > now);
+        if tries.len() >= MOST_TRIES {
+            // Many names with one guess each do not make room for more guesses of one name.
+            let is_recent = |t: &Tries| now.saturating_sub(t.last_ns) < REMEMBER_TRIES_NS;
+            tries.retain(|_, t| t.count > 1 && is_recent(t));
         }
         let t = tries.entry(who).or_default();
+        t.last_ns = now;
         t.count = t.count.saturating_add(1);
         if t.count >= FREE_TRIES {
             let secs = 1u64 << (t.count - FREE_TRIES).min(6);
@@ -1282,26 +1288,6 @@ fn save(path: &Path, state: &State) -> Result<(), String> {
     save_private(path, &serde_json::to_vec(state).map_err(|e| e.to_string())?)
 }
 
-/// Write next to the old file and swap, so a crash never leaves half a file. Only the user that
-/// runs Hallow can read it.
-pub(super) fn save_private(path: &Path, raw: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("json.tmp");
-    let write = || -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&tmp)?;
-        file.write_all(raw)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    };
-    write().map_err(|e| format!("cannot save {}: {e}", path.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1316,6 +1302,22 @@ mod tests {
             groups: Some(groups.iter().map(|g| (*g).to_owned()).collect()),
             ..UserChange::default()
         }
+    }
+
+    #[tokio::test]
+    async fn other_names_do_not_make_room_for_more_guesses() {
+        let accounts = Accounts::open(None).unwrap();
+        let admin = ("admin".to_owned(), HERE);
+        for _ in 0..FREE_TRIES - 1 {
+            accounts.count_try(admin.clone(), false);
+        }
+        for n in 0..MOST_TRIES + 10 {
+            accounts.count_try((format!("nobody{n}"), HERE), false);
+        }
+        assert!(accounts.tries.lock().unwrap().len() <= MOST_TRIES);
+        assert_eq!(accounts.seconds_to_wait(&admin), 0);
+        accounts.count_try(admin.clone(), false);
+        assert!(accounts.seconds_to_wait(&admin) > 0);
     }
 
     #[tokio::test]

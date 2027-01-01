@@ -171,6 +171,7 @@ pub fn spawn_http_intake_source_with_direct(
         let mut conns: Vec<JoinHandle<()>> = Vec::new();
         loop {
             tokio::select! {
+                biased;
                 _ = shutdown_rx.changed() => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { continue };
@@ -623,8 +624,9 @@ fn dispatch_intake_route(
         );
     }
     if path == "/write" || path == "/api/v2/write" {
-        let (batch, bad) = crate::sources::extra_protocols::decode_influx_line_protocol(
+        let (batch, bad) = crate::sources::extra_protocols::decode_influx_write(
             body,
+            query,
             &state.default_service,
         );
         if bad > 0 {
@@ -853,14 +855,29 @@ pub fn decode_webhook_payload(body: &[u8], service: &str) -> Option<(Bytes, usiz
             return None;
         }
     } else {
-        for line in trimmed.split(|&b| b == b'\n') {
-            let l = line.strip_suffix(b"\r").unwrap_or(line);
-            if !l.is_empty() {
-                enc.push_record(service.as_bytes(), 0, 9, b"INFO", l, &[]);
+        let objects = json_objects(trimmed);
+        let lines = || trimmed.split(|&b| b == b'\n').map(<[u8]>::trim_ascii_end);
+        for log in objects.unwrap_or_else(|| lines().collect()) {
+            if !log.is_empty() {
+                enc.push_record(service.as_bytes(), 0, 9, b"INFO", log, &[]);
             }
         }
     }
     enc.finish()
+}
+
+/// The objects in `text`, each of them on any number of lines, if there is nothing else in it.
+fn json_objects(text: &[u8]) -> Option<Vec<&[u8]>> {
+    let (mut objects, mut pos) = (Vec::new(), 0);
+    while pos < text.len() {
+        if text[pos] != b'{' {
+            return None;
+        }
+        let (start, end) = mini_json::skip_value(text, &mut pos, 0)?;
+        objects.push(&text[start..end]);
+        mini_json::skip_ws(text, &mut pos);
+    }
+    Some(objects)
 }
 
 fn is_splunk_path(path: &str) -> bool {
@@ -1505,6 +1522,26 @@ mod tests {
         assert!(decode_webhook_payload(b"   ", "d").is_none());
         assert!(decode_webhook_payload(br#"{"single":"obj"}"#, "d").is_some());
         assert!(decode_webhook_payload(b"line1\nline2\n", "d").is_some());
+    }
+
+    #[test]
+    fn a_webhook_can_send_json_over_several_lines() {
+        let logs = |body: &str| -> Vec<String> {
+            let (otlp, count) = decode_webhook_payload(body.as_bytes(), "hook").unwrap();
+            let logs = crate::destinations::extract_otlp_logs(&otlp);
+            assert_eq!(logs.len(), count);
+            logs.into_iter().map(|log| log.body).collect()
+        };
+        let pretty = "{\n  \"action\": \"opened\",\n  \"text\": \"a\\nb }\"\n}";
+        assert_eq!(logs(&format!("\n{pretty}\r\n")), [pretty]);
+        assert_eq!(
+            logs(&format!("{pretty}\n{{\"n\":2}}")),
+            [pretty, "{\"n\":2}"]
+        );
+        assert_eq!(logs("{\"n\":1}\r\n{\"n\":2}\n"), ["{\"n\":1}", "{\"n\":2}"]);
+        // Anything else is taken line by line.
+        assert_eq!(logs("{\"n\":1}\n\nplain {\n"), ["{\"n\":1}", "plain {"]);
+        assert_eq!(logs("{not json\n} at all"), ["{not json", "} at all"]);
     }
 
     #[tokio::test]

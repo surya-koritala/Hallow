@@ -4,12 +4,12 @@
 use super::arrived::{Arrivals, Arrived};
 use crate::config::LogLevel;
 use crate::exporter::{ExportJob, ExportKind};
-use crate::obslog::RateLimitedLog;
+use crate::obslog::{RateLimitedLog, log_event};
 use crate::wal::{DiskWal, WalFrame, WalFullPolicy, WalMetrics, WalSync};
 use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -101,6 +101,11 @@ const MASKED: u64 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KeptIn(u64);
 
+fn log_file_error(event: &str, path: &Path, error: &str) {
+    let path = path.display().to_string();
+    log_event(LogLevel::Error, event, &[("file", &path), ("error", error)]);
+}
+
 impl Journal {
     /// Returns the files that the last run left behind too.
     pub(super) fn open(
@@ -190,9 +195,25 @@ impl Journal {
     /// The batches in a file of the last run, and whether they are masked.
     pub(super) fn read(&self, file: KeptIn) -> Vec<(ExportJob, bool)> {
         let path = self.files().wal.segment_path(file.0);
-        let frames = std::fs::read(path).map_or_else(|_| Vec::new(), |raw| WalFrame::all_of(&raw));
+        let raw = match std::fs::read(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                // The next start tries again.
+                log_file_error("cold_tap_spool_file_not_read", &path, &error.to_string());
+                return Vec::new();
+            }
+        };
+        let frames = WalFrame::all_of(&raw);
         let mut files = self.files();
         if frames.is_empty() {
+            if !raw.is_empty() {
+                log_file_error(
+                    "cold_tap_spool_file_damaged",
+                    &path,
+                    "no batch in it is whole",
+                );
+            }
             files.wal.commit_segment(file.0);
         } else {
             files.waiting.insert(file.0, frames.len());

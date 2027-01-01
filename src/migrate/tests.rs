@@ -1215,7 +1215,7 @@ outputs:
     let cfg = HallowConfig::from_toml_str(&report.toml).map_err(|e| e.to_string())?;
 
     assert_eq!(report.mapped_sources, 7);
-    assert_eq!(report.mapped_transforms, 17);
+    assert_eq!(report.mapped_transforms, 18);
     assert_eq!(report.mapped_destinations, 14);
 
     // Sources
@@ -1231,9 +1231,9 @@ outputs:
     assert!(cfg.sources.prometheus_scrape.enabled);
     assert_eq!(cfg.sources.prometheus_scrape.targets.len(), 1);
 
-    // PII enabled with valid custom rules
+    // Only the hash needs the rules for personal data
     assert!(cfg.pii.enabled);
-    assert_eq!(cfg.pii.custom_rules.len(), 2);
+    assert_eq!(cfg.pii.custom_rules.len(), 1);
 
     // Pipelines & Routes (disabled route omitted, devnull drop & stub created)
     assert!(cfg.pipelines.enabled);
@@ -1355,7 +1355,9 @@ conf:
     assert!(cfg.pipelines.enabled);
     assert_eq!(cfg.pipelines.pipelines.len(), 1);
     assert_eq!(cfg.pipelines.pipelines[0].name, "apache-cleanup");
-    assert!(cfg.pii.enabled);
+    // Only what the rule is about is masked.
+    assert!(!cfg.pii.enabled);
+    assert!(rep.toml.contains("regex_replace(_raw, "), "{}", rep.toml);
     assert!(rep.warnings.len() >= 5);
 
     // Edge cases for inputs/outputs as YAML sequences, empty/missing required fields, invalid root:

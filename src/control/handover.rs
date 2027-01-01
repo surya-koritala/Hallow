@@ -2,6 +2,7 @@
 //! arrives in between waits in the kernel.
 
 use socket2::{Socket, Type};
+use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::sync::{Mutex, PoisonError};
 
@@ -28,9 +29,28 @@ pub fn receive() {
     }
 }
 
-/// The open port `addr` of the version before, once for each time that it had it open.
+thread_local! {
+    /// The ports of this program while [`reusing_ports`] runs.
+    static OPEN_ALREADY: RefCell<Vec<Socket>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Let `act` open ports again that this program has open. It gets the same sockets, so a source with
+/// new settings goes on with what waits for the old one, and nobody finds the port closed.
+pub(crate) fn reusing_ports<T>(act: impl FnOnce() -> T) -> T {
+    OPEN_ALREADY.set(Ports::hold().into_sockets());
+    let done = act();
+    OPEN_ALREADY.take();
+    done
+}
+
+/// The open port `addr` of this program or the version before, once for each time that it is open.
 pub(crate) fn port(addr: SocketAddr, kind: Type) -> Option<Socket> {
-    let mut ports = taken_over();
+    OPEN_ALREADY
+        .with_borrow_mut(|ports| take(ports, addr, kind))
+        .or_else(|| take(&mut taken_over(), addr, kind))
+}
+
+fn take(ports: &mut Vec<Socket>, addr: SocketAddr, kind: Type) -> Option<Socket> {
     let at = ports.iter().position(|port| {
         port.r#type().is_ok_and(|of| of == kind)
             && port
@@ -59,6 +79,10 @@ impl Ports {
         Self
     }
 
+    const fn into_sockets(self) -> Vec<Socket> {
+        Vec::new()
+    }
+
     pub(super) const fn give(&self, _next: &mut std::process::Command) {}
 }
 
@@ -66,7 +90,7 @@ impl Ports {
 mod linux {
     use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
     use rustix::process::{PidfdFlags, PidfdGetfdFlags, getpid, pidfd_getfd, pidfd_open};
-    use socket2::{SockRef, Type};
+    use socket2::{SockRef, Socket, Type};
     use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
     use std::process::Command;
 
@@ -109,6 +133,10 @@ mod linux {
                 .filter_map(|fd| pidfd_getfd(&me, fd, PidfdGetfdFlags::empty()).ok())
                 .filter(is_port);
             Self(ports.collect())
+        }
+
+        pub(super) fn into_sockets(self) -> Vec<Socket> {
+            self.0.into_iter().map(Socket::from).collect()
         }
 
         /// Let `next` have them. Keep the result until it runs.

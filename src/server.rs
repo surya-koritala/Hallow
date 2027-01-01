@@ -319,7 +319,7 @@ impl TraceIngestRouter {
     fn try_send(&self, payload: Bytes) -> bool {
         // (nothing is masked in vain while there is no room, because senders try again)
         let has_room = self.shards.is_empty()
-            || (self.byte_budget.available_permits() >= payload.len()
+            || (self.byte_budget.available_permits() >= self.cost(&payload)
                 && self.shards.iter().any(|shard| shard.capacity() > 0));
         if !has_room {
             return false;
@@ -335,6 +335,11 @@ impl TraceIngestRouter {
             agents.commit(reduced.rest, &self.metrics.agents);
         }
         is_sent
+    }
+
+    /// How much of the queue it takes. One that is larger than the queue needs all of it.
+    fn cost(&self, payload: &Bytes) -> usize {
+        payload.len().clamp(1, self.max_ingest_bytes)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -365,8 +370,7 @@ impl TraceIngestRouter {
             self.archive(cold_res, archived);
             return true;
         }
-        let cost = payload.len().clamp(1, self.max_ingest_bytes);
-        let cost = u32::try_from(cost).unwrap_or(u32::MAX);
+        let cost = u32::try_from(self.cost(&payload)).unwrap_or(u32::MAX);
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
             return false;
         };
@@ -1342,6 +1346,19 @@ impl ConfigReloader {
         Ok(())
     }
 
+    /// Something in the new settings cannot be used, and a part of Hallow runs with them already.
+    fn go_back_to(&self, before: &HallowConfig) {
+        let tls = self.reload_tls(before);
+        let sources = self.sources.reload(&before.sources).map(|_| ());
+        for error in [tls, sources].into_iter().filter_map(Result::err) {
+            obslog::log_event(
+                LogLevel::Error,
+                "config_reload_not_undone",
+                &[("error", &error)],
+            );
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn apply_validated(&self, next: HallowConfig) -> Result<(), String> {
         if let Err(diffs) = self.startup_cfg.check_reload_compatibility(&next) {
@@ -1373,6 +1390,7 @@ impl ConfigReloader {
             }
         };
 
+        let prev = self.current_config();
         if let Err(msg) = self.reload_tls(&next) {
             self.metrics
                 .config_reload_failures
@@ -1385,13 +1403,10 @@ impl ConfigReloader {
             return Err(msg);
         }
 
-        let prev_sources = self
-            .current_cfg
-            .lock()
-            .map_or_else(|e| e.into_inner().sources.clone(), |g| g.sources.clone());
-        if next.sources != prev_sources
+        if next.sources != prev.sources
             && let Err(msg) = self.sources.reload(&next.sources)
         {
+            self.go_back_to(&prev);
             self.metrics
                 .config_reload_failures
                 .fetch_add(1, Ordering::Relaxed);
@@ -1403,7 +1418,6 @@ impl ConfigReloader {
             return Err(msg);
         }
 
-        let prev = self.current_config();
         let next_destinations_router = if next.destinations == prev.destinations
             && next.secrets == prev.secrets
         {
@@ -1414,6 +1428,7 @@ impl ConfigReloader {
             {
                 Ok(r) => Some(Arc::new(r)),
                 Err(msg) => {
+                    self.go_back_to(&prev);
                     self.metrics
                         .config_reload_failures
                         .fetch_add(1, Ordering::Relaxed);
@@ -1442,6 +1457,15 @@ impl ConfigReloader {
         }
         let _ = self.cold_pii_tx.send(Arc::clone(&next_transform.pii));
         let _ = self.transform_tx.send(Arc::clone(&next_transform));
+        // (after the requests that still use the old rules)
+        let (cardinality, exporter) = (Arc::clone(&self.cardinality), self.exporter.clone());
+        tokio::spawn(async move {
+            let since = Instant::now();
+            while Arc::strong_count(&before) > 1 && since.elapsed() < MAX_HANDOVER {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            send_thinned_metrics(&before, true, &cardinality, &exporter);
+        });
         self.cardinality.reload(&next.cardinality);
         let replaced_router = next_destinations_router
             .map(|new_router| self.destinations_tx.send_replace(new_router));
@@ -1966,6 +1990,10 @@ impl RunningServer {
         if let Some(sources) = self.sources.take() {
             sources.shutdown().await;
         }
+        if let Some(reloader) = &self.reloader {
+            let snap = Arc::clone(&reloader.transform_tx.borrow());
+            send_thinned_metrics(&snap, true, &self.cardinality, &reloader.exporter);
+        }
         let replaced_routers = self.reloader.as_ref().and_then(|reloader| {
             let mut tasks = reloader.replaced_routers.lock().ok()?;
             Some(std::mem::take(&mut *tasks))
@@ -2384,24 +2412,6 @@ fn spawn_metric_downsample_flusher(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let flush_once = |force: bool| {
-            let epoch_ns = unix_now_ns();
-            let now_ms = epoch_ns / 1_000_000;
-            let now_secs = epoch_ns / 1_000_000_000;
-            let snap = Arc::clone(&transform_rx.borrow());
-            for batch in snap.thinned_metrics(now_ms, force) {
-                let forwarded = match cardinality.process_otlp_metrics(&batch, now_secs) {
-                    Ok(Cow::Borrowed(_)) => batch,
-                    Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
-                    Err(_) => continue,
-                };
-                let _ = exporter.try_enqueue(ExportJob {
-                    kind: ExportKind::Metrics,
-                    payload: forwarded,
-                    item_count: 1,
-                });
-            }
-        };
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -2409,11 +2419,35 @@ fn spawn_metric_downsample_flusher(
                         break;
                     }
                 }
-                _ = tick.tick() => flush_once(false),
+                _ = tick.tick() => {
+                    let snap = Arc::clone(&transform_rx.borrow());
+                    send_thinned_metrics(&snap, false, &cardinality, &exporter);
+                }
             }
         }
-        flush_once(true);
     })
+}
+
+/// Send what the rules of `type = "downsample"` have for the time that is over, or `all` they have.
+fn send_thinned_metrics(
+    snap: &LiveTransformSnapshot,
+    all: bool,
+    cardinality: &CardinalityFirewall,
+    exporter: &HotExporterHandle,
+) {
+    let epoch_ns = unix_now_ns();
+    for batch in snap.thinned_metrics(epoch_ns / 1_000_000, all) {
+        let forwarded = match cardinality.process_otlp_metrics(&batch, epoch_ns / 1_000_000_000) {
+            Ok(Cow::Borrowed(_)) => batch,
+            Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
+            Err(_) => continue,
+        };
+        let _ = exporter.try_enqueue(ExportJob {
+            kind: ExportKind::Metrics,
+            payload: forwarded,
+            item_count: 1,
+        });
+    }
 }
 
 /// Take some logs every few seconds, and find out what the destinations get of them.
@@ -3135,9 +3169,7 @@ pub async fn run_until_signal_with_path<W: std::io::Write>(
         }
     }
     #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    crate::stop::told_to_stop().await;
 
     server.shutdown().await;
     ports.map_or(Ok(()), |ports: Ports| Err(upgrade::switch(&ports)))
@@ -6070,6 +6102,12 @@ mod tests {
         drop(first);
 
         assert!(router.try_send(Bytes::from(vec![4u8; 600])));
+
+        // One that is larger than the whole queue goes through when nothing else is in it.
+        assert!(!router.try_send(Bytes::from(vec![5u8; 5000])));
+        while rx.try_recv().is_ok() {}
+        assert!(router.try_send(Bytes::from(vec![5u8; 5000])));
+        assert!(!router.try_send(Bytes::from(vec![6u8; 1])));
     }
 
     #[tokio::test]

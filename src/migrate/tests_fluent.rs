@@ -1110,3 +1110,42 @@ fn output_defaults_unmatched_route_and_misc_options() {
         "{warnings:?}"
     );
 }
+
+#[test]
+fn a_field_that_is_there_is_only_replaced_by_the_hard_rules() {
+    let text = "
+[INPUT]
+    Name  forward
+
+[FILTER]
+    Name        modify
+    Match       *
+    Rename      a b
+    Hard_rename c d
+    Copy        e f
+    Hard_copy   g h
+
+[OUTPUT]
+    Name  http
+    Match *
+    Host  collector.internal
+";
+    let report = migrate_config(MigrateSource::FluentBit, text).unwrap();
+    assert_has(
+        &report.toml,
+        &[
+            r#"{ type = "when", expr = "!exists(b)", steps = [{ type = "rename", from = "a", to = "b" }] }"#,
+            r#"{ type = "when", expr = "!exists(f)", steps = [{ type = "copy_field", from = "e", to = "f" }] }"#,
+        ],
+    );
+    for (rule, field) in [("rename", "d"), ("copy_field", "h")] {
+        assert!(
+            report.toml.contains(&format!(r#"to = "{field}" }}"#)),
+            "{rule}"
+        );
+        assert!(
+            !report.toml.contains(&format!("!exists({field})")),
+            "{rule}"
+        );
+    }
+}

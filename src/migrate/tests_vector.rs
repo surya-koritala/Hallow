@@ -504,3 +504,27 @@ endpoint = "http://p:9090/api/v1/write"
         ],
     );
 }
+
+#[test]
+fn null_and_the_severities_of_syslog_mean_the_same() {
+    let rule = |condition: &str| {
+        let (toml, warnings) = moved(&format!(
+            "{SOURCE}[transforms.f]\ntype = \"filter\"\ninputs = [\"in\"]\ncondition = '{condition}'\n\
+             [sinks.out]\ntype = \"loki\"\ninputs = [\"f\"]\nendpoint = \"http://loki:3100\"\n\
+             labels.a = \"b\"\nencoding.codec = \"json\"\n"
+        ));
+        assert!(!warnings.contains("by hand"), "{warnings}");
+        toml
+    };
+    for (condition, expected) in [
+        ("is_null(.user)", "user == null"),
+        (".user != null", "user != null"),
+        (r#".severity == "crit""#, "severity == 18"),
+        (r#".severity != "err""#, "severity != 17"),
+        (r#".severity == "notice""#, "severity == 10"),
+        (r#".severity == "warn""#, r#"severity == \"warn\""#),
+    ] {
+        let toml = rule(condition);
+        assert!(toml.contains(expected), "{condition}: {toml}");
+    }
+}

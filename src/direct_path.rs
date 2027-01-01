@@ -144,7 +144,7 @@ use std::io::Write as _;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use wide::u8x64;
@@ -526,10 +526,6 @@ pub(crate) struct DirectDestTarget {
     pub(crate) dest_idx: usize,
     pub(crate) format: DirectDestFormat,
     pub(crate) static_uri: String,
-    pub(crate) endpoint_base: String,
-    pub(crate) database: String,
-    pub(crate) raw_table: String,
-    pub(crate) table_has_template: bool,
     pub(crate) index: String,
     pub(crate) index_has_template: bool,
     source: Option<String>,
@@ -539,7 +535,6 @@ pub(crate) struct DirectDestTarget {
     pub(crate) max_bytes: usize,
     pub(crate) vendor_cap_bytes: Option<usize>,
     fields: FieldsForm,
-    fields_name: String,
     /// The next batches wait and are sent together, see [`DestinationRouter::busy_flag`].
     is_busy: Arc<AtomicBool>,
     /// Unsupported destination on a mixed route: send uncompressed OTLP to the normal worker.
@@ -575,7 +570,12 @@ fn direct_format(cfg: &DestinationConfig) -> Option<DirectDestFormat> {
             DirectDestFormat::SplunkHec
         }
         DestinationKind::OtlpHttp | DestinationKind::Databricks => DirectDestFormat::OtlpHttp,
-        DestinationKind::Clickhouse if !cfg.has_own_rows() && is_simple(&cfg.table) => {
+        // (one insert is for one table)
+        DestinationKind::Clickhouse
+            if !cfg.has_own_rows()
+                && (cfg.endpoint.contains("query=")
+                    || !crate::expr::has_template_vars(&cfg.table)) =>
+        {
             let format = cfg.format.trim();
             if format.is_empty() || format.eq_ignore_ascii_case("json_each_row") {
                 DirectDestFormat::ClickhouseJsonEachRow
@@ -638,9 +638,6 @@ impl DirectDestTarget {
             cfg.table.trim().to_owned()
         };
         let endpoint_has_query = endpoint_base.contains("query=");
-        let table_has_template = cfg.kind == DestinationKind::Clickhouse
-            && !endpoint_has_query
-            && crate::expr::has_template_vars(&raw_table);
         let static_uri = match format {
             DirectDestFormat::WebhookJson | DirectDestFormat::SumoLogic => cfg.endpoint.clone(),
             DirectDestFormat::OtlpHttp => append_path_if_missing(&cfg.endpoint, "/v1/logs"),
@@ -749,10 +746,6 @@ impl DirectDestTarget {
             dest_idx,
             format,
             static_uri,
-            endpoint_base,
-            database,
-            raw_table,
-            table_has_template,
             index,
             index_has_template,
             source: cfg.source.clone(),
@@ -762,7 +755,6 @@ impl DirectDestTarget {
             max_bytes,
             vendor_cap_bytes,
             fields: FieldsForm::of(cfg),
-            fields_name,
             is_busy: Arc::default(),
             send_as_otlp: false,
             doc,
@@ -781,10 +773,6 @@ impl DirectDestTarget {
             dest_idx,
             format: DirectDestFormat::OtlpHttp,
             static_uri: none(),
-            endpoint_base: none(),
-            database: none(),
-            raw_table: none(),
-            table_has_template: false,
             index: none(),
             index_has_template: false,
             source: None,
@@ -794,7 +782,6 @@ impl DirectDestTarget {
             max_bytes,
             vendor_cap_bytes: None,
             fields: FieldsForm::Otlp,
-            fields_name: none(),
             is_busy: Arc::default(),
             send_as_otlp: true,
             doc: None,
@@ -814,10 +801,6 @@ impl DirectDestTarget {
             dest_idx,
             format: DirectDestFormat::OtlpHttp,
             static_uri: none(),
-            endpoint_base: none(),
-            database: none(),
-            raw_table: none(),
-            table_has_template: false,
             index: none(),
             index_has_template: false,
             source: None,
@@ -827,7 +810,6 @@ impl DirectDestTarget {
             max_bytes: MAX_DIRECT_BATCH_BYTES,
             vendor_cap_bytes: None,
             fields: FieldsForm::Otlp,
-            fields_name: none(),
             is_busy: Arc::default(),
             send_as_otlp: false,
             doc: None,
@@ -852,28 +834,6 @@ impl DirectDestTarget {
             },
             FieldsForm::SplunkHost => DirectFormMode::SplunkHost,
         }
-    }
-
-    fn resolve_clickhouse_uri(&self, service: &str, severity_text: &str) -> String {
-        if !self.table_has_template {
-            return self.static_uri.clone();
-        }
-        let tbl = crate::expr::interpolate_template(
-            &self.raw_table,
-            |k| match k {
-                "service" | "service.name" => Some(service),
-                "severity" | "level" => Some(severity_text),
-                _ => None,
-            },
-            "hallow_logs",
-        );
-        clickhouse_insert_uri(
-            &self.endpoint_base,
-            &self.database,
-            &tbl,
-            &self.fields_name,
-            clickhouse_format_name(self.format),
-        )
     }
 }
 
@@ -1443,22 +1403,26 @@ impl DirectLogState {
         })
     }
 
-    /// Hand `batch` to its destination as soon as that has room.
-    pub(crate) async fn deliver(&self, batch: ReadyDirectBatch) {
-        let count = batch.batch.event_count;
+    /// Hand `batch` to its destination as soon as that has room. Returns `false` if the sender
+    /// should send it again: the disk did not take it safely, or Hallow stops.
+    pub(crate) async fn deliver(&self, batch: ReadyDirectBatch) -> bool {
+        let (count, to) = (batch.batch.event_count, batch.dest_idx);
         if let Some(exporter) = self.exporter_for(&batch) {
             exporter.send(batch.batch.body, count).await;
-        } else if let Some(archive) = self.archive_for(&batch) {
+            return true;
+        }
+        if let Some(archive) = self.archive_for(&batch) {
             archive.send(batch.batch.body, count).await;
-        } else if self.is_normal_path(batch.dest_idx) {
-            self.destinations
-                .send_logs_to(batch.dest_idx, &batch.batch.body)
-                .await;
+            return true;
+        }
+        let is_taken = if self.is_normal_path(to) {
+            self.destinations.send_logs_to(to, &batch.batch.body).await
         } else {
             self.destinations
-                .enqueue_preencoded_backpressured(batch.dest_idx, batch.batch, batch.batch_uid)
-                .await;
-        }
+                .enqueue_preencoded_backpressured(to, batch.batch, batch.batch_uid)
+                .await
+        };
+        is_taken || self.destinations.may_drop(to)
     }
 
     /// Keep a batch that was not handed over: in the WAL or dead letter store of its destination if
@@ -1617,11 +1581,19 @@ impl DirectLogContext {
         let first_try = deliver
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()));
-        if first_try.is_pending() {
-            let delivery = tokio::spawn(deliver);
-            let _ = tokio::time::timeout(MAX_REQUEST_WAIT, delivery).await;
+        let is_safe = match first_try {
+            Poll::Ready(is_safe) => is_safe,
+            Poll::Pending => {
+                let delivery = tokio::spawn(deliver);
+                let delivered = tokio::time::timeout(MAX_REQUEST_WAIT, delivery).await;
+                !matches!(delivered, Ok(Ok(false)))
+            }
+        };
+        if is_safe {
+            HecDirectOutcome::Accepted(total)
+        } else {
+            HecDirectOutcome::Backpressure
         }
-        HecDirectOutcome::Accepted(total)
     }
 
     /// Resolves once every accepted request is with its destinations.
@@ -1631,6 +1603,7 @@ impl DirectLogContext {
     }
 }
 
+/// Returns `false` if something of it has to be sent again.
 async fn deliver_request(
     metrics: Arc<RuntimeMetrics>,
     state: Arc<DirectLogState>,
@@ -1638,12 +1611,13 @@ async fn deliver_request(
     mut ready: Vec<ReadyDirectBatch>,
     mut rest: Option<(RequestLogs, Box<DirectBatchSession>)>,
     room: OwnedSemaphorePermit,
-) {
+) -> bool {
+    let mut is_safe = true;
     loop {
         metrics.count_direct_logs(counts);
         state.sort_batches(&mut ready);
         for item in ready.drain(..) {
-            state.deliver(item).await;
+            is_safe &= state.deliver(item).await;
         }
         let Some((request, session)) = rest.as_mut() else {
             break;
@@ -1660,6 +1634,7 @@ async fn deliver_request(
         state.return_session(session);
     }
     drop(room);
+    is_safe
 }
 
 // ============================================================================
@@ -4907,7 +4882,6 @@ struct DirectDestBuffer {
     expected: usize,
     rows: usize,
     batch_uid: u64,
-    resolved_uri: Option<String>,
     otlp: OtlpGroups,
     fields: RowFields,
     iso: IsoTimeCache,
@@ -5138,6 +5112,43 @@ impl OtlpGroups {
         }
     }
 
+    /// Take the last log out again. It starts at `start`, and it is not the only one.
+    #[cold]
+    fn take_last(&mut self, start: usize) {
+        let Some(at) = self.runs.len().checked_sub(1) else {
+            return;
+        };
+        let (group, end) = (self.last, self.runs[at].end);
+        self.groups[group].bytes -= end - start;
+        let run_start = at.checked_sub(1).map_or(self.base, |it| self.runs[it].end);
+        if start > run_start {
+            self.runs[at].end = start;
+            return;
+        }
+        self.runs.pop();
+        // The log before it is of another group.
+        let last_run = |group: &OtlpGroup| at > 0 && group.last_run == at - 1;
+        self.last = self.groups.iter().position(last_run).unwrap_or_default();
+        if let Some(before) = self.runs.iter().position(|run| run.next == at) {
+            self.runs[before].next = Self::NONE;
+            self.groups[group].last_run = before;
+            return;
+        }
+        let of = &mut self.groups[group];
+        (of.first_run, of.last_run) = (Self::NONE, Self::NONE);
+        self.around -= of.start.len() + 2 * MAX_LEN_BYTES;
+        let resource = of.resource;
+        let before = self.groups.iter().position(|other| other.next == group);
+        let of = &mut self.resources[resource];
+        of.last_group = before.unwrap_or(Self::NONE);
+        if let Some(before) = before {
+            self.groups[before].next = Self::NONE;
+        } else {
+            of.first_group = Self::NONE;
+            self.around -= of.start.len();
+        }
+    }
+
     /// Bytes that count for the size of a batch besides its logs. The first resource does not, or
     /// a very long one would be sent again for each log.
     const fn extra(&self) -> usize {
@@ -5312,7 +5323,6 @@ impl DirectDestBuffer {
             expected: 0,
             rows: 0,
             batch_uid: 0,
-            resolved_uri: None,
             otlp: OtlpGroups::default(),
             fields: RowFields::default(),
             iso: IsoTimeCache::default(),
@@ -5500,7 +5510,6 @@ impl DirectDestBuffer {
         self.expected = 0;
         self.rows = 0;
         self.batch_uid = 0;
-        self.resolved_uri = None;
         self.otlp.reset();
         self.fields = RowFields::default();
         self.middles = Default::default();
@@ -5702,11 +5711,6 @@ impl DirectDestBuffer {
             self.otlp.base = 0;
             if self.batch_uid == 0 {
                 self.batch_uid = next_batch_uid();
-            }
-            if target.table_has_template {
-                let svc_s = utf8_lossy(svc);
-                let sev_s = utf8_lossy(sev_text);
-                self.resolved_uri = Some(target.resolve_clickhouse_uri(&svc_s, &sev_s));
             }
         }
         match target.format {
@@ -6077,8 +6081,10 @@ impl DirectDestBuffer {
     }
 
     fn rollback_last(&mut self, target: &DirectDestTarget, prev_len: usize) {
-        if target.format == DirectDestFormat::Loki {
-            self.loki.pop_last();
+        match target.format {
+            DirectDestFormat::Loki => self.loki.pop_last(),
+            DirectDestFormat::OtlpHttp => self.otlp.take_last(prev_len),
+            _ => {}
         }
         if self.fast_len.is_some() {
             self.fast_len = Some(prev_len);
@@ -6177,10 +6183,7 @@ impl DirectDestBuffer {
         let batch_uid = self.batch_uid;
         self.rows = 0;
         self.batch_uid = 0;
-        let uri = self
-            .resolved_uri
-            .take()
-            .unwrap_or_else(|| target.static_uri.clone());
+        let uri = target.static_uri.clone();
         let body_end = fast_len.unwrap_or(self.buf.len());
         let raw_encoded_bytes = body_end - body_start;
         let needs_compression = target.compression.eq_ignore_ascii_case("gzip")
@@ -9514,11 +9517,6 @@ fn write_direct_typed_row(
     splunk_host: &mut Vec<u8>,
 ) {
     let start = dbuf.enter_fast(target);
-    if dbuf.rows == 0 && target.table_has_template {
-        let svc_s = utf8_lossy(svc);
-        let sev_s = utf8_lossy(sev_text);
-        dbuf.resolved_uri = Some(target.resolve_clickhouse_uri(&svc_s, &sev_s));
-    }
     let middle = dbuf.middle(target, sev_num, sev_text, svc, &[Vec::new(), Vec::new()]);
     let row_id = dbuf.rows;
     let batch_uid = dbuf.batch_uid;
@@ -11251,7 +11249,7 @@ final_route = true
                 kind: DestinationKind::Clickhouse,
                 endpoint: "http://127.0.0.1:8123".to_owned(),
                 database: "logs_db".to_owned(),
-                table: "logs_${service}".to_owned(),
+                table: "logs_shop".to_owned(),
                 compression: "none".to_owned(),
                 ..Default::default()
             },
@@ -11259,7 +11257,7 @@ final_route = true
                 name: "ch_binary".to_owned(),
                 kind: DestinationKind::Clickhouse,
                 endpoint: "http://127.0.0.1:8123".to_owned(),
-                table: "logs_${service}".to_owned(),
+                table: "logs_shop".to_owned(),
                 format: "Row_Binary".to_owned(),
                 compression: "none".to_owned(),
                 ..Default::default()
@@ -11555,7 +11553,7 @@ final_route = true
                 name: "ch".to_owned(),
                 kind: DestinationKind::Clickhouse,
                 endpoint: "http://127.0.0.1:8123".to_owned(),
-                table: "tbl_${service}".to_owned(),
+                table: "tbl_shop".to_owned(),
                 ..Default::default()
             },
             DestinationConfig {
@@ -11668,7 +11666,7 @@ final_route = true
                 name: "ch".to_owned(),
                 kind: DestinationKind::Clickhouse,
                 endpoint: "http://127.0.0.1:8123".to_owned(),
-                table: "tbl_${service}".to_owned(),
+                table: "tbl_shop".to_owned(),
                 ..Default::default()
             },
             DestinationConfig {
@@ -13425,6 +13423,35 @@ final_route = true
     }
 
     #[tokio::test]
+    async fn logs_that_nobody_takes_are_not_confirmed() {
+        let mut cfg = minimal_eligible_config();
+        for may_drop in [false, true] {
+            let mode = if may_drop { "drop" } else { "block" };
+            mode.clone_into(&mut cfg.destinations.destinations[0].on_backpressure);
+            let pii = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let state = Arc::new(state_for(&cfg, pii, Arc::clone(&router), None));
+            let (_tx, state_rx) = watch::channel(Arc::clone(&state));
+            let ctx = DirectLogContext {
+                state_rx,
+                runtime_metrics: Arc::default(),
+                pools: Arc::default(),
+                ingest_budget: Arc::new(Semaphore::new(1024 * 1024)),
+                max_ingest_bytes: 1024 * 1024,
+            };
+            router.shutdown().await;
+            let body = Bytes::from_static(br#"{"time":1776000020,"event":"hello"}"#);
+            let answer = dispatch_splunk_hec_direct(&body, "", false, "svc", &state, &ctx).await;
+            let expected = if may_drop {
+                HecDirectOutcome::Accepted(1)
+            } else {
+                HecDirectOutcome::Backpressure
+            };
+            assert_eq!(answer, expected, "{mode}");
+        }
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn session_pooling_and_dispatch_handle_inline_invalid_and_reuse() {
         let mut cfg = minimal_eligible_config();
@@ -14193,7 +14220,7 @@ final_route = true
     }
 
     #[tokio::test]
-    async fn vendor_caps_split_datadog_and_loki_cleanly() {
+    async fn the_cap_of_datadog_splits_batches_cleanly() {
         // 1. Datadog Logs 1,000-record hard cap splits 1,050 logs into <= 1,000-row valid arrays.
         let mut cfg = minimal_eligible_config();
         cfg.destinations.destinations[0] = DestinationConfig {
@@ -14228,8 +14255,69 @@ final_route = true
             assert_eq!(parsed.as_array().unwrap().len(), b.batch.event_count);
         }
         router.shutdown().await;
+    }
 
-        // 2. Loki 4 MiB hard cap rolls back cleanly and keeps every batch valid JSON <= 4 MiB.
+    /// The logs of an OTLP batch are in groups until it is full.
+    #[tokio::test]
+    async fn the_cap_of_databricks_loses_no_logs() {
+        let pii = Arc::new(PiiFirewall::compile(&PiiConfig::default()).unwrap());
+        let mut cfg = minimal_eligible_config();
+        cfg.destinations.destinations[0] = DestinationConfig {
+            name: "lake".to_owned(),
+            kind: DestinationKind::Databricks,
+            endpoint: "http://127.0.0.1:19081".to_owned(),
+            signals: vec!["logs".to_owned()],
+            batch_max_bytes: 64 * 1024 * 1024,
+            batch_max_rows: 100_000,
+            ..Default::default()
+        };
+        let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+        let state = state_for(&cfg, Arc::clone(&pii), Arc::clone(&router), None);
+        let cap = state
+            .plan
+            .as_ref()
+            .unwrap()
+            .target(0)
+            .unwrap()
+            .vendor_cap_bytes;
+        let (small, large) = ("s".repeat(1_000), "L".repeat(cap.unwrap() - 300_000));
+        // The large log is of a new service, of the one before it, or of one from before that.
+        for order in ["aaBa", "aaAa", "abAb", "abBcA", "aCcC", "abCabCab"] {
+            let mut sess = DirectBatchSession::new(&state);
+            let (mut ready, mut sent) = (Vec::new(), Vec::new());
+            for (n, service) in order.chars().cycle().take(order.len() * 400).enumerate() {
+                let is_large = service.is_ascii_uppercase() && n >= order.len() * 399;
+                let body = format!("{n} {}", if is_large { &large } else { &small });
+                let service = service.to_ascii_lowercase().to_string();
+                let rec = DirectLogRecord {
+                    timestamp_ns: 1_776_000_000_000_000_000,
+                    severity_number: 9,
+                    severity_text: b"INFO",
+                    service_name: service.as_bytes(),
+                    body: body.as_bytes(),
+                };
+                sess.push_record(&rec, &LogFields::default(), &state, &mut ready);
+                sent.push((service, body));
+            }
+            sess.flush_all(&state, &mut ready);
+            assert!(ready.len() > 1, "{order}");
+            let mut got = Vec::new();
+            for batch in &ready {
+                assert!(batch.batch.body.len() <= cap.unwrap(), "{order}");
+                let logs = crate::destinations::extract_otlp_logs(&batch.batch.body);
+                assert_eq!(logs.len(), batch.batch.event_count, "{order}");
+                got.extend(logs.into_iter().map(|log| (log.service_name, log.body)));
+            }
+            got.sort();
+            sent.sort();
+            assert!(got == sent, "{order}");
+        }
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_loki_cap_keeps_every_batch_valid() {
+        let pii = Arc::new(PiiFirewall::compile(&PiiConfig::default()).unwrap());
         let mut cfg = minimal_eligible_config();
         cfg.destinations.destinations[0] = DestinationConfig {
             name: "loki".to_owned(),
@@ -15920,7 +16008,7 @@ final_route = true
 
         let mut ch_json_tmpl = test_dest("ch_t", DestinationKind::Clickhouse, "http://127.0.0.1:1");
         ch_json_tmpl.format = "json_each_row".to_owned();
-        ch_json_tmpl.table = "logs_${service}".to_owned();
+        ch_json_tmpl.table = "logs_shop".to_owned();
 
         let mut splunk_fields = test_dest("sp_f", DestinationKind::SplunkHec, "http://127.0.0.1:1");
         splunk_fields.source = Some("hallow-${service}".to_owned());

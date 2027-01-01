@@ -5,7 +5,7 @@
 use crate::config::LogLevel;
 use crate::destinations::compress_outbound;
 use crate::exporter::{ExportJob, ExportKind};
-use crate::obslog::RateLimitedLog;
+use crate::obslog::{RateLimitedLog, log_event};
 use bytes::Bytes;
 use flate2::Crc;
 use std::collections::{BTreeMap, BTreeSet};
@@ -638,6 +638,9 @@ impl DiskWal {
             self.next_seg_id = self.next_seg_id.saturating_add(1);
             let path = self.segment_path(seg_id);
             let file = OpenOptions::new().create(true).append(true).open(path)?;
+            if self.sync.is_some() {
+                sync_folder(&self.dir)?;
+            }
             self.segments.insert(seg_id, Segment::default());
             self.active = Some(ActiveWriter {
                 seg_id,
@@ -654,7 +657,12 @@ impl DiskWal {
             if let Err(err) = written.and_then(|()| file.write_all(&frame.payload)) {
                 // Nothing after half a frame could be read.
                 let _ = file.set_len(act.bytes);
+                let empty = (act.bytes == 0).then_some(act.seg_id);
                 self.seal_active();
+                if let Some(seg_id) = empty {
+                    self.segments.remove(&seg_id);
+                    let _ = fs::remove_file(self.segment_path(seg_id));
+                }
                 return Err(err.into());
             }
             if let Some(sync) = &self.sync {
@@ -714,12 +722,29 @@ impl DiskWal {
 
     /// What was found in a segment that was taken.
     pub(crate) fn note_frames(&mut self, seg_id: u64, frames: &SegmentFrames) {
-        self.metrics
-            .corrupt_records
-            .fetch_add(frames.corrupt, Ordering::Relaxed);
+        self.note_damage(seg_id, frames.corrupt, frames.total);
         if let Some(segment) = self.segments.get_mut(&seg_id) {
             segment.frames = frames.total as u64;
         }
+    }
+
+    /// Says that a part of a segment cannot be read, as after a crash or on a broken disk.
+    fn note_damage(&self, seg_id: u64, places: u64, readable: usize) {
+        if places == 0 {
+            return;
+        }
+        self.metrics
+            .corrupt_records
+            .fetch_add(places, Ordering::Relaxed);
+        log_event(
+            LogLevel::Error,
+            "wal_segment_damaged",
+            &[
+                ("file", &self.segment_path(seg_id).display().to_string()),
+                ("damaged_places", &places.to_string()),
+                ("readable_batches", &readable.to_string()),
+            ],
+        );
     }
 
     /// Others may take the segment again. The `arrived` frames are not sent again.
@@ -826,12 +851,16 @@ impl DiskWal {
         };
 
         let (jobs, corrupt) = decode_segment_frames(&raw);
-        if corrupt > 0 {
-            self.metrics
-                .corrupt_records
-                .fetch_add(corrupt, Ordering::Relaxed);
+        self.note_damage(oldest_id, corrupt, jobs.len());
+        if let Some(segment) = self.segments.get_mut(&oldest_id) {
+            segment.frames = jobs.len() as u64;
         }
         Ok(Some((oldest_id, jobs)))
+    }
+
+    /// How many frames of a segment have arrived already.
+    pub(crate) fn progress_of(&self, seg_id: u64) -> usize {
+        self.segments.get(&seg_id).map_or(0, |s| s.progress)
     }
 
     /// Delete a fully replayed (or empty corrupt) segment and reclaim its disk accounting.
@@ -1065,19 +1094,35 @@ fn decode_segment_frames(raw: &[u8]) -> (Vec<ExportJob>, u64) {
     (frames.into_iter().map(|f| f.job).collect(), corrupt)
 }
 
-/// The frames of a segment, and how many places in it cannot be read. Nothing after such a place
-/// can be found.
+/// The frames of a segment, and how many places in it cannot be read. After such a place it goes on
+/// with the next whole frame.
 fn decode_frames(raw: &Bytes) -> (Vec<WalFrame>, u64) {
-    let mut frames = Vec::new();
+    let (mut frames, mut damaged) = (Vec::new(), 0);
     let mut rest = raw.clone();
     while !rest.is_empty() {
-        let Some((frame, len)) = decode_frame(&rest) else {
-            return (frames, 1);
-        };
-        frames.push(frame);
-        rest = rest.slice(len..);
+        if let Some((frame, len)) = decode_frame(&rest) {
+            frames.push(frame);
+            rest = rest.slice(len..);
+            continue;
+        }
+        damaged += 1;
+        let starts = memchr::memmem::find_iter(&rest[1..], &WAL_MAGIC[..3]);
+        let is_whole = |at: &usize| decode_frame(&rest.slice(at + 1..)).is_some();
+        match starts.into_iter().find(is_whole) {
+            Some(at) => rest = rest.slice(at + 1..),
+            None => break,
+        }
     }
-    (frames, 0)
+    (frames, damaged)
+}
+
+/// Brings new names in a folder safely to the disk. Without it, a file can be gone after a power
+/// cut although its content was flushed.
+pub(crate) fn sync_folder(dir: &Path) -> io::Result<()> {
+    if cfg!(unix) {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// The first frame in `raw`, and its size.
@@ -1298,6 +1343,16 @@ mod tests {
         let (decoded, corrupt) = decode_segment_frames(&raw);
         assert_eq!(decoded.len(), 1);
         assert_eq!(corrupt, 1);
+        // What comes after a damaged place is still read.
+        for after in [b"late".as_slice(), b"HWL1 is a name"] {
+            let header = encode_frame_header(ExportKind::Logs, 3, after);
+            raw.extend_from_slice(&[&header[..], after].concat());
+        }
+        raw.extend_from_slice(b"HWL1 cut");
+        let (decoded, corrupt) = decode_segment_frames(&raw);
+        let texts: Vec<&[u8]> = decoded.iter().map(|job| &*job.payload).collect();
+        assert_eq!(texts, [&b"good"[..], b"late", b"HWL1 is a name"]);
+        assert_eq!(corrupt, 2);
 
         // Truncated header & bad magic & bad kind
         assert_eq!(decode_segment_frames(&[0u8; 5]).1, 1);

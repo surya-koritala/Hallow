@@ -2551,12 +2551,17 @@ fn time_at_start(s: &[u8], default_year: i32) -> Option<u64> {
     }
     time[..len].copy_from_slice(&s[..len]);
     (time[4], time[7]) = (b'-', b'-');
-    // (`+0100`, `+01:00` or ` +0100`)
+    // (`+0100`, `+01:00` or `+01`, also after a space)
     let zone = len + usize::from(s.get(len) == Some(&b' '));
-    if matches!(s.get(zone), Some(b'+' | b'-')) && matches!(digits(zone + 1), 2 | 4) {
-        let zone = &s[zone..s.len().min(zone + 6)];
-        time[len..len + zone.len()].copy_from_slice(zone);
-        len += zone.len();
+    let zone_len = match digits(zone + 1) {
+        4 => 5,
+        2 if s.get(zone + 3) == Some(&b':') && digits(zone + 4) == 2 => 6,
+        2 => 3,
+        _ => 0,
+    };
+    if zone_len > 0 && matches!(s[zone], b'+' | b'-') {
+        time[len..len + zone_len].copy_from_slice(&s[zone..zone + zone_len]);
+        len += zone_len;
     }
     parse_rfc3339_ns(&time[..len])
 }
@@ -2601,7 +2606,10 @@ fn parse_rfc3339_ns(s: &[u8]) -> Option<u64> {
     }
 
     let mut tz_offset_secs = 0i64;
-    if pos < s.len() {
+    if s.get(pos) == Some(&b' ') {
+        pos += 1;
+    }
+    if pos < s.len() && &s[pos..] != b"UTC" {
         match s[pos] {
             b'Z' | b'z' => {}
             b'+' | b'-' => {
@@ -2798,6 +2806,11 @@ impl MultilineAssembler {
             max_lines: max_lines.max(1),
             max_bytes: cap,
         }
+    }
+
+    /// Whether there is no event that could get more lines.
+    pub const fn is_empty(&self) -> bool {
+        self.lines == 0
     }
 
     /// Returns `true` if `line` looks like a stack-trace continuation (indented, Java `at `,

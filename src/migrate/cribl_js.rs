@@ -82,13 +82,13 @@ pub(super) fn with_names(js: &str, of: NameOf<'_>) -> String {
                     Some(dot) => path.split_at(dot),
                     None => (path, ""),
                 };
+                // (`__e` is the log itself)
+                let field = field.strip_prefix("__e.").unwrap_or(field);
                 if is_known {
                     out.push_str(path);
                 } else if is_length {
                     out.extend(["len(", &of(field), ")"]);
                 } else {
-                    // (`__e` is the log itself)
-                    let field = field.strip_prefix("__e.").unwrap_or(field);
                     out.push_str(&of(field));
                     out.push_str(method);
                 }

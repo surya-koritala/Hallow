@@ -974,3 +974,133 @@ async fn http_reload_on_live_binary_never_deadlocks_stderr_logging() {
     let _ = fs::remove_file(&cfg_path);
     sink.stop();
 }
+
+const NO_PORTS: &str =
+    "[ingress]\ngrpc_addr = '127.0.0.1:0'\nhttp_addr = '127.0.0.1:0'\nadmin_addr = '127.0.0.1:0'\n";
+
+#[tokio::test]
+async fn settings_that_cannot_be_used_leave_everything_as_it_was() {
+    let free_port = || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let (old, new) = (free_port(), free_port());
+    let source = |addr| format!("{NO_PORTS}[sources.http]\nenabled = true\naddr = '{addr}'\n");
+    let cfg = HallowConfig::from_toml_str(&source(old)).unwrap();
+    let srv = server::start(cfg).await.unwrap();
+
+    // A file is where the folder should be.
+    let file = std::env::temp_dir().join(format!("hallow-no-folder-{}", std::process::id()));
+    fs::write(&file, "x").unwrap();
+    let destination = format!(
+        "[destinations]\nenabled = true\n[[destinations.destinations]]\nname = 'hook'\n\
+         kind = 'webhook'\nendpoint = 'http://127.0.0.1:9/'\nwal_mode = 'always'\nwal_dir = '{}'\n",
+        file.join("buffer").display()
+    );
+    let error = srv
+        .reload_from_toml(&(source(new) + &destination))
+        .unwrap_err();
+    assert!(error.contains("disk buffer"), "{error}");
+
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let url = format!("http://{old}/ingest/shop");
+    let (status, _) = http_req(&client, Method::POST, url, None, Bytes::from("one")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(std::net::TcpStream::connect(new).is_err());
+
+    srv.reload_from_toml(&source(new)).unwrap();
+    assert!(std::net::TcpStream::connect(new).is_ok());
+    srv.shutdown().await;
+    let _ = fs::remove_file(&file);
+}
+
+#[tokio::test]
+async fn metrics_that_are_being_thinned_out_are_sent_at_a_reload_and_at_the_end() {
+    let sink = MockHotSink::start().await;
+    let settings = |level: &str| {
+        format!(
+            "{NO_PORTS}[logging]\nlevel = '{level}'\n\
+             [hot_export]\nendpoint = 'http://{}'\nprotocol = 'http'\n\
+             [metric_transforms]\nenabled = true\n[[metric_transforms.rules]]\n\
+             type = 'downsample'\nmatch_name = '.'\nwindow_ms = 3600000\n",
+            sink.addr
+        )
+    };
+    let cfg = HallowConfig::from_toml_str(&settings("info")).unwrap();
+    let srv = server::start(cfg).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let url = format!("http://{}/v1/metrics", srv.http_addr);
+    let send = || {
+        let kind = Some("application/x-protobuf");
+        http_req(
+            &client,
+            Method::POST,
+            url.clone(),
+            kind,
+            metrics_bomb_batch(1, 2),
+        )
+    };
+    let batches = || sink.metric_batches.lock().unwrap().len();
+
+    assert_eq!(send().await.0, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(batches(), 0);
+    srv.reload_from_toml(&settings("warn")).unwrap();
+    let since = Instant::now();
+    while batches() == 0 && since.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(batches(), 1);
+    assert_eq!(send().await.0, StatusCode::OK);
+    srv.shutdown().await;
+    assert_eq!(batches(), 2);
+    sink.stop();
+}
+
+/// Changing a source again and again on the same port.
+#[tokio::test]
+async fn nobody_finds_the_port_of_a_source_closed_while_it_changes() {
+    for reuse_port in [true, false] {
+        let addr = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let settings = |service: usize| {
+            format!(
+                "{NO_PORTS}[sources.http]\nenabled = true\naddr = '{addr}'\n\
+                 reuse_port = {reuse_port}\ndefault_service = 's{service}'\n"
+            )
+        };
+        let cfg = HallowConfig::from_toml_str(&settings(0)).unwrap();
+        let srv = server::start(cfg).await.unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let sender = tokio::task::spawn_blocking(move || {
+            let mut connections = 0;
+            while !*stopped.borrow() {
+                // (a connection that is refused or reset is an error here)
+                let stream = std::net::TcpStream::connect(addr).unwrap();
+                stream.peer_addr().unwrap();
+                connections += 1;
+            }
+            connections
+        });
+        for service in 1..100 {
+            srv.reload_from_toml(&settings(service)).unwrap();
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        stop.send(true).unwrap();
+        assert!(sender.await.unwrap() > 100);
+
+        // Without the source, the port is closed.
+        srv.reload_from_toml(NO_PORTS).unwrap();
+        let since = Instant::now();
+        while std::net::TcpStream::connect(addr).is_ok() {
+            assert!(
+                since.elapsed() < Duration::from_secs(5),
+                "{addr} stays open"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        srv.shutdown().await;
+    }
+}

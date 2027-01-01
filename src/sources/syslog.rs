@@ -1550,6 +1550,7 @@ fn spawn_tcp_loop(
         let mut conns: Vec<JoinHandle<()>> = Vec::new();
         loop {
             tokio::select! {
+                biased;
                 _ = shutdown_rx.changed() => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { continue };

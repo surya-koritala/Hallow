@@ -995,10 +995,12 @@ unlink_existing = true
       return `${lines.join('\n')}\n`;
     }
     case 'src_syslog':
+      // (without an address, Hallow would open the usual port of the other one too)
       return `# Syslog receiver
 [sources.syslog]
 enabled = true
 ${v.syslogProto}_addr = ${q(ep)}
+${v.syslogProto === 'udp' ? 'tcp' : 'udp'}_addr = ""
 default_service = ${q(name)}
 `;
     case 'src_splunk_hec':

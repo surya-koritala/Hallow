@@ -3,7 +3,7 @@ name = "hallow-winevents"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
-description = "Live Windows Event Log subscription for Hallow"
+description = "Live Windows Event Log subscription and the Windows service for Hallow"
 repository = "https://github.com/surya-koritala/Hallow"
 
 [lib]
@@ -13,7 +13,10 @@ name = "winevents"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_EventLog",
+    "Win32_System_Services",
     "Win32_System_Threading",
 ] }
 

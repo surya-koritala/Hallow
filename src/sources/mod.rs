@@ -548,8 +548,12 @@ impl SourceSupervisor {
     ///
     /// # Errors
     /// Returns a diagnostic error string if a newly added or changed source fails to bind.
-    #[allow(clippy::too_many_lines)]
     pub fn reload(&self, next: &SourcesConfig) -> Result<SourceAddresses, String> {
+        handover::reusing_ports(|| self.swap(next))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn swap(&self, next: &SourcesConfig) -> Result<SourceAddresses, String> {
         let mut g = self
             .inner
             .lock()
@@ -1062,7 +1066,7 @@ pub(crate) async fn hand_over_direct_batches(
     for item in ready.iter() {
         tokio::select! {
             biased;
-            () = state.deliver(item.clone()) => sent += 1,
+            _ = state.deliver(item.clone()) => sent += 1,
             () = &mut give_up => break,
         }
     }

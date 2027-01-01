@@ -19,6 +19,7 @@ use regex_automata::meta::Regex as MetaRegex;
 use regex_automata::util::captures::Captures;
 use ring::{digest, hmac};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -1198,7 +1199,27 @@ fn compile_call(name: &str, mut args: Vec<Ast>) -> Result<Ast, ExprError> {
             args.len()
         )));
     }
+    if let BuiltinFn::Crypto(CryptoFn::HmacSha256) = func
+        && let Ast::Literal(ExprValue::Str(key)) = &mut args[1]
+        && READS_VARIABLES.get()
+        && let Ok(value) = std::env::var(&*key)
+    {
+        *key = value;
+    }
     Ok(Ast::Call { func, args })
+}
+
+thread_local! {
+    static READS_VARIABLES: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Calls `compile` so that expressions in it do not read variables of this machine. What people
+/// only try out could tell them what is in there.
+pub(crate) fn without_variables<T>(compile: impl FnOnce() -> T) -> T {
+    let before = READS_VARIABLES.replace(false);
+    let made = compile();
+    READS_VARIABLES.set(before);
+    made
 }
 
 fn compile_regex_match(args: Vec<Ast>) -> Result<Ast, ExprError> {
@@ -1567,9 +1588,34 @@ fn eval_binary(op: BinOp, lhs: &Ast, rhs: &Ast, tape: &EventTape, event_idx: usi
     }
 }
 
+/// The number that is all of a text. Words such as `NaN` and `infinity` are none.
+pub(crate) fn number_in(text: &str) -> Option<f64> {
+    let number: f64 = text.trim().parse().ok()?;
+    number.is_finite().then_some(number)
+}
+
+/// What `value` is for a comparison with `other`: a text that is a number counts as one next to a
+/// number, because some senders write all values as text.
+fn next_to<'a>(value: &'a ExprValue, other: &ExprValue) -> Cow<'a, ExprValue> {
+    match (value, other) {
+        (ExprValue::Str(text), ExprValue::Int(_) | ExprValue::Float(_)) => {
+            let whole = text.trim().parse().ok().map(ExprValue::Int);
+            let number = whole.or_else(|| number_in(text).map(ExprValue::Float));
+            number.map_or(Cow::Borrowed(value), Cow::Owned)
+        }
+        (ExprValue::Str(text), ExprValue::Bool(_)) => match text.as_str() {
+            "true" => Cow::Owned(ExprValue::Bool(true)),
+            "false" => Cow::Owned(ExprValue::Bool(false)),
+            _ => Cow::Borrowed(value),
+        },
+        _ => Cow::Borrowed(value),
+    }
+}
+
 #[allow(clippy::float_cmp, clippy::cast_precision_loss)]
 fn values_eq(lhs: &ExprValue, rhs: &ExprValue) -> bool {
-    match (lhs, rhs) {
+    let (lhs, rhs) = (next_to(lhs, rhs), next_to(rhs, lhs));
+    match (&*lhs, &*rhs) {
         (ExprValue::Null, ExprValue::Null) => true,
         (ExprValue::Bool(a), ExprValue::Bool(b)) => a == b,
         (ExprValue::Int(a), ExprValue::Int(b)) => a == b,
@@ -1583,7 +1629,8 @@ fn values_eq(lhs: &ExprValue, rhs: &ExprValue) -> bool {
 
 #[allow(clippy::cast_precision_loss)]
 fn values_cmp(op: BinOp, lhs: &ExprValue, rhs: &ExprValue) -> bool {
-    let ord = match (lhs, rhs) {
+    let (lhs, rhs) = (next_to(lhs, rhs), next_to(rhs, lhs));
+    let ord = match (&*lhs, &*rhs) {
         (ExprValue::Int(a), ExprValue::Int(b)) => a.partial_cmp(b),
         (ExprValue::Float(a), ExprValue::Float(b)) => a.partial_cmp(b),
         (ExprValue::Int(a), ExprValue::Float(b)) => (*a as f64).partial_cmp(b),
@@ -1962,14 +2009,9 @@ fn eval_crypto_encode_fn(
             digest::digest(&digest::SHA512, s.as_bytes()).as_ref(),
         )),
         CryptoFn::HmacSha256 => {
-            let key_arg = eval_ast(&args[1], tape, event_idx);
-            let key_or_env = key_arg.as_str();
-            let resolved_key = if key_or_env.is_empty() {
-                String::new()
-            } else {
-                std::env::var(key_or_env.as_ref()).unwrap_or_else(|_| key_or_env.into_owned())
-            };
-            let key = hmac::Key::new(hmac::HMAC_SHA256, resolved_key.as_bytes());
+            // (the name of a variable was replaced by its value before)
+            let key = eval_ast(&args[1], tape, event_idx);
+            let key = hmac::Key::new(hmac::HMAC_SHA256, key.as_str().as_bytes());
             let tag = hmac::sign(&key, s.as_bytes());
             ExprValue::Str(hex_encode(tag.as_ref()))
         }
@@ -3652,7 +3694,10 @@ mod tests {
         assert_eq!(eval_src("1.0 == 1", &tape)?, ExprValue::Bool(true));
         assert_eq!(eval_src("1.5 == 1.5", &tape)?, ExprValue::Bool(true));
         assert_eq!(eval_src("true == true", &tape)?, ExprValue::Bool(true));
-        assert_eq!(eval_src(r#""1" == 1"#, &tape)?, ExprValue::Bool(false));
+        assert_eq!(eval_src(r#""1" == 1"#, &tape)?, ExprValue::Bool(true));
+        assert_eq!(eval_src(r#""1.5" > 1"#, &tape)?, ExprValue::Bool(true));
+        assert_eq!(eval_src(r#""one" == 1"#, &tape)?, ExprValue::Bool(false));
+        assert_eq!(eval_src(r#""10" < "9""#, &tape)?, ExprValue::Bool(true));
         assert_eq!(
             eval_src("1 < 2 && 2 <= 2 && 3 > 2 && 3 >= 3", &tape)?,
             ExprValue::Bool(true)

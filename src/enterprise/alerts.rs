@@ -6,8 +6,8 @@
 //! it is fixed.
 
 use crate::config::LogLevel;
+use crate::control::secrets::save_private;
 use crate::destinations::http_sinks::format_iso8601_utc_ms;
-use crate::enterprise::accounts::save_private;
 use crate::enterprise::auth::Principal;
 use crate::obslog::log_event;
 use crate::tls::HallowHttpClient;

@@ -31,7 +31,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{self, RsaKeyPair};
 use ring::{digest, hmac};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -440,6 +440,7 @@ pub fn encode_kinesis_put_records_json(stream_name: &str, logs: &[ExtractedLog])
     out
 }
 
+#[derive(Clone)]
 struct AwsCreds {
     access_key: String,
     secret_key: String,
@@ -612,7 +613,7 @@ async fn kinesis_get_shard_iterator(
     endpoint: &str,
     cfg: &KinesisSourceConfig,
     shard_id: &str,
-    checkpoint_seq: Option<&str>,
+    place: &str,
     creds: Option<&AwsCreds>,
     metrics: &SourceMetrics,
 ) -> Option<String> {
@@ -620,20 +621,7 @@ async fn kinesis_get_shard_iterator(
     push_json_str(&mut body, cfg.stream_name.trim());
     body.push_str(",\"ShardId\":");
     push_json_str(&mut body, shard_id);
-    if let Some(seq) = checkpoint_seq.filter(|s| !s.is_empty()) {
-        body.push_str(
-            ",\"ShardIteratorType\":\"AFTER_SEQUENCE_NUMBER\",\"StartingSequenceNumber\":",
-        );
-        push_json_str(&mut body, seq);
-    } else {
-        let iter_type = if cfg.shard_iterator_type.trim().is_empty() {
-            "LATEST"
-        } else {
-            cfg.shard_iterator_type.trim()
-        };
-        body.push_str(",\"ShardIteratorType\":");
-        push_json_str(&mut body, iter_type);
-    }
+    body.push_str(place);
     body.push('}');
 
     let bytes = match kinesis_rpc_post(
@@ -744,47 +732,107 @@ fn decode_kinesis_records_response(
     (enc.finish(), next_iter, last_seq)
 }
 
+const LOOK_FOR_SHARDS_EVERY: Duration = Duration::from_secs(30);
+/// How long a shard rests after an error, such as too many requests.
+const AFTER_ERROR: Duration = Duration::from_secs(1);
+
 struct KinesisPoller {
     client: HallowHttpClient,
     endpoint: String,
     cfg: KinesisSourceConfig,
+    /// Those of the settings. Without them they come from the machine, and change now and then.
     creds: Option<AwsCreds>,
     checkpoints: HashMap<String, String>,
     shard_iterators: HashMap<String, String>,
+    /// When to look for new shards, and for those that gave an error.
+    next_look: Instant,
+    /// Shards that were split or merged, with everything in them read.
+    finished: HashSet<String>,
+    /// The shards that were there at the start.
+    first_shards: Option<HashSet<String>>,
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
 }
 
 impl KinesisPoller {
-    async fn poll_once(&mut self, shutdown_rx: &watch::Receiver<bool>) -> bool {
-        if self.shard_iterators.is_empty() {
-            let shards = kinesis_list_shards(
+    async fn current_creds(&self) -> Option<AwsCreds> {
+        if self.creds.is_some() {
+            return self.creds.clone();
+        }
+        let provider = crate::cloud_auth::global_aws_provider();
+        let found = provider.get_credentials(&self.client).await?;
+        Some(AwsCreds {
+            access_key: found.access_key_id,
+            secret_key: found.secret_access_key,
+            session_token: found.session_token,
+        })
+    }
+
+    /// Where to go on in a shard, for a request.
+    fn place_in(&self, shard_id: &str) -> String {
+        let mut place = String::from(",\"ShardIteratorType\":");
+        if let Some(seq) = self.checkpoints.get(shard_id).filter(|seq| !seq.is_empty()) {
+            place.push_str("\"AFTER_SEQUENCE_NUMBER\",\"StartingSequenceNumber\":");
+            push_json_str(&mut place, seq);
+            return place;
+        }
+        // One that comes later has nothing from before, so it is read from its start.
+        let first = self.first_shards.as_ref();
+        let position = match self.cfg.shard_iterator_type.trim() {
+            _ if first.is_some_and(|first| !first.contains(shard_id)) => "TRIM_HORIZON",
+            "" => "LATEST",
+            position => position,
+        };
+        push_json_str(&mut place, position);
+        place
+    }
+
+    async fn look_for_shards(
+        &mut self,
+        creds: Option<&AwsCreds>,
+        shutdown_rx: &watch::Receiver<bool>,
+    ) {
+        self.next_look = Instant::now() + LOOK_FOR_SHARDS_EVERY;
+        let shards = kinesis_list_shards(
+            &self.client,
+            &self.endpoint,
+            &self.cfg,
+            creds,
+            &self.metrics,
+        )
+        .await;
+        if self.first_shards.is_none() && !shards.is_empty() {
+            self.first_shards = Some(shards.iter().cloned().collect());
+        }
+        self.finished.retain(|shard_id| shards.contains(shard_id));
+        for shard_id in shards {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            if self.finished.contains(&shard_id) || self.shard_iterators.contains_key(&shard_id) {
+                continue;
+            }
+            let iterator = kinesis_get_shard_iterator(
                 &self.client,
                 &self.endpoint,
                 &self.cfg,
-                self.creds.as_ref(),
+                &shard_id,
+                &self.place_in(&shard_id),
+                creds,
                 &self.metrics,
             )
             .await;
-            for shard_id in shards {
-                if *shutdown_rx.borrow() {
-                    return false;
-                }
-                let seq = self.checkpoints.get(&shard_id).map(String::as_str);
-                if let Some(iter) = kinesis_get_shard_iterator(
-                    &self.client,
-                    &self.endpoint,
-                    &self.cfg,
-                    &shard_id,
-                    seq,
-                    self.creds.as_ref(),
-                    &self.metrics,
-                )
-                .await
-                {
-                    self.shard_iterators.insert(shard_id, iter);
-                }
+            if let Some(iterator) = iterator {
+                self.shard_iterators.insert(shard_id, iterator);
             }
+        }
+    }
+
+    async fn poll_once(&mut self, shutdown_rx: &watch::Receiver<bool>) -> bool {
+        let creds = self.current_creds().await;
+        let creds = creds.as_ref();
+        if self.shard_iterators.is_empty() || Instant::now() >= self.next_look {
+            self.look_for_shards(creds, shutdown_rx).await;
         }
 
         let limit = self.cfg.limit.clamp(1, 10_000);
@@ -808,7 +856,7 @@ impl KinesisPoller {
                 &self.cfg.region,
                 KINESIS_GET_RECORDS_TARGET,
                 req_body,
-                self.creds.as_ref(),
+                creds,
             )
             .await
             {
@@ -818,8 +866,9 @@ impl KinesisPoller {
                     continue;
                 }
                 RpcOutcome::Error => {
-                    // Drop iterator so next cycle re-initializes from saved checkpoint.
+                    // The next look at the shards goes on from the saved place.
                     self.shard_iterators.remove(&shard_id);
+                    self.next_look = self.next_look.min(Instant::now() + AFTER_ERROR);
                     continue;
                 }
             };
@@ -856,6 +905,8 @@ impl KinesisPoller {
                     self.shard_iterators.insert(shard_id, next);
                 } else {
                     self.shard_iterators.remove(&shard_id);
+                    self.finished.insert(shard_id);
+                    self.next_look = Instant::now();
                 }
             }
         }
@@ -904,25 +955,16 @@ pub fn spawn_kinesis_source(
     let task = tokio::spawn(async move {
         let poll_dur = Duration::from_millis(cfg.poll_interval_ms.clamp(20, 60_000));
         let checkpoints = load_string_map_checkpoint(&cfg.checkpoint_path);
-        let resolved_creds = if creds.is_some() {
-            creds
-        } else {
-            crate::cloud_auth::global_aws_provider()
-                .get_credentials(&client)
-                .await
-                .map(|c| AwsCreds {
-                    access_key: c.access_key_id,
-                    secret_key: c.secret_access_key,
-                    session_token: c.session_token,
-                })
-        };
         let mut poller = KinesisPoller {
             client,
             endpoint,
             cfg,
-            creds: resolved_creds,
+            creds,
             checkpoints,
             shard_iterators: HashMap::new(),
+            next_look: Instant::now(),
+            finished: HashSet::new(),
+            first_shards: None,
             sink,
             metrics,
         };
@@ -1893,6 +1935,87 @@ mod tests {
             format!(
                 "SharedAccessSignature sr={expected_sr}&sig={expected_sig}&se=1800000000&skn=RootManageSharedAccessKey"
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn kinesis_finds_new_shards_and_goes_on_after_an_error() {
+        let record = |text: &str, next: &str| {
+            let data = encode_base64(text.as_bytes());
+            let answer = format!(
+                r#"{{"Records":[{{"Data":"{data}","PartitionKey":"k","SequenceNumber":"1"}}],"NextShardIterator":{next}}}"#
+            );
+            (200, answer)
+        };
+        let busy = r#"{"__type":"ProvisionedThroughputExceededException"}"#;
+        let (endpoint, requests) = crate::test_server::start(vec![
+            (200, r#"{"Shards":[{"ShardId":"old"}]}"#.to_owned()),
+            (200, r#"{"ShardIterator":"old-1"}"#.to_owned()),
+            // The shard was split, so there is nothing after this.
+            record("one", "null"),
+            (
+                200,
+                r#"{"Shards":[{"ShardId":"old"},{"ShardId":"new"}]}"#.to_owned(),
+            ),
+            (200, r#"{"ShardIterator":"new-1"}"#.to_owned()),
+            record("two", "\"new-2\""),
+            (400, busy.to_owned()),
+            (
+                200,
+                r#"{"Shards":[{"ShardId":"old"},{"ShardId":"new"}]}"#.to_owned(),
+            ),
+            (200, r#"{"ShardIterator":"new-3"}"#.to_owned()),
+            record("three", "\"new-4\""),
+        ])
+        .await;
+        let sink = Arc::new(CaptureSink::default());
+        let mut poller = KinesisPoller {
+            client: build_http_client(&ClientTlsConfig::default(), false).unwrap(),
+            endpoint,
+            cfg: KinesisSourceConfig {
+                stream_name: "s".to_owned(),
+                shard_iterator_type: "LATEST".to_owned(),
+                ..Default::default()
+            },
+            creds: Some(AwsCreds {
+                access_key: "a".to_owned(),
+                secret_key: "b".to_owned(),
+                session_token: None,
+            }),
+            checkpoints: HashMap::new(),
+            shard_iterators: HashMap::new(),
+            next_look: Instant::now(),
+            finished: HashSet::new(),
+            first_shards: None,
+            sink: Arc::clone(&sink) as Arc<dyn SourceSink>,
+            metrics: Arc::default(),
+        };
+        let (_stop, stopped) = watch::channel(false);
+        for _ in 0..4 {
+            poller.poll_once(&stopped).await;
+        }
+        let logs = sink.logs.lock().unwrap().concat();
+        let logs = String::from_utf8_lossy(&logs).into_owned();
+        for text in ["one", "two", "three"] {
+            assert!(logs.contains(text), "{text}");
+        }
+        let positions: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, body)| {
+                let body: serde_json::Value = serde_json::from_str(body).ok()?;
+                let position = body.get("ShardIteratorType")?.as_str()?;
+                Some(format!("{} {position}", body["ShardId"].as_str()?))
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            [
+                "old LATEST",
+                "new TRIM_HORIZON",
+                "new AFTER_SEQUENCE_NUMBER"
+            ]
         );
     }
 

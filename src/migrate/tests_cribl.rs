@@ -639,7 +639,7 @@ outputs:
         ],
     );
     assert!(!toml.contains("unreachable_step"), "{toml}");
-    assert_eq!(cfg.pii.custom_rules.len(), 2);
+    assert!(cfg.pii.custom_rules.is_empty() && !cfg.pii.enabled);
     assert_eq!(toml.matches(r#"name = "shared_mask""#).count(), 1, "{toml}");
     assert_eq!(
         toml.matches(r#"pipeline = "shared_mask""#).count(),
@@ -985,4 +985,39 @@ outputs:
             "Cribl filter filter 'msg.match(/abc/'",
         ],
     );
+}
+
+#[test]
+fn a_mask_is_only_for_the_fields_it_names() {
+    let yaml = r#"
+id: one
+conf:
+  functions:
+    - id: mask
+      conf:
+        fields: [_raw, card]
+        rules:
+          - {matchRegex: "/\\d{16}/", replaceExpr: "'****'"}
+    - id: eval
+      filter: "__e.msg.length > 5 && __e.host == 'a'"
+      conf:
+        add:
+          - {name: long, value: "'yes'"}
+"#;
+    let (toml, cfg, _) = check_cribl(yaml);
+    assert_has(
+        &toml,
+        &[
+            r#"{ type = "eval", field = "body", expr = "regex_replace(_raw, \"\\\\d{16}\", \"****\")" }"#,
+            r#"expr = "exists(card)", steps = [{ type = "eval", field = "card""#,
+            r#"len(msg) > 5 && host == \"a\""#,
+        ],
+    );
+    assert!(!cfg.pii.enabled && !toml.contains("redact_pii"), "{toml}");
+
+    // A hash needs the rules for personal data, and a warning says what these do.
+    let hash = yaml.replace("'****'", "C.Mask.sha256(g0)");
+    let (_, cfg, warnings) = check_cribl(&hash);
+    assert!(cfg.pii.enabled && cfg.pii.custom_rules.len() == 1);
+    assert_warns(&warnings, &["is under [pii] now"]);
 }

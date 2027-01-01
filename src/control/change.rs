@@ -468,14 +468,20 @@ pub fn is_secret_name(key: &str) -> bool {
         "connection_string",
         "api_key",
         "key_hex",
+        "salt",
     ]
     .iter()
     .any(|end| key.ends_with(end))
 }
 
+/// An address without what gives access to it. `None` if it can be shown as it is.
+pub(crate) fn hidden_address(address: &str) -> Option<String> {
+    hidden(None, "", address)
+}
+
 /// Headers can carry keys under any name, so only the harmless ones are shown.
 fn is_secret(parent: Option<&str>, key: &str) -> bool {
-    if parent == Some("extra_headers") {
+    if matches!(parent, Some("extra_headers" | "headers")) {
         return ![
             "accept",
             "content-type",
@@ -483,6 +489,12 @@ fn is_secret(parent: Option<&str>, key: &str) -> bool {
             "x-sumo-category",
             "x-sumo-name",
             "x-sumo-host",
+            "cx-application-name",
+            "cx-subsystem-name",
+            "stream-name",
+            "x-axiom-dataset",
+            "x-hdx-table",
+            "x-p-stream",
         ]
         .contains(&key.to_ascii_lowercase().as_str());
     }
@@ -508,11 +520,17 @@ fn hidden(parent: Option<&str>, key: &str, value: &str) -> Option<String> {
         rest = &rest[at..];
     }
     // The address of a chat webhook is its password.
-    if let Some((host, _)) = rest.split_once("/services/")
-        && host.ends_with("hooks.slack.com")
-    {
-        let _ = write!(shown, "{host}/services/{HIDDEN}");
-        return Some(shown);
+    for (at, path) in [
+        ("hooks.slack.com", "/services/"),
+        ("discord.com", "/api/webhooks/"),
+        (".webhook.office.com", "/webhookb2/"),
+    ] {
+        if let Some((host, _)) = rest.split_once(path)
+            && host.ends_with(at)
+        {
+            let _ = write!(shown, "{host}{path}{HIDDEN}");
+            return Some(shown);
+        }
     }
     let (path, query) = rest
         .split_once('?')
@@ -1467,7 +1485,9 @@ endpoint = "https://me:pass@files/in?sig=xyz&day=1"
                     b = [\n  { a = 1 }, # one\n  { a = 2 },\n]\n\
                     token = \"env://A\"\n\
                     [extra_headers]\nX-Scope = \"s\"\nAccept = \"json\"\nX-Sumo-Category = \"prod/app\"\n\
+                    [hot_export.headers]\nX-Team = \"s\"\n[pii]\nhash_salt = \"s\"\n\
                     [slack]\nurl = \"https://hooks.slack.com/services/T0/B0/zz\"\n\
+                    teams = \"https://acme.webhook.office.com/webhookb2/zz\"\n\
                     [sumo]\nendpoint = \"https://collectors.us2.sumologic.com/receiver/v1/http/ZaVnC4_secret\"\n\
                     upper = \"https://collectors.us2.sumologic.com/Receiver/v1/HTTP/ZaVnC4_mixed==\"\n";
         let shown = hide_secrets(text);
@@ -1479,7 +1499,10 @@ endpoint = "https://me:pass@files/in?sig=xyz&day=1"
             "X-Scope = \"(hidden)\"",
             "Accept = \"json\"",
             "X-Sumo-Category = \"prod/app\"",
+            "X-Team = \"(hidden)\"",
+            "hash_salt = \"(hidden)\"",
             "https://hooks.slack.com/services/(hidden)",
+            "https://acme.webhook.office.com/webhookb2/(hidden)",
             "https://collectors.us2.sumologic.com/receiver/v1/http/(hidden)",
             "https://collectors.us2.sumologic.com/Receiver/v1/HTTP/(hidden)",
         ] {

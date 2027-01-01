@@ -5,7 +5,7 @@ use super::{
     unquote_single_js_literal,
 };
 use crate::expr::CompiledExpr;
-use crate::sources::severity_text_to_otlp;
+use crate::sources::{severity_named, severity_of_syslog};
 use crate::tape::is_like;
 
 /// What the fields of a log are called at one place in the graph.
@@ -738,6 +738,9 @@ impl Condition {
 }
 
 /// The names of the facilities of syslog, which are numbers in Hallow.
+const SEVERITIES: [&str; 8] = [
+    "emerg", "alert", "crit", "err", "warning", "notice", "info", "debug",
+];
 const FACILITIES: [&str; 24] = [
     "kern",
     "user",
@@ -815,7 +818,8 @@ fn plain_rule(vrl: &str, depth: usize) -> Option<String> {
     };
     match name {
         "exists" => Some(format!("exists({})", field(0)?)),
-        "is_null" => Some(format!("!exists({})", field(0)?)),
+        // (true for a field that is not there and for one that is null)
+        "is_null" => Some(format!("{} == null", field(0)?)),
         "is_json" => Some(format!("{} starts_with \"{{\"", field(0)?)),
         "is_nullish" | "is_empty" => {
             let field = field(0)?;
@@ -918,15 +922,21 @@ fn compare(left: &str, op: &str, right: &str) -> Option<String> {
         return Some(format!("{field} {op} {number}"));
     }
     match (right, op) {
-        ("null", "==") => return Some(format!("!exists({field})")),
-        ("null", "!=") => return Some(format!("exists({field})")),
+        ("null", "==" | "!=") => return Some(format!("{field} {op} null")),
         ("true" | "false", _) => return Some(format!("{field} {op} {right}")),
         _ => {}
     }
     if let Some(text) = literal(right) {
         // Vector has the word of syslog here, and Hallow a number.
         if field == "severity" {
-            return Some(format!("severity {op} {}", severity_text_to_otlp(&text)));
+            if !matches!(op, "==" | "!=") {
+                return None;
+            }
+            let word = SEVERITIES.iter().position(|word| *word == text);
+            if let Some(number) = word.and_then(|at| u8::try_from(at).ok()) {
+                return Some(format!("severity {op} {}", severity_of_syslog(number)));
+            }
+            severity_named(&text)?;
         }
         return Some(format!("{field} {op} {}", toml_quote(&text)));
     }

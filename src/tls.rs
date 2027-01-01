@@ -1744,6 +1744,20 @@ impl ReloadableHttpClient {
     }
 }
 
+/// The name that the certificate of `host:port` has to have. The host can be an IPv6 address in
+/// brackets.
+pub(crate) fn server_name(addr: &str) -> std::io::Result<ServerName<'static>> {
+    let addr = addr.trim();
+    let host = match addr.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((address, _)) => address,
+        None => addr.rsplit_once(':').map_or(addr, |(host, _)| host),
+    };
+    ServerName::try_from(host.to_owned()).map_err(|e| {
+        let error = format!("no TLS for the host '{host}': {e}");
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+    })
+}
+
 /// The whole chain of causes, each said once: "request failed: connection refused".
 pub(crate) fn full_error(err: &dyn std::error::Error) -> String {
     let mut out = err.to_string();
@@ -1763,6 +1777,20 @@ pub(crate) fn full_error(err: &dyn std::error::Error) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_name_of_a_server_can_be_an_address() {
+        for (addr, name) in [
+            ("redis.local:6380", "redis.local"),
+            ("redis.local", "redis.local"),
+            (" 10.0.0.1:6514 ", "10.0.0.1"),
+            ("[::1]:6379", "::1"),
+            ("[2001:db8::1]", "2001:db8::1"),
+        ] {
+            assert_eq!(server_name(addr).unwrap().to_str(), name, "{addr}");
+        }
+        assert!(server_name(":6379").is_err());
+    }
     use http::{Method, StatusCode};
     use hyper::service::service_fn;
     use std::collections::HashMap;

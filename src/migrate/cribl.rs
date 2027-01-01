@@ -930,7 +930,7 @@ fn function_steps(
             migrate_cribl_serialize(pipe_name, conf, steps, ir);
         }
         "mask" => {
-            migrate_cribl_mask(pipe_name, conf, steps, ir);
+            migrate_cribl_mask(pipe_name, conf, steps, names, ir);
         }
         "eval" => {
             migrate_cribl_eval(pipe_name, conf, steps, names, ir);
@@ -1170,12 +1170,16 @@ fn migrate_cribl_mask(
     pipe_name: &str,
     conf: Option<&Val>,
     steps: &mut Vec<MigratedStep>,
+    names: &Names,
     ir: &mut MigratedConfig,
 ) {
-    ir.pii_enabled = true;
-    steps.push(MigratedStep::RedactPii);
-    ir.mapped_transforms += 1;
-
+    let fields = conf.and_then(|c| c.get("fields")).and_then(Val::as_seq);
+    let fields = fields.into_iter().flatten().filter_map(Val::text);
+    let mut fields: Vec<String> = fields.collect();
+    if fields.is_empty() {
+        fields.push("_raw".to_owned());
+    }
+    let has_wildcard = fields.iter().any(|field| field.contains('*'));
     let Some(rules) = conf.and_then(|c| c.get("rules")).and_then(Val::as_seq) else {
         return;
     };
@@ -1197,31 +1201,58 @@ fn migrate_cribl_mask(
         }
 
         let rule_name = sanitize_ident(&format!("{pipe_name}_mask_{idx}"), "cribl_mask");
-        if replace_expr.trim().is_empty() {
-            ir.pii_custom_rules.push(MigratedPiiRule {
-                name: rule_name,
-                pattern,
-                action: "mask",
-                replacement: "[REDACTED]".to_owned(),
-            });
-        } else if let Some(lit) = unquote_single_js_literal(&replace_expr) {
-            ir.pii_custom_rules.push(MigratedPiiRule {
-                name: rule_name,
-                pattern,
-                action: "mask",
-                replacement: lit,
-            });
-        } else if replace_expr.to_ascii_lowercase().contains("sha256") {
-            ir.pii_custom_rules.push(MigratedPiiRule {
-                name: rule_name,
-                pattern,
-                action: "sha256_hash",
-                replacement: String::new(),
-            });
-        } else {
+        let text = match replace_expr.trim() {
+            "" => Some("[REDACTED]".to_owned()),
+            expr => unquote_single_js_literal(expr),
+        };
+        let (action, replacement) = match text {
+            Some(text) if !has_wildcard && !text.contains('$') => {
+                for field in &fields {
+                    let field = name_in_rules(names, field);
+                    let (pattern, text) = (toml_quote(&pattern), toml_quote(&text));
+                    let step = MigratedStep::Eval {
+                        expr: format!("regex_replace({field}, {pattern}, {text})"),
+                        field: field.clone(),
+                    };
+                    steps.push(if field == "_raw" {
+                        step
+                    } else {
+                        MigratedStep::When {
+                            expr: format!("exists({field})"),
+                            steps: vec![step],
+                            otherwise: Vec::new(),
+                        }
+                    });
+                }
+                ir.mapped_transforms += 1;
+                continue;
+            }
+            Some(text) => ("mask", text),
+            None if replace_expr.to_ascii_lowercase().contains("sha256") => {
+                ("sha256_hash", String::new())
+            }
+            None => ("", String::new()),
+        };
+        if action.is_empty() {
             ir.warnings.push(format!(
                 "Cribl mask rule #{idx} JS expression '{replace_expr}' in pipeline '{pipe_name}' needs manual [pii.custom_rules] review"
             ));
+        } else {
+            // Only the rules for personal data can do this, and these are for all fields of all logs.
+            if !steps.contains(&MigratedStep::RedactPii) {
+                steps.push(MigratedStep::RedactPii);
+            }
+            ir.pii_enabled = true;
+            ir.mapped_transforms += 1;
+            ir.warnings.push(format!(
+                "Cribl mask rule #{idx} in pipeline '{pipe_name}' is under [pii] now: it works on all fields of all logs, and [pii] also hides email addresses and other personal data"
+            ));
+            ir.pii_custom_rules.push(MigratedPiiRule {
+                name: rule_name,
+                pattern,
+                action,
+                replacement,
+            });
         }
     }
 }

@@ -458,6 +458,7 @@ pub fn spawn_beats_source(
         let mut conns: Vec<JoinHandle<()>> = Vec::new();
         while !*shutdown_rx.borrow() {
             tokio::select! {
+                biased;
                 _ = shutdown_rx.changed() => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { continue };

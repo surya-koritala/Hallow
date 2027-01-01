@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::control::change::hidden_address;
+use crate::control::secrets::save_private;
 use crate::destinations::push_json_str;
 use crate::search::{SearchReport, SearchRequest, parse_search_request};
 use crate::sources::{mini_json, unix_now_ns};
@@ -146,7 +148,9 @@ impl ColdAlertRule {
         );
         push_json_str(out, &self.notify_kind);
         out.push_str(",\"notify_url\":");
-        push_json_str(out, &self.notify_url);
+        // (the address of a chat webhook is its password)
+        let shown = (!include_secret).then(|| hidden_address(&self.notify_url));
+        push_json_str(out, shown.flatten().as_ref().unwrap_or(&self.notify_url));
         out.push_str(",\"notify_token\":");
         let token_out = if include_secret {
             self.notify_token.as_str()
@@ -345,6 +349,9 @@ impl ColdAlertStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut next = guard.clone();
             if let Some(existing) = next.iter_mut().find(|r| r.id == candidate.id) {
+                if hidden_address(&existing.notify_url).as_ref() == Some(&candidate.notify_url) {
+                    candidate.notify_url.clone_from(&existing.notify_url);
+                }
                 if candidate.notify_token.is_empty() && !existing.notify_token.is_empty() {
                     if candidate.notify_url != existing.notify_url {
                         return Err(
@@ -682,24 +689,7 @@ impl ColdAlertStore {
         let Some(ref path) = self.persist_path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed creating cold alerts dir '{}': {e}",
-                    parent.display()
-                )
-            })?;
-        }
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-        let payload = Self::format_list_json(rules, true);
-        fs::write(&tmp_path, payload.as_bytes())
-            .map_err(|e| format!("failed writing cold alerts '{}': {e}", tmp_path.display()))?;
-        fs::rename(&tmp_path, path)
-            .map_err(|e| format!("failed persisting cold alerts '{}': {e}", path.display()))
+        save_private(path, Self::format_list_json(rules, true).as_bytes())
     }
 }
 
@@ -1335,6 +1325,28 @@ mod tests {
         assert_eq!(updated.notify_token, "super-secret-bearer-token");
         assert!(!update_json.contains("super-secret-bearer-token"));
         assert!(update_json.contains("\"has_token\":true"));
+
+        // The address of a chat webhook is its password, so people see it without that.
+        let slack = update_payload
+            .replace(
+                "https://hooks.internal/alerts",
+                "https://hooks.slack.com/services/T0/B0/zz",
+            )
+            .replace("\"notify_token\": \"\"", "\"notify_token\": \"t\"");
+        let (_, shown) = store.upsert_from_json(&slack).unwrap();
+        assert!(
+            shown.contains("https://hooks.slack.com/services/(hidden)") && !shown.contains("B0")
+        );
+        assert!(!store.list_json().contains("B0"));
+        let again = slack.replace("T0/B0/zz", "(hidden)");
+        let (kept, _) = store.upsert_from_json(&again).unwrap();
+        assert_eq!(kept.notify_url, "https://hooks.slack.com/services/T0/B0/zz");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&persist_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         // Update with a new token -> replaces old token
         let rotate_payload = format!(

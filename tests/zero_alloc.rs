@@ -127,16 +127,20 @@ fn hot_path_wire_scan_performs_zero_heap_allocations() {
     };
     let mut arena = hallow::arena::TraceArena::new(&a_cfg, &s_cfg);
 
-    let before_arena = ALLOC_COUNT.load(Ordering::SeqCst);
     let mut emitted = 0u64;
     let mut on_emit = |_: hallow::arena::KeptSpan<'_>| emitted += 1;
-    arena.begin_wire_batch();
-    let _ = scan_export_trace_request(&wire_bytes, |span| {
-        arena.ingest_span(&span, 1_000_000_000, &mut on_emit);
-    })
-    .unwrap();
-    arena.end_wire_batch();
-    arena.tick(1_500_000_000, &mut on_emit);
+    let mut before_arena = 0;
+    // (the first request brings a resource that is new, and that is kept)
+    for now in [1_000_000_000, 2_000_000_000] {
+        before_arena = ALLOC_COUNT.load(Ordering::SeqCst);
+        arena.begin_wire_batch();
+        let _ = scan_export_trace_request(&wire_bytes, |span| {
+            arena.ingest_span(&span, now, &mut on_emit);
+        })
+        .unwrap();
+        arena.end_wire_batch();
+        arena.tick(now + 500_000_000, &mut on_emit);
+    }
     let after_arena = ALLOC_COUNT.load(Ordering::SeqCst);
 
     assert!(emitted >= 7);

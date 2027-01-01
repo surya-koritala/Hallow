@@ -12,7 +12,7 @@ use crate::config::{HallowConfig, LogLevel};
 use crate::destinations::fields::{LogFields, RECORD_ATTRIBUTES, for_each_attribute, value_text};
 use crate::destinations::severity_num_to_text;
 use crate::destinations::shape::time_in;
-use crate::expr::{CompiledExpr, resolve_json_raw, unwind_json_array};
+use crate::expr::{CompiledExpr, number_in, resolve_json_raw, unwind_json_array};
 use crate::log_types::{LogShapeCache, LogTypeRegistry};
 use crate::logs::mix64;
 use crate::lookup::LookupRegistry;
@@ -216,11 +216,11 @@ pub enum TransformStep {
         #[serde(default)]
         field: String,
     },
-    /// Set `field` to a literal string or `${other_field}` reference.
+    /// Set `field` to a text. `${other_field}` in it stands for what that field has.
     Set { field: String, value: String },
     /// Copy typed value from `from` field into `to` field.
     CopyField { from: String, to: String },
-    /// Rename field key in-place.
+    /// Rename a field. The text, the service and the level of a log are copied.
     Rename { from: String, to: String },
     /// Tombstone-drop one or more fields. `*` in a name is any text, such as `debug_*`.
     DropFields { fields: Vec<String> },
@@ -767,12 +767,19 @@ const fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'@')
 }
 
+/// How many `&&` and `||` a condition may have. A chain is as deep as it is long, and the stack has to
+/// be large enough for it.
+const MAX_OPERATORS: usize = 1000;
+/// How many `(` and `!` may be around a part of a condition.
+const MAX_NESTING: usize = 64;
+
 struct ExprParser<'a> {
     raw: &'a str,
     tokens: Vec<Token>,
     /// Where each token starts in `raw`.
     starts: Vec<usize>,
     pos: usize,
+    nesting: usize,
     regexes: &'a mut Vec<MetaRegex>,
 }
 
@@ -783,11 +790,16 @@ impl<'a> ExprParser<'a> {
             return Ok(Expr::Const(true));
         }
         let (tokens, starts) = tokenize_expr(trimmed)?;
+        let is_operator = |token: &&Token| matches!(token, Token::And | Token::Or);
+        if tokens.iter().filter(is_operator).count() > MAX_OPERATORS {
+            return Err(Self::too_long(trimmed));
+        }
         let mut parser = Self {
             raw: trimmed,
             tokens,
             starts,
             pos: 0,
+            nesting: 0,
             regexes,
         };
         let expr = parser.parse_or()?;
@@ -798,6 +810,16 @@ impl<'a> ExprParser<'a> {
             });
         }
         Ok(expr)
+    }
+
+    fn too_long(text: &str) -> PipelineError {
+        PipelineError::InvalidExpr {
+            expr: text.chars().take(100).collect(),
+            message: format!(
+                "too long: at most {MAX_OPERATORS} times && and ||, and {MAX_NESTING} times ( and ! \
+                 around each other"
+            ),
+        }
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -831,6 +853,16 @@ impl<'a> ExprParser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, PipelineError> {
+        if self.nesting > MAX_NESTING {
+            return Err(Self::too_long(self.raw));
+        }
+        self.nesting += 1;
+        let expr = self.parse_part();
+        self.nesting -= 1;
+        expr
+    }
+
+    fn parse_part(&mut self) -> Result<Expr, PipelineError> {
         if matches!(self.peek(), Some(Token::Bang)) {
             self.pos += 1;
             let inner = self.parse_unary()?;
@@ -1150,29 +1182,14 @@ fn compare_values(lhs: ResolvedVal<'_>, op: CmpOp, rhs: &LiteralVal) -> bool {
             }
             false
         }
-        CmpOp::Eq | CmpOp::Neq => {
-            let eq = match (lhs, rhs) {
-                (ResolvedVal::Str(a), LiteralVal::Str(b)) => a == b.as_slice(),
-                (ResolvedVal::Int(a), LiteralVal::Int(b)) => a == *b,
-                (ResolvedVal::Float(a), LiteralVal::Float(b)) => (a - *b).abs() < 1e-9,
-                (ResolvedVal::Bool(a), LiteralVal::Bool(b)) => a == *b,
-                (ResolvedVal::Str(a), LiteralVal::Int(b)) => std::str::from_utf8(a)
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .is_some_and(|v| v == *b),
-                _ => false,
-            };
-            if op == CmpOp::Eq { eq } else { !eq }
-        }
+        CmpOp::Eq => is_equal(lhs, rhs),
+        CmpOp::Neq => !is_equal(lhs, rhs),
         CmpOp::Gt | CmpOp::Gte | CmpOp::Lt | CmpOp::Lte => {
             let Some(lv) = resolved_as_f64(lhs) else {
                 return false;
             };
-            #[allow(clippy::cast_precision_loss)]
-            let rv = match rhs {
-                LiteralVal::Int(i) => *i as f64,
-                LiteralVal::Float(f) => *f,
-                _ => return false,
+            let Some(rv) = rhs.as_f64() else {
+                return false;
             };
             match op {
                 CmpOp::Gt => lv > rv,
@@ -1185,13 +1202,41 @@ fn compare_values(lhs: ResolvedVal<'_>, op: CmpOp, rhs: &LiteralVal) -> bool {
     }
 }
 
+/// Some senders write all values as text, so `500` is equal to `"500"`, and `true` to `"true"`.
+#[allow(clippy::float_cmp)]
+fn is_equal(lhs: ResolvedVal<'_>, rhs: &LiteralVal) -> bool {
+    let bool_text = |yes: bool| if yes { &b"true"[..] } else { b"false" };
+    match (lhs, rhs) {
+        (ResolvedVal::Str(a), LiteralVal::Str(b)) => a == b.as_slice(),
+        (ResolvedVal::Int(a), LiteralVal::Int(b)) => a == *b,
+        (ResolvedVal::Bool(a), LiteralVal::Bool(b)) => a == *b,
+        (ResolvedVal::Str(a), LiteralVal::Bool(b)) => a == bool_text(*b),
+        (ResolvedVal::Bool(a), LiteralVal::Str(b)) => bool_text(a) == b.as_slice(),
+        (ResolvedVal::Bool(_) | ResolvedVal::Null, _) | (_, LiteralVal::Bool(_)) => false,
+        _ => resolved_as_f64(lhs).is_some_and(|a| rhs.as_f64() == Some(a)),
+    }
+}
+
+/// The number that a value is, also one that is text.
 #[allow(clippy::cast_precision_loss)]
 fn resolved_as_f64(v: ResolvedVal<'_>) -> Option<f64> {
     match v {
         ResolvedVal::Int(i) => Some(i as f64),
         ResolvedVal::Float(f) => Some(f),
-        ResolvedVal::Str(b) => std::str::from_utf8(b).ok()?.trim().parse::<f64>().ok(),
+        ResolvedVal::Str(b) => number_in(std::str::from_utf8(b).ok()?),
         _ => None,
+    }
+}
+
+impl LiteralVal {
+    #[allow(clippy::cast_precision_loss)]
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Int(number) => Some(*number as f64),
+            Self::Float(number) => Some(*number),
+            Self::Str(text) => number_in(std::str::from_utf8(text).ok()?),
+            Self::Bool(_) => None,
+        }
     }
 }
 
@@ -1662,6 +1707,25 @@ fn load_log_fields_into_tape(fields: &LogFields<'_>, tape: &mut EventTape, ev: u
 enum SetValueTemplate {
     Literal(Vec<u8>),
     FieldRef(Vec<u8>),
+    /// Texts, each with the field that comes after it, and the text at the end.
+    Mixed(Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>),
+}
+
+impl SetValueTemplate {
+    fn new(value: &str) -> Self {
+        let (mut parts, mut rest) = (Vec::new(), value);
+        while let Some((text, after)) = rest.split_once("${")
+            && let Some((name, after)) = after.split_once('}')
+        {
+            parts.push((text.as_bytes().to_vec(), name.as_bytes().to_vec()));
+            rest = after;
+        }
+        match parts.as_slice() {
+            [] => Self::Literal(value.as_bytes().to_vec()),
+            [(text, name)] if text.is_empty() && rest.is_empty() => Self::FieldRef(name.clone()),
+            _ => Self::Mixed(parts, rest.as_bytes().to_vec()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2351,16 +2415,9 @@ impl PipelineEngine {
                         "set step requires a non-empty field name".to_owned(),
                     ));
                 }
-                let tmpl = if let Some(inner) =
-                    value.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
-                {
-                    SetValueTemplate::FieldRef(inner.as_bytes().to_vec())
-                } else {
-                    SetValueTemplate::Literal(value.as_bytes().to_vec())
-                };
                 Ok(CompiledOp::Set {
                     field: field.as_bytes().to_vec(),
-                    value: tmpl,
+                    value: SetValueTemplate::new(value),
                 })
             }
             TransformStep::CopyField { from, to } => Ok(CompiledOp::CopyField {
@@ -3049,9 +3106,22 @@ impl PipelineEngine {
                         set_event_or_field_str(tape, event_idx, field, lit);
                     }
                     SetValueTemplate::FieldRef(src) => {
-                        if copy_source_bytes(tape, event_idx, src, &mut state.scratch_a) {
+                        if copy_source_bytes(tape, event_idx, src, &mut state.scratch_a)
+                            || tape.get_str(event_idx, src).is_some()
+                        {
                             set_event_or_field_str(tape, event_idx, field, &state.scratch_a);
                         }
+                    }
+                    SetValueTemplate::Mixed(parts, end) => {
+                        state.scratch_b.clear();
+                        for (text, src) in parts {
+                            state.scratch_b.extend_from_slice(text);
+                            if copy_source_bytes(tape, event_idx, src, &mut state.scratch_a) {
+                                state.scratch_b.extend_from_slice(&state.scratch_a);
+                            }
+                        }
+                        state.scratch_b.extend_from_slice(end);
+                        set_event_or_field_str(tape, event_idx, field, &state.scratch_b);
                     }
                 },
                 CompiledOp::CopyField { from, to } => {
@@ -3065,8 +3135,11 @@ impl PipelineEngine {
                 CompiledOp::Rename { from, to } => {
                     if copy_to_event(tape, event_idx, from, to, &mut state.scratch_a) {
                         tape.drop_field(event_idx, from);
-                    } else {
+                    } else if tape.get_field(event_idx, from).is_some() || !is_of_event(from) {
                         tape.rename_field(event_idx, from, to);
+                    } else if copy_source_bytes(tape, event_idx, from, &mut state.scratch_a) {
+                        // (every log has a text, a service and a level, so they stay)
+                        set_event_or_field_str(tape, event_idx, to, &state.scratch_a);
                     }
                 }
                 CompiledOp::DropFields(fields) => {
@@ -3241,12 +3314,15 @@ impl PipelineEngine {
                     value_field,
                     group_by,
                 } => {
-                    let val = if value_field.is_empty() {
-                        1.0
+                    let is_count = state.metric_aggs[*slot].spec.kind == LogMetricKind::Counter;
+                    let val = if value_field.is_empty() || is_count {
+                        Some(1.0)
                     } else {
-                        resolve_event_value(tape, event_idx, value_field)
-                            .and_then(resolved_as_f64)
-                            .unwrap_or(1.0)
+                        resolve_event_value(tape, event_idx, value_field).and_then(resolved_as_f64)
+                    };
+                    // (a log without the number adds nothing)
+                    let Some(val) = val.filter(|val| val.is_finite()) else {
+                        continue;
                     };
                     let mut mask = GroupMask::of(tape, event_idx, pii, &mut state.pii_cache);
                     state.metric_aggs[*slot].record(
@@ -3499,10 +3575,11 @@ impl PipelineVmState {
             .iter()
             .map(|&cap| SuppressTable::new(cap))
             .collect();
+        let now_ns = crate::sources::unix_now_ns();
         let metric_aggs = engine
             .metric_specs
             .iter()
-            .map(|spec| LogMetricAggregator::new(spec.clone(), 0))
+            .map(|spec| LogMetricAggregator::new(spec.clone(), now_ns))
             .collect();
         let window_aggs = engine
             .window_specs
@@ -5110,6 +5187,106 @@ mod tests {
     }
 
     #[test]
+    fn a_number_is_equal_to_itself_however_it_is_written() {
+        const BODY: &str = r#"{"int":500,"float":500.0,"text":"500","half":0.5,"half_text":"0.50","yes":true,"yes_text":"true","word":"NaN","none":null,"big":9007199254740993}"#;
+        for (rule, is_true) in [
+            ("int == 500", true),
+            ("int == 500.0", true),
+            ("int == '500'", true),
+            ("int != '500'", false),
+            ("float == 500", true),
+            ("float == '500'", true),
+            ("float != 500", false),
+            ("text == 500", true),
+            ("text == 500.0", true),
+            ("text == '500'", true),
+            ("text == '500.0'", false),
+            ("half == 0.5", true),
+            ("half == '0.5'", true),
+            ("half_text == 0.5", true),
+            ("half_text == '0.5'", false),
+            ("yes == true", true),
+            ("yes == 'true'", true),
+            ("yes_text == true", true),
+            ("yes_text == false", false),
+            ("yes == 1", false),
+            ("word == 0", false),
+            ("word > 0", false),
+            ("none == 0", false),
+            ("none != 0", true),
+            ("missing != 0", true),
+            ("big == 9007199254740992", false),
+            ("big == 9007199254740993", true),
+        ] {
+            let step = |rule: &str| {
+                format!(
+                    r#"{{type="parse_json"}},{{type="when",expr="{rule}",steps=[{{type="set",field="is",value="so"}}]}}"#
+                )
+            };
+            let holds = |rule: &str| log_after(&step(rule), BODY).contains(r#""is":"so""#);
+            assert_eq!(holds(rule), is_true, "{rule}");
+            // The same with a function in it, which another parser reads.
+            if !rule.starts_with("missing") {
+                let rule = format!("if({rule}, 1, 0) == 1");
+                assert_eq!(holds(&rule), is_true, "{rule}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_condition_can_be_long_but_not_without_end() {
+        let brackets = |n: usize| format!("{}a == 1{}", "(".repeat(n), ")".repeat(n));
+        let nots = |n: usize| format!("{}(a == 1)", "!".repeat(n));
+        let chain = |n: usize| vec!["a == 1"; n].join(" || ");
+        for (make, most) in [
+            (&brackets as &dyn Fn(usize) -> String, MAX_NESTING),
+            (&nots, MAX_NESTING - 1),
+            (&chain, MAX_OPERATORS + 1),
+        ] {
+            let parse = |n: usize| ExprParser::parse(&make(n), &mut Vec::new());
+            let expr = parse(most).unwrap();
+            let tape = EventTape::default();
+            eval_expr(&expr, &tape, 0, &[], &mut []);
+            drop(expr);
+            assert!(parse(most + 1).is_err());
+            let error = parse(300_000).unwrap_err().to_string();
+            assert!(error.len() < 300, "{error}");
+        }
+    }
+
+    #[test]
+    fn only_logs_with_the_number_count_in_a_sum() {
+        let cfg: PipelinesConfig = toml::from_str(
+            "enabled = true\nroutes = [{name='r',filter='true',pipeline='p'}]\n\
+             pipelines = [{name='p',steps=[{type='parse_json'},\
+             {type='aggregate_metric',metric_name='bytes',kind='sum',value_field='n'},\
+             {type='aggregate_metric',metric_name='size',kind='histogram',value_field='n'},\
+             {type='aggregate_metric',metric_name='logs',kind='counter',value_field='n'}]}]",
+        )
+        .unwrap();
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let before = crate::sources::unix_now_ns();
+        let mut state = PipelineVmState::new(&engine, None);
+        for n in [
+            "10", "\"2.5\"", "null", "\"NaN\"", "\"inf\"", "\"many\"", "true",
+        ] {
+            let mut tape = EventTape::default();
+            let log = format!(r#"{{"n":{n}}}"#);
+            let at = tape.push_event(EventKind::Log, 1, 9, b"svc", log.as_bytes());
+            engine.execute_event(&mut tape, at, &mut state, None, None, 100);
+        }
+        let of = |slot: usize| {
+            let agg = &state.metric_aggs[slot];
+            assert!(agg.window_start_ns >= before);
+            let point = agg.series.values().next().unwrap();
+            (point.count, point.sum)
+        };
+        assert_eq!(of(0), (2, 12.5));
+        assert_eq!(of(1), (2, 12.5));
+        assert_eq!(of(2).0, 7);
+    }
+
+    #[test]
     fn a_sample_by_any_kind_of_field_keeps_its_part() {
         let kept = |rate: u32, key: &str, log: &dyn Fn(usize) -> String| {
             let cfg: PipelinesConfig = toml::from_str(&format!(
@@ -5157,6 +5334,15 @@ mod tests {
             r#"{"at":"2026-11-01T08:00:00Z","time":1796112000250,"level":"info"}"#,
             r#"{"msg":"no","@timestamp":"2026-12-01T08:00:00Z"}"#,
             r#"{"msg":"no","when":"2026-12-01 08:00:00"}"#,
+            // PostgreSQL, with the zones it can write
+            "2026-12-01 08:00:00.250 UTC [4321] LOG:  ready",
+            "2026-12-01 10:00:00.250+02 [4321] LOG:  ready",
+            "2026-12-01 10:00:00 +02 [4321] LOG:  ready",
+            "2026-12-01 13:30:00+05:30 [4321] LOG:  ready",
+            "2026-12-01 03:00:00-05 12 rows",
+            r#"{"msg":"no","time":"2026-12-01 10:00:00 +0200"}"#,
+            r#"{"msg":"no","time":"2026-12-01 10:00:00+02"}"#,
+            r#"{"msg":"no","time":"2026-12-01 08:00:00 UTC"}"#,
         ] {
             let got = log_after(step, text);
             assert!(got.starts_with("9 svc 1796112000 "), "{text}: {got}");
@@ -5297,6 +5483,26 @@ mod tests {
             (
                 r#"{type="copy_field",from="n",to="body"}"#,
                 "9 svc 17 abcny",
+            ),
+            (
+                r#"{type="set",field="body",value="${b}-${n}/${no}${c}."}"#,
+                "9 svc shop-17/text. abcny",
+            ),
+            (
+                r#"{type="set",field="body",value="a ${b"}"#,
+                "9 svc a ${b abcny",
+            ),
+            (
+                r#"{type="set",field="b",value=""},{type="set",field="body",value="${b}"}"#,
+                "9 svc  abcny",
+            ),
+            (
+                r#"{type="rename",from="service",to="z"},{type="set",field="body",value="${z}"}"#,
+                "9 svc svc abcnyz",
+            ),
+            (
+                r#"{type="rename",from="body",to="z"},{type="set",field="body",value="${z}"}"#,
+                "9 svc BODY abcnyz",
             ),
             // It is not a severity, so it is a field.
             (

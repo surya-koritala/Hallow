@@ -34,7 +34,6 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
-use rustls_pki_types::ServerName;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -93,6 +92,7 @@ where
         let mut conns: Vec<JoinHandle<()>> = Vec::new();
         loop {
             tokio::select! {
+                biased;
                 _ = shutdown_rx.changed() => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { continue };
@@ -325,15 +325,6 @@ pub(crate) fn validate_nats_token(tok: &str, label: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn extract_host(addr: &str) -> String {
-    let trimmed = addr.trim();
-    let host_part = trimmed.rsplit_once(':').map_or(trimmed, |(h, _)| h);
-    host_part
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_owned()
-}
-
 async fn connect_nats(
     addr: &str,
     tls: &ClientTlsConfig,
@@ -358,8 +349,8 @@ async fn connect_nats(
     })
     .await;
     let cfg = build_client_config(tls).map_err(|e| e.to_string())?;
-    let sni = ServerName::try_from(extract_host(addr))
-        .map_err(|e| format!("invalid NATS TLS server name: {e}"))?;
+    let sni =
+        crate::tls::server_name(addr).map_err(|e| format!("invalid NATS TLS server name: {e}"))?;
     let tls_stream = tokio::time::timeout(
         NATS_CONNECT_TIMEOUT,
         TlsConnector::from(Arc::new(cfg)).connect(sni, tcp),
@@ -1134,6 +1125,15 @@ pub fn decode_influx_line_protocol(
     decode_influx_with_precision(raw, default_service, InfluxPrecision::Ns)
 }
 
+/// The same for a request to `/write`, whose `query` can say what unit the times have.
+pub(crate) fn decode_influx_write(
+    raw: &[u8],
+    query: &str,
+    default_service: &str,
+) -> (Option<(Bytes, usize)>, usize) {
+    decode_influx_with_precision(raw, default_service, InfluxPrecision::from_query(query))
+}
+
 /// Decode `Graphite` plaintext lines (`metric.path[;tag=val...] value [unix_sec]`) into an `OTLP`
 /// metrics batch plus count of malformed lines skipped.
 pub fn decode_graphite_plaintext(
@@ -1390,6 +1390,7 @@ fn spawn_graphite_tcp(
         let mut conns: Vec<JoinHandle<()>> = Vec::new();
         loop {
             tokio::select! {
+                biased;
                 _ = shutdown_rx.changed() => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { continue };
@@ -1936,6 +1937,7 @@ fn spawn_gelf_tcp(
         let mut conns: Vec<JoinHandle<()>> = Vec::new();
         loop {
             tokio::select! {
+                biased;
                 _ = shutdown_rx.changed() => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { continue };
@@ -3071,8 +3073,6 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(extract_host("[::1]:4222"), "::1");
-        assert_eq!(extract_host("nats.local:4222"), "nats.local");
         assert!(parse_nats_msg_header("MSG a 1").is_err());
         assert!(parse_nats_hmsg_header("HMSG a 1 20 10").is_err());
         assert!(parse_nats_hmsg_header("HMSG a 1 r 5 9").is_ok());
@@ -3098,6 +3098,18 @@ mod tests {
         let stats = scan_export_metrics_request(&bytes, |_| {}).unwrap();
         assert_eq!(stats.datapoints_scanned, 6);
         assert_eq!(decode_influx_line_protocol(&[0xff], "s"), (None, 1));
+        for (query, time) in [
+            ("db=x&precision=s", "1700000000"),
+            ("precision=ms", "1700000000000"),
+            ("precision=us&db=x", "1700000000000000"),
+            ("db=x", "1700000000000000000"),
+        ] {
+            let line = format!("cpu value=1 {time}");
+            let (wire, bad) = decode_influx_write(line.as_bytes(), query, "s");
+            assert_eq!(bad, 0);
+            let points = crate::destinations::extract_otlp_metrics(&wire.unwrap().0);
+            assert_eq!(points[0].timestamp_ns, 1_700_000_000_000_000_000, "{query}");
+        }
         assert_eq!(decode_graphite_plaintext(&[0xff], "s"), (None, 1));
         let (g_wire, g_bad) = decode_graphite_plaintext(
             b"# c\n\nsys.cpu;env=prod;region=us 0.42 1700000001\nsys.mem 128\nbad\nbad;tag 1\nbad2 nan\nbad3 1 -2\n",
@@ -3608,7 +3620,6 @@ mod tests {
         // NATS backpressure + bad host/TLS connect failure
         emit_nats_log(&sink, &metrics, "n", "subj", None, None, b"hi");
         assert_eq!(metrics.backpressure_drops.load(Ordering::Relaxed), 1);
-        assert_eq!(extract_host("[::1]:4222"), "::1");
         assert!(
             connect_nats("127.0.0.1:1", &ClientTlsConfig::default(), false)
                 .await

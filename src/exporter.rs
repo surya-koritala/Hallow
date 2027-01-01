@@ -636,12 +636,7 @@ async fn replay_pending_wal(
         let Ok(Some((seg_id, jobs))) = wal.read_oldest_segment() else {
             break;
         };
-        if jobs.is_empty() {
-            wal.commit_segment(seg_id);
-            continue;
-        }
-        let mut failed_idx = None;
-        for (idx, job) in jobs.iter().enumerate() {
+        for (idx, job) in jobs.iter().enumerate().skip(wal.progress_of(seg_id)) {
             let outcome = send_with_retries(
                 client,
                 base_url,
@@ -654,25 +649,35 @@ async fn replay_pending_wal(
                 jitter_state,
             )
             .await;
-            if outcome == SendOutcome::Ok {
-                record_sent(metrics, job);
-                metrics.wal.replayed_batches.fetch_add(1, Ordering::Relaxed);
-            } else {
-                failed_idx = Some(idx);
-                break;
-            }
-        }
-        if let Some(idx) = failed_idx {
-            if idx > 0 {
-                for rem in &jobs[idx..] {
-                    let _ = wal.append(rem);
+            match outcome {
+                SendOutcome::Ok => record_sent(metrics, job),
+                // It would hold up all others for good.
+                SendOutcome::PermanentFail => record_refused(metrics, job, base_url),
+                SendOutcome::RetryableFail | SendOutcome::NoAnswer => {
+                    // (without it, some are sent twice after a restart)
+                    let _ = wal.checkpoint_segment_progress(seg_id, idx);
+                    return;
                 }
-                wal.commit_segment(seg_id);
             }
-            break;
         }
-        wal.commit_segment(seg_id);
+        if wal.ack_segment(seg_id).is_err() {
+            return;
+        }
     }
+}
+
+/// The endpoint does not want this batch, so sending it again does not help.
+fn record_refused(metrics: &ExporterMetrics, job: &ExportJob, base_url: &str) {
+    metrics.failed_batches.fetch_add(1, Ordering::Relaxed);
+    EXPORT_FAIL_LOG.emit(
+        LogLevel::Error,
+        "hot_export_refused",
+        &[
+            ("signal", job.kind.signal().as_str()),
+            ("items", &job.item_count.to_string()),
+            ("endpoint", &without_secrets(base_url)),
+        ],
+    );
 }
 
 fn handle_export_outcome(
@@ -807,6 +812,10 @@ fn spawn_signal_worker(
                             in_flight.spawn(send(queued, target.max_retries));
                             continue;
                         }
+                        if outcome == SendOutcome::PermanentFail && wal.is_some() {
+                            record_refused(&task_metrics, &queued.job, &base_url);
+                            continue;
+                        }
                         handle_export_outcome(&queued.job, ok, &mut wal, &base_url, &task_metrics);
                     }
                 }
@@ -925,7 +934,8 @@ async fn send_once(
     };
 
     let status = resp.status().as_u16();
-    if status == 429 || status >= 500 {
+    // (a token or an address that is wrong can be put right)
+    if matches!(status, 401 | 403 | 404 | 408 | 429) || status >= 500 {
         return SendOutcome::RetryableFail;
     }
     if status >= 300 {
@@ -963,8 +973,9 @@ async fn send_once(
 fn classify_grpc_status(code: u32) -> SendOutcome {
     match code {
         0 => SendOutcome::Ok,
-        // UNAVAILABLE(14), RESOURCE_EXHAUSTED(8), DEADLINE_EXCEEDED(4), ABORTED(10), INTERNAL(13)
-        4 | 8 | 10 | 13 | 14 => SendOutcome::RetryableFail,
+        // UNAVAILABLE(14), RESOURCE_EXHAUSTED(8), DEADLINE_EXCEEDED(4), ABORTED(10), INTERNAL(13),
+        // and what can be put right: PERMISSION_DENIED(7), UNIMPLEMENTED(12), UNAUTHENTICATED(16)
+        4 | 7 | 8 | 10 | 12 | 13 | 14 | 16 => SendOutcome::RetryableFail,
         _ => SendOutcome::PermanentFail,
     }
 }
@@ -1018,6 +1029,58 @@ fn backoff_delay(attempt: u32, rng: &mut u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ClientTlsConfig;
+
+    #[tokio::test]
+    async fn a_refused_batch_does_not_hold_up_the_disk_queue() {
+        let dir = std::env::temp_dir().join(format!("hallow-hot-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let metrics = Arc::new(ExporterMetrics::default());
+        let mib = 1024 * 1024;
+        let mut wal = DiskWal::open(dir.clone(), mib, mib, Arc::clone(&metrics.wal)).unwrap();
+        for text in ["refused", "sent", "later", "last"] {
+            let payload = Bytes::from(text);
+            let job = ExportJob {
+                kind: ExportKind::Traces,
+                payload,
+                item_count: 1,
+            };
+            wal.append(&job).unwrap();
+        }
+        let answer = |status: u16| (status, String::new());
+        let script = [400, 200, 503, 503, 200].map(answer).to_vec();
+        let (url, requests) = crate::test_server::start(script).await;
+        let client = crate::tls::build_http_client(&ClientTlsConfig::default(), false).unwrap();
+        for _ in 0..2 {
+            let wait = Duration::from_secs(5);
+            let http = ExportProtocol::Http;
+            replay_pending_wal(
+                &mut wal,
+                &client,
+                &url,
+                http,
+                &[],
+                wait,
+                1,
+                &metrics,
+                &mut 7,
+            )
+            .await;
+        }
+        let seen: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, b)| b.clone())
+            .collect();
+        // (the third is tried twice before it waits, and nothing is sent again after that)
+        assert_eq!(seen, ["refused", "sent", "later", "later", "later", "last"]);
+        assert!(!wal.has_pending());
+        assert_eq!(metrics.failed_batches.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.trace_batches_sent.load(Ordering::Relaxed), 3);
+        assert_eq!(metrics.wal.replayed_batches.load(Ordering::Relaxed), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn uri_and_grpc_status_classification_are_accurate() {

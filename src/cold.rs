@@ -12,13 +12,15 @@ mod journal;
 
 use self::journal::{Journal, KeptIn, Synced};
 use crate::config::{ColdTapConfig, LogLevel};
+use crate::control::secrets::save_private;
 use crate::destinations::fields::{for_each_attribute, next_field, value_text};
 use crate::destinations::push_json_str;
 use crate::exporter::ExportKind;
-use crate::obslog::RateLimitedLog;
+use crate::obslog::{RateLimitedLog, log_event};
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::search_index::{BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, TrigramSet};
 use crate::sources::severity_named;
+use crate::wal::sync_folder;
 use crate::wire::{
     LogRecordView, MAX_WIRE_DEPTH, SpanView, WireError, append_len_field, encode_varint,
     extract_resource_service_name, read_fixed64, read_len_delimited, read_tag, read_varint,
@@ -82,6 +84,7 @@ pub(crate) use self::arrived::Arrived;
 pub use self::journal::ArchiveProof;
 
 static COLD_FLUSH_FAIL_LOG: RateLimitedLog = RateLimitedLog::new();
+static COLD_SPOOL_LOG: RateLimitedLog = RateLimitedLog::new();
 static COLD_DROP_LOG: RateLimitedLog = RateLimitedLog::new();
 
 const WIRE_VARINT: u8 = 0;
@@ -4738,9 +4741,22 @@ impl LogArchive {
         if permit.is_none() {
             return self.drop_logs(count, "queue_saturated");
         }
+        // (what is written down has to get to the archive, or its file stays for ever)
+        let mut place = None;
+        if !waits {
+            let queue = self.tx.upgrade();
+            place = queue.and_then(|queue| queue.try_reserve_owned().ok());
+            if place.is_none() {
+                return self.drop_logs(count, "queue_saturated");
+            }
+        }
         let (mut job, synced) = self.job(batch, count, permit);
         if let Some(synced) = synced {
             synced.wait().await;
+        }
+        if let Some(place) = place {
+            place.send(job);
+            return;
         }
         let is_kept = job.kept.is_some();
         while let Some(tx) = self.tx.upgrade() {
@@ -5284,14 +5300,19 @@ impl ColdUploadSpool {
                 let _ = fs::remove_file(&path);
                 continue;
             };
-            let Ok(raw_meta) = fs::read_to_string(&path) else {
-                continue;
-            };
+            let raw_meta = fs::read_to_string(&path).unwrap_or_default();
             let mut lines = raw_meta.lines();
-            let Some(key) = lines.next().map(str::to_owned) else {
-                continue;
-            };
-            let Some(kind) = lines.next().and_then(ColdSignalKind::from_str) else {
+            let key = lines.next().map(str::to_owned);
+            let kind = lines.next().and_then(ColdSignalKind::from_str);
+            let (Some(key), Some(kind)) = (key, kind) else {
+                // The logs in it are still there, but nobody knows where they belong.
+                let file = pq_path.display().to_string();
+                log_event(
+                    LogLevel::Error,
+                    "cold_spool_file_without_place",
+                    &[("file", &file)],
+                );
+                max_id = max_id.max(id);
                 continue;
             };
             let row_count = lines
@@ -5347,17 +5368,20 @@ impl ColdUploadSpool {
         }
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        let pq_tmp = self.dir.join(format!("cold-{id:016}.parquet.tmp"));
         let pq_path = self.dir.join(format!("cold-{id:016}.parquet"));
-        let meta_tmp = self.dir.join(format!("cold-{id:016}.meta.tmp"));
         let meta_path = self.dir.join(format!("cold-{id:016}.meta"));
-        if fs::write(&pq_tmp, parquet_bytes).is_err() || fs::rename(&pq_tmp, &pq_path).is_err() {
-            let _ = fs::remove_file(&pq_tmp);
-            return Err(());
-        }
         let meta_body = format!("{key}\n{}\n{row_count}\n{raw_wire_bytes}\n", kind.as_str());
-        if fs::write(&meta_tmp, meta_body).is_err() || fs::rename(&meta_tmp, &meta_path).is_err() {
-            let _ = fs::remove_file(&meta_tmp);
+        // Both have to be safe, because the logs are deleted from the journal after this.
+        let saved = save_private(&pq_path, parquet_bytes)
+            .and_then(|()| save_private(&meta_path, meta_body.as_bytes()))
+            .and_then(|()| sync_folder(&self.dir).map_err(|e| e.to_string()));
+        if let Err(error) = saved {
+            COLD_SPOOL_LOG.emit(
+                LogLevel::Error,
+                "cold_spool_not_written",
+                &[("error", &error)],
+            );
+            let _ = fs::remove_file(&meta_path);
             let _ = fs::remove_file(&pq_path);
             return Err(());
         }

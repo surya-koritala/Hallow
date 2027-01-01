@@ -12,8 +12,9 @@
 //! - Live single-page dry-run preview ([`dry_run_collector`]) for the Web Console & `POST /api/v1/collectors/test`.
 //! - Atomic crash-safe cursor checkpoint file (`tmp + rename`) keyed by collector `name`.
 
-use crate::config::ClientTlsConfig;
+use crate::config::{ClientTlsConfig, LogLevel};
 use crate::destinations::push_json_str;
+use crate::obslog::log_event;
 use crate::sources::{
     API_TIMEOUT, OtlpLogBatchEncoder, SourceMetrics, SourceSink, mini_json, resolve_secret,
 };
@@ -332,7 +333,7 @@ pub fn extract_json_string_path(json: &[u8], dotted_path: &str) -> Option<String
 }
 
 /// Extract individual JSON record slices from a collector response body
-/// (root array, named array field, or single JSON object fallback).
+/// (root array, the array in `items_field`, or without that a usual one or the object itself).
 fn extract_collector_items<'a>(body: &'a [u8], items_field: &str) -> Vec<&'a [u8]> {
     let mut pos = 0usize;
     mini_json::skip_ws(body, &mut pos);
@@ -364,7 +365,10 @@ fn extract_collector_items<'a>(body: &'a [u8], items_field: &str) -> Vec<&'a [u8
             let _ = mini_json::for_each_array_item(arr, |item| items.push(item));
             return items;
         }
-        items.push(trimmed);
+        // (an empty page can come without its list)
+        if items_field.is_empty() {
+            items.push(trimmed);
+        }
     }
     items
 }
@@ -408,6 +412,13 @@ fn append_query_param(base_url: &str, key: &str, val: &str) -> String {
         }
     }
     out
+}
+
+/// The server of an address, with the way to talk to it.
+fn server_of(url: &str) -> Option<(String, String)> {
+    let uri = url.parse::<http::Uri>().ok()?;
+    let part = |part: &str| part.to_ascii_lowercase();
+    Some((part(uri.scheme_str()?), part(uri.authority()?.as_str())))
 }
 
 fn resolve_next_url(base_url: &str, cursor_or_url: &str, query_param: &str) -> String {
@@ -868,6 +879,15 @@ async fn run_single_poll_cycle(
 
     for _page in 0..max_pages {
         if *shutdown_rx.borrow() {
+            break;
+        }
+        // The token is only for the server in the settings.
+        if server_of(&next_url) != server_of(cfg.url.trim()) {
+            log_event(
+                LogLevel::Error,
+                "collector_page_on_other_server",
+                &[("collector", cfg.name.as_str()), ("url", &next_url)],
+            );
             break;
         }
         let Ok(req) = build_collector_request(client, cfg, preset, &next_url, oauth_cache).await
@@ -1376,6 +1396,17 @@ mod tests {
         assert_eq!(encode_base64(b"f"), "Zg==");
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
+        let own = server_of("https://api.example.com/v1?a=1");
+        assert_eq!(own, server_of("HTTPS://API.example.com/other"));
+        for other in [
+            "http://api.example.com/v1",
+            "https://api.example.com:444/v1",
+            "https://api.example.com.evil/v1",
+            "https://evil/https://api.example.com",
+            "nonsense",
+        ] {
+            assert_ne!(own, server_of(other), "{other}");
+        }
         assert_eq!(
             resolve_next_url("https://sf.example.com/q", "/services/next/2", "c"),
             "https://sf.example.com/services/next/2"
@@ -1407,6 +1438,13 @@ mod tests {
         );
         assert!(decode_collector_response(b"   ", "", "s", "c", "p").is_none());
         assert!(decode_collector_response(b"123", "", "s", "c", "p").is_none());
+        for empty in [
+            r#"{"result":null,"success":true}"#,
+            "{}",
+            r#"{"result":[]}"#,
+        ] {
+            assert!(decode_collector_response(empty.as_bytes(), "result", "s", "c", "p").is_none());
+        }
         assert!(parse_link_header_next("<https://a>; rel=\"prev\"").is_none());
         assert!(extract_json_string_path(br#"{"a":null}"#, "a").is_none());
     }

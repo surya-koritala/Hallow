@@ -142,6 +142,7 @@ unlink_existing = true
 [sources.syslog]
 enabled = true
 ${t.syslogProto}_addr = ${Te(l)}
+${t.syslogProto==="udp"?"tcp":"udp"}_addr = ""
 default_service = ${Te(n)}
 `;case"src_splunk_hec":return`# Splunk HEC receiver
 [sources.http]

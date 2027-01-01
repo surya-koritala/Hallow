@@ -1180,6 +1180,7 @@ impl AuthManager {
         let mut nbf: Option<i64> = None;
         let mut role_str = String::new();
         let mut groups: Vec<String> = Vec::new();
+        let mut names_groups = false;
 
         let ok = mini_json::for_each_object_field(payload_bytes, |k, v| {
             if k == "sub" {
@@ -1195,16 +1196,13 @@ impl AuthManager {
                     aud_list.push(mini_json::value_as_string(v));
                 }
             } else if k == "exp" {
-                exp = std::str::from_utf8(v)
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok());
+                exp = seconds_of(v);
             } else if k == "nbf" {
-                nbf = std::str::from_utf8(v)
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok());
+                nbf = seconds_of(v);
             } else if k == self.role_claim {
                 role_str = mini_json::value_as_string(v);
             } else if k == self.groups_claim {
+                names_groups = v != b"null";
                 if v.starts_with(b"[") {
                     let _ = mini_json::for_each_array_item(v, |item| {
                         groups.push(mini_json::value_as_string(item));
@@ -1232,9 +1230,12 @@ impl AuthManager {
         )
         .unwrap_or(i64::MAX);
 
-        if let Some(e) = exp
-            && now_secs > e.saturating_add(JWT_CLOCK_SKEW_SECS)
-        {
+        let Some(exp) = exp else {
+            return Err(AuthError::Unauthorized(
+                "JWT has no time when it ends (exp)".to_owned(),
+            ));
+        };
+        if now_secs > exp.saturating_add(JWT_CLOCK_SKEW_SECS) {
             return Err(AuthError::Unauthorized("JWT has expired".to_owned()));
         }
         if let Some(n) = nbf
@@ -1249,8 +1250,13 @@ impl AuthManager {
             return Err(AuthError::Unauthorized("JWT audience mismatch".to_owned()));
         }
 
-        let role = Role::parse(&role_str).unwrap_or(Role::Viewer);
-        if groups.is_empty() {
+        let role = match role_str.trim() {
+            "" => Role::Viewer,
+            name => Role::parse(name)
+                .ok_or_else(|| AuthError::Forbidden(format!("JWT has an unknown role '{name}'")))?,
+        };
+        // (somebody in no group does not get all of them)
+        if groups.is_empty() && !names_groups {
             groups.push("*".to_owned());
         }
         Ok(Principal {
@@ -1264,6 +1270,14 @@ impl AuthManager {
             auth_method: format!("jwt:{alg}"),
         })
     }
+}
+
+/// A time in a JWT, which may have a fraction.
+#[allow(clippy::cast_possible_truncation)]
+fn seconds_of(value: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(value).ok()?.trim();
+    let seconds = text.parse::<f64>().ok()?;
+    seconds.is_finite().then_some(seconds as i64)
 }
 
 fn all_if_empty(groups: &[String]) -> Vec<String> {
@@ -1976,6 +1990,26 @@ mod tests {
             HeaderValue::from_str(&format!("Bearer {}", sign_hs256_jwt(&bad_iss, secret))).unwrap(),
         );
         assert!(auth.authenticate(&h_iss).is_err());
+
+        let signed_in = |more: &str| {
+            let claims = format!(
+                "{{\"sub\":\"x\",\"iss\":\"https://idp.hallow.local\",\"aud\":\"hallow-control\"{more}}}"
+            );
+            auth.verify_jwt_token(&sign_hs256_jwt(&claims, secret))
+        };
+        // It has to end some time, also when that is written with a fraction.
+        assert!(signed_in("").is_err());
+        assert!(signed_in(r#","exp":"never""#).is_err());
+        assert!(signed_in(&format!(r#","exp":{}.5"#, now - 600)).is_err());
+        let later = format!(r#","exp":{}.5"#, now + 600);
+        assert_eq!(signed_in(&later).unwrap().groups, ["*"]);
+        // Somebody in no group does not see all, and a role that we do not know is none.
+        for none in [r#","groups":[]"#, r#","groups":"""#] {
+            let nobody = signed_in(&format!("{later}{none}")).unwrap();
+            assert!(nobody.groups.is_empty(), "{none}");
+            assert!(!nobody.allows(Action::Read, Some("default")), "{none}");
+        }
+        assert!(signed_in(&format!(r#"{later},"role":"boss""#)).is_err());
     }
 
     fn read_der_tlv<'a>(buf: &'a [u8], pos: &mut usize) -> &'a [u8] {

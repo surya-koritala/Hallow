@@ -641,7 +641,9 @@ fn processor(
             let percent = percent.and_then(|text| text.parse::<f64>().ok()).unwrap_or(100.0);
             if signal == "traces" {
                 ir.probabilistic_rate = Some(format!("{:.4}", (percent / 100.0).clamp(0.0, 1.0)));
-            } else if percent > 0.0 && percent < 100.0 {
+            } else if percent <= 0.0 {
+                steps.push(MigratedStep::DropEvent);
+            } else if percent < 100.0 {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let rate = (100.0 / percent).round() as u32;
                 steps.push(MigratedStep::Sample {
@@ -895,7 +897,7 @@ fn ottl(text: &str) -> String {
     let mut rest = text.trim();
     while let Some(first) = rest.chars().next() {
         if first == '"' {
-            let end = rest[1..].find('"').map_or(rest.len(), |end| end + 2);
+            let end = end_of_text(rest).unwrap_or(rest.len());
             out.push_str(&rest[..end]);
             rest = &rest[end..];
             continue;
@@ -947,19 +949,33 @@ fn ottl(text: &str) -> String {
         }
     }
     // (patterns are plain texts there)
-    let Some(at) = out.find("match(") else {
-        return out;
-    };
-    let Some(open) = out[at..].find('"').map(|open| at + open) else {
-        return out;
-    };
-    let Some(close) = out[open + 1..].find('"').map(|close| open + 1 + close) else {
-        return out;
-    };
-    let pattern = out[open + 1..close]
-        .replace("\\\\", "\\")
-        .replace('\'', "\\'");
-    format!("{}r'{pattern}'{}", &out[..open], &out[close + 1..])
+    let (mut all, mut rest) = (String::with_capacity(out.len()), &*out);
+    while let Some(at) = rest.find("match(") {
+        let Some(open) = rest[at..].find('"').map(|open| at + open) else {
+            break;
+        };
+        let Some(close) = end_of_text(&rest[open..]).map(|end| open + end) else {
+            break;
+        };
+        let pattern = rest[open + 1..close - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .replace('\'', "\\'");
+        all.extend([&rest[..open], "r'", &pattern, "'"]);
+        rest = &rest[close..];
+    }
+    all + rest
+}
+
+/// Where the text in quotes ends that `raw` starts with, with its second quote.
+fn end_of_text(raw: &str) -> Option<usize> {
+    let mut is_escaped = false;
+    let end = raw.char_indices().skip(1).find(|(_, c)| {
+        let is_end = *c == '"' && !is_escaped;
+        is_escaped = *c == '\\' && !is_escaped;
+        is_end
+    });
+    end.map(|(at, _)| at + 1)
 }
 
 /// `https://host:port` without the path that Hallow adds by itself.

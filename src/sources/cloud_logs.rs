@@ -19,9 +19,8 @@
 use crate::config::ClientTlsConfig;
 use crate::destinations::push_json_str;
 use crate::sources::cloud_streams::sign_aws_json_rpc;
-use crate::sources::{
-    OtlpLogBatchEncoder, SourceSink, mini_json, resolve_secret, severity_text_to_otlp, unix_now_ns,
-};
+use crate::sources::records::{Around, Records};
+use crate::sources::{OtlpLogBatchEncoder, SourceSink, mini_json, resolve_secret, unix_now_ns};
 use crate::tls::{HallowHttpClient, build_http_client};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, USER_AGENT};
@@ -49,7 +48,10 @@ const CW_MAX_LIMIT: usize = 10_000;
 const CW_MAX_PAGES_PER_POLL: usize = 64;
 const CW_MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const CW_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-const CW_SEEN_RING_CAPACITY: usize = 4_096;
+/// Logs can come in later than others with a newer time, so each look goes back this far.
+const CW_LATE_MS: u64 = 120_000;
+/// The logs of that time, so that none is sent twice.
+const CW_SEEN_RING_CAPACITY: usize = 200_000;
 
 const UNIX_DEFAULT_MAX_LINE_BYTES: usize = 262_144;
 #[cfg(unix)]
@@ -458,7 +460,10 @@ struct CloudWatchLogsPoller {
     cfg: CloudWatchLogsSourceConfig,
     endpoint: String,
     region: String,
+    /// The next look starts there.
     start_time_ms: u64,
+    /// The newest time so far, and one more.
+    done_until_ms: u64,
     seen_ids: SeenEventRing,
     sink: Arc<dyn SourceSink>,
     metrics: Arc<CloudLogsSourceMetrics>,
@@ -486,6 +491,7 @@ impl CloudWatchLogsPoller {
             endpoint,
             region,
             start_time_ms,
+            done_until_ms: start_time_ms,
             seen_ids: SeenEventRing::new(CW_SEEN_RING_CAPACITY),
             sink,
             metrics,
@@ -536,6 +542,7 @@ impl CloudWatchLogsPoller {
         let limit = self.cfg.effective_limit();
         let mut next_token: Option<String> = None;
         let mut poll_max_ts: Option<u64> = None;
+        let mut has_all = false;
 
         for _ in 0..CW_MAX_PAGES_PER_POLL {
             if *shutdown_rx.borrow() {
@@ -571,16 +578,25 @@ impl CloudWatchLogsPoller {
                 Some(tok) if next_token.as_deref() != Some(tok.as_str()) => {
                     next_token = Some(tok);
                 }
-                _ => break,
+                _ => {
+                    has_all = true;
+                    break;
+                }
             }
         }
 
         if let Some(max_ts) = poll_max_ts {
-            let next_start = max_ts.saturating_add(1);
-            if next_start > self.start_time_ms {
-                self.start_time_ms = next_start;
-                save_cw_checkpoint(&self.cfg.checkpoint_path, self.start_time_ms);
+            if max_ts >= self.done_until_ms {
+                self.done_until_ms = max_ts.saturating_add(1);
+                save_cw_checkpoint(&self.cfg.checkpoint_path, self.done_until_ms);
             }
+            // The oldest come first, so with more pages than this the rest is newer.
+            let next = if has_all {
+                self.done_until_ms.saturating_sub(CW_LATE_MS)
+            } else {
+                max_ts
+            };
+            self.start_time_ms = self.start_time_ms.max(next);
         }
     }
 
@@ -619,9 +635,10 @@ impl CloudWatchLogsPoller {
 
         if let Some((wire, count)) = enc.finish() {
             if !self.sink.send_logs(wire) {
+                // (not lost: the next look finds them again)
                 self.metrics
                     .backpressure_drops
-                    .fetch_add(count as u64, Ordering::Relaxed);
+                    .fetch_add(1, Ordering::Relaxed);
                 return false;
             }
             self.metrics
@@ -881,55 +898,41 @@ impl UnixSocketSourceHandle {
     }
 }
 
-/// Decode one Unix socket payload line/datagram, optionally unwrapping JSON `service`,
-/// `message`/`msg`/`body`, and `severity`/`level` fields while falling back to the raw line.
-pub fn decode_unix_socket_payload(
+/// A line or a datagram as OTLP. Of a JSON object, the message is the text, and all else are fields.
+fn encode_unix_log(
     raw: &[u8],
+    socket_path: &str,
+    mode: &str,
     default_service: &str,
-) -> (String, u8, String, String) {
-    let trimmed_str = String::from_utf8_lossy(raw);
-    let trimmed = trimmed_str.trim();
-    let mut service = if default_service.trim().is_empty() {
-        "unix-socket".to_owned()
-    } else {
-        default_service.trim().to_owned()
+) -> Option<(Bytes, usize)> {
+    let text = raw.trim_ascii();
+    let service = match default_service.trim() {
+        "" => "unix-socket",
+        service => service,
     };
-    let mut sev_num = 9u8;
-    let mut sev_text = "INFO".to_owned();
-    let mut message: Option<String> = None;
-
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        let _ = mini_json::for_each_object_field(trimmed.as_bytes(), |key, val| {
-            if val == b"null" {
-                return;
-            }
-            match key {
-                "service" | "service.name" => {
-                    let s = mini_json::value_as_string(val);
-                    if !s.trim().is_empty() {
-                        service = s;
-                    }
-                }
-                "message" | "msg" | "body" => {
-                    let m = mini_json::value_as_string(val);
-                    if !m.is_empty() {
-                        message = Some(m);
-                    }
-                }
-                "severity" | "level" => {
-                    let lvl = mini_json::value_as_string(val);
-                    if !lvl.trim().is_empty() {
-                        sev_num = severity_text_to_otlp(&lvl);
-                        sev_text = lvl.trim().to_ascii_uppercase();
-                    }
-                }
-                _ => {}
-            }
-        });
+    let attributes: [(&[u8], &[u8]); 2] = [
+        (b"unix.socket.path", socket_path.as_bytes()),
+        (b"unix.socket.mode", mode.as_bytes()),
+    ];
+    let mut enc = OtlpLogBatchEncoder::new("hallow.source.unix_socket");
+    if text.starts_with(b"{") && mini_json::for_each_object_field(text, |_, _| {}) {
+        let around = Around {
+            service,
+            attributes: &attributes,
+            ..Around::default()
+        };
+        Records::default().push_json(&mut enc, text, &around);
+    } else if !text.is_empty() {
+        enc.push_record(
+            service.as_bytes(),
+            unix_now_ns(),
+            9,
+            b"INFO",
+            text,
+            &attributes,
+        );
     }
-
-    let body = message.unwrap_or_else(|| trimmed.to_owned());
-    (service, sev_num, sev_text, body)
+    enc.finish()
 }
 
 #[cfg(unix)]
@@ -941,23 +944,7 @@ fn emit_unix_socket_event(
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<CloudLogsSourceMetrics>,
 ) {
-    let (service, sev_num, sev_text, body) = decode_unix_socket_payload(raw, default_service);
-    if body.is_empty() {
-        return;
-    }
-    let mut enc = OtlpLogBatchEncoder::new("hallow.source.unix_socket");
-    enc.push_record(
-        service.as_bytes(),
-        unix_now_ns(),
-        sev_num,
-        sev_text.as_bytes(),
-        body.as_bytes(),
-        &[
-            (b"unix.socket.path", socket_path.as_bytes()),
-            (b"unix.socket.mode", mode.as_bytes()),
-        ],
-    );
-    if let Some((wire, count)) = enc.finish() {
+    if let Some((wire, count)) = encode_unix_log(raw, socket_path, mode, default_service) {
         if sink.send_logs(wire) {
             metrics
                 .unix_socket_events
@@ -981,23 +968,8 @@ async fn emit_unix_stream_event_blocking(
     metrics: &Arc<CloudLogsSourceMetrics>,
     shutdown_rx: &watch::Receiver<bool>,
 ) {
-    let (service, sev_num, sev_text, body) = decode_unix_socket_payload(raw, default_service);
-    if body.is_empty() {
-        return;
-    }
-    let mut enc = OtlpLogBatchEncoder::new("hallow.source.unix_socket");
-    enc.push_record(
-        service.as_bytes(),
-        unix_now_ns(),
-        sev_num,
-        sev_text.as_bytes(),
-        body.as_bytes(),
-        &[
-            (b"unix.socket.path", socket_path.as_bytes()),
-            (b"unix.socket.mode", b"stream"),
-        ],
-    );
-    let Some((wire, count)) = enc.finish() else {
+    let encoded = encode_unix_log(raw, socket_path, "stream", default_service);
+    let Some((wire, count)) = encoded else {
         return;
     };
     let added = count as u64;
@@ -1126,6 +1098,7 @@ async fn run_unix_stream_loop(
     metrics: Arc<CloudLogsSourceMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let own_file = file_at(&shared_path);
     let mut conns = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -1157,7 +1130,24 @@ async fn run_unix_stream_loop(
     }
     drop(listener);
     while conns.join_next().await.is_some() {}
-    let _ = std::fs::remove_file(shared_path.as_str());
+    remove_socket(&shared_path, own_file);
+}
+
+/// Which file a path leads to.
+#[cfg(unix)]
+fn file_at(path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// Removes the file of a socket, unless another one has its place now, as after a change of the
+/// settings.
+#[cfg(unix)]
+fn remove_socket(path: &str, own_file: Option<(u64, u64)>) {
+    if own_file.is_some() && file_at(path) == own_file {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(unix)]
@@ -1170,6 +1160,7 @@ async fn run_unix_dgram_loop(
     metrics: Arc<CloudLogsSourceMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let own_file = file_at(&shared_path);
     let mut buf = vec![0u8; buf_len];
     loop {
         tokio::select! {
@@ -1204,7 +1195,7 @@ async fn run_unix_dgram_loop(
         }
     }
     drop(dgram);
-    let _ = std::fs::remove_file(shared_path.as_str());
+    remove_socket(&shared_path, own_file);
 }
 
 /// Spawn the Unix domain socket (`SOCK_STREAM` or `SOCK_DGRAM`) log source.
@@ -1308,7 +1299,7 @@ mod tests {
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::convert::Infallible;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
@@ -1546,6 +1537,94 @@ mod tests {
     struct CapturedCwRequest {
         headers: BTreeMap<String, String>,
         body: String,
+    }
+
+    #[tokio::test]
+    async fn cloudwatch_logs_that_come_late_are_not_missed() {
+        const T: u64 = 1_700_000_000_000;
+        let event = |id: &str, ms: u64| {
+            format!(r#"{{"logStreamName":"s","timestamp":{ms},"message":"{id}","eventId":"{id}"}}"#)
+        };
+        let page = |events: &[String], more: &str| {
+            (200, format!(r#"{{"events":[{}]{more}}}"#, events.join(",")))
+        };
+        let mut script = vec![
+            page(&[event("a", T)], ""),
+            // (one from before, and one that was there already)
+            page(&[event("late", T - 60_000), event("a", T)], ""),
+        ];
+        // More than one look can take.
+        for n in 0..CW_MAX_PAGES_PER_POLL as u64 {
+            let more = format!(r#","nextToken":"{n}""#);
+            script.push(page(&[event(&format!("n{n}"), T + 1_000 * n)], &more));
+        }
+        script.push(page(&[event("rest", T + 100_000)], ""));
+        let (endpoint, requests) = crate::test_server::start(script).await;
+        let sink = Arc::new(CaptureSink::default());
+        let cfg = CloudWatchLogsSourceConfig {
+            enabled: true,
+            log_group_name: "g".to_owned(),
+            endpoint,
+            start_from_head: true,
+            ..Default::default()
+        };
+        let client = build_http_client(&cfg.tls, false).unwrap();
+        let to = Arc::clone(&sink) as Arc<dyn SourceSink>;
+        let mut poller = CloudWatchLogsPoller::new(client, cfg, to, Arc::default());
+        let (_stop, stopped) = watch::channel(false);
+        for _ in 0..4 {
+            poller.poll_once(&stopped).await;
+        }
+        let logs = collect_log_records_and_attrs(&sink.logs.lock().unwrap());
+        let texts: Vec<&str> = logs.iter().map(|(_, _, text, _)| text.as_str()).collect();
+        assert_eq!(texts[..3], ["a", "late", "n0"]);
+        assert_eq!(texts.len(), 2 + CW_MAX_PAGES_PER_POLL + 1);
+        assert_eq!(texts.last(), Some(&"rest"));
+        let starts: BTreeSet<u64> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, body)| {
+                let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                body["startTime"].as_u64().unwrap_or(0)
+            })
+            .collect();
+        // After many pages it goes on with the newest, because the rest is newer.
+        let newest = T + 1_000 * (CW_MAX_PAGES_PER_POLL as u64 - 1);
+        assert_eq!(starts, BTreeSet::from([0, T + 1 - CW_LATE_MS, newest]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_socket_stays_when_the_old_one_goes() {
+        let path = unique_temp_path("swap", "sock")
+            .to_string_lossy()
+            .into_owned();
+        for mode in ["stream", "dgram"] {
+            let open = |stop: watch::Receiver<bool>| {
+                let cfg = UnixSocketSourceConfig {
+                    enabled: true,
+                    path: path.clone(),
+                    mode: mode.to_owned(),
+                    unlink_existing: true,
+                    ..Default::default()
+                };
+                let sink = Arc::new(CaptureSink::default());
+                spawn_unix_socket_source(&cfg, sink, Arc::default(), stop).unwrap()
+            };
+            let (stop_old, stopped) = watch::channel(false);
+            let old = open(stopped);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (stop_new, stopped) = watch::channel(false);
+            let new = open(stopped);
+            stop_old.send(true).unwrap();
+            old.join().await;
+            assert!(std::fs::symlink_metadata(&path).is_ok(), "{mode}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop_new.send(true).unwrap();
+            new.join().await;
+            assert!(std::fs::symlink_metadata(&path).is_err(), "{mode}");
+        }
     }
 
     #[tokio::test]
@@ -1891,31 +1970,36 @@ mod tests {
             .is_ok()
         );
 
-        let (svc1, sev1, st1, body1) = decode_unix_socket_payload(
-            br#"{"service":"auth-api","level":"error","message":"jwt expired"}"#,
+        let read = |raw: &str, service: &str| {
+            let (otlp, _) = encode_unix_log(raw.as_bytes(), "/s", "stream", service).unwrap();
+            let log = extract_otlp_logs(&otlp).remove(0);
+            let fields = String::from_utf8_lossy(&otlp).into_owned();
+            assert!(fields.contains("unix.socket.mode"));
+            let time = log.timestamp_ns / 1_000_000_000;
+            let text = [log.service_name, log.severity_text, log.body].join("|");
+            (text, log.severity_number, time, fields)
+        };
+        let (text, severity, time, fields) = read(
+            r#"{"service":"auth-api","level":"error","message":"jwt expired","trace_id":"abc","user":{"id":42},"time":"2026-12-25T10:15:30Z"}"#,
             "unix-socket",
         );
-        assert_eq!(svc1, "auth-api");
-        assert_eq!(sev1, 17);
-        assert_eq!(st1, "ERROR");
-        assert_eq!(body1, "jwt expired");
-
-        let (svc2, sev2, st2, body2) =
-            decode_unix_socket_payload(b"plain text log line", "fallback-svc");
-        assert_eq!(svc2, "fallback-svc");
-        assert_eq!(sev2, 9);
-        assert_eq!(st2, "INFO");
-        assert_eq!(body2, "plain text log line");
-
-        let (svc3, _, _, body3) =
-            decode_unix_socket_payload(br#"{"service":"orders","code":500,"extra":null}"#, "");
-        assert_eq!(svc3, "orders");
-        assert_eq!(body3, r#"{"service":"orders","code":500,"extra":null}"#);
-
-        let (svc4, _, _, body4) =
-            decode_unix_socket_payload(br#"{"service":null,"message":"ok"}"#, "");
-        assert_eq!(svc4, "unix-socket");
-        assert_eq!(body4, "ok");
+        assert_eq!(text.to_lowercase(), "auth-api|error|jwt expired");
+        assert_eq!((severity, time), (17, 1_798_193_730));
+        assert!(
+            fields.contains("abc") && fields.contains("user.id"),
+            "{fields}"
+        );
+        let now = unix_now_ns() / 1_000_000_000;
+        let (text, severity, time, _) = read(" plain text log line\n", "fallback-svc");
+        assert_eq!(text, "fallback-svc|INFO|plain text log line");
+        assert_eq!(severity, 9);
+        assert!(time >= now);
+        let whole = r#"{"service":"orders","code":500,"extra":null}"#;
+        assert_eq!(read(whole, "").0, format!("orders|INFO|{whole}"));
+        let (text, ..) = read(r#"{"service":null,"message":"ok"}"#, "");
+        assert_eq!(text, "unix-socket|INFO|ok");
+        assert_eq!(read("{not json}", "").0, "unix-socket|INFO|{not json}");
+        assert!(encode_unix_log(b" \n", "/s", "dgram", "").is_none());
     }
 
     #[cfg(unix)]

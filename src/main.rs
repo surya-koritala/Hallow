@@ -32,9 +32,44 @@ fn give_back_freed_memory() {
     }
 }
 
+/// A Windows service: its folder is `%ProgramData%\Hallow`, and `logs\hallow.log` in it gets what
+/// a console would show.
+#[cfg(windows)]
+fn run_as_service() -> u32 {
+    const MOST_LOG_BYTES: u64 = 16 * 1024 * 1024;
+    let folder = hallow::config::program_data();
+    let logs = folder.join("logs");
+    let log = logs.join("hallow.log");
+    let ready = std::fs::create_dir_all(&logs).and_then(|()| {
+        if std::fs::metadata(&log).is_ok_and(|log| log.len() > MOST_LOG_BYTES) {
+            std::fs::rename(&log, logs.join("hallow.log.1"))?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        winevents::service::write_to(options.create(true).append(true).open(&log)?)?;
+        // (Windows starts services in its own folder)
+        std::env::set_current_dir(&folder)
+    });
+    if ready.is_err() {
+        return 1;
+    }
+    let code = hallow::run(std::env::args_os(), &mut io::stdout(), &mut io::stderr());
+    u32::from(code != ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     #[cfg(all(feature = "hw-accel", target_os = "linux"))]
     give_back_freed_memory();
+    #[cfg(windows)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|command| command == "run" || command == "leader")
+    {
+        match winevents::service::start(run_as_service, hallow::stop::ask_to_stop) {
+            Ok(false) => {}
+            Ok(true) => return ExitCode::SUCCESS,
+            Err(_) => return ExitCode::FAILURE,
+        }
+    }
     if std::env::args_os()
         .nth(1)
         .is_some_and(|command| command == "run")

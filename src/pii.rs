@@ -775,6 +775,29 @@ fn own(text: Option<Cow<'_, [u8]>>) -> Option<Cow<'static, [u8]>> {
     text.map(|text| Cow::Owned(text.into_owned()))
 }
 
+/// Whether `masked` is the same JSON as `before` with other texts in it. Where a name or a number was
+/// masked, it is not, and is a text then, as in [`PiiFirewall::mask_any`].
+fn only_texts_differ(before: &[u8], masked: &[u8]) -> bool {
+    use serde_json::Value;
+    fn is_like(one: &Value, other: &Value) -> bool {
+        match (one, other) {
+            (Value::String(_), Value::String(_)) => true,
+            (Value::Array(one), Value::Array(other)) => {
+                one.len() == other.len() && one.iter().zip(other).all(|(a, b)| is_like(a, b))
+            }
+            (Value::Object(one), Value::Object(other)) => {
+                one.len() == other.len()
+                    && one
+                        .iter()
+                        .all(|(name, a)| other.get(name).is_some_and(|b| is_like(a, b)))
+            }
+            _ => one == other,
+        }
+    }
+    let [before, masked] = [before, masked].map(serde_json::from_slice::<Value>);
+    matches!((before, masked), (Ok(before), Ok(masked)) if is_like(&before, &masked))
+}
+
 impl PiiFirewall {
     /// Compile all enabled built-in and custom patterns.
     ///
@@ -1772,8 +1795,15 @@ impl PiiFirewall {
                 tape.drop_field(event_idx, &key_buf[..klen]);
                 total += 1;
             } else {
+                let is_json = matches!(field.value, FieldValue::Json(before)
+                    if only_texts_differ(tape.slice(before), scratch));
                 let new_r = tape.push_bytes(scratch);
-                tape.set_field(event_idx, &key_buf[..klen], FieldValue::Str(new_r));
+                let value = if is_json {
+                    FieldValue::Json(new_r)
+                } else {
+                    FieldValue::Str(new_r)
+                };
+                tape.set_field(event_idx, &key_buf[..klen], value);
                 total += action;
             }
         }
@@ -3850,6 +3880,34 @@ mod tests {
         fw.metrics().render_prometheus(&mut prom);
         assert!(prom.contains("hallow_pii_events_scanned_total 1"));
         assert!(prom.contains("hallow_pii_fields_dropped_total 1"));
+    }
+
+    #[test]
+    fn a_masked_list_or_object_stays_one() {
+        let fw = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tape = EventTape::default();
+        let ev = tape.push_event(EventKind::Log, 0, 9, b"shop", b"paid");
+        for (name, json) in [
+            (&b"user"[..], r#"{"mail":"ann@example.com","n":1}"#),
+            (b"mails", r#"["ann@example.com","none"]"#),
+            (b"cards", "[4111111111111111]"),
+        ] {
+            let text = tape.push_bytes(json.as_bytes());
+            tape.set_field(ev, name, FieldValue::Json(text));
+        }
+        assert_eq!(fw.redact_event(&mut tape, ev, &mut Vec::new()), 3);
+        let mut out = Vec::new();
+        tape.serialize_json_into(ev, &mut out);
+        let log: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(log["user"]["n"], 1, "{log}");
+        assert_eq!(log["mails"][1], "none", "{log}");
+        // This is no JSON any more, so it is a text.
+        assert!(log["cards"].as_str().unwrap().starts_with('['), "{log}");
+        assert!(!log.to_string().contains("ann@") && !log.to_string().contains("4111111111111111"));
     }
 
     #[test]

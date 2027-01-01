@@ -2,7 +2,7 @@
 //! What the machines of each group save, and what people pay for their destinations.
 
 use crate::control::savings::{GroupSavings, Price, SavingsReport, savings_json};
-use crate::enterprise::accounts::save_private;
+use crate::control::secrets::save_private;
 use crate::enterprise::auth::{Action, Principal};
 use crate::enterprise::fleet::FleetManager;
 use crate::enterprise::health::{Refusal, read_body};

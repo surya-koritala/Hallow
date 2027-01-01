@@ -60,6 +60,8 @@ enum Named {
 #[derive(Default)]
 pub(super) struct Records {
     sender: Sender,
+    /// There were fields that mean something else if the sender is [`Sender::Collector`].
+    may_be_collector: bool,
     service: String,
     named: Named,
     severity: String,
@@ -93,6 +95,12 @@ impl Records {
         let is_object = mini_json::for_each_object_field(object, |field, value| {
             self.add_member(&mut name, field, value, &mut texts);
         });
+        if self.may_be_collector && self.sender == Sender::Collector {
+            // What says so came after the fields that it is about.
+            self.name = name;
+            let sender = Sender::Collector;
+            return self.push_json(enc, object, &Around { sender, ..*around });
+        }
         if !is_object {
             self.clear(around.sender, 0);
             texts = [b""; TEXTS.len()];
@@ -125,10 +133,15 @@ impl Records {
             (Sender::Datadog, "ddsource") => "dd.source",
             (Sender::Datadog, "ddtags") => "dd.tags",
             // (the first is only for Logstash, which does not pass it on)
-            (Sender::Beats, "@metadata") | (Sender::Collector, "severity_number") => return,
+            (Sender::Beats, "@metadata")
+            | (Sender::Collector, "severity_number" | "observed_timestamp") => return,
             (Sender::Any, "observed_timestamp") => {
                 self.sender = Sender::Collector;
                 return;
+            }
+            (Sender::Any, "attributes" | "resource" | "severity_number") => {
+                self.may_be_collector = true;
+                field
             }
             (Sender::Collector, "attributes") => return self.add_members(name, value),
             (Sender::Collector, "resource") => {
@@ -204,6 +217,7 @@ impl Records {
     /// Get ready for a log of `len` bytes.
     fn clear(&mut self, sender: Sender, len: usize) {
         self.sender = sender;
+        self.may_be_collector = false;
         (self.inside, self.names_len) = (0, 0);
         self.max_names_len = 1024 + 8 * len;
         self.service.clear();

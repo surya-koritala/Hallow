@@ -390,6 +390,8 @@ impl Stores {
 
 struct Redis {
     io: BufReader<Box<dyn WireIo>>,
+    /// The last commands have no answer at all.
+    is_gone: bool,
 }
 
 /// Where a Redis is, from `redis://host:6379/1`, `rediss://host` or `host:6379`.
@@ -439,6 +441,7 @@ impl Redis {
         let io = connect_wire_tcp(&cfg, &place.addr).await;
         let mut redis = Self {
             io: BufReader::new(io.map_err(|e| format!("{}: {e}", place.addr))?),
+            is_gone: false,
         };
         let (mut hello, mut answers) = (Vec::new(), 0);
         if let Some(password) = resolve_secret(&cfg.password_env, &cfg.password) {
@@ -462,6 +465,7 @@ impl Redis {
     /// Send commands and read their answers. The first error counts.
     async fn ask(&mut self, commands: &[u8], answers: usize) -> Result<(), String> {
         let failed = |e: std::io::Error| e.to_string();
+        self.is_gone = true;
         self.io.write_all(commands).await.map_err(failed)?;
         self.io.flush().await.map_err(failed)?;
         let mut result = Ok(());
@@ -470,6 +474,7 @@ impl Redis {
             if self.io.read_line(&mut line).await.map_err(failed)? == 0 {
                 return Err("Redis closed the connection".to_owned());
             }
+            self.is_gone = false;
             let line = line.trim_end();
             if let Some(error) = line.strip_prefix('-') {
                 result = result.and_then(|()| Err(error.to_owned()));
@@ -482,6 +487,12 @@ impl Redis {
         }
         result
     }
+}
+
+/// The machine of a cluster that has the key, if this is an error that says so.
+fn moved_to(error: &str) -> Option<String> {
+    let to = error.strip_prefix("MOVED ")?.split(' ').nth(1)?;
+    Some(to.to_owned())
 }
 
 /// How logs get into a Redis: at the end of a list, to who listens now, or into a stream.
@@ -512,16 +523,31 @@ impl Stores {
     async fn push(&self, cfg: &DestinationConfig, logs: &[ExtractedLog]) -> Result<usize, String> {
         let limit = time_limit(cfg);
         let (commands, answers) = redis_commands(cfg, logs);
-        if let Some(mut redis) = self.redis.lock().ok().and_then(|mut idle| idle.pop())
-            // (it may have closed the connection since)
-            && in_time(limit, redis.ask(&commands, answers)).await.is_ok()
-        {
-            self.keep(redis);
-            return Ok(commands.len());
-        }
         let mut places = addresses(cfg);
         let mut failed = "missing address of a Redis".to_owned();
         let mut moved = false;
+        if let Some(mut redis) = self.redis.lock().ok().and_then(|mut idle| idle.pop()) {
+            let asked = tokio::time::timeout(limit, redis.ask(&commands, answers)).await;
+            match asked {
+                Ok(Ok(())) => {
+                    self.keep(redis);
+                    return Ok(commands.len());
+                }
+                // It had closed the connection since, so it knows nothing of this.
+                Ok(Err(_)) if redis.is_gone => {}
+                Ok(Err(reason)) if reason.starts_with("MOVED ") => {
+                    places.clear();
+                    failed = reason;
+                }
+                // Another try at once could make the same logs come twice.
+                Ok(Err(reason)) => return Err(reason),
+                Err(_) => return Err(format!("no answer within {} ms", limit.as_millis())),
+            }
+        }
+        if let Some(to) = moved_to(&failed) {
+            moved = true;
+            places.insert(0, to);
+        }
         while !places.is_empty() {
             let mut place = RedisPlace::parse(&places.remove(0))?;
             place.tls |= cfg.endpoint.trim().starts_with("rediss://");
@@ -538,13 +564,9 @@ impl Stores {
                 Err(reason) => failed = reason,
             }
             // (in a cluster, each key has its machine)
-            if let Some(to) = failed
-                .strip_prefix("MOVED ")
-                .and_then(|to| to.split(' ').nth(1))
-                && !moved
-            {
+            if let Some(to) = moved_to(&failed).filter(|_| !moved) {
                 moved = true;
-                places.insert(0, to.to_owned());
+                places.insert(0, to);
             }
         }
         Err(failed)
@@ -803,6 +825,36 @@ mod tests {
                 sent.not_taken.reason
             );
         }
+    }
+
+    #[tokio::test]
+    async fn redis_gets_logs_once_over_a_connection_that_was_kept() {
+        let cfg = |addr: &str| DestinationConfig {
+            kind: DestinationKind::Redis,
+            endpoint: addr.to_owned(),
+            timeout_ms: 300,
+            ..DestinationConfig::default()
+        };
+        let logs = [log("shop", "one")];
+        // It takes the second batch and says nothing, or that something is wrong with it.
+        for (second, reason) in [("", "no answer"), ("-OOM no memory\r\n", "OOM")] {
+            let answers: Vec<&'static str> = vec![":1\r\n", second, ":1\r\n"];
+            let (addr, got) = fake_redis(Box::leak(answers.into_boxed_slice())).await;
+            let stores = Stores::default();
+            assert_eq!(stores.send(&cfg(&addr), 1, &logs).await.events, 1);
+            let sent = stores.send(&cfg(&addr), 1, &logs).await;
+            assert_eq!(sent.events, 0);
+            let why = &sent.not_taken.reason;
+            assert!(why.contains(reason), "{why}");
+            assert_eq!(got.lock().unwrap().len(), 2);
+        }
+        // This one closed the connection in the meantime, so a new one is opened.
+        let (first, _) = fake_redis(&[":1\r\n"]).await;
+        let stores = Stores::default();
+        assert_eq!(stores.send(&cfg(&first), 1, &logs).await.events, 1);
+        let (second, got) = fake_redis(&[":1\r\n"]).await;
+        assert_eq!(stores.send(&cfg(&second), 1, &logs).await.events, 1);
+        assert_eq!(got.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

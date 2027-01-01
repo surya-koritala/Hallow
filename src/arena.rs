@@ -26,6 +26,10 @@ const WRAP_SENTINEL: u64 = u64::MAX;
 
 const ENV_SLOTS: usize = 4096;
 const ENV_NONE: u32 = u32::MAX;
+/// The resource and the scope are in the record of the span.
+const ENV_INLINE: u32 = u32::MAX - 1;
+/// How many slots a resource can be in.
+const ENV_PROBES: usize = 8;
 const ADAPTIVE_ROUTE_SLOTS: usize = 2048;
 const ADAPTIVE_ROUTE_MASK: usize = ADAPTIVE_ROUTE_SLOTS - 1;
 const ADAPTIVE_ACTIVE_TTL_SECS: u32 = 30;
@@ -273,185 +277,166 @@ impl DecisionCache {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// The raw `Resource` and `InstrumentationScope` of spans in the slabs.
+#[derive(Debug, Default)]
 struct EnvSlot {
     hash: u64,
-    res_off: u32,
-    res_len: u32,
-    scope_off: u32,
-    scope_len: u32,
-    generation: u32,
+    /// The resource, and after it the scope.
+    bytes: Vec<u8>,
+    res_len: usize,
+    /// The last record that needs them in the healthy and in the priority slab. Without one that is
+    /// still there, the slot is free.
+    last_use: [u64; 2],
 }
 
-impl EnvSlot {
-    const fn empty() -> Self {
-        Self {
-            hash: 0,
-            res_off: 0,
-            res_len: 0,
-            scope_off: 0,
-            scope_len: 0,
-            generation: 0,
-        }
-    }
-}
-
-/// Fixed-memory deduplication table for raw `Resource` and `InstrumentationScope` slices.
+/// Keeps each `Resource` and `InstrumentationScope` once, for as long as a span needs them.
 #[derive(Debug)]
 struct EnvelopeInternTable {
     slots: Box<[EnvSlot]>,
-    buf: Box<[u8]>,
-    write_off: usize,
-    generation: u32,
-    // Batch-scoped pointer-identity fast cache (cleared between wire batches).
-    batch_cache_active: bool,
-    last_res_ptr: usize,
-    last_res_len: usize,
-    last_scope_ptr: usize,
-    last_scope_len: usize,
-    last_env_id: u32,
-    last_env_gen: u32,
+    held_bytes: usize,
+    max_bytes: usize,
+    /// How often there was no room since free slots gave back their memory.
+    misses: u32,
+    /// What came last in this wire batch: where its slices are, and its slot.
+    last: Option<([(usize, usize); 2], u32)>,
+    in_batch: bool,
 }
 
 impl EnvelopeInternTable {
-    fn new(buf_bytes: usize) -> Self {
-        let cap = buf_bytes.max(64 * 1024);
+    fn new(max_bytes: usize) -> Self {
         Self {
-            slots: vec![EnvSlot::empty(); ENV_SLOTS].into_boxed_slice(),
-            buf: vec![0u8; cap].into_boxed_slice(),
-            write_off: 0,
-            generation: 1,
-            batch_cache_active: false,
-            last_res_ptr: 0,
-            last_res_len: 0,
-            last_scope_ptr: 0,
-            last_scope_len: 0,
-            last_env_id: ENV_NONE,
-            last_env_gen: 0,
+            slots: (0..ENV_SLOTS).map(|_| EnvSlot::default()).collect(),
+            held_bytes: 0,
+            max_bytes: max_bytes.max(64 * 1024),
+            misses: 0,
+            last: None,
+            in_batch: false,
         }
     }
 
     #[inline]
     fn begin_batch(&mut self) {
-        self.batch_cache_active = true;
-        self.last_env_gen = 0;
+        (self.in_batch, self.last) = (true, None);
     }
 
     #[inline]
     fn end_batch(&mut self) {
-        self.batch_cache_active = false;
-        self.last_env_gen = 0;
+        (self.in_batch, self.last) = (false, None);
     }
 
-    fn intern(&mut self, raw_resource: &[u8], raw_scope: &[u8]) -> u32 {
-        if raw_resource.is_empty() && raw_scope.is_empty() {
+    /// The slot of a resource with its scope, or [`ENV_INLINE`] if there is no room. `tails` are the
+    /// oldest records in the healthy and in the priority slab.
+    fn intern(&mut self, resource: &[u8], scope: &[u8], tails: [u64; 2]) -> u32 {
+        if resource.is_empty() && scope.is_empty() {
             return ENV_NONE;
         }
-        let r_ptr = raw_resource.as_ptr() as usize;
-        let s_ptr = raw_scope.as_ptr() as usize;
-        if self.batch_cache_active
-            && self.last_env_gen == self.generation
-            && self.last_res_ptr == r_ptr
-            && self.last_res_len == raw_resource.len()
-            && self.last_scope_ptr == s_ptr
-            && self.last_scope_len == raw_scope.len()
+        let place = [resource, scope].map(|part| (part.as_ptr() as usize, part.len()));
+        if let Some((last, id)) = self.last
+            && last == place
         {
-            return self.last_env_id;
+            return id;
         }
-
-        let Some(total) = raw_resource.len().checked_add(raw_scope.len()) else {
-            return ENV_NONE;
+        let Some(id) = self.find_or_add(resource, scope, tails) else {
+            return ENV_INLINE;
         };
-        if total > self.buf.len() / 2 {
-            return ENV_NONE;
+        if self.in_batch {
+            self.last = Some((place, id));
         }
-
-        let hash = hash_envelope(raw_resource, raw_scope);
-        #[allow(clippy::cast_possible_truncation)]
-        let idx = (hash as usize) & (ENV_SLOTS - 1);
-        let existing = self.slots[idx];
-
-        if existing.generation == self.generation && existing.hash == hash {
-            let r0 = existing.res_off as usize;
-            let r1 = r0 + existing.res_len as usize;
-            let s0 = existing.scope_off as usize;
-            let s1 = s0 + existing.scope_len as usize;
-            if self.buf.get(r0..r1) == Some(raw_resource) && self.buf.get(s0..s1) == Some(raw_scope)
-            {
-                #[allow(clippy::cast_possible_truncation)]
-                let id = idx as u32;
-                self.record_batch_cache(r_ptr, raw_resource.len(), s_ptr, raw_scope.len(), id);
-                return id;
-            }
-        }
-
-        if self.write_off + total > self.buf.len() {
-            // Wrap cleanly and bump generation so stale slot indices never return wrong bytes.
-            self.write_off = 0;
-            self.generation = self.generation.wrapping_add(1).max(1);
-        }
-
-        let res_off = self.write_off;
-        self.buf[res_off..res_off + raw_resource.len()].copy_from_slice(raw_resource);
-        let scope_off = res_off + raw_resource.len();
-        self.buf[scope_off..scope_off + raw_scope.len()].copy_from_slice(raw_scope);
-        self.write_off = scope_off + raw_scope.len();
-
-        #[allow(clippy::cast_possible_truncation)]
-        let id = {
-            self.slots[idx] = EnvSlot {
-                hash,
-                res_off: res_off as u32,
-                res_len: raw_resource.len() as u32,
-                scope_off: scope_off as u32,
-                scope_len: raw_scope.len() as u32,
-                generation: self.generation,
-            };
-            idx as u32
-        };
-        self.record_batch_cache(r_ptr, raw_resource.len(), s_ptr, raw_scope.len(), id);
         id
     }
 
+    #[allow(clippy::cast_possible_truncation)]
+    fn find_or_add(&mut self, resource: &[u8], scope: &[u8], tails: [u64; 2]) -> Option<u32> {
+        const SWEEP_EVERY: u32 = 256;
+        let hash = hash_envelope(resource, scope);
+        let is_free = |slot: &EnvSlot| slot.last_use[0] < tails[0] && slot.last_use[1] < tails[1];
+        let mut free = None;
+        for step in 0..ENV_PROBES {
+            let at = (hash as usize).wrapping_add(step) & (ENV_SLOTS - 1);
+            let slot = &self.slots[at];
+            if slot.hash == hash && slot.parts() == (resource, scope) {
+                return Some(at as u32);
+            }
+            if free.is_none() && is_free(slot) {
+                free = Some(at);
+            }
+        }
+        let len = resource.len() + scope.len();
+        if free.is_none_or(|at| !self.fits(at, len)) {
+            self.misses += 1;
+            if self.misses < SWEEP_EVERY {
+                return None;
+            }
+            self.misses = 0;
+            for slot in self.slots.iter_mut().filter(|slot| is_free(slot)) {
+                self.held_bytes -= slot.bytes.len();
+                *slot = EnvSlot::default();
+            }
+        }
+        let at = free.filter(|at| self.fits(*at, len))?;
+        let slot = &mut self.slots[at];
+        self.held_bytes = self.held_bytes - slot.bytes.len() + len;
+        slot.bytes.clear();
+        slot.bytes.shrink_to(len);
+        slot.bytes.reserve_exact(len);
+        slot.bytes.extend_from_slice(resource);
+        slot.bytes.extend_from_slice(scope);
+        (slot.hash, slot.res_len) = (hash, resource.len());
+        Some(at as u32)
+    }
+
+    /// Whether there is memory for `len` bytes instead of what is in this slot.
+    fn fits(&self, at: usize, len: usize) -> bool {
+        self.held_bytes - self.slots[at].bytes.len() + len <= self.max_bytes
+    }
+
+    /// A record at `pos` needs it.
     #[inline]
-    fn record_batch_cache(
-        &mut self,
-        r_ptr: usize,
-        r_len: usize,
-        s_ptr: usize,
-        s_len: usize,
-        env_id: u32,
-    ) {
-        if self.batch_cache_active {
-            self.last_res_ptr = r_ptr;
-            self.last_res_len = r_len;
-            self.last_scope_ptr = s_ptr;
-            self.last_scope_len = s_len;
-            self.last_env_id = env_id;
-            self.last_env_gen = self.generation;
+    fn used_at(&mut self, id: u32, in_priority: bool, pos: u64) {
+        if let Some(slot) = self.slots.get_mut(id as usize) {
+            slot.last_use[usize::from(in_priority)] = pos;
         }
     }
 
     #[inline]
-    fn get(&self, env_id: u32) -> (&[u8], &[u8]) {
-        if env_id == ENV_NONE {
-            return (&[], &[]);
-        }
-        let Some(&slot) = self.slots.get(env_id as usize) else {
-            return (&[], &[]);
-        };
-        if slot.generation != self.generation {
-            return (&[], &[]);
-        }
-        let r0 = slot.res_off as usize;
-        let r1 = r0 + slot.res_len as usize;
-        let s0 = slot.scope_off as usize;
-        let s1 = s0 + slot.scope_len as usize;
-        match (self.buf.get(r0..r1), self.buf.get(s0..s1)) {
-            (Some(r), Some(s)) => (r, s),
-            _ => (&[], &[]),
-        }
+    fn get(&self, id: u32) -> (&[u8], &[u8]) {
+        let slot = self.slots.get(id as usize);
+        slot.map_or((&[], &[]), EnvSlot::parts)
     }
+}
+
+impl EnvSlot {
+    fn parts(&self) -> (&[u8], &[u8]) {
+        self.bytes.split_at(self.res_len)
+    }
+}
+
+/// What a record in a slab holds.
+#[derive(Clone, Copy)]
+struct Stored<'a> {
+    env_id: u32,
+    /// The span, and with [`ENV_INLINE`] the resource and the scope before it.
+    bytes: &'a [u8],
+}
+
+/// Put a resource and a scope before a span.
+fn write_inline(span: &SpanView<'_>, out: &mut Vec<u8>) {
+    out.clear();
+    for part in [span.raw_resource, span.raw_scope] {
+        out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+    }
+    for part in [span.raw_resource, span.raw_scope, span.raw_span] {
+        out.extend_from_slice(part);
+    }
+}
+
+/// The resource, the scope and the span that [`write_inline`] wrote.
+fn read_inline(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let (lengths, rest) = bytes.split_at_checked(16)?;
+    let length = |at: usize| usize::try_from(read_u64_le(&lengths[at..at + 8])).ok();
+    let (resource, rest) = rest.split_at_checked(length(0)?)?;
+    let (scope, span) = rest.split_at_checked(length(8)?)?;
+    Some((resource, scope, span))
 }
 
 /// ABA-free circular ring slab using monotonic 64-bit cursors and 8-byte alignment.
@@ -832,6 +817,8 @@ pub struct TraceArena {
     priority_fifo: FixedFifo,
     decision_cache: DecisionCache,
     envelopes: EnvelopeInternTable,
+    /// For a span that is kept with its resource and its scope.
+    inline: Vec<u8>,
     adaptive_routes: AdaptiveRouteTable,
     // Policy & operational thresholds
     decision_wait_ns: u64,
@@ -877,6 +864,7 @@ impl TraceArena {
             priority_fifo: FixedFifo::with_capacity(layout.trace_table_slots / 2),
             decision_cache: DecisionCache::new(layout.decision_cache_slots, late_window_ns),
             envelopes: EnvelopeInternTable::new(layout.envelope_bytes),
+            inline: Vec::new(),
             adaptive_routes: AdaptiveRouteTable::new(sampling_cfg.target_traces_per_sec),
             layout,
             decision_wait_ns,
@@ -953,7 +941,7 @@ impl TraceArena {
 
     /// Ingest a single zero-copy [`SpanView`] at monotonic timestamp `now_ns`.
     ///
-    /// Performs zero heap allocations. Any trace emitted due to priority saturation or
+    /// Performs no heap allocations, except one for a resource that is new. Any trace emitted due to priority saturation or
     /// late-span keep is delivered immediately via `on_emit`.
     pub fn ingest_span<F>(&mut self, span: &SpanView<'_>, now_ns: u64, on_emit: &mut F)
     where
@@ -968,20 +956,20 @@ impl TraceArena {
         let span_is_slow = span_duration_ns >= self.latency_threshold_ns;
 
         if self.keep_agents && crate::agents::is_agent_span(span.raw_span) {
-            self.emit_agent_span(span, span_is_error, span_is_slow, now_ns, on_emit);
-            return;
-        }
-
-        // Guard against single giant spans thrashing circular slabs.
-        if span.raw_span.len() > self.max_single_span_bytes {
-            self.stats.oversized_spans += 1;
-            if span_is_error || span_is_slow {
-                self.emit_direct_span(span, span_is_error, span_is_slow, on_emit);
-            }
+            self.emit_with_trace(span, span_is_error, span_is_slow, true, now_ns, on_emit);
             return;
         }
 
         let trace_hash = hash_trace_id(span.trace_id);
+
+        // A giant span does not fit in the slabs, so its trace is decided now.
+        if span.raw_span.len() > self.max_single_span_bytes {
+            self.stats.oversized_spans += 1;
+            if span_is_error || span_is_slow || self.keeps_rest(span, trace_hash, now_ns) {
+                self.emit_with_trace(span, span_is_error, span_is_slow, false, now_ns, on_emit);
+            }
+            return;
+        }
 
         // Check if this trace was already decided recently.
         match self
@@ -1013,15 +1001,29 @@ impl TraceArena {
             _ => {}
         }
 
-        let env_id = self.envelopes.intern(span.raw_resource, span.raw_scope);
+        let tails = [
+            self.healthy_slab.tail_cursor,
+            self.priority_slab.tail_cursor,
+        ];
+        let env_id = self
+            .envelopes
+            .intern(span.raw_resource, span.raw_scope, tails);
         #[allow(clippy::cast_possible_truncation)]
         let trace_hash32 = trace_hash as u32;
+        let mut inline = std::mem::take(&mut self.inline);
+        let bytes = if env_id == ENV_INLINE {
+            write_inline(span, &mut inline);
+            &inline
+        } else {
+            span.raw_span
+        };
+        let stored = Stored { env_id, bytes };
 
         if let Some(slot_idx) = self.find_slot_hashed(span.trace_id, trace_hash) {
             self.append_to_existing_trace(
                 slot_idx,
                 span,
-                env_id,
+                stored,
                 trace_hash32,
                 span_is_error,
                 span_is_slow,
@@ -1031,7 +1033,7 @@ impl TraceArena {
         } else {
             self.insert_new_trace(
                 span,
-                env_id,
+                stored,
                 trace_hash,
                 trace_hash32,
                 span_is_error,
@@ -1040,6 +1042,7 @@ impl TraceArena {
                 on_emit,
             );
         }
+        self.inline = inline;
     }
 
     /// Expire traces whose `decision_wait` has elapsed at monotonic time `now_ns`.
@@ -1115,7 +1118,7 @@ impl TraceArena {
     fn insert_new_trace<F>(
         &mut self,
         span: &SpanView<'_>,
-        env_id: u32,
+        stored: Stored<'_>,
         trace_hash: u64,
         trace_hash32: u32,
         span_is_error: bool,
@@ -1143,18 +1146,12 @@ impl TraceArena {
 
         // Ensure slab headroom before writing.
         if is_priority {
-            self.ensure_priority_space(span.raw_span.len(), now_ns, on_emit);
+            self.ensure_priority_space(stored.bytes.len(), now_ns, on_emit);
         } else {
-            self.ensure_healthy_space(span.raw_span.len(), now_ns);
+            self.ensure_healthy_space(stored.bytes.len(), now_ns);
         }
 
-        let pos = if is_priority {
-            self.priority_slab
-                .append(NULL_POS, env_id, trace_hash32, span.raw_span)
-        } else {
-            self.healthy_slab
-                .append(NULL_POS, env_id, trace_hash32, span.raw_span)
-        };
+        let pos = self.append_record(is_priority, NULL_POS, trace_hash32, stored);
 
         let Some(pos) = pos else {
             if is_priority {
@@ -1170,17 +1167,7 @@ impl TraceArena {
         if span_is_slow {
             flags |= FLAG_SLOW_TAIL;
         }
-        let keep_healthy = if self.adaptive_routes.is_enabled() {
-            self.adaptive_routes.should_keep_trace(
-                span.service_name,
-                span.span_name,
-                trace_hash,
-                now_ns,
-            )
-        } else {
-            trace_hash < self.probabilistic_cutoff
-        };
-        if keep_healthy {
+        if self.picks(span, trace_hash, now_ns) {
             flags |= FLAG_PROBABILISTIC_KEEP;
         }
         if is_priority {
@@ -1218,7 +1205,7 @@ impl TraceArena {
         &mut self,
         slot_idx: usize,
         span: &SpanView<'_>,
-        env_id: u32,
+        stored: Stored<'_>,
         trace_hash32: u32,
         span_is_error: bool,
         span_is_slow: bool,
@@ -1265,7 +1252,7 @@ impl TraceArena {
                 self.stats.truncated_spans += 1;
                 return;
             }
-            self.append_span_to_slot(new_idx, span, env_id, trace_hash32, now_ns, on_emit);
+            self.append_span_to_slot(new_idx, span, stored, trace_hash32, now_ns, on_emit);
             return;
         }
 
@@ -1275,14 +1262,31 @@ impl TraceArena {
             return;
         }
 
-        self.append_span_to_slot(slot_idx, span, env_id, trace_hash32, now_ns, on_emit);
+        self.append_span_to_slot(slot_idx, span, stored, trace_hash32, now_ns, on_emit);
+    }
+
+    fn append_record(
+        &mut self,
+        in_priority: bool,
+        prev_tail_pos: u64,
+        trace_hash32: u32,
+        stored: Stored<'_>,
+    ) -> Option<u64> {
+        let slab = if in_priority {
+            &mut self.priority_slab
+        } else {
+            &mut self.healthy_slab
+        };
+        let pos = slab.append(prev_tail_pos, stored.env_id, trace_hash32, stored.bytes)?;
+        self.envelopes.used_at(stored.env_id, in_priority, pos);
+        Some(pos)
     }
 
     fn append_span_to_slot<F>(
         &mut self,
         slot_idx: usize,
         span: &SpanView<'_>,
-        env_id: u32,
+        stored: Stored<'_>,
         trace_hash32: u32,
         now_ns: u64,
         on_emit: &mut F,
@@ -1293,9 +1297,9 @@ impl TraceArena {
         let in_priority = self.slots[slot_idx].in_priority_slab();
 
         if in_priority {
-            self.ensure_priority_space(span.raw_span.len(), now_ns, on_emit);
+            self.ensure_priority_space(stored.bytes.len(), now_ns, on_emit);
         } else {
-            self.ensure_healthy_space(span.raw_span.len(), now_ns);
+            self.ensure_healthy_space(stored.bytes.len(), now_ns);
         }
 
         // Re-locate slot after potential eviction/flush (Robin Hood backward shift may move indices).
@@ -1307,13 +1311,7 @@ impl TraceArena {
         };
 
         let tail_pos = self.slots[cur_idx].tail_pos;
-        let new_pos = if in_priority {
-            self.priority_slab
-                .append(tail_pos, env_id, trace_hash32, span.raw_span)
-        } else {
-            self.healthy_slab
-                .append(tail_pos, env_id, trace_hash32, span.raw_span)
-        };
+        let new_pos = self.append_record(in_priority, tail_pos, trace_hash32, stored);
 
         if let Some(pos) = new_pos {
             let slot = &mut self.slots[cur_idx];
@@ -1342,24 +1340,29 @@ impl TraceArena {
         let mut new_tail = NULL_POS;
         let mut copied_count = 0u32;
 
+        // First make room for all of them, because that can empty the slab.
+        let (mut at, mut all, mut largest) = (cursor, 0, 0);
+        while let Some((next_pos, _, bytes)) = self.healthy_slab.read_record(at, trace_hash32) {
+            let len = RingSlab::aligned_record_len(bytes.len());
+            (at, all, largest) = (next_pos, all + len, largest.max(len));
+        }
+        let all = all + largest;
+        if all < self.priority_slab.cap() {
+            self.ensure_priority_space(all, now_ns, on_emit);
+        }
+        if !self.priority_slab.has_space_for(all) {
+            // It is kept in any case, so it can go now.
+            if let Some(slot_idx) = self.find_slot(trace_id) {
+                self.emit_and_remove_slot(slot_idx, now_ns, false, on_emit);
+            }
+            self.sync_healthy_tail();
+            return;
+        }
+
         // Walk existing spans in HealthyRingSlab and copy each into PrioritySlab.
-        // We copy span length/bytes without allocating by ensuring PrioritySlab space first.
-        while cursor != NULL_POS {
-            let Some((next_pos, env_id, span_len)) = self
-                .healthy_slab
-                .read_record(cursor, trace_hash32)
-                .map(|(n, e, b)| (n, e, b.len()))
-            else {
-                break;
-            };
-
-            self.ensure_priority_space(span_len, now_ns, on_emit);
-
-            // Re-read the contiguous slice from healthy_slab (immutable borrow) after ensuring space.
-            let Some((_, _, span_bytes)) = self.healthy_slab.read_record(cursor, trace_hash32)
-            else {
-                break;
-            };
+        while let Some((next_pos, env_id, span_bytes)) =
+            self.healthy_slab.read_record(cursor, trace_hash32)
+        {
             if let Some(p_pos) =
                 self.priority_slab
                     .append(new_tail, env_id, trace_hash32, span_bytes)
@@ -1369,6 +1372,7 @@ impl TraceArena {
                 }
                 new_tail = p_pos;
                 copied_count += 1;
+                self.envelopes.used_at(env_id, true, p_pos);
             }
             cursor = next_pos;
         }
@@ -1492,10 +1496,14 @@ impl TraceArena {
 
         let mut cursor = slot.head_pos;
         while cursor != NULL_POS {
-            let Some((next_pos, env_id, raw_span)) = slab.read_record(cursor, trace_hash32) else {
+            let Some((next_pos, env_id, bytes)) = slab.read_record(cursor, trace_hash32) else {
                 break;
             };
-            let (raw_resource, raw_scope) = self.envelopes.get(env_id);
+            let inline = (env_id == ENV_INLINE).then(|| read_inline(bytes));
+            let (raw_resource, raw_scope, raw_span) = inline.flatten().unwrap_or_else(|| {
+                let (resource, scope) = self.envelopes.get(env_id);
+                (resource, scope, bytes)
+            });
             self.stats.spans_emitted += 1;
             on_emit(KeptSpan {
                 trace_id: slot.trace_id,
@@ -1557,13 +1565,40 @@ impl TraceArena {
             .advance_tail_to(self.priority_slab.write_cursor);
     }
 
-    /// Send a span of an agent now, with what there is of its trace, and keep the rest of the trace.
-    /// Other spans have notes that point to it, so it cannot wait where it could be dropped.
-    fn emit_agent_span<F>(
+    /// Whether the trace of this span is kept, as far as it is known.
+    fn keeps_rest(&mut self, span: &SpanView<'_>, trace_hash: u64, now_ns: u64) -> bool {
+        if let Some(at) = self.find_slot_hashed(span.trace_id, trace_hash) {
+            let slot = &self.slots[at];
+            return slot.is_priority() || slot.flags & FLAG_PROBABILISTIC_KEEP != 0;
+        }
+        match (self.decision_cache).get_hashed(span.trace_id, trace_hash, now_ns) {
+            DECISION_EMPTY => self.picks(span, trace_hash, now_ns),
+            decision => decision == DECISION_KEEP,
+        }
+    }
+
+    /// Whether sampling takes this trace, in which nothing is wrong or slow.
+    fn picks(&mut self, span: &SpanView<'_>, trace_hash: u64, now_ns: u64) -> bool {
+        if self.adaptive_routes.is_enabled() {
+            self.adaptive_routes.should_keep_trace(
+                span.service_name,
+                span.span_name,
+                trace_hash,
+                now_ns,
+            )
+        } else {
+            trace_hash < self.probabilistic_cutoff
+        }
+    }
+
+    /// Send a span now, with what there is of its trace, and keep the rest of the trace. Other spans
+    /// have notes that point to one of an agent, so it cannot wait where it could be dropped.
+    fn emit_with_trace<F>(
         &mut self,
         span: &SpanView<'_>,
         is_error: bool,
         is_slow: bool,
+        is_agent: bool,
         now_ns: u64,
         on_emit: &mut F,
     ) where
@@ -1574,9 +1609,22 @@ impl TraceArena {
         if decision == DECISION_KEEP {
             self.stats.late_spans_kept += 1;
         } else {
-            self.stats.traces_kept_agent += 1;
-            if let Some(slot_idx) = self.find_slot_hashed(span.trace_id, trace_hash) {
-                self.slots[slot_idx].flags |= FLAG_AGENT;
+            let slot_idx = self.find_slot_hashed(span.trace_id, trace_hash);
+            let mut flags = 0;
+            if is_agent {
+                self.stats.traces_kept_agent += 1;
+                flags = FLAG_AGENT;
+            } else if is_error {
+                flags = FLAG_HAS_ERROR;
+                self.stats.traces_kept_error += u64::from(slot_idx.is_none());
+            } else if is_slow {
+                flags = FLAG_SLOW_TAIL;
+                self.stats.traces_kept_slow += u64::from(slot_idx.is_none());
+            } else {
+                self.stats.traces_kept_probabilistic += u64::from(slot_idx.is_none());
+            }
+            if let Some(slot_idx) = slot_idx {
+                self.slots[slot_idx].flags |= flags;
                 self.emit_and_remove_slot(slot_idx, now_ns, false, on_emit);
             }
             self.decision_cache
@@ -2011,7 +2059,7 @@ mod tests {
 
         let mut emitted = 0u64;
 
-        // Oversized healthy span dropped, oversized error span fast-forwarded.
+        // They do not fit in the slabs, so they are sent at once if their traces are kept.
         let big = vec![0xAAu8; 8192];
         arena.ingest_span(
             &make_span(tid(50), [1; 8], 1, 2, STATUS_OK, None, &big),
@@ -2024,7 +2072,8 @@ mod tests {
             &mut |_| emitted += 1,
         );
         assert_eq!(arena.stats().oversized_spans, 2);
-        assert_eq!(emitted, 1);
+        assert_eq!(emitted, 2);
+        emitted = 1;
 
         // Exceeding max_spans_per_trace (2) truncates span #3 cleanly.
         for s in 0u8..3 {
@@ -2039,7 +2088,104 @@ mod tests {
         // Drain emits the 2 kept spans of trace 52 (probabilistic_rate = 1.0).
         arena.drain_all(100, &mut |_| emitted += 1);
         assert_eq!(emitted, 3);
-        assert_eq!(arena.stats().traces_kept_probabilistic, 1);
+        assert_eq!(arena.stats().traces_kept_probabilistic, 2);
+    }
+
+    /// Send `count` traces of two spans, each from a service of its own with a resource of `len` bytes,
+    /// and look for spans with another one.
+    fn traces_of_many_services(count: u32, len: usize) {
+        let a_cfg = ArenaConfig {
+            max_trace_mem: ByteSize::bytes(64 * 1024 * 1024),
+            ..Default::default()
+        };
+        let s_cfg = SamplingConfig {
+            probabilistic_rate: 1.0,
+            ..Default::default()
+        };
+        let mut arena = TraceArena::new(&a_cfg, &s_cfg);
+        let wait = arena.decision_wait_ns;
+        let id_of = |n: u32| {
+            let mut id = [7u8; 16];
+            id[..4].copy_from_slice(&n.to_le_bytes());
+            id
+        };
+        let resource_of = |id: [u8; 16]| {
+            let mut resource = vec![b'r'; len];
+            resource[..4].copy_from_slice(&id[..4]);
+            resource
+        };
+        let mut sent = 0;
+        for round in 0..3u64 {
+            let now = round * 2 * wait + 1;
+            let mut check = |span: KeptSpan<'_>| {
+                assert_eq!(span.raw_resource, resource_of(span.trace_id));
+                assert_eq!(
+                    (span.raw_scope, span.raw_span),
+                    (&b"scope"[..], &b"a span"[..])
+                );
+                sent += 1;
+            };
+            for n in (0..count).chain(0..count) {
+                let id = id_of(n + u32::try_from(round).unwrap() * count);
+                let resource = resource_of(id);
+                let status = if n % 5 == 0 { STATUS_ERROR } else { STATUS_OK };
+                let mut span = make_span(id, [1; 8], 1, 2, status, None, b"a span");
+                (span.raw_resource, span.raw_scope) = (&resource, b"scope");
+                arena.ingest_span(&span, now, &mut check);
+            }
+            arena.tick(now + wait, &mut check);
+        }
+        assert_eq!(sent, count * 2 * 3);
+    }
+
+    #[test]
+    fn spans_keep_their_service_when_there_are_many() {
+        // More than fit in the table, and more bytes than it may hold
+        traces_of_many_services(9_000, 100);
+        traces_of_many_services(2_000, 3_000);
+    }
+
+    #[test]
+    fn a_trace_that_is_kept_loses_no_spans() {
+        let a_cfg = ArenaConfig {
+            max_trace_mem: ByteSize::bytes(16 * 1024 * 1024),
+            max_single_span_bytes: ByteSize::bytes(4096),
+            max_spans_per_trace: 100_000,
+            ..Default::default()
+        };
+        let s_cfg = SamplingConfig {
+            probabilistic_rate: 0.0,
+            ..Default::default()
+        };
+        let (part, large) = (vec![1u8; 4000], vec![2u8; 9000]);
+        // A trace larger than the priority slab and one that fits, with others in that slab
+        let most = TraceArena::new(&a_cfg, &s_cfg).priority_slab.cap() / 4000;
+        for (spans, last) in [
+            (most + 10, &part),
+            (most - 20, &part),
+            (10, &part),
+            (10, &large),
+        ] {
+            let mut arena = TraceArena::new(&a_cfg, &s_cfg);
+            let mut sent = 0;
+            let mut count = |span: KeptSpan<'_>| sent += u64::from(span.trace_id == tid(1));
+            for other in 100..120 {
+                let span = make_span(tid(other), [1; 8], 1, 2, STATUS_ERROR, None, &part);
+                arena.ingest_span(&span, 5, &mut count);
+            }
+            for _ in 0..spans {
+                let span = make_span(tid(1), [1; 8], 1, 2, STATUS_OK, None, &part);
+                arena.ingest_span(&span, 10, &mut count);
+            }
+            let error = make_span(tid(1), [2; 8], 1, 2, STATUS_ERROR, None, last);
+            arena.ingest_span(&error, 20, &mut count);
+            arena.drain_all(30, &mut count);
+            assert_eq!(sent, spans as u64 + 1, "{spans} {}", last.len());
+        }
+        // Sampling does not take this one.
+        let mut arena = TraceArena::new(&a_cfg, &s_cfg);
+        let span = make_span(tid(1), [1; 8], 1, 2, STATUS_OK, None, &large);
+        arena.ingest_span(&span, 10, &mut |_| panic!("sent"));
     }
 
     #[test]
@@ -2085,28 +2231,39 @@ mod tests {
             DECISION_EMPTY
         );
 
-        // EnvelopeInternTable empty, oversized, wrap generation invalidation, bad id
+        // EnvelopeInternTable: nothing, a bad slot, too large, and no room while all are in use
         let mut env = EnvelopeInternTable::new(64 * 1024);
-        assert_eq!(env.intern(&[], &[]), ENV_NONE);
-        assert_eq!(env.get(ENV_NONE), (&[][..], &[][..]));
-        assert_eq!(env.get(99_999), (&[][..], &[][..]));
-        let huge = vec![1u8; 40 * 1024];
-        assert_eq!(env.intern(&huge, &[]), ENV_NONE);
-
-        let first_id = env.intern(b"res-initial", b"scope-initial");
-        assert_eq!(
-            env.get(first_id),
-            (&b"res-initial"[..], &b"scope-initial"[..])
-        );
-        // Force wrap-around generation bump with 4 distinct 20KiB envelopes.
-        let chunk = vec![0xABu8; 20 * 1024];
-        for i in 0..4u8 {
-            let mut r = chunk.clone();
-            r[0] = i;
-            let _ = env.intern(&r, b"sc");
+        let none = (&[][..], &[][..]);
+        assert_eq!(env.intern(&[], &[], [8, 8]), ENV_NONE);
+        assert_eq!(env.get(ENV_NONE), none);
+        assert_eq!(env.get(99_999), none);
+        let large = |first: u8| {
+            let mut resource = vec![0xABu8; 20 * 1024];
+            resource[0] = first;
+            resource
+        };
+        assert_eq!(env.intern(&large(0).repeat(4), &[], [8, 8]), ENV_INLINE);
+        let ids: Vec<u32> = (0..3)
+            .map(|n| env.intern(&large(n), b"sc", [8, 8]))
+            .collect();
+        let nth = |n: u64| large(u8::try_from(n).unwrap());
+        for (n, id) in (0..3).zip(&ids) {
+            env.used_at(*id, n == 1, 100 + n);
         }
-        // Stale generation handle must return empty slices, never corrupted bytes.
-        assert_eq!(env.get(first_id), (&[][..], &[][..]));
+        assert_eq!(env.intern(&large(3), b"sc", [100, 101]), ENV_INLINE);
+        for (n, id) in (0..3).zip(&ids) {
+            assert_eq!(env.get(*id), (&nth(n)[..], &b"sc"[..]));
+            assert_eq!(env.intern(&nth(n), b"sc", [100, 101]), *id);
+        }
+        // The record of the second one has left the priority slab.
+        let id = (0..300)
+            .map(|_| env.intern(&large(3), b"sc", [100, 102]))
+            .find(|id| *id != ENV_INLINE)
+            .unwrap();
+        assert_eq!(env.get(id), (&large(3)[..], &b"sc"[..]));
+        assert_eq!(env.get(ids[0]), (&large(0)[..], &b"sc"[..]));
+        assert_eq!(env.get(ids[2]), (&large(2)[..], &b"sc"[..]));
+        assert!(env.held_bytes <= env.max_bytes);
 
         // RingSlab append overflow, stale read, bad magic, hash mismatch
         let mut slab = RingSlab::new(4096);

@@ -845,6 +845,7 @@ struct DestRuntime {
     pacer: Arc<Mutex<DrainPacer>>,
     circuit_breaker: Arc<DestCircuitBreaker>,
     drop_log: Arc<RateLimitedLog>,
+    disk_log: Arc<RateLimitedLog>,
     auth_log: Arc<RateLimitedLog>,
     not_found_log: Arc<RateLimitedLog>,
     perm_log: Arc<RateLimitedLog>,
@@ -1057,10 +1058,13 @@ impl DestRuntime {
     }
 
     fn note_disk_bytes(&self) {
-        let bytes = self.wal.as_ref().map_or(0, |buffer| buffer.bytes());
-        self.metrics
-            .disk_buffer_bytes
-            .store(bytes, Ordering::Relaxed);
+        let Some(buffer) = &self.wal else { return };
+        let (bytes, damaged) = (buffer.bytes(), buffer.damaged());
+        let metrics = &self.metrics;
+        metrics.disk_buffer_bytes.store(bytes, Ordering::Relaxed);
+        metrics
+            .disk_buffer_damaged
+            .store(damaged, Ordering::Relaxed);
     }
 
     fn append_to_wal(
@@ -1071,8 +1075,29 @@ impl DestRuntime {
     ) -> SpillOutcome {
         let stored = match self.store(signal, payload, batch_uid, self.wal_policy) {
             Some(Ok(stored)) => stored,
-            Some(Err(WalAppendError::DiskFull)) => return SpillOutcome::DiskFull,
-            Some(Err(WalAppendError::Io(_))) | None => return SpillOutcome::Unavailable,
+            Some(Err(WalAppendError::DiskFull)) => {
+                let limit = self.cfg.wal_max_bytes.as_u64().to_string();
+                self.disk_log.emit(
+                    LogLevel::Warn,
+                    "dest_disk_buffer_full",
+                    &[("dest", self.cfg.name.trim()), ("wal_max_bytes", &limit)],
+                );
+                return SpillOutcome::DiskFull;
+            }
+            Some(Err(WalAppendError::Io(error))) => {
+                // (it waits in memory now)
+                self.metrics.note_problem("disk_buffer_not_written");
+                self.disk_log.emit(
+                    LogLevel::Error,
+                    "dest_disk_buffer_not_written",
+                    &[
+                        ("dest", self.cfg.name.trim()),
+                        ("error", &error.to_string()),
+                    ],
+                );
+                return SpillOutcome::Unavailable;
+            }
+            None => return SpillOutcome::Unavailable,
         };
         let (segments, events) = (stored.evicted_segments, stored.evicted_events);
         if segments > 0 || events > 0 {
@@ -1760,6 +1785,7 @@ impl DestinationRouter {
                 pacer: Arc::new(Mutex::new(DrainPacer::new(d.wal_drain_max_bps))),
                 circuit_breaker,
                 drop_log: Arc::new(RateLimitedLog::new()),
+                disk_log: Arc::new(RateLimitedLog::new()),
                 auth_log: Arc::new(RateLimitedLog::new()),
                 not_found_log: Arc::new(RateLimitedLog::new()),
                 perm_log: Arc::new(RateLimitedLog::new()),
@@ -2264,19 +2290,24 @@ impl DestinationRouter {
                 };
                 let signal = export_kind_to_signal(kind);
                 let item = BatchItem { payload, batch_uid };
-                let (sent, result) =
-                    deliver_batch_items(rt, signal, std::slice::from_ref(&item)).await;
-                sent.count(&rt.metrics);
+                let (mut left, mut reason, mut taken) = (Vec::new(), String::new(), 0);
+                for part in split_by_name(&rt.cfg, signal, vec![item], |item| item) {
+                    let (sent, result) = deliver_batch_items(rt, signal, &part).await;
+                    sent.count(&rt.metrics);
+                    taken += sent.events;
+                    if !sent.refused.is_empty() {
+                        reason = sent.reason;
+                    }
+                    left.extend(sent.refused);
+                    if let Err(err) = result {
+                        left.extend(err.rest.unwrap_or(part));
+                        reason = err.reason;
+                    }
+                }
                 // (nothing was taken, so what is stored may still be of use)
-                if sent.events == 0 {
+                if taken == 0 {
                     summary.failed += 1;
                     continue;
-                }
-                let mut left = sent.refused;
-                let mut reason = sent.reason;
-                if let Err(err) = result {
-                    left.extend(err.rest.unwrap_or_else(|| vec![item]));
-                    reason = err.reason;
                 }
                 // Only what is left stays there.
                 let mut kept = true;
@@ -2333,6 +2364,15 @@ impl DestinationRouter {
     pub(crate) async fn send_logs_to(&self, idx: usize, logs: &Bytes) -> bool {
         let to = &self.workers[idx];
         to.enqueue_backpressured(DestSignal::Logs, logs).await
+    }
+
+    /// Whether destination `idx` is set to drop what it has no room for.
+    pub(crate) fn may_drop(&self, idx: usize) -> bool {
+        let mode = self
+            .workers
+            .get(idx)
+            .map(|w| w.rt.cfg.on_backpressure.trim());
+        mode.is_none_or(|mode| mode.eq_ignore_ascii_case("drop"))
     }
 
     /// Lookup a named destination's live metrics handle.
@@ -2428,12 +2468,18 @@ impl DestinationRouter {
             let signal = DestSignal::Logs;
             let _place = place;
             let _counted = CountedUp::new(&handle.at_once);
-            let job = DestJob::single(signal, payload, batch_uid, permit);
+            let mut job = DestJob::single(signal, payload, batch_uid, permit);
             let (sent, result) = deliver_batch_items(&handle.rt, signal, &job.items).await;
             sent.settle(&handle.rt, signal, &handle.dlq_seq).await;
-            if result.is_ok() {
+            let Err(error) = result else {
                 handle.rt.circuit_breaker.record_success(&handle.rt.metrics);
-            } else if let Err(mpsc::error::SendError(job)) = handle.tx.send(job).await {
+                return;
+            };
+            // (without what the destination took already)
+            if let Some(rest) = error.rest {
+                job.items = rest;
+            }
+            if let Err(mpsc::error::SendError(job)) = handle.tx.send(job).await {
                 for item in &job.items {
                     handle.persist(signal, &item.payload, item.batch_uid).await;
                 }
@@ -5850,6 +5896,50 @@ mod tests {
         router.shutdown().await;
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_logs_go_to_the_table_of_their_service_when_they_are_sent_again() {
+        let dir = std::env::temp_dir().join(format!("hallow-dlq-tables-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = || (200, String::new());
+        let (endpoint, requests) = crate::test_server::start(vec![ok()]).await;
+        let router = DestinationRouter::spawn(&DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "ch".to_owned(),
+                kind: DestinationKind::Clickhouse,
+                endpoint,
+                table: "logs_${service}".to_owned(),
+                compression: "none".to_owned(),
+                dlq_uri: format!("file://{}", dir.display()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut logs = crate::sources::OtlpLogBatchEncoder::new("test");
+        for (service, text) in [("shop", "one"), ("auth", "two"), ("shop", "three")] {
+            logs.push_record(service.as_bytes(), 1, 9, b"INFO", text.as_bytes(), &[]);
+        }
+        let logs = BatchPayload::Otlp(logs.finish().unwrap().0);
+        let (rt, seq) = (&router.workers[0].rt, &router.workers[0].dlq_seq);
+        assert!(write_dlq_envelope(rt, DestSignal::Logs, 7, "down", &logs, seq).await);
+
+        let done = router.replay_dlq(None).await;
+        assert_eq!((done.scanned, done.replayed, done.failed), (1, 1, 0));
+        let sent: BTreeMap<&str, usize> = (requests.lock().unwrap().iter())
+            .map(|(head, body)| {
+                let is_shop = head.contains("logs_shop");
+                assert!(is_shop != head.contains("logs_auth"), "{head}");
+                assert!(is_shop != body.contains("two"), "{head} {body}");
+                (if is_shop { "shop" } else { "auth" }, body.lines().count())
+            })
+            .collect();
+        assert_eq!(sent, BTreeMap::from([("auth", 1), ("shop", 2)]));
+        router.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

@@ -1185,10 +1185,22 @@ fn modify(
         ("hard_copy", Change::Copy),
     ] {
         for rule in opts.all(name) {
-            let parts = split_two_tokens(&rule);
-            steps.extend(
-                parts.and_then(|(first, second)| change.step(first, second, always, names)),
-            );
+            let Some((first, second)) = split_two_tokens(&rule) else {
+                continue;
+            };
+            let Some(step) = change.step(first, second, always, names) else {
+                continue;
+            };
+            // (those without "hard" leave a field that is there as it is)
+            steps.push(if matches!(name, "rename" | "copy") {
+                MigratedStep::When {
+                    expr: format!("!exists({second})"),
+                    steps: vec![step],
+                    otherwise: Vec::new(),
+                }
+            } else {
+                step
+            });
         }
     }
     let all_like = |start: String| format!("{}*", start.trim());

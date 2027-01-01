@@ -1732,27 +1732,26 @@ pub fn encode_cloud_or_alert_json(
             out.push_str("]}");
         }
         DestinationKind::Slack => {
-            let first = &logs[0];
-            let summary = if logs.len() == 1 {
-                format!(
-                    "[{}] {}: {}",
-                    first.severity_text, first.service_name, first.body
-                )
-            } else {
-                format!(
-                    "[{}] {} (+{} more): {}",
-                    first.severity_text,
-                    first.service_name,
-                    logs.len() - 1,
-                    first.body
-                )
-            };
+            const MOST_LINES: usize = 20;
+            const MOST_BYTES: usize = 1_000;
+            let mut text = String::new();
+            for log in logs.iter().take(MOST_LINES) {
+                let body = &log.body[..log.body.floor_char_boundary(MOST_BYTES)];
+                let _ = writeln!(text, "[{}] {}: {body}", log.severity_text, log.service_name);
+            }
+            if logs.len() > MOST_LINES {
+                let _ = write!(text, "and {} more", logs.len() - MOST_LINES);
+            }
             out.push_str("{\"text\":");
-            push_json_str(&mut out, &summary);
+            push_json_str(&mut out, text.trim_end());
             out.push('}');
         }
         DestinationKind::Pagerduty => {
-            let first = &logs[0];
+            // PagerDuty refuses a longer one.
+            const MOST_SUMMARY_BYTES: usize = 1_024;
+            const MOST_DETAILS: usize = 50;
+            let worst = logs.iter().rev().max_by_key(|log| log.severity_number);
+            let first = worst.unwrap_or(&logs[0]);
             let pd_sev = match first.severity_number {
                 21..=24 => "critical",
                 17..=20 => "error",
@@ -1762,10 +1761,31 @@ pub fn encode_cloud_or_alert_json(
             out.push_str("{\"routing_key\":");
             push_json_str(&mut out, routing_or_index);
             out.push_str(",\"event_action\":\"trigger\",\"payload\":{\"summary\":");
-            push_json_str(&mut out, &first.body);
+            let end = first.body.floor_char_boundary(MOST_SUMMARY_BYTES);
+            push_json_str(&mut out, &first.body[..end]);
             out.push_str(",\"source\":");
             push_json_str(&mut out, &first.service_name);
-            let _ = write!(out, ",\"severity\":\"{pd_sev}\"}}}}");
+            let _ = write!(out, ",\"severity\":\"{pd_sev}\"");
+            if logs.len() > 1 {
+                let _ = write!(
+                    out,
+                    ",\"custom_details\":{{\"count\":{},\"logs\":[",
+                    logs.len()
+                );
+                for (i, log) in logs.iter().take(MOST_DETAILS).enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let text =
+                        format!("[{}] {}: {}", log.severity_text, log.service_name, log.body);
+                    push_json_str(
+                        &mut out,
+                        &text[..text.floor_char_boundary(MOST_SUMMARY_BYTES)],
+                    );
+                }
+                out.push_str("]}");
+            }
+            out.push_str("}}");
         }
         // Snowflake, Sentinel, Webhook -> clean structured JSON array
         _ => {
@@ -3116,6 +3136,89 @@ mod tests {
     use tokio::sync::watch;
 
     #[test]
+    fn chat_and_pager_get_all_logs_of_a_batch() {
+        let logs: Vec<ExtractedLog> = (0..60)
+            .map(|n| ExtractedLog {
+                severity_number: if n == 3 { 21 } else { 9 },
+                severity_text: "INFO".to_owned(),
+                service_name: "shop".to_owned(),
+                body: format!("log {n} {}", "é".repeat(2_000)),
+                ..ExtractedLog::default()
+            })
+            .collect();
+        let encode = |kind, logs: &[ExtractedLog]| {
+            let text = encode_cloud_or_alert_json(kind, logs, "key");
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+        let slack = encode(DestinationKind::Slack, &logs);
+        let text = slack["text"].as_str().unwrap();
+        assert!(text.starts_with("[INFO] shop: log 0 ") && text.contains("\n[INFO] shop: log 19 "));
+        assert!(text.ends_with("\nand 40 more"));
+        let one = encode(DestinationKind::Slack, &logs[..1]);
+        assert!(!one["text"].as_str().unwrap().contains('\n'));
+
+        let pager = encode(DestinationKind::Pagerduty, &logs);
+        let payload = &pager["payload"];
+        // The worst one is what it is about.
+        assert!(payload["summary"].as_str().unwrap().starts_with("log 3 "));
+        assert!(payload["summary"].as_str().unwrap().len() <= 1_024);
+        assert_eq!(payload["severity"], "critical");
+        assert_eq!(payload["custom_details"]["count"], 60);
+        assert_eq!(
+            payload["custom_details"]["logs"].as_array().unwrap().len(),
+            50
+        );
+        let one = encode(DestinationKind::Pagerduty, &logs[..1]);
+        assert!(one["payload"].get("custom_details").is_none());
+    }
+
+    #[test]
+    fn a_destination_only_takes_what_it_has_a_form_for() {
+        let dest = |kind, signals: &[&str]| DestinationConfig {
+            name: "a".to_owned(),
+            kind,
+            signals: signals.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        };
+        let takes = |dest: &DestinationConfig| {
+            let all = [DestSignal::Logs, DestSignal::Metrics, DestSignal::Traces];
+            all.map(|signal| dest.accepts_signal(signal))
+        };
+        for (kind, signals, expected, in_vain) in [
+            (
+                DestinationKind::SplunkHec,
+                &["logs", "traces"][..],
+                [true, false, false],
+                &["traces"][..],
+            ),
+            (
+                DestinationKind::Loki,
+                &["metrics"],
+                [false; 3],
+                &["metrics"],
+            ),
+            (DestinationKind::Webhook, &["*"], [true, false, false], &[]),
+            (
+                DestinationKind::DatadogSeries,
+                &[],
+                [false, true, false],
+                &[],
+            ),
+            (
+                DestinationKind::OtlpHttp,
+                &["Traces"],
+                [false, false, true],
+                &[],
+            ),
+            (DestinationKind::OtlpGrpc, &[], [true; 3], &[]),
+        ] {
+            let dest = dest(kind, signals);
+            assert_eq!(takes(&dest), expected, "{kind:?} {signals:?}");
+            assert_eq!(dest.signals_in_vain(), in_vain, "{kind:?} {signals:?}");
+        }
+    }
+
+    #[test]
     fn stable_splunk_event_id_text_format_is_pinned() {
         // (computed with another program)
         let id = |batch| {
@@ -3552,7 +3655,7 @@ mod tests {
             );
             assert!(
                 seen.iter()
-                    .any(|(u, b)| u == "/slack" && b.contains("(+1 more)"))
+                    .any(|(u, b)| u == "/slack" && b.contains("payment failed"))
             );
             assert!(
                 seen.iter()

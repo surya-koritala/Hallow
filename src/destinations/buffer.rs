@@ -27,6 +27,7 @@ pub(super) struct Limits {
 #[derive(Debug)]
 pub(super) struct DiskBuffer {
     wal: Mutex<DiskWal>,
+    metrics: Arc<WalMetrics>,
     /// It takes no more until something was sent.
     is_full: AtomicBool,
     /// Something new waits here.
@@ -82,11 +83,18 @@ impl DiskBuffer {
         }
         let metrics = Arc::new(WalMetrics::default());
         let folder = dir.clone();
-        let wal =
-            DiskWal::open_with_policy(folder, max_bytes, segment_bytes, flushes, policy, metrics)?;
+        let wal = DiskWal::open_with_policy(
+            folder,
+            max_bytes,
+            segment_bytes,
+            flushes,
+            policy,
+            Arc::clone(&metrics),
+        )?;
         let is_full = policy == WalFullPolicy::RejectWhenFull && wal.is_full();
         let buffer = Arc::new(Self {
             wal: Mutex::new(wal),
+            metrics,
             is_full: AtomicBool::new(is_full),
             filled: Notify::new(),
             room: Notify::new(),
@@ -162,6 +170,11 @@ impl DiskBuffer {
 
     pub(super) fn bytes(&self) -> u64 {
         self.wal().total_bytes()
+    }
+
+    /// How many places in its files could not be read.
+    pub(super) fn damaged(&self) -> u64 {
+        self.metrics.corrupt_records.load(Ordering::Relaxed)
     }
 
     pub(super) fn is_empty(&self) -> bool {

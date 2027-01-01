@@ -492,7 +492,7 @@ service:
         r#"{ type = "copy_field", from = "body", to = "msg_copy" }"#,
         r#"{ type = "copy_field", from = "service", to = "svc_copy" }"#,
         r#"{ type = "copy_field", from = "src", to = "copied" }"#,
-        r#"{ type = "when", expr = "service == \"svc\" && (exists(tmp) || severity == 0)", steps = [{ type = "set", field = "flag", value = "on" }] }"#,
+        r#"{ type = "when", expr = "service == \"svc\" && (tmp != null || severity == 0)", steps = [{ type = "set", field = "flag", value = "on" }] }"#,
         r#"{ type = "copy_field", from = "body", to = "from_log_body" }"#,
         r#"{ type = "keep_fields", fields = ["env"] }"#,
     ] {
@@ -945,4 +945,40 @@ service:
             "{expected}\n{warnings:?}"
         );
     }
+}
+
+#[test]
+fn every_part_of_a_condition_is_moved_and_zero_percent_is_nothing() {
+    let text = r#"
+receivers:
+  otlp: {protocols: {http: {}}}
+processors:
+  filter/two:
+    logs:
+      log_record:
+        - 'IsMatch(body, "a\\d+") or IsMatch(attributes["path"], "say \"hi\"") and severity_number >= 9'
+  probabilistic_sampler/none:
+    sampling_percentage: 0
+exporters:
+  loki: {endpoint: "http://loki:3100"}
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [filter/two, probabilistic_sampler/none]
+      exporters: [loki]
+"#;
+    let report = migrate_config(MigrateSource::Otel, text).unwrap();
+    for expected in [
+        r#"body ~= \"a\\\\d+\""#,
+        r#"path ~= \"say \\\"hi\\\"\""#,
+        r#"{ type = "drop_event" }"#,
+    ] {
+        assert!(
+            report.toml.contains(expected),
+            "{expected}\n{}",
+            report.toml
+        );
+    }
+    crate::config::HallowConfig::from_toml_str(&report.toml).unwrap();
 }
