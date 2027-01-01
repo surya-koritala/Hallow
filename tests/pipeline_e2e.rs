@@ -1047,3 +1047,142 @@ enabled = true
         );
     }
 }
+
+fn log_with(body: &str, fields: &[(&str, &str)]) -> Vec<u8> {
+    let text = |text: &str| AnyValue {
+        value: Some(Value::StringValue(text.to_owned())),
+    };
+    let attributes = fields.iter().map(|(key, value)| KeyValue {
+        key: (*key).to_owned(),
+        value: Some(text(value)),
+        ..Default::default()
+    });
+    let log = LogRecord {
+        time_unix_nano: 1_700_000_000_000_000_000,
+        severity_number: 9,
+        body: Some(text(body)),
+        attributes: attributes.collect(),
+        ..Default::default()
+    };
+    let scope_logs = vec![ScopeLogs {
+        log_records: vec![log],
+        ..Default::default()
+    }];
+    let logs = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs,
+            ..Default::default()
+        }],
+    };
+    logs.encode_to_vec()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_cores_share_what_steps_remember_and_nothing_of_it_is_lost() {
+    let (to, sink, sink_task) = spawn_mock_sink().await;
+    let settings = format!(
+        r#"
+[ingress]
+grpc_addr = "127.0.0.1:0"
+http_addr = "127.0.0.1:0"
+admin_addr = "127.0.0.1:0"
+engine_shards = 4
+[arena]
+max_trace_mem = "16MiB"
+[hot_export]
+endpoint = "http://{to}"
+protocol = "http"
+flush_interval = "50ms"
+[pipelines]
+enabled = true
+routes = [{{ name = "all", filter = "true", pipeline = "remembers" }}]
+[[pipelines.pipelines]]
+name = "remembers"
+steps = [
+  {{ type = "suppress", key_field = "once", window_ms = 600000 }},
+  {{ type = "window_aggregate", name = "took", window_ms = 3600000, value_field = "ms" }},
+  {{ type = "correlate", key_field = "sid", window_ms = 400, end_field = "state", end_value = "done" }},
+]
+"#
+    );
+    let cfg = HallowConfig::from_toml_str(&settings).unwrap();
+    let machine = server::start(cfg).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let send = async |body: &str, fields: &[(&str, &str)]| {
+        let status = post_otlp_logs(&client, machine.http_addr, log_with(body, fields)).await;
+        assert_eq!(status, StatusCode::OK);
+    };
+    let count = |what: &dyn Fn(&str, &BTreeMap<String, String>) -> bool| {
+        let logs = sink.decoded_logs();
+        logs.iter()
+            .filter(|(_, body, fields)| what(body, fields))
+            .count()
+    };
+    let until = async |wanted: usize, what: &dyn Fn(&str, &BTreeMap<String, String>) -> bool| {
+        for _ in 0..200 {
+            if count(what) >= wanted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(count(what), wanted, "{:?}", sink.decoded_logs());
+    };
+
+    for _ in 0..40 {
+        send("again", &[("once", "a")]).await;
+    }
+    // A session without a last log ends by itself, and is a log of its own then.
+    for _ in 0..12 {
+        send("step", &[("sid", "s-1"), ("once", "")]).await;
+    }
+    until(12, &|body, _| body == "step").await;
+    until(1, &|_, fields| {
+        fields
+            .get("correlation.key")
+            .is_some_and(|key| key == "s-1")
+            && fields["correlation.event_count"] == "12"
+            && fields["correlation.completed"] == "false"
+    })
+    .await;
+    // One with a last log has it there.
+    for _ in 0..5 {
+        send("part", &[("sid", "s-2")]).await;
+    }
+    until(5, &|body, _| body == "part").await;
+    send("end", &[("sid", "s-2"), ("state", "done")]).await;
+    until(1, &|body, fields| {
+        body == "end"
+            && fields["correlation.event_count"] == "6"
+            && fields["correlation.completed"] == "true"
+    })
+    .await;
+    assert_eq!(count(&|body, _| body == "again"), 1);
+
+    // What is still open at a stop is sent.
+    for ms in ["5", "7", "9"] {
+        send("open", &[("sid", "s-3"), ("ms", ms)]).await;
+    }
+    until(3, &|body, _| body == "open").await;
+    machine.shutdown().await;
+    until(1, &|_, fields| {
+        fields
+            .get("correlation.key")
+            .is_some_and(|key| key == "s-3")
+    })
+    .await;
+    let requests = sink.metric_batches.lock().unwrap().clone();
+    let scopes = requests
+        .iter()
+        .flat_map(|request| &request.resource_metrics);
+    let metrics = scopes
+        .flat_map(|of| &of.scope_metrics)
+        .flat_map(|of| &of.metrics);
+    let sums = metrics.filter(|metric| metric.name == "took_sum");
+    let points = sums.flat_map(|metric| match &metric.data {
+        Some(metric::Data::Gauge(gauge)) => gauge.data_points.clone(),
+        _ => Vec::new(),
+    });
+    let values = points.filter_map(|point| point.value).collect::<Vec<_>>();
+    assert_eq!(values, [number_data_point::Value::AsDouble(21.0)]);
+    sink_task.abort();
+}

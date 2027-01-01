@@ -959,3 +959,36 @@ fn schema_rejects_unknown_top_level_and_nested_keys() {
         toml::from_str("[sampling]\nnonexistent_sampling_flag = true\n").unwrap();
     assert!(validate_toml_against_schema(&schema, &schema, &bad_nested, "").is_err());
 }
+
+/// All files below `dir` as one text.
+fn all_text(dir: &std::path::Path) -> String {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let text = |path: std::path::PathBuf| {
+        if path.is_dir() {
+            all_text(&path)
+        } else {
+            std::fs::read_to_string(path).unwrap_or_default()
+        }
+    };
+    entries.map(|entry| text(entry.path())).collect()
+}
+
+#[test]
+fn the_dashboard_asks_for_numbers_that_there_are() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dashboard = root.join("deploy/grafana/hallow-overview-dashboard.json");
+    let dashboard = std::fs::read_to_string(dashboard).unwrap_or_default();
+    let code = all_text(&root.join("src"));
+    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let words = dashboard.split(|c| !is_part(c));
+    let mut names: Vec<&str> = words.filter(|word| word.starts_with("hallow_")).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert!(names.len() > 50, "{names:?}");
+    names.retain(|name| {
+        let ends = ["", "_bucket", "_sum", "_count"];
+        let mut names = ends.iter().filter_map(|end| name.strip_suffix(end));
+        !names.any(|name| code.contains(name))
+    });
+    assert!(names.is_empty(), "{names:?}");
+}

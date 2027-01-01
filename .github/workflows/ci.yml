@@ -194,6 +194,19 @@ jobs:
           cargo test -p hallow-gzip
           cargo clippy --lib --bins --features fast-gzip -- -D warnings
           cargo test --lib --features fast-gzip destinations::
+      - name: Lint and test all of Hallow as the Linux release is built
+        run: |
+          cargo clippy --workspace --all-targets --features own-net,fast-gzip -- -D warnings
+          cargo test --workspace --features own-net,fast-gzip
+
+  fuzz-check:
+    name: Fuzz Targets Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Check that the programs of fuzz.yml still build
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins
 
   fips-check:
     name: Optional FIPS 140-3 Crypto Profile

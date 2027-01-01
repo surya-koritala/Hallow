@@ -1,4 +1,4 @@
-//! Pure-safe streaming pull sources (`#![forbid(unsafe_code)]`, 0 C deps, 0 new crates):
+//! Sources that read from streams:
 //!
 //! 1. **Native Pure-Rust Kafka / Redpanda Consumer:** reads the partitions of its topics from their
 //!    leaders, as a member of a consumer group ([`crate::kafka`]) + `RecordBatch v2` decoder
@@ -479,7 +479,8 @@ pub fn spawn_kafka_source(
     let access = kafka::Access {
         brokers: cfg.brokers.clone(),
         client_id: cfg.client_id.clone(),
-        tls: cfg.tls_enabled.then(|| cfg.tls.clone()),
+        tls: cfg.tls.clone(),
+        tls_enabled: cfg.tls_enabled,
         sasl: build_source_sasl_config(cfg).map_err(invalid)?,
         timeout: KAFKA_TIMEOUT,
     };
@@ -1495,7 +1496,7 @@ fn build_s3_reader(cfg: &S3SqsSourceConfig, bucket: &str) -> Result<Arc<dyn Obje
     Ok(Arc::new(s3))
 }
 
-fn percent_encode_form(s: &str) -> String {
+pub(super) fn percent_encode_form(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {

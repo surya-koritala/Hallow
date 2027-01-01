@@ -1352,6 +1352,11 @@
           "default": "",
           "description": "Optional Kubernetes namespace filter (empty queries all namespaces)."
         },
+        "own_node_only": {
+          "type": "boolean",
+          "default": false,
+          "description": "Only ask for the pods of the node in the variable NODE_NAME, for Hallow on every node."
+        },
         "poll_interval_ms": {
           "type": "integer",
           "minimum": 10,
@@ -2101,6 +2106,10 @@
             "target_field": {
               "type": "string",
               "default": ""
+            },
+            "nested": {
+              "type": "boolean",
+              "default": false
             }
           }
         },

@@ -1,4 +1,4 @@
-//! Enterprise telemetry source connectors (`#![forbid(unsafe_code)]`, zero C bloat).
+//! Enterprise telemetry source connectors.
 //!
 //! All sources normalize incoming events directly into compact OTLP wire batches
 //! (`ExportLogsServiceRequest` / `ExportMetricsServiceRequest`) so every protocol
@@ -31,7 +31,7 @@ use crate::wire::{WIRE_LEN, append_len_field, encode_varint};
 use bytes::Bytes;
 use flate2::read::MultiGzDecoder;
 use serde::Deserialize;
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use socket2::{Domain, Protocol, SockAddr, Socket, TcpKeepalive, Type};
 use std::fmt::Write as _;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -1493,6 +1493,20 @@ impl OtlpLogBatchEncoder {
     }
 }
 
+/// What a number of a metric is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NumberKind {
+    Gauge,
+    /// How much a counter changed since the number before.
+    Change {
+        only_rises: bool,
+    },
+    /// All that a counter has counted since its start.
+    Total {
+        only_rises: bool,
+    },
+}
+
 /// Reusable OTLP `ExportMetricsServiceRequest` encoder for Prometheus Remote Write,
 /// `StatsD`, and Datadog series sources.
 #[derive(Debug)]
@@ -1541,6 +1555,23 @@ impl OtlpMetricBatchEncoder {
         value: f64,
         labels: &[(&[u8], &[u8])],
     ) {
+        let kind = if is_sum {
+            NumberKind::Change { only_rises: true }
+        } else {
+            NumberKind::Gauge
+        };
+        self.push_number(name, kind, [0, timestamp_ns], value, labels);
+    }
+
+    /// Add one number of a metric, from the time it starts to the time it is for. 0 is no start, or now.
+    pub(crate) fn push_number(
+        &mut self,
+        name: &[u8],
+        kind: NumberKind,
+        [start_ns, timestamp_ns]: [u64; 2],
+        value: f64,
+        labels: &[(&[u8], &[u8])],
+    ) {
         let ts = if timestamp_ns == 0 {
             unix_now_ns()
         } else {
@@ -1559,6 +1590,10 @@ impl OtlpMetricBatchEncoder {
                 );
             }
         }
+        if start_ns > 0 {
+            encode_varint((2u64 << 3) | u64::from(WIRE_I64), &mut self.tmp_dp);
+            self.tmp_dp.extend_from_slice(&start_ns.to_le_bytes());
+        }
         encode_varint((3u64 << 3) | u64::from(WIRE_I64), &mut self.tmp_dp);
         self.tmp_dp.extend_from_slice(&ts.to_le_bytes());
         // field 4: as_double (fixed64)
@@ -1567,13 +1602,20 @@ impl OtlpMetricBatchEncoder {
 
         let mut metric_msg = Vec::with_capacity(name.len() + self.tmp_dp.len() + 32);
         append_len_field(1, name, &mut metric_msg);
-        if is_sum {
+        let counter = match kind {
+            NumberKind::Gauge => None,
+            NumberKind::Change { only_rises } => Some((1, only_rises)),
+            NumberKind::Total { only_rises } => Some((2, only_rises)),
+        };
+        if let Some((temporality, only_rises)) = counter {
             let mut sum_msg = Vec::with_capacity(self.tmp_dp.len() + 16);
             append_len_field(1, &self.tmp_dp, &mut sum_msg);
             encode_varint((2u64 << 3) | u64::from(WIRE_VARINT), &mut sum_msg);
-            encode_varint(1, &mut sum_msg); // DELTA temporality
-            encode_varint((3u64 << 3) | u64::from(WIRE_VARINT), &mut sum_msg);
-            encode_varint(1, &mut sum_msg); // is_monotonic = true
+            encode_varint(temporality, &mut sum_msg);
+            if only_rises {
+                encode_varint((3u64 << 3) | u64::from(WIRE_VARINT), &mut sum_msg);
+                encode_varint(1, &mut sum_msg);
+            }
             append_len_field(7, &sum_msg, &mut metric_msg);
         } else {
             let mut gauge_msg = Vec::with_capacity(self.tmp_dp.len() + 8);
@@ -1763,7 +1805,11 @@ const MIN_NETWORK_BUFFER_BYTES: u64 = 64 * 1024;
 /// Linux counts the network buffers as memory of the program. While a destination is down, that of
 /// every connection fills up to 6 MB, and a program with a memory limit is killed for that. Give
 /// the connections of such a program smaller ones.
-pub(crate) fn limit_network_buffers(listener: &Socket) {
+///
+/// Connections to machines that are gone without a word end after about two minutes.
+pub(crate) fn prepare_listener(listener: &Socket) {
+    let alive = TcpKeepalive::new().with_time(Duration::from_mins(1));
+    let _ = listener.set_tcp_keepalive(&alive.with_interval(Duration::from_secs(10)));
     if let Some(limit) = crate::doctor::small_memory_limit() {
         let size = usize::try_from((limit / 4096).max(MIN_NETWORK_BUFFER_BYTES));
         let _ = listener.set_recv_buffer_size(size.unwrap_or(usize::MAX));
@@ -1795,7 +1841,7 @@ pub(crate) fn open_tcp_port(
     }
     #[cfg(not(unix))]
     let _ = reuse_port;
-    limit_network_buffers(&sock);
+    prepare_listener(&sock);
     sock.set_nonblocking(true)?;
     sock.bind(&SockAddr::from(addr))?;
     sock.listen(LISTEN_BACKLOG)?;

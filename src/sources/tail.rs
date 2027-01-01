@@ -64,6 +64,8 @@ pub struct FileTailConfig {
     pub paths: Vec<String>,
     /// Crash-safe JSON file storing `{path -> {inode, offset}}` checkpoints.
     pub checkpoint_path: String,
+    /// The service of logs is the name of their container or file, and this when the name of the
+    /// file is not UTF-8. The step `set` can give them any other.
     pub default_service: String,
     pub poll_interval_ms: u64,
     pub multiline: bool,

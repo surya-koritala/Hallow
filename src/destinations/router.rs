@@ -1,6 +1,5 @@
 //! Isolated multi-destination fan-out router, weighted & failover pools, per-destination
-//! WAL, and disk/cloud Dead-Letter Queue (DLQ) with live zero-loss replay
-//! (`#![forbid(unsafe_code)]`, 0 C deps).
+//! WAL, and disk/cloud Dead-Letter Queue (DLQ) with live replay.
 
 use crate::cold::build_object_store;
 use crate::config::{ColdTapConfig, LogLevel};

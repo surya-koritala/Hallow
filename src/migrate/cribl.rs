@@ -6,7 +6,7 @@ use super::cribl_js::{
 };
 use super::cribl_out::{migrate_cribl_output, output_steps};
 use super::flows::{LogOrigin, Only, takes_metrics};
-use super::tree::Val;
+use super::tree::{Opts, Val};
 use super::vrl::Names;
 use super::{
     MigratedConfig, MigratedHttp, MigratedKafka, MigratedPiiRule, MigratedPipeRoute,
@@ -17,7 +17,140 @@ use super::{
 use crate::pipeline::text_regex;
 use crate::tape::is_like;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The files of one group, without those of its packs, which have routes of their own.
+pub(super) fn own_files<'a>(
+    files: &'a [(PathBuf, String)],
+    ir: &mut MigratedConfig,
+) -> Result<Vec<&'a (PathBuf, String)>, String> {
+    let group = |(path, _): &(PathBuf, String)| {
+        let mut parts = path.iter().skip_while(|part| *part != "groups").skip(1);
+        let name = parts.next()?.to_string_lossy().into_owned();
+        parts.next().map(|_| name)
+    };
+    let groups: BTreeSet<String> = files.iter().filter_map(group).collect();
+    if groups.len() > 1 {
+        let groups: Vec<String> = groups.into_iter().collect();
+        return Err(format!(
+            "these are the settings of the groups {}; each has its own routes, so give the folder of one group",
+            groups.join(", ")
+        ));
+    }
+    let names = files
+        .iter()
+        .filter(|(path, _)| path.ends_with("package.json"));
+    let mut packs: Vec<&Path> = names.filter_map(|(path, _)| path.parent()).collect();
+    packs.retain(|pack| files.iter().any(|(path, _)| !path.starts_with(pack)));
+    for pack in &packs {
+        ir.warnings.push(format!(
+            "the Cribl pack '{}' has routes of its own and is not taken over; move its folder by itself",
+            pack.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    let is_own = |(path, _): &&(PathBuf, String)| !packs.iter().any(|pack| path.starts_with(pack));
+    Ok(files.iter().filter(is_own).collect())
+}
+
+/// Settings that Hallow does by itself or that do not change what arrives.
+const NO_WORDS: [&str; 78] = [
+    "id",
+    "type",
+    "disabled",
+    "description",
+    "environment",
+    "streamtags",
+    "notifications",
+    "systemFields",
+    "status",
+    "authType",
+    "awsAuthenticationMethod",
+    "signatureVersion",
+    "durationSeconds",
+    "sendToRoutes",
+    "connections",
+    "pipeline",
+    "metadata",
+    "pq",
+    "pqEnabled",
+    "pqMode",
+    "pqPath",
+    "pqMaxSize",
+    "pqMaxFileSize",
+    "pqCompress",
+    "pqOnBackpressure",
+    "pqStrictOrdering",
+    "pqRatePerSec",
+    "pqControls",
+    "onBackpressure",
+    "onDiskFullBackpressure",
+    "concurrency",
+    "maxPayloadSizeKB",
+    "maxPayloadEvents",
+    "maxRecordSizeKB",
+    "flushEventCount",
+    "flushPeriodSec",
+    "timeoutSec",
+    "connectionTimeout",
+    "requestTimeout",
+    "writeTimeout",
+    "socketTimeout",
+    "authenticationTimeout",
+    "keepAlive",
+    "keepAliveTime",
+    "keepAliveTimeout",
+    "reuseConnections",
+    "useRoundRobinDns",
+    "dnsResolvePeriodSec",
+    "loadBalanceStatsPeriodSec",
+    "maxConcurrentSenders",
+    "failedRequestLoggingMode",
+    "safeHeaders",
+    "responseRetrySettings",
+    "timeoutRetrySettings",
+    "responseHonorRetryAfterHeader",
+    "maxRetries",
+    "maxBackOff",
+    "initialBackoff",
+    "backoffRate",
+    "ack",
+    "stagePath",
+    "addIdToStagePath",
+    "removeEmptyDirs",
+    "maxFileSizeMB",
+    "maxFileOpenTimeSec",
+    "maxFileIdleTimeSec",
+    "maxOpenFiles",
+    "maxConcurrentFileParts",
+    "writeHighWaterMark",
+    "verifyPermissions",
+    "compressionLevel",
+    "maxActiveReq",
+    "maxActiveCxn",
+    "maxRequestsPerSocket",
+    "maxBufferSize",
+    "activityLogSampleRate",
+    "shutdownTimeoutMs",
+    "staleChannelFlushMs",
+];
+
+/// Say which settings were not read. Cribl writes down nearly all there are, so those that are off
+/// or as they usually are need no words.
+pub(super) fn tell_unread(what: &str, id: &str, opts: &Opts<'_>, ir: &mut MigratedConfig) {
+    let is_usual = |path: &str| match opts.text(path).as_deref() {
+        Some("/.*/" | "/^$/") => true,
+        Some("true") => path.ends_with("rejectUnauthorized"),
+        _ => false,
+    };
+    let mut unread = opts.unread(&NO_WORDS);
+    unread.retain(|path| !opts.is_off(path) && !is_usual(path));
+    if !unread.is_empty() {
+        ir.warnings.push(format!(
+            "Cribl {what} '{id}': not taken over: {}",
+            unread.join(", ")
+        ));
+    }
+}
 
 /// A file of Cribl's folder of settings, as a part of a bundle.
 pub(super) fn in_its_place(path: &Path, val: Val) -> Val {
@@ -146,7 +279,9 @@ fn read_inputs<'a>(root: &'a Val, ir: &mut MigratedConfig) -> Vec<Input<'a>> {
             }
             let kind = cfg.get_str("type").unwrap_or_else(|| id.clone());
             let kind = kind.to_ascii_lowercase();
-            if let Some(origin) = migrate_cribl_input(&id, &kind, cfg, ir) {
+            let opts = Opts::new(cfg);
+            if let Some(origin) = migrate_cribl_input(&id, &kind, &opts, ir) {
+                tell_unread("input", &id, &opts, ir);
                 ir.mapped_sources += 1;
                 inputs.push(Input {
                     id: format!("{kind}:{id}"),
@@ -439,14 +574,14 @@ fn cribl_src_field(raw: Option<&str>) -> String {
 fn migrate_cribl_input(
     id: &str,
     kind: &str,
-    cfg: &Val,
+    cfg: &Opts<'_>,
     ir: &mut MigratedConfig,
 ) -> Option<LogOrigin> {
     if kind == "file" {
         return Some(files(id, cfg, ir));
     }
     let source = source_of(id, kind, cfg, ir)?;
-    let topics = cfg.get_str_list("topics");
+    let topics = cfg.list("topics");
     let only = match source {
         "kafka" if !topics.is_empty() => Only::Values("kafka.topic", topics),
         _ => Only::Nothing,
@@ -456,10 +591,10 @@ fn migrate_cribl_input(
 
 /// The files of an input. In Cribl a `*` in a pattern stands for folders too, and the pattern is
 /// about the whole path.
-fn files(id: &str, cfg: &Val, ir: &mut MigratedConfig) -> LogOrigin {
-    let folder = cfg.get_str("path").unwrap_or_else(|| "/var/log".to_owned());
+fn files(id: &str, cfg: &Opts<'_>, ir: &mut MigratedConfig) -> LogOrigin {
+    let folder = cfg.text("path").unwrap_or_else(|| "/var/log".to_owned());
     let folder = folder.trim_end_matches('/');
-    let is_flat = cfg.get_str("depth").as_deref() == Some("0");
+    let is_flat = cfg.text("depth").as_deref() == Some("0");
     let path_of = |name: &str| {
         let name = name.replace("/*/", "/**/");
         if name.starts_with('/') {
@@ -476,7 +611,7 @@ fn files(id: &str, cfg: &Val, ir: &mut MigratedConfig) -> LogOrigin {
             format!("{folder}/**/{name}")
         }
     };
-    let names = cfg.get_str_list("filenames");
+    let names = cfg.list("filenames");
     let without = names.iter().filter_map(|name| name.strip_prefix('!'));
     let without: Vec<String> = without.map(path_of).collect();
     let mut only: Vec<String> = names
@@ -497,21 +632,26 @@ fn files(id: &str, cfg: &Val, ir: &mut MigratedConfig) -> LogOrigin {
 
 /// What `hallow.source` says of the logs of an input.
 #[allow(clippy::too_many_lines)]
-fn source_of(id: &str, kind: &str, cfg: &Val, ir: &mut MigratedConfig) -> Option<&'static str> {
-    let host = cfg.get_str("host").unwrap_or_else(|| "0.0.0.0".to_owned());
-    let port = |default: &str| cfg.get_str("port").unwrap_or_else(|| default.to_owned());
+fn source_of(
+    id: &str,
+    kind: &str,
+    cfg: &Opts<'_>,
+    ir: &mut MigratedConfig,
+) -> Option<&'static str> {
+    let host = cfg.text("host").unwrap_or_else(|| "0.0.0.0".to_owned());
+    let port = |default: &str| cfg.text("port").unwrap_or_else(|| default.to_owned());
     let on = || ("enabled", "true".to_owned());
     Some(match kind {
         "syslog" => {
             let slot = ir.syslog.get_or_insert_with(MigratedSyslog::default);
-            if let Some(udp_port) = cfg.get_str("udpPort") {
+            if let Some(udp_port) = cfg.text("udpPort") {
                 slot.udp_addr = format!("{host}:{udp_port}");
             }
-            if let Some(tcp_port) = cfg.get_str("tcpPort") {
+            if let Some(tcp_port) = cfg.text("tcpPort") {
                 slot.tcp_addr = format!("{host}:{tcp_port}");
             }
             if slot.udp_addr.is_empty() && slot.tcp_addr.is_empty() {
-                let port = cfg.get_str("port").unwrap_or_else(|| "5140".to_owned());
+                let port = cfg.text("port").unwrap_or_else(|| "5140".to_owned());
                 slot.udp_addr = format!("{host}:{port}");
             }
             if slot.default_service.is_empty() {
@@ -520,17 +660,20 @@ fn source_of(id: &str, kind: &str, cfg: &Val, ir: &mut MigratedConfig) -> Option
             "syslog"
         }
         "splunk_hec" => {
-            let port = cfg.get_str("port").unwrap_or_else(|| "8088".to_owned());
+            let port = cfg.text("port").unwrap_or_else(|| "8088".to_owned());
             let slot = ir.http.get_or_insert_with(MigratedHttp::default);
             if slot.addr.is_empty() {
                 slot.addr = format!("{host}:{port}");
             }
-            let token_opt = cfg.get_str("token").or_else(|| {
-                cfg.get("authTokens")
-                    .and_then(Val::as_seq)
-                    .and_then(|s| s.first())
-                    .and_then(|item| item.get_str("token"))
-            });
+            let tokens = cfg.seq("authTokens");
+            if tokens.len() > 1 {
+                ir.warnings.push(format!(
+                    "Cribl splunk_hec input '{id}' has {} tokens; Hallow takes one",
+                    tokens.len()
+                ));
+            }
+            let first = tokens.first().and_then(|one| one.get_str("token"));
+            let token_opt = cfg.text("token").or(first);
             if let Some(tok) = token_opt {
                 if let Some(env_name) = extract_env_var(&tok) {
                     slot.splunk_hec_token_env = env_name;
@@ -547,18 +690,18 @@ fn source_of(id: &str, kind: &str, cfg: &Val, ir: &mut MigratedConfig) -> Option
                 "Migrated from Cribl open_telemetry input '{id}' (native Hallow OTLP ingress)."
             ));
             let grpc_port = cfg
-                .get_str("grpcPort")
-                .or_else(|| cfg.get_str("port"))
+                .text("grpcPort")
+                .or_else(|| cfg.text("port"))
                 .unwrap_or_else(|| "4317".to_owned());
             ir.set_ingress_grpc(&format!("{host}:{grpc_port}"));
-            if let Some(http_port) = cfg.get_str("httpPort") {
+            if let Some(http_port) = cfg.text("httpPort") {
                 ir.set_ingress_http(&format!("{host}:{http_port}"));
             }
             "otlp"
         }
         "kafka" | "confluent_cloud" | "msk" => {
-            let brokers = cfg.get_str_list("brokers");
-            let topics = cfg.get_str_list("topics");
+            let brokers = cfg.list("brokers");
+            let topics = cfg.list("topics");
             let valid = !brokers.is_empty() && !topics.is_empty();
             if !valid {
                 ir.warnings.push(format!(
@@ -566,14 +709,14 @@ fn source_of(id: &str, kind: &str, cfg: &Val, ir: &mut MigratedConfig) -> Option
                 ));
             }
             let start_offset = if cfg
-                .get_str("fromBeginning")
+                .text("fromBeginning")
                 .is_some_and(|v| v.eq_ignore_ascii_case("true"))
             {
                 "earliest"
             } else {
                 "latest"
             };
-            let group = cfg.get_str("groupId");
+            let group = cfg.text("groupId");
             let new = MigratedKafka {
                 enabled: valid,
                 brokers,
@@ -587,13 +730,13 @@ fn source_of(id: &str, kind: &str, cfg: &Val, ir: &mut MigratedConfig) -> Option
         }
         "s3" | "sqs" => {
             let queue_url = cfg
-                .get_str("queueName")
-                .or_else(|| cfg.get_str("sqsQueueUrl"))
-                .or_else(|| cfg.get_str("queueUrl"))
+                .text("queueName")
+                .or_else(|| cfg.text("sqsQueueUrl"))
+                .or_else(|| cfg.text("queueUrl"))
                 .unwrap_or_default();
             let region = cfg
-                .get_str("region")
-                .or_else(|| cfg.get_str("awsRegion"))
+                .text("region")
+                .or_else(|| cfg.text("awsRegion"))
                 .unwrap_or_else(|| "us-east-1".to_owned());
             let enabled = !queue_url.is_empty();
             if !enabled {
@@ -609,7 +752,7 @@ fn source_of(id: &str, kind: &str, cfg: &Val, ir: &mut MigratedConfig) -> Option
             "s3_sqs"
         }
         "http" | "http_raw" | "datadog" | "datadog_agent" | "elastic" | "loki" => {
-            let port = cfg.get_str("port").unwrap_or_else(|| "8088".to_owned());
+            let port = cfg.text("port").unwrap_or_else(|| "8088".to_owned());
             let slot = ir.http.get_or_insert_with(MigratedHttp::default);
             if slot.addr.is_empty() {
                 slot.addr = format!("{host}:{port}");
@@ -623,10 +766,10 @@ fn source_of(id: &str, kind: &str, cfg: &Val, ir: &mut MigratedConfig) -> Option
         }
         "statsd" | "statsd_ext" => {
             let slot = ir.statsd.get_or_insert_with(MigratedStatsd::default);
-            if let Some(udp_port) = cfg.get_str("udpPort").or_else(|| cfg.get_str("port")) {
+            if let Some(udp_port) = cfg.text("udpPort").or_else(|| cfg.text("port")) {
                 slot.udp_addr = format!("{host}:{udp_port}");
             }
-            if let Some(tcp_port) = cfg.get_str("tcpPort") {
+            if let Some(tcp_port) = cfg.text("tcpPort") {
                 slot.tcp_addr = format!("{host}:{tcp_port}");
             }
             if slot.udp_addr.is_empty() && slot.tcp_addr.is_empty() {
@@ -664,7 +807,7 @@ fn source_of(id: &str, kind: &str, cfg: &Val, ir: &mut MigratedConfig) -> Option
             if targets.is_empty() {
                 let slot = ir.http.get_or_insert_with(MigratedHttp::default);
                 if slot.addr.is_empty() {
-                    let port = cfg.get_str("port").unwrap_or_else(|| "8088".to_owned());
+                    let port = cfg.text("port").unwrap_or_else(|| "8088".to_owned());
                     slot.addr = format!("{host}:{port}");
                 }
                 ir.warnings.push(format!(
@@ -672,7 +815,7 @@ fn source_of(id: &str, kind: &str, cfg: &Val, ir: &mut MigratedConfig) -> Option
                 ));
             } else {
                 let interval_ms = cfg
-                    .get_str("interval")
+                    .text("interval")
                     .and_then(|s| s.parse::<u64>().ok())
                     .map_or(15_000, |sec| {
                         sec.saturating_mul(1_000).clamp(200, 3_600_000)
@@ -712,7 +855,7 @@ fn source_of(id: &str, kind: &str, cfg: &Val, ir: &mut MigratedConfig) -> Option
             "journald"
         }
         "kinesis" => {
-            let quoted = |key: &str| toml_quote(&cfg.get_str(key).unwrap_or_default());
+            let quoted = |key: &str| toml_quote(&cfg.text(key).unwrap_or_default());
             let settings = vec![
                 on(),
                 ("stream_name", quoted("streamName")),
@@ -722,7 +865,7 @@ fn source_of(id: &str, kind: &str, cfg: &Val, ir: &mut MigratedConfig) -> Option
             "kinesis"
         }
         "google_pubsub" => {
-            let name = cfg.get_str("subscriptionName").unwrap_or_default();
+            let name = cfg.text("subscriptionName").unwrap_or_default();
             ir.section(
                 "sources.pubsub",
                 vec![on(), ("subscription", toml_quote(&name))],
@@ -984,12 +1127,15 @@ fn migrate_cribl_regex_filter(
     };
     let field = conf.get_str("field").unwrap_or_else(|| "_raw".to_owned());
     let field = name_in_rules(names, &field);
+    // (then it drops the others)
+    let is_kept = conf.get_str("invert").as_deref() == Some("true");
     let more = conf.get("regexList").and_then(Val::as_seq);
     let more = more.unwrap_or_default().iter();
     let all = conf.get_str("regex").into_iter();
     for regex in all.chain(more.filter_map(|one| one.get_str("regex"))) {
         let pattern = toml_quote(&strip_js_regex_delimiters(&regex));
-        let expr = format!("!({field} ~= {pattern})");
+        let not = if is_kept { "" } else { "!" };
+        let expr = format!("{not}({field} ~= {pattern})");
         if is_condition(&expr) {
             steps.push(MigratedStep::Filter {
                 expr,
@@ -1013,10 +1159,15 @@ fn migrate_cribl_drop_or_filter(
     names: &Names,
     ir: &mut MigratedConfig,
 ) {
-    let eff_filter = if fn_filter.trim().is_empty() {
-        conf.and_then(|c| c.get_str("filter")).unwrap_or_default()
-    } else {
-        fn_filter.to_owned()
+    // Which logs it is about, and its own condition.
+    let about = Some(fn_filter.trim()).filter(|js| !matches!(*js, "" | "true"));
+    let own = conf.and_then(|c| c.get_str("filter"));
+    let own = own.filter(|js| !matches!(js.trim(), "" | "true"));
+    let eff_filter = match (about, own) {
+        (Some(about), Some(own)) if is_drop => format!("({about}) && ({own})"),
+        (Some(about), Some(own)) => format!("!({about}) || ({own})"),
+        (Some(about), None) => about.to_owned(),
+        (None, own) => own.unwrap_or_default(),
     };
     let trimmed = eff_filter.trim();
     if is_drop {
@@ -1708,10 +1859,11 @@ impl Routes<'_> {
             let name = route.get_str("name").or_else(|| route.get_str("id"));
             let name = name.unwrap_or_else(|| format!("cribl_route_{idx}"));
             let filter = route.get_str("filter").unwrap_or_else(|| "true".to_owned());
-            let (filter, names) = self.filter(&name, &filter, ir);
+            let (filter, names, is_known) = self.filter(&name, &filter, ir);
             let is_final = route
                 .get_str("final")
                 .or_else(|| route.get_str("final_route"));
+            let is_final = is_final.is_none_or(|v| !v.eq_ignore_ascii_case("false"));
             let rule = MigratedPipeRoute {
                 name,
                 filter,
@@ -1720,7 +1872,8 @@ impl Routes<'_> {
                     .get_str("output")
                     .unwrap_or_else(|| "default".to_owned()),
                 copy: false,
-                final_route: is_final.is_none_or(|v| !v.eq_ignore_ascii_case("false")),
+                // (with a filter that is not known it must not keep logs from the next routes)
+                final_route: is_final && is_known,
             };
             self.add(rule, names, ir);
         }
@@ -1757,25 +1910,27 @@ impl Routes<'_> {
         ir.pipe_routes.push(rule);
     }
 
-    /// The filter of a route, and the names of the logs that it is about.
-    fn filter(&self, name: &str, filter: &str, ir: &mut MigratedConfig) -> (String, Names) {
+    /// The filter of a route, the names of the logs that it is about, and whether it could be read.
+    fn filter(&self, name: &str, filter: &str, ir: &mut MigratedConfig) -> (String, Names, bool) {
         let mut sources = Vec::new();
         let (js, meant) = by_source(self.inputs, filter, &mut sources, ir);
         let names = all_names(meant.iter().map(|at| &self.inputs[*at]));
         let found = cribl_filter_to_hallow(&js, &|field| name_in_rules(&names, field));
         let found = found.map(|filter| with_sources(&filter, &sources));
-        let found = found.filter(|filter| is_condition(filter)).unwrap_or_else(|| {
+        let found = found.filter(|filter| is_condition(filter));
+        let is_known = found.is_some();
+        let found = found.unwrap_or_else(|| {
             let all = if meant.len() < self.inputs.len() {
                 condition_of(self.inputs, &meant)
             } else {
                 "true".to_owned()
             };
             ir.warnings.push(format!(
-                "Cribl route '{name}' filter '{filter}' uses complex JS; defaulted to \"{all}\" — translate manually"
+                "Cribl route '{name}' filter '{filter}' uses complex JS; defaulted to \"{all}\", and the next routes get these logs too — translate manually"
             ));
             all
         });
-        (found, names)
+        (found, names, is_known)
     }
 
     /// Whether this is the pipeline that comes with Cribl and drops everything.
@@ -1863,7 +2018,7 @@ impl Routes<'_> {
 
 /// The start of the name that stands for a condition about the source, until the rest of the
 /// filter is read.
-const MARK: &str = "hallow_is_";
+pub(super) const MARK: &str = "hallow_is_";
 
 /// Marks where a filter asks for `__inputId`, and the inputs that the filter is about. The condition
 /// for each mark is added to `sources`.

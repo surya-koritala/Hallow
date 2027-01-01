@@ -1,6 +1,7 @@
 //! Live Hallow OTLP gRPC (`:4317`) + HTTP (`:4318`) ingress, single-owner
 //! fixed-arena + RED worker engine, and `/healthz` + `/readyz` + `/metrics` admin server.
 
+use crate::accept;
 use crate::agents::{
     AgentMetrics, AgentReducer, AgentsReport, Signal, has_agent_logs, is_agent_log,
 };
@@ -27,7 +28,7 @@ use crate::control::savings::{self, GroupSavings, Savings, SavingsReport, saving
 use crate::control::secrets::SecretsConfig;
 use crate::control::upgrade::{self, Upgrader};
 use crate::control::worker::{
-    ArchivePlace, VolumeCut, WorkerAgentState, WorkerDestSnapshot, WorkerHeartbeat,
+    ArchivePlace, KeptSettings, VolumeCut, WorkerAgentState, WorkerDestSnapshot, WorkerHeartbeat,
     WorkerTelemetrySource, spawn_worker_agent,
 };
 use crate::control::{ControlBody, json_error, mcp, parse_query_params, ui_assets};
@@ -44,7 +45,7 @@ use crate::framer::TraceBatchFramer;
 use crate::log_types::{LogTypeRegistry, LogTypesReport, log_types_json};
 use crate::logs::{EmittedLog, LogBatchFramer};
 use crate::lookup::LookupRegistry;
-use crate::obslog::{self, RateLimitedLog};
+use crate::obslog;
 use crate::patterns::{LogOf, Patterns, PatternsReport, Seen, Session, patterns_json};
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::pipeline::{MAX_OUTPUTS, PipelineEngine, PipelineVmState};
@@ -52,6 +53,7 @@ use crate::red::{RedAggregator, RedStats};
 use crate::replay::{RuledLogs, SendStored, StoredSender};
 use crate::sources::records::append_json_as_any;
 use crate::sources::{SourceAddresses, SourceMetrics, SourceSink, SourceSupervisor, source_of};
+use crate::stateful::Ending;
 use crate::tape::{EventKind, EventTape, FieldValue};
 use crate::tls::ReloadableServerTls;
 use crate::wire::{
@@ -66,7 +68,6 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::convert::Infallible;
@@ -88,8 +89,6 @@ const OTLP_GRPC_TRACE_PATH: &str = "/opentelemetry.proto.collector.trace.v1.Trac
 const OTLP_GRPC_METRICS_PATH: &str =
     "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
 const OTLP_GRPC_LOGS_PATH: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
-
-static TLS_HANDSHAKE_LOG: RateLimitedLog = RateLimitedLog::new();
 
 #[derive(Debug, Clone)]
 struct IngressContext {
@@ -1142,10 +1141,7 @@ impl ConfigReloader {
     /// Returns a diagnostic error string while leaving the active policy untouched.
     pub fn reload_policy_bundle(&self, raw_toml: &str) -> Result<(), String> {
         let parsed = self.parse(raw_toml, &self.startup_cfg.secrets, "leader")?;
-        let mut next = self.startup_cfg.clone();
-        let table = toml::from_str(raw_toml).unwrap_or_default();
-        take_live(&mut next, parsed, &toml::Table::new(), &table, true);
-        self.apply_validated(next)
+        self.apply_validated(with_leader(&self.startup_cfg, parsed, raw_toml))
     }
 
     /// The settings of this machine, without tokens and passwords.
@@ -1528,6 +1524,14 @@ impl ConfigReloader {
         );
         Ok(())
     }
+}
+
+/// The settings of a machine with those of its leader, whose text is `raw_toml`.
+fn with_leader(own: &HallowConfig, leader: HallowConfig, raw_toml: &str) -> HallowConfig {
+    let mut next = own.clone();
+    let table = toml::from_str(raw_toml).unwrap_or_default();
+    take_live(&mut next, leader, &toml::Table::new(), &table, true);
+    next
 }
 
 /// Take the settings from `new` that can change without a restart, for the parts that are in one of
@@ -2046,6 +2050,28 @@ type ColdTapParts = (
     Option<JoinHandle<()>>,
 );
 
+/// The saved searches and alerts of a machine without a leader, in its state folder if it has one.
+fn kept_by_this_machine(
+    has_settings: bool,
+) -> (
+    crate::control::api::SavedQueryStore,
+    crate::control::cold_alerts::ColdAlertStore,
+) {
+    let dir = crate::config::state_dir();
+    let dir = (has_settings && crate::config::can_write_to(&dir)).then_some(dir);
+    let file = |name: &str| dir.as_ref().map(|dir| dir.join(name));
+    let failed = |error: String| {
+        let fields = [("error", error.as_str())];
+        obslog::log_event(LogLevel::Error, "saved_searches_not_read", &fields);
+    };
+    let queries = crate::control::api::SavedQueryStore::open(file("saved_queries.json"));
+    let alerts = crate::control::cold_alerts::ColdAlertStore::open(file("cold_alerts.json"));
+    (
+        queries.map_err(failed).unwrap_or_default(),
+        alerts.map_err(failed).unwrap_or_default(),
+    )
+}
+
 /// Say which settings do less than they seem to, but not what is `known` already.
 fn log_warnings(cfg: &HallowConfig, known: &[String]) {
     for warning in cfg.warnings() {
@@ -2525,6 +2551,7 @@ struct ServerWorkerTelemetry {
     patterns: Arc<Patterns>,
     savings: Arc<Savings>,
     upgrader: Arc<Upgrader>,
+    kept: Option<(u64, String)>,
 }
 
 impl WorkerTelemetrySource for ServerWorkerTelemetry {
@@ -2628,6 +2655,16 @@ impl WorkerTelemetrySource for ServerWorkerTelemetry {
 
     fn apply_policy_bundle(&self, raw_toml: &str) -> Result<(), String> {
         self.reloader.reload_policy_bundle(raw_toml)
+    }
+
+    fn keep(&self, settings: KeptSettings) {
+        if self.reloader.config_path.is_some() {
+            settings.write();
+        }
+    }
+
+    fn kept(&self) -> Option<(u64, String)> {
+        self.kept.clone()
     }
 }
 
@@ -2748,11 +2785,66 @@ pub async fn start_with_config_path(
     .await
 }
 
-#[allow(clippy::too_many_lines)]
+type ColdStore = Option<(Arc<dyn object_store::ObjectStore>, String)>;
+
+/// The leader may be away, and this machine has to go on with what it got from there. Without those
+/// settings its logs could go nowhere.
 async fn start_with_config_path_inner(
-    cfg: Box<HallowConfig>,
+    own: Box<HallowConfig>,
     config_path: Option<PathBuf>,
-    injected_cold_store: Option<(Arc<dyn object_store::ObjectStore>, String)>,
+    cold_store: ColdStore,
+) -> std::io::Result<RunningServer> {
+    let has_file = config_path.is_some();
+    let kept = has_file.then(|| KeptSettings::read(&own.control_plane));
+    if let Some(kept) = kept.flatten() {
+        let text = &kept.config_toml;
+        let cfg = HallowConfig::with_secrets(text, &own.secrets)
+            .map(|leader| with_leader(&own, leader, text))
+            .and_then(|cfg| cfg.validate().map(|()| cfg));
+        let known = (kept.version, kept.sha256.clone());
+        let (path, store) = (config_path.clone(), cold_store.clone());
+        let started = match cfg {
+            Ok(cfg) => Box::pin(start_parts(&own, Box::new(cfg), Some(known), path, store))
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match started {
+            Ok(server) => {
+                let version = kept.version.to_string();
+                obslog::log_event(
+                    LogLevel::Info,
+                    "started_with_leader_settings",
+                    &[("group", &kept.group), ("version", &version)],
+                );
+                return Ok(server);
+            }
+            Err(error) => {
+                KeptSettings::forget();
+                let fields = [("source", "state folder"), ("error", error.as_str())];
+                obslog::log_event(LogLevel::Error, "leader_settings_failed", &fields);
+            }
+        }
+    }
+    Box::pin(start_parts(
+        &own,
+        own.clone(),
+        None,
+        config_path,
+        cold_store,
+    ))
+    .await
+}
+
+/// `own` are the settings of the file of this machine, and `kept` says which ones of its leader
+/// `cfg` has.
+#[allow(clippy::too_many_lines)]
+async fn start_parts(
+    own: &HallowConfig,
+    cfg: Box<HallowConfig>,
+    kept: Option<(u64, String)>,
+    config_path: Option<PathBuf>,
+    injected_cold_store: ColdStore,
 ) -> std::io::Result<RunningServer> {
     let cfg = *cfg;
     apply_logging_config(&cfg.logging);
@@ -2879,7 +2971,7 @@ async fn start_with_config_path_inner(
     let source_addrs = sources.addrs();
 
     let reloader = Arc::new(ConfigReloader {
-        startup_cfg: cfg.clone(),
+        startup_cfg: own.clone(),
         current_cfg: Mutex::new(cfg.clone()),
         settings: Mutex::new({
             let file = config_path
@@ -2949,6 +3041,7 @@ async fn start_with_config_path_inner(
             patterns: Arc::clone(&patterns),
             savings: Arc::clone(&savings),
             upgrader: Arc::clone(&upgrader),
+            kept,
         });
         let (st, task) = spawn_worker_agent(&cfg.control_plane, telemetry, shutdown_rx.clone())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -2969,6 +3062,7 @@ async fn start_with_config_path_inner(
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
         ))
     };
+    let (saved_queries, cold_alerts) = kept_by_this_machine(reloader.config_path.is_some());
     let admin = AdminState {
         metrics: Arc::clone(&metrics),
         patterns,
@@ -2987,8 +3081,8 @@ async fn start_with_config_path_inner(
         transform_rx: transform_rx.clone(),
         reloader: Arc::clone(&reloader),
         capture: Arc::clone(&capture),
-        saved_queries: Arc::new(crate::control::api::SavedQueryStore::default()),
-        cold_alerts: Arc::new(crate::control::cold_alerts::ColdAlertStore::default()),
+        saved_queries: Arc::new(saved_queries),
+        cold_alerts: Arc::new(cold_alerts),
         ui_enabled: cfg.control_plane.ui_enabled,
         stored: Arc::default(),
         access: AdminAccess::of(&cfg),
@@ -3490,6 +3584,16 @@ impl MaskedPart {
     }
 }
 
+fn send_step_metrics(metrics: Option<Vec<u8>>, exporter: &HotExporterHandle) {
+    if let Some(payload) = metrics {
+        let _ = exporter.try_enqueue(ExportJob {
+            kind: ExportKind::Metrics,
+            payload: Bytes::from(payload),
+            item_count: 1,
+        });
+    }
+}
+
 struct LogShardTransformCtx {
     snap: Arc<LiveTransformSnapshot>,
     tape: EventTape,
@@ -3521,15 +3625,19 @@ impl LogShardTransformCtx {
         }
     }
 
-    fn reload(&mut self, next: Arc<LiveTransformSnapshot>, exporter: &HotExporterHandle) {
-        if let Some(metrics_payload) = self.vm.flush_metrics_otlp(unix_now_ns()) {
-            let _ = exporter.try_enqueue(ExportJob {
-                kind: ExportKind::Metrics,
-                payload: Bytes::from(metrics_payload),
-                item_count: 1,
-            });
+    /// Takes the next rules. What the steps of the old ones remember is sent first, unless the new ones
+    /// go on with it.
+    fn reload(
+        &mut self,
+        next: Arc<LiveTransformSnapshot>,
+        batches: &mut LogBatches,
+        exporter: &HotExporterHandle,
+    ) {
+        let vm = PipelineVmState::new(&next.pipelines, Some(&next.pii));
+        if !self.vm.has_memory_of(&vm) {
+            self.send_memory(batches, exporter);
         }
-        self.vm = PipelineVmState::new(&next.pipelines, Some(&next.pii));
+        self.vm = vm;
         self.pii_cache = next.pii.new_cache();
         self.resource = MaskedPart::default();
         self.scope = MaskedPart::default();
@@ -3539,6 +3647,55 @@ impl LogShardTransformCtx {
     #[inline]
     fn is_active(&self) -> bool {
         self.snap.pipelines.is_enabled() || self.snap.pii.is_enabled()
+    }
+
+    /// Send what the steps remember: metrics, windows that are not over and open sessions.
+    fn send_memory(&mut self, batches: &mut LogBatches, exporter: &HotExporterHandle) {
+        self.end_sessions(batches, Ending::All);
+        send_step_metrics(self.vm.flush_metrics_otlp(unix_now_ns()), exporter);
+        send_step_metrics(self.vm.flush_all_windows_otlp(), exporter);
+    }
+
+    /// The sessions of `correlate` that ended without a last log, as logs.
+    fn end_sessions(&mut self, batches: &mut LogBatches, ending: Ending) {
+        let (snap, tape) = (&self.snap, &mut self.tape);
+        tape.clear();
+        snap.pipelines.end_sessions(
+            tape,
+            &mut self.vm,
+            Some(&snap.pii),
+            Some(&snap.lookups),
+            unix_now_ns() / 1_000_000,
+            ending,
+        );
+        if tape.is_empty() {
+            return;
+        }
+        for at in 0..tape.len() {
+            let Some(event) = tape.event(at).copied().filter(|event| !event.dropped) else {
+                continue;
+            };
+            self.resource_buf.clear();
+            encode_transformed_log_record(
+                tape,
+                at,
+                &LogRecordView::default(),
+                &LogExtras::default(),
+                &mut self.record_buf,
+                &mut self.resource_buf,
+                &mut self.tmp_any,
+                &mut self.tmp_kv,
+            );
+            let log = EmittedLog {
+                raw_resource: &self.resource_buf,
+                raw_scope: &[],
+                raw_log_record: &self.record_buf,
+                again: None,
+            };
+            let outputs = event.outputs & snap.asked_outputs;
+            batches.push(outputs, &snap.outputs, false, &log);
+        }
+        snap.pipelines.flush_tally(&mut self.vm, Some(&snap.pii));
     }
 
     fn agents(&self) -> Option<&AgentReducer> {
@@ -4215,21 +4372,12 @@ fn spawn_log_worker(
         let mut tx_ctx = LogShardTransformCtx::new(Arc::clone(&transform_rx.borrow_and_update()));
         let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let send_metrics = |tx_ctx: &mut LogShardTransformCtx| {
-            if let Some(metrics_payload) = tx_ctx.vm.flush_metrics_otlp(unix_now_ns()) {
-                let _ = exporter.try_enqueue(ExportJob {
-                    kind: ExportKind::Metrics,
-                    payload: Bytes::from(metrics_payload),
-                    item_count: 1,
-                });
-            }
-        };
 
         loop {
             tokio::select! {
                 Ok(()) = transform_rx.changed() => {
                     let next_snap = Arc::clone(&transform_rx.borrow_and_update());
-                    tx_ctx.reload(next_snap, &exporter);
+                    tx_ctx.reload(next_snap, &mut batches, &exporter);
                     batches.forget_outputs();
                 }
                 maybe_batch = log_rx.recv() => {
@@ -4260,11 +4408,15 @@ fn spawn_log_worker(
                         }
                     }
                     drop(news);
+                    tx_ctx.end_sessions(&mut batches, Ending::Evicted);
                     send_logs(&exporter, tx_ctx.agents(), &metrics, &mut batches).await;
                 }
                 _ = tick_interval.tick() => {
-                    send_metrics(&mut tx_ctx);
+                    tx_ctx.end_sessions(&mut batches, Ending::Expired);
+                    send_logs(&exporter, tx_ctx.agents(), &metrics, &mut batches).await;
                     if shard_idx == 0 {
+                        let now = unix_now_ns();
+                        send_step_metrics(tx_ctx.vm.flush_metrics_otlp(now), &exporter);
                         let (known, evicted) = patterns.counts();
                         metrics.log_patterns.store(known as u64, Ordering::Relaxed);
                         metrics.log_patterns_evicted.store(evicted, Ordering::Relaxed);
@@ -4272,7 +4424,7 @@ fn spawn_log_worker(
                 }
             }
         }
-        send_metrics(&mut tx_ctx);
+        tx_ctx.send_memory(&mut batches, &exporter);
         send_logs(&exporter, tx_ctx.agents(), &metrics, &mut batches).await;
     })
 }
@@ -4290,7 +4442,7 @@ async fn serve_auto_graceful<I, S, B>(
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let builder = AutoServerBuilder::new(TokioExecutor::new());
+    let builder = accept::http_server();
     let mut conn = std::pin::pin!(builder.serve_connection(io, svc));
     if *shutdown_rx.borrow() {
         conn.as_mut().graceful_shutdown();
@@ -4361,9 +4513,7 @@ fn spawn_http_server(
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    let _ = stream.set_nodelay(true);
+                (stream, _, place) = accept::client(&listener) => {
                     let conn_ctx = ctx.clone();
                     let acceptor = tls.load();
                     let conn_shutdown = shutdown_rx.clone();
@@ -4371,33 +4521,16 @@ fn spawn_http_server(
                         let svc = service_fn(move |req| {
                             handle_http_otlp(req, conn_ctx.clone())
                         });
+                        let _place = place;
                         if let Some(acc) = acceptor {
-                            match tokio::time::timeout(Duration::from_secs(5), acc.accept(stream))
-                                .await
-                            {
-                                Ok(Ok(tls_stream)) => {
-                                    serve_auto_graceful(
-                                        TokioIo::new(tls_stream),
-                                        svc,
-                                        conn_shutdown,
-                                        grace_period,
-                                    )
-                                    .await;
-                                }
-                                Ok(Err(err)) => {
-                                    TLS_HANDSHAKE_LOG.emit(
-                                        LogLevel::Warn,
-                                        "tls_handshake_failed",
-                                        &[("listener", "http"), ("error", &err.to_string())],
-                                    );
-                                }
-                                Err(_) => {
-                                    TLS_HANDSHAKE_LOG.emit(
-                                        LogLevel::Warn,
-                                        "tls_handshake_failed",
-                                        &[("listener", "http"), ("error", "timeout")],
-                                    );
-                                }
+                            if let Some(stream) = accept::tls(&acc, stream, "http").await {
+                                serve_auto_graceful(
+                                    TokioIo::new(stream),
+                                    svc,
+                                    conn_shutdown,
+                                    grace_period,
+                                )
+                                .await;
                             }
                         } else {
                             serve_auto_graceful(
@@ -4718,9 +4851,7 @@ fn spawn_grpc_server(
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    let _ = stream.set_nodelay(true);
+                (stream, _, place) = accept::client(&listener) => {
                     let conn_ctx = ctx.clone();
                     let acceptor = tls.load();
                     let conn_shutdown = shutdown_rx.clone();
@@ -4728,33 +4859,16 @@ fn spawn_grpc_server(
                         let svc = service_fn(move |req| {
                             handle_grpc_otlp(req, conn_ctx.clone())
                         });
+                        let _place = place;
                         if let Some(acc) = acceptor {
-                            match tokio::time::timeout(Duration::from_secs(5), acc.accept(stream))
-                                .await
-                            {
-                                Ok(Ok(tls_stream)) => {
-                                    serve_h2_graceful(
-                                        TokioIo::new(tls_stream),
-                                        svc,
-                                        conn_shutdown,
-                                        grace_period,
-                                    )
-                                    .await;
-                                }
-                                Ok(Err(err)) => {
-                                    TLS_HANDSHAKE_LOG.emit(
-                                        LogLevel::Warn,
-                                        "tls_handshake_failed",
-                                        &[("listener", "grpc"), ("error", &err.to_string())],
-                                    );
-                                }
-                                Err(_) => {
-                                    TLS_HANDSHAKE_LOG.emit(
-                                        LogLevel::Warn,
-                                        "tls_handshake_failed",
-                                        &[("listener", "grpc"), ("error", "timeout")],
-                                    );
-                                }
+                            if let Some(stream) = accept::tls(&acc, stream, "grpc").await {
+                                serve_h2_graceful(
+                                    TokioIo::new(stream),
+                                    svc,
+                                    conn_shutdown,
+                                    grace_period,
+                                )
+                                .await;
                             }
                         } else {
                             serve_h2_graceful(
@@ -4961,8 +5075,7 @@ fn spawn_admin_server(
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, peer)) = accepted else { continue };
+                (stream, peer) = accept::any(&listener) => {
                     let mut st = state.clone();
                     st.access = st.access.for_peer(peer.ip());
                     let conn_shutdown = shutdown_rx.clone();
@@ -6271,7 +6384,7 @@ name = "c1"
                             )
                         }
                     });
-                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    let _ = accept::http_server()
                         .serve_connection(TokioIo::new(stream), svc)
                         .await;
                 });
@@ -6921,7 +7034,7 @@ name = "c1"
                                 .unwrap())
                         }
                     });
-                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    let _ = accept::http_server()
                         .serve_connection(TokioIo::new(stream), svc)
                         .await;
                 });
@@ -7106,7 +7219,7 @@ name = "c1"
                                 .unwrap())
                         }
                     });
-                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    let _ = accept::http_server()
                         .serve_connection(TokioIo::new(stream), svc)
                         .await;
                 });

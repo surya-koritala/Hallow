@@ -9,7 +9,7 @@ use super::tree::{Opts, Val};
 use super::vrl::{Names, parts_in};
 use super::{
     MigratedConfig, MigratedDest, MigratedFluent, MigratedHttp, MigratedPromScrape, MigratedStatsd,
-    MigratedStep, MigratedSyslog, escape_regex_literal, files_rule, is_condition,
+    MigratedStep, MigratedSyslog, bytes_in, escape_regex_literal, files_rule, is_condition,
     normalize_compression, parse_named_groups, split_two_tokens, toml_quote, toml_str_array,
 };
 use crate::sources::tail::glob_matches;
@@ -20,12 +20,11 @@ use regex_automata::meta::Regex;
 use std::path::{Path, PathBuf};
 
 /// Settings that Hallow does by itself or that do not change what arrives.
-const NO_WORDS: [&str; 38] = [
+const NO_WORDS: [&str; 31] = [
     "name",
     "match",
     "alias",
     "tag",
-    "retry_limit",
     "workers",
     "log_level",
     "net.keepalive",
@@ -40,8 +39,6 @@ const NO_WORDS: [&str; 38] = [
     "skip_long_lines",
     "skip_empty_lines",
     "threaded",
-    "storage.type",
-    "storage.total_limit_size",
     "storage.pause_on_chunks_overlimit",
     "db.sync",
     "db.locking",
@@ -49,12 +46,8 @@ const NO_WORDS: [&str; 38] = [
     "inotify_watcher",
     "docker_mode",
     "path_key",
-    "offset_key",
     "suppress_type_name",
-    "replace_dots",
     "trace_error",
-    "generate_id",
-    "write_operation",
     "total_file_size",
     "upload_timeout",
     "use_put_object",
@@ -70,6 +63,81 @@ struct Settings {
     filters: Vec<Val>,
     outputs: Vec<Val>,
     parsers: Vec<Val>,
+    /// The other sections with their names.
+    others: Vec<(String, Val)>,
+}
+
+/// Settings of `[SERVICE]` that Hallow does by itself or that do not change what arrives.
+const NO_WORDS_OF_SERVICE: [&str; 27] = [
+    "flush",
+    "grace",
+    "daemon",
+    "log_level",
+    "log_file",
+    "dns.mode",
+    "dns.resolver",
+    "dns.prefer_ipv4",
+    "parsers_file",
+    "parsers_files",
+    "plugins_file",
+    "http_server",
+    "http_listen",
+    "http_port",
+    "health_check",
+    "hc_errors_count",
+    "hc_retry_failure_count",
+    "hc_period",
+    "hot_reload",
+    "coro_stack_size",
+    "scheduler.cap",
+    "scheduler.base",
+    "storage.path",
+    "storage.sync",
+    "storage.checksum",
+    "storage.metrics",
+    "storage.max_chunks_up",
+];
+
+/// Say what is not taken over of sections that are about all logs.
+fn tell_others(others: &[(String, Val)], ir: &mut MigratedConfig) {
+    for (name, val) in others {
+        let opts = Opts::new(val);
+        match name.as_str() {
+            "SERVICE" => {
+                let mut unread = opts.unread(&NO_WORDS_OF_SERVICE);
+                unread.retain(|path| !opts.is_off(path));
+                if !unread.is_empty() {
+                    ir.warnings.push(format!(
+                        "Fluent Bit [SERVICE]: not taken over: {}",
+                        unread.join(", ")
+                    ));
+                }
+            }
+            "MULTILINE_PARSER" => ir.warnings.push(format!(
+                "Fluent Bit [MULTILINE_PARSER] '{}': Hallow finds by itself which lines belong together, such as a stack trace; its rules are not taken over",
+                opts.text("name").unwrap_or_default()
+            )),
+            name => ir
+                .warnings
+                .push(format!("Fluent Bit [{name}] is not taken over")),
+        }
+    }
+}
+
+/// Put the variables that the settings have themselves in their places.
+fn put_in(val: &mut Val, variables: &[(String, String)]) {
+    match val {
+        Val::Map(all) => all.iter_mut().for_each(|(_, val)| put_in(val, variables)),
+        Val::Seq(all) => all.iter_mut().for_each(|val| put_in(val, variables)),
+        Val::Scalar(text) => {
+            for (name, set) in variables {
+                if text.strip_prefix("env://") == Some(name) {
+                    text.clone_from(set);
+                }
+                *text = text.replace(&format!("${{{name}}}"), set);
+            }
+        }
+    }
 }
 
 /// The format with `[INPUT]`, and not YAML.
@@ -91,7 +159,15 @@ pub(super) fn migrate(files: &[(PathBuf, String)], ir: &mut MigratedConfig) -> R
         all = classic(&texts.join("\n"), ir)?;
     }
     if !new.is_empty() {
-        let root = ir.read(&new)?;
+        let mut root = ir.read(&new)?;
+        let variables = root.get("env").and_then(Val::as_map).unwrap_or_default();
+        let variables = variables
+            .iter()
+            .map(|(name, val)| (name.clone(), val.text()));
+        let variables: Vec<(String, String)> = variables
+            .map(|(name, text)| (name, text.unwrap_or_default()))
+            .collect();
+        put_in(&mut root, &variables);
         if old.is_empty() || root.get("pipeline").is_some() {
             let own = from_yaml(&root, ir)?;
             all.inputs.extend(own.inputs);
@@ -99,7 +175,18 @@ pub(super) fn migrate(files: &[(PathBuf, String)], ir: &mut MigratedConfig) -> R
             all.outputs.extend(own.outputs);
         }
         all.parsers.extend(list_of(root.get("parsers")));
+        let service = root.get("service").cloned();
+        all.others
+            .extend(service.map(|val| ("SERVICE".to_owned(), val)));
+        for val in list_of(root.get("multiline_parsers")) {
+            all.others.push(("MULTILINE_PARSER".to_owned(), val));
+        }
+        if root.get("upstream_servers").is_some() {
+            let nothing = Val::Map(Vec::new());
+            all.others.push(("UPSTREAM".to_owned(), nothing));
+        }
     }
+    tell_others(&all.others, ir);
     write(&all, ir);
     Ok(())
 }
@@ -194,7 +281,10 @@ fn classic(input: &str, ir: &mut MigratedConfig) -> Result<Settings, String> {
             "FILTER" => &mut settings.filters,
             "OUTPUT" => &mut settings.outputs,
             "PARSER" => &mut settings.parsers,
-            _ => return,
+            _ => {
+                settings.others.push((name, Val::Map(entries)));
+                return;
+            }
         };
         list.push(Val::Map(entries));
     };
@@ -260,7 +350,7 @@ fn from_yaml(root: &Val, ir: &mut MigratedConfig) -> Result<Settings, String> {
         inputs: list_of(pipeline.get("inputs")),
         filters: list_of(pipeline.get("filters")),
         outputs: list_of(pipeline.get("outputs")),
-        parsers: Vec::new(),
+        ..Settings::default()
     })
 }
 
@@ -269,7 +359,9 @@ fn from_yaml(root: &Val, ir: &mut MigratedConfig) -> Result<Settings, String> {
 struct Takes {
     /// Patterns with `*`, one after the other with commas.
     tags: Vec<String>,
-    regex: Option<Regex>,
+    regex: Option<(String, Regex)>,
+    /// What it takes of files when its regex cannot be compared with their paths.
+    unknown_too: bool,
 }
 
 /// How many of the logs with one tag are taken.
@@ -282,10 +374,11 @@ enum Taken {
 }
 
 impl Takes {
-    fn of(opts: &Opts<'_>) -> Self {
-        let regex = opts
-            .text("match_regex")
-            .and_then(|text| Regex::new(&text).ok());
+    fn of(opts: &Opts<'_>, unknown_too: bool) -> Self {
+        let regex = opts.text("match_regex").and_then(|text| {
+            let regex = Regex::new(&text).ok()?;
+            Some((text, regex))
+        });
         let tags = opts.text("match").unwrap_or_default();
         let tags = tags
             .split([',', ' '])
@@ -294,25 +387,101 @@ impl Takes {
         Self {
             tags: tags.map(str::to_owned).collect(),
             regex,
+            unknown_too,
         }
+    }
+
+    /// The condition that says the same as the regex about the paths of files with this tag. In the
+    /// tag, the path has dots for its slashes.
+    fn regex_of_path(&self, tag: &str) -> Option<String> {
+        let (text, _) = self.regex.as_ref()?;
+        let (start, _) = tag.split_once('*')?;
+        let of_tag = text.strip_prefix('^')?;
+        let dots = escape_regex_literal(start);
+        let of_path = of_tag
+            .strip_prefix(&dots)
+            .or_else(|| of_tag.strip_prefix(start))?;
+        // (a list of characters can have a dot too)
+        if of_path.contains("[^") || of_path.contains(['(', '/']) {
+            return None;
+        }
+        let pattern = format!("^/?{}", of_path.replace("\\.", "[/.]"));
+        let rule = format!("log.file.path ~= {}", toml_quote(&pattern));
+        is_condition(&rule).then_some(rule)
+    }
+
+    /// Whether the regex starts with something else than this tag.
+    fn is_about_others(&self, tag: &str) -> bool {
+        let text = self
+            .regex
+            .as_ref()
+            .and_then(|(text, _)| text.strip_prefix('^'));
+        let Some(text) = text.filter(|text| !text.contains('|')) else {
+            return false;
+        };
+        let mut fixed = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next().filter(char::is_ascii_punctuation) {
+                    Some(c) => fixed.push(c),
+                    None => break,
+                },
+                '*' | '?' | '{' => {
+                    fixed.pop();
+                    break;
+                }
+                '.' | '[' | '(' | '+' | '$' => break,
+                _ => fixed.push(c),
+            }
+        }
+        let start = tag.split('*').next().unwrap_or(tag);
+        !fixed.starts_with(start) && !start.starts_with(&fixed)
+    }
+
+    /// Say so if it is not known which files it takes.
+    fn check(&self, what: &str, id: &str, inputs: &[Input], ir: &mut MigratedConfig) {
+        let Some((text, _)) = &self.regex else {
+            return;
+        };
+        let is_unknown = |input: &Input| {
+            input.tag.contains('*')
+                && matches!(input.origin, Origin::Logs(_))
+                && !self.is_about_others(&input.tag)
+                && self.regex_of_path(&input.tag).is_none()
+                && !self.takes_all(&input.tag)
+        };
+        if inputs.iter().any(is_unknown) {
+            let until = if self.unknown_too { "all" } else { "none" };
+            ir.warnings.push(format!(
+                "Fluent Bit {what} '{id}': the files that Match_Regex '{text}' means need a rule by hand; until then it takes {until} of them"
+            ));
+        }
+    }
+
+    fn takes_all(&self, tag: &str) -> bool {
+        let any = tag.replace('*', "\u{1}");
+        let regex = self.regex.as_ref();
+        regex.is_some_and(|(_, regex)| regex.is_match(any.as_bytes()))
+            || self.tags.iter().any(|pattern| glob_matches(pattern, &any))
     }
 
     /// The `*` in the tag of files stands for their path, with dots for slashes.
     fn logs_of(&self, tag: &str) -> Taken {
-        let any = tag.replace('*', "\u{1}");
-        if self
-            .regex
-            .as_ref()
-            .is_some_and(|regex| regex.is_match(any.as_bytes()))
-        {
-            return Taken::All;
-        }
-        if self.tags.iter().any(|pattern| glob_matches(pattern, &any)) {
+        if self.takes_all(tag) {
             return Taken::All;
         }
         let Some((start, _)) = tag.split_once('*') else {
             return Taken::No;
         };
+        if self.regex.is_some() && !self.is_about_others(tag) {
+            let usual = if self.unknown_too {
+                Taken::All
+            } else {
+                Taken::No
+            };
+            return self.regex_of_path(tag).map_or(usual, Taken::Some);
+        }
         let of_path = self.tags.iter().filter_map(|pattern| {
             let path = match pattern.strip_prefix(start) {
                 Some(path) => path,
@@ -363,7 +532,7 @@ fn write(settings: &Settings, ir: &mut MigratedConfig) {
         flows: Flows::default(),
     };
     let inputs = reader.inputs(ir);
-    let filters = reader.filters(ir);
+    let filters = reader.filters(&inputs, ir);
     let outputs = reader.outputs(&inputs, &filters, ir);
     let mut flows = reader.flows;
     for input in &inputs {
@@ -409,6 +578,7 @@ impl Reader<'_> {
                 let whole = Whole::default();
                 steps.extend(parser(&name, "", &whole, self.settings, &mut names, ir));
             }
+            let _ = opts.text("storage.type");
             if let Some(name) = opts.text("path_key") {
                 names.set("log.file.path", &name);
             }
@@ -434,7 +604,7 @@ impl Reader<'_> {
         inputs
     }
 
-    fn filters(&mut self, ir: &mut MigratedConfig) -> Vec<Filter> {
+    fn filters(&mut self, inputs: &[Input], ir: &mut MigratedConfig) -> Vec<Filter> {
         let mut filters = Vec::new();
         for (idx, val) in self.settings.filters.iter().enumerate() {
             let opts = Opts::new(val);
@@ -446,8 +616,10 @@ impl Reader<'_> {
             } else {
                 steps = filter(&id, &kind, &opts, self.settings, &mut self.names, ir);
             }
+            let takes = Takes::of(&opts, false);
+            takes.check("[FILTER]", &id, inputs, ir);
             filters.push(Filter {
-                takes: Takes::of(&opts),
+                takes,
                 new_tags: tags,
                 has_steps: !steps.is_empty(),
                 id: id.clone(),
@@ -466,18 +638,34 @@ impl Reader<'_> {
         ir: &mut MigratedConfig,
     ) -> Vec<Output> {
         let mut outputs = Vec::new();
+        let mut kept = self.settings.inputs.iter();
+        let is_kept = |val: &Val| val.get_str("storage.type").as_deref() == Some("filesystem");
+        let is_on_disk = kept.any(is_kept);
         for (idx, val) in self.settings.outputs.iter().enumerate() {
             let opts = Opts::new(val);
             let (kind, id) = kind_and_id(&opts, idx);
-            let takes = Takes::of(&opts);
+            let takes = Takes::of(&opts, true);
+            takes.check("[OUTPUT]", &id, inputs, ir);
             let mut names = self.names_at(&id, &takes, inputs, filters, ir);
             let mut steps = self.processors(&id, &opts, &mut names, ir);
             let known = ir.destinations.len();
             steps.extend(output(&id, &kind, &opts, &names, ir));
-            let Some(dest) = ir.destinations.get(known) else {
+            let tries = opts.text("retry_limit").unwrap_or_default();
+            let tries = tries.to_ascii_lowercase();
+            let size = opts.text("storage.total_limit_size");
+            let Some(dest) = ir.destinations.get_mut(known) else {
                 continue;
             };
+            // (a log that is never given up needs a place to wait)
+            if is_on_disk || matches!(tries.as_str(), "no_limits" | "false" | "off") {
+                dest.keep_on_disk(size.and_then(|size| bytes_in(&size)));
+            }
             let name = dest.name.clone();
+            if tries == "no_retries" {
+                ir.warnings.push(format!(
+                    "Fluent Bit [OUTPUT] '{id}' sends each log once and then gives it up; Hallow tries again"
+                ));
+            }
             let mut chain = Vec::new();
             if !steps.is_empty() {
                 let own = format!("{id} (processors)");
@@ -650,6 +838,7 @@ fn kind_and_id(opts: &Opts<'_>, idx: usize) -> (String, String) {
 
 fn tell_unread(what: &str, id: &str, opts: &Opts<'_>, ir: &mut MigratedConfig) {
     let mut unread = opts.unread(&NO_WORDS);
+    unread.retain(|path| !opts.is_off(path));
     unread.sort();
     unread.dedup();
     if !unread.is_empty() {
@@ -1057,7 +1246,7 @@ fn new_tags(
         let condition = format!("{} ~= {}", field_of(field, names), toml_quote(pattern));
         if tag.contains('$') || !is_condition(&condition) {
             ir.warnings.push(format!(
-                "Fluent Bit rewrite_tag '{id}': the rule '{rule}' needs a rule by hand"
+                "Fluent Bit rewrite_tag '{id}': the rule '{rule}' needs a rule by hand; until then its logs keep their tag"
             ));
             continue;
         }
@@ -1243,9 +1432,11 @@ fn filter(
     let mut steps = Vec::new();
     match kind {
         "grep" => {
-            let is_any = opts
-                .text("logical_op")
-                .is_some_and(|op| op.eq_ignore_ascii_case("or"));
+            let op = opts.text("logical_op").unwrap_or_default();
+            let (is_any, is_all) = (
+                op.eq_ignore_ascii_case("or"),
+                op.eq_ignore_ascii_case("and"),
+            );
             for (setting, is_kept) in [("regex", true), ("exclude", false)] {
                 let mut rules = Vec::new();
                 for rule in opts.all(setting) {
@@ -1264,6 +1455,9 @@ fn filter(
                 }
                 if is_any && rules.len() > 1 {
                     rules = vec![format!("({})", rules.join(" || "))];
+                } else if is_all && !is_kept && rules.len() > 1 {
+                    // (only a log that fits all of them is left out)
+                    rules = vec![rules.join(" && ")];
                 }
                 steps.extend(rules.into_iter().map(|rule| MigratedStep::Filter {
                     expr: if is_kept { rule } else { format!("!({rule})") },
@@ -1343,6 +1537,16 @@ fn filter(
                 }
             }
             names.add(&OF_KUBERNETES);
+            for (name, what) in [
+                ("k8s-logging.exclude", "fluentbit.io/exclude"),
+                ("k8s-logging.parser", "fluentbit.io/parser"),
+            ] {
+                if opts.is_on(name) {
+                    ir.warnings.push(format!(
+                        "Fluent Bit kubernetes '{id}': Hallow does not read the annotation {what} of a pod, so its logs are like all others"
+                    ));
+                }
+            }
             if !is_off(opts, "labels") {
                 ir.warnings.push(format!(
                     "Fluent Bit kubernetes '{id}': logs have their pod, namespace and container in Hallow; for labels see enrich_k8s"
@@ -1353,9 +1557,6 @@ fn filter(
                 "kube_ca_file",
                 "kube_token_file",
                 "kube_tag_prefix",
-                "annotations",
-                "k8s-logging.parser",
-                "k8s-logging.exclude",
                 "use_kubelet",
                 "kubelet_port",
             ] {
@@ -1555,13 +1756,7 @@ fn output(
                 index
             };
             dest.index = filled(&index, names);
-            if opts.is_on("aws_auth") {
-                dest.more.push(("auth_mode", toml_quote("aws_sigv4")));
-                let region = opts
-                    .text("aws_region")
-                    .map(|name| ("region", toml_quote(&name)));
-                dest.more.extend(region);
-            }
+            let _ = opts.is_on("aws_auth");
         }
         "loki" => {
             dest.kind = "loki";
@@ -1718,6 +1913,12 @@ fn output(
         }
     }
     look(id, opts, names, &mut dest, ir);
+    if dest.kind == "elastic_bulk" && opts.is_on("aws_auth") {
+        dest.sign_for_aws(opts.text("aws_region"));
+    }
+    let role = opts.text_of(&["aws_role_arn", "role_arn"]);
+    dest.more
+        .extend(role.map(|role| ("aws_role_arn", toml_quote(&role))));
     let user = opts.text_of(&["http_user", "rdkafka.sasl.username"]);
     if let Some(user) = user {
         dest.username = user;
@@ -1729,9 +1930,9 @@ fn output(
         dest.set_token(&token, id, ir);
     }
     for header in opts.all("header") {
-        let parts = split_two_tokens(&header);
-        dest.headers
-            .extend(parts.map(|(name, value)| (name.to_owned(), value.to_owned())));
+        if let Some((name, value)) = split_two_tokens(&header) {
+            dest.set_header(name, value, id, ir);
+        }
     }
     for (theirs, ours) in [
         ("tls.ca_file", "ca_path"),

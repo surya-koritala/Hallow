@@ -6,6 +6,14 @@ All notable changes to **Hallow** are documented in this file.
 > **Action required if people or programs sign in with a token of your own sign-in service (JWT):** A token needs an end (`exp`) now, and its role has to be one that Hallow knows. One without is refused.
 >
 > **Look at your filters if they compare a number with `==` or `!=`:** `status == "500"`, `status == 500` and `status == 500.0` now mean the same, whether the log has a number or a text. Before, a rule such as `status != "500"` was true for the number 500.
+>
+> **Look at your rules if they use `correlate`:** A session that ends because its time is over, or because Hallow stops, is now a log of its own and goes the way of the others. Before, it was lost.
+>
+> **Look at `tls.proxy_url` of Kafka, syslog, Splunk S2S, NATS, Redis, Postgres and buckets:** It did nothing there before, and now they go through that proxy. Take it out where the way is direct.
+>
+> **If you use `[gitops]`:** The leader now looks for changes every 30 seconds by itself (`poll_interval_ms`, `0` is never), and with `auto_deploy = true` it gives them to the machines. Passwords and tokens stand in Git as `(hidden)`, and the leader puts them back.
+>
+> **If you use the Kubernetes operator:** When all resources of a group are deleted, its settings are taken back from the machines.
 
 ### Security
 - **A filter with many brackets no longer stops Hallow:** 0.31.0 set a limit for expressions, but not for the filters of routes. More than 64 brackets around each other, or 1,000 times `&&` and `||`, are refused now.
@@ -16,6 +24,8 @@ All notable changes to **Hallow** are documented in this file.
 - **The preview cannot read variables of the machine:** `hmac_sha256` in an expression could ask for one.
 - **A collector only follows the next page on the same server.** An answer with an address of another server got the token before.
 - **The test of a connection refuses addresses with spaces or line breaks.**
+- **Clients cannot use up all connections:** They get three quarters of the files that the system lets Hallow open, and one that does not finish its TLS or its headers is closed.
+- **No token in the list of processes:** The Helm chart gives the token of the operator as a variable, and no longer on its command line.
 - **The console opens only the syslog port you ask for:** A source for TCP also opened UDP 5140, and the other way round. Save such a source again to close the port.
 
 ### Fixed (Logs That Were Lost)
@@ -35,6 +45,12 @@ All notable changes to **Hallow** are documented in this file.
 - **Traces:** When a trace is kept, all of it is: a very large span, or very many spans, could take the others with them. A batch larger than the queue is taken when the queue is empty.
 - **A source that is changed keeps its port open:** A sender that connected at that moment was cut off. With `reuse_port = false`, the change failed. This works on Linux 5.6 and later.
 - **Slack and PagerDuty:** A message shows up to 20 logs and says how many more there are. Before, it showed one.
+- **Histograms and summaries reach Prometheus and Datadog:** They come as `NAME_bucket`, `NAME_sum` and `NAME_count`, and quantiles with the label `quantile`. Before, they were left out without a word.
+- **Windows and sessions are sent when Hallow stops,** and a session ends when its time is over.
+- **OTLP as JSON keeps everything:** Exceptions and links of spans, examples of metrics, exponential histograms and summaries were lost, and a `null` made Hallow refuse the request.
+- **Sending stored logs again goes on where it stopped.** Before, a file counted as sent when only a part of it was.
+- **systemd journal:** Texts of more than 4 KB were left out. They are complete now, and the Docker image has `journalctl`, without which it read nothing.
+- **A machine that starts while its leader is away** uses the last settings from that leader. Before, it started with its own file only, and logs could go nowhere.
 
 ### Fixed (Wrong Results)
 - **Traces kept the service of someone else:** When many services send, a span could get the resource of another service. It now has its own, always.
@@ -55,12 +71,46 @@ All notable changes to **Hallow** are documented in this file.
 - **Collectors:** A page without logs made a log of the answer itself, and the number of the page went up each time.
 - **Sending stored logs again (`/-/replay`):** All settings of the destination count, also brokers, TLS and region. Before, some were left out without a word, and so was a folder whose path has `logs` or `traces` in it.
 - **A signal that a destination does not take** is named in a warning at the start.
+- **`suppress`, `window_aggregate` and `correlate` see all logs:** Each CPU core counted for itself, so that "one in a minute" could be sixteen. They also keep what they know when other settings change.
+- **`correlate` no longer writes an old session over another log.**
+- **Lookups find numbers,** and a lookup can use the service of a log.
+- **Names with `@`, `-` or `/`** can be used in expressions, in backticks where they need them.
+- **Reading `key=value`, CSV and XML:** Commas between pairs, more than 64 columns, `>` in a value and elements that are there twice are read.
+- **Empty lists and objects stay in the log,** and `serialize_json` can write `user.id` as an object again with `nested = true`.
+- **`downsample`** keeps counters as counters and does not add up totals.
+- **Prometheus remote write:** Labels are sorted and have only the letters that it allows, so that strict receivers take them.
+- **Datadog metrics of the old API (v1)** had the value 0.
+- **Syslog output** keeps the time, the host and the facility of the log.
+- **NetFlow:** The templates of two devices are no longer mixed up, and fields with a length of their own are read.
+- **Collectors** put the next page of a `POST` into its body, as Wiz needs it, and two collectors no longer share the file with their place.
+- **Search:** `severity=WARN` finds only warnings, and brackets in `body="a[0]"` are text.
+- **`aws_role_arn` works for all AWS destinations:** Kinesis, Firehose, SQS, CloudWatch Logs, OpenSearch and S3. Before, only Kafka used it. Keys of a destination are no longer sent with the session of the machine.
+- **`tls.proxy_url` works for all destinations but UDP,** and `tls.ca_path` also for buckets. What a destination cannot use is named at the start.
+
+### Fixed (Leader and Console)
+- **A second leader takes over everything:** The audit log, alerts, saved searches and the numbers of the last day were gone before. Two leaders can no longer be active at the same moment.
+- **Git:** New files on GitLab can be written, and passwords are not.
+- **Kubernetes operator:** It finds the leader that is active, and deploys nothing again when it restarts.
+- **Kubernetes names:** The API server answers from memory. With `own_node_only = true` under `[lookups.k8s]`, each Hallow asks only for the pods of its node.
+- **OpenTelemetry collectors (OpAMP)** no longer get the settings of Hallow, which they cannot read.
+- **Settings from a leader belong to that leader:** A machine that moves to another one does not start with those of the old one.
+- **Saved searches and alerts of a single machine** are kept over a restart.
+- **Console:** The key for FF1 encryption has a field. Editing GELF and Prometheus sources keeps what was set, sources without a form say so, a renamed connection keeps its token, and the preview of `suppress` is right.
+- **The Grafana dashboard** asked for six numbers that do not exist.
 
 ### Fixed (Moving to Hallow)
+- **Nothing is left out without a word:** What a mover does not take over is named at the end of the new file, for Cribl, Vector and Fluent Bit. A variable in the middle of a value that looks like a secret is no longer written into the file.
+- **Cribl:** A route whose filter cannot be translated no longer keeps the logs from the routes after it. `Boolean(x)`, `!x` and `x && y` ask what JavaScript asks, and the same words in a text stay a text. Keys, roles, tokens, headers, certificates, several hosts and the disk queue are moved. Several groups are refused, because each has its own routes, and packs are named.
+- **Vector:** OTLP over gRPC stays gRPC. AWS keys and roles, sizes of batches, times and programs in `.vrl` files are moved. Lists such as `[r'a', r'b']`, `is_json`, `now()` and `.level ?? "info"` mean what they mean in Vector.
+- **Fluent Bit:** Buffers on the disk and `Retry_Limit no_limits` become a disk queue. `Logical_Op and` with `Exclude` leaves out only what fits all rules. `Match_Regex` works for files, `env` in YAML is read, and `AWS_Auth` and `AWS_Role_ARN` are moved.
 - **Cribl:** A mask works on the fields that it names. Before, it turned on the rules for all personal data in all logs. `__e.name.length` is read.
 - **Vector:** `is_null` is also true for a field that is null, and `.severity == "crit"` means the severity that syslog logs have in Hallow.
 - **OpenTelemetry Collector:** Every `IsMatch` of a condition is moved, not only the first. A `sampling_percentage` of 0 sends no logs, and not all of them.
 - **Fluent Bit:** `Rename` and `Copy` leave a field that is there as it is. Only `Hard_rename` and `Hard_copy` replace it.
+
+### Changed (Documentation)
+- The README and the docs no longer name an Iceberg catalog and CSV or CEF files, which no setting could turn on. They say which of our libraries have `unsafe` code, and the commands for `.deb` and `.rpm` install the newest version.
+- The Linux release is tested with the same options that it is built with, and all parsers get random data once a week.
 
 ### Fixed (Windows)
 - **The Windows service starts:** Hallow did not answer Windows as a service has to, so `install-service.ps1` failed. It writes its log to `C:\ProgramData\Hallow\logs\hallow.log`, and keeps its files in `C:\ProgramData\Hallow`. A folder `C:\var\lib\hallow` of an older version stays in use.
@@ -848,7 +898,7 @@ All notable changes to **Hallow** are documented in this file.
 ## [0.9.0] - 2026-12-24
 ### Added
 - **19 Pure-Rust Enterprise Destinations:** Splunk HEC & S2S v3, Datadog Logs & Series, Elasticsearch/OpenSearch `_bulk`, Grafana Loki, ClickHouse `JSONEachRow`, Prometheus Remote Write, Kafka/Redpanda (`Produce v3` Zstd/Gzip `RecordBatch v2` + SASL PLAIN), Syslog RFC 5424/6587, Snowflake, BigQuery, Microsoft Sentinel, CrowdStrike LogScale, Google SecOps, Slack, PagerDuty, Custom Webhooks, OTLP HTTP.
-- **Multi-Cloud Cold Lakes, DLQ & Replay:** S3 / GCS / Azure Blob lakes (Parquet, NDJSON, CSV, CEF, LEEF, Iceberg REST Catalog), isolated fan-out/weighted/failover pools, Dead-Letter Queues (`POST /-/dlq/replay`), and multi-GB/s cold-to-hot `hallow replay` / `POST /-/replay`.
+- **Multi-Cloud Cold Lakes, DLQ & Replay:** S3 / GCS / Azure Blob lakes (Parquet, NDJSON), isolated fan-out/weighted/failover pools, Dead-Letter Queues (`POST /-/dlq/replay`), and multi-GB/s cold-to-hot `hallow replay` / `POST /-/replay`.
 
 ## [0.8.0] - 2026-12-23
 ### Added

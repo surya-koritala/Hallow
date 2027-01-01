@@ -141,7 +141,14 @@ pub fn migrate_files(
     }
 
     let toml = ir.render_toml();
-    let (toml, used, missing) = fill_in_variables(&toml, |name| std::env::var(name).ok());
+    let mut secrets = BTreeSet::new();
+    let (toml, used, missing) = fill_in_variables(&toml, |name| {
+        if is_secret(name) {
+            secrets.insert(name.to_owned());
+            return None;
+        }
+        std::env::var(name).ok()
+    });
     let mut toml = toml.replace(looks::PLACE, "${");
     HallowConfig::from_toml_str(&toml).map_err(|err| {
         if missing.is_empty() {
@@ -160,6 +167,12 @@ pub fn migrate_files(
         ));
     }
     for name in missing {
+        if secrets.contains(&name) {
+            ir.warnings.push(format!(
+                "{name} is only a part of a value and may be a secret, so it is not written down; put it in by hand"
+            ));
+            continue;
+        }
         ir.warnings.push(format!(
             "{name} is only a part of a value, and Hallow reads variables only as a whole value (env://{name}); put it in by hand"
         ));
@@ -184,8 +197,12 @@ pub fn read_files(
     paths: &[PathBuf],
 ) -> Result<Vec<(PathBuf, String)>, String> {
     fn walk(path: &Path, depth: usize, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-        if !path.is_dir() || depth > 6 {
+        if !path.is_dir() {
             out.push(path.to_owned());
+            return Ok(());
+        }
+        // (a link can lead back to where it is)
+        if depth > 16 {
             return Ok(());
         }
         let entries = std::fs::read_dir(path)?;
@@ -223,6 +240,10 @@ pub fn read_files(
     }
     if source == MigrateSource::FluentBit {
         files = fluent_bit::with_named_files(files);
+    }
+    if source == MigrateSource::Vector {
+        let programs = vector::programs(&files);
+        files.extend(programs);
     }
     Ok(files)
 }
@@ -487,8 +508,34 @@ impl MigratedDest {
         assign_secret(raw, &mut self.token, &mut self.token_env, id, ir);
     }
 
+    /// A header of each request. A token in it has a setting of its own, which can be a variable.
+    fn set_header(&mut self, name: &str, value: &str, id: &str, ir: &mut MigratedConfig) {
+        let takes_token = matches!(
+            self.kind,
+            "webhook" | "elastic_bulk" | "loki" | "otlp_http" | "otlp_grpc" | "prom_remote_write"
+        );
+        let has_none = [&self.token, &self.token_env, &self.username]
+            .iter()
+            .all(|text| text.is_empty());
+        let token = value.trim().strip_prefix("Bearer ");
+        match token.filter(|_| takes_token && has_none) {
+            Some(token) if name.eq_ignore_ascii_case("authorization") => {
+                self.set_token(token, id, ir);
+            }
+            _ => self.headers.push((name.to_owned(), value.to_owned())),
+        }
+    }
+
     fn set_password(&mut self, raw: &str, id: &str, ir: &mut MigratedConfig) {
         assign_secret(raw, &mut self.password, &mut self.password_env, id, ir);
+    }
+
+    /// Its requests are signed with AWS keys. Only the kind `opensearch` does that.
+    fn sign_for_aws(&mut self, region: Option<String>) {
+        self.kind = "opensearch";
+        self.more.push(("auth_mode", toml_quote("aws_sigv4")));
+        let region = region.map(|name| ("region", toml_quote(&name)));
+        self.more.extend(region);
     }
 
     /// Logs wait on the disk when the destination is slow or away.
@@ -504,6 +551,8 @@ struct MigratedConfig {
     source: MigrateSource,
     /// The names of the files, without their folders.
     files_read: Vec<String>,
+    /// Programs of Vector that stand in files of their own.
+    programs: Vec<(PathBuf, String)>,
     grpc_addr: Option<String>,
     http_addr: Option<String>,
     ingress_notes: Vec<String>,
@@ -553,6 +602,7 @@ impl MigratedConfig {
         Self {
             source,
             files_read: Vec::new(),
+            programs: Vec::new(),
             grpc_addr: None,
             http_addr: None,
             ingress_notes: Vec::new(),
@@ -588,9 +638,25 @@ impl MigratedConfig {
         }
     }
 
+    /// What is in the file with a program that a step names.
+    fn program(&self, path: &str) -> Option<String> {
+        let name = Path::new(path).file_name()?;
+        let mut all = self.programs.iter();
+        let found = all.find(|(known, _)| known.file_name() == Some(name))?;
+        Some(found.1.clone())
+    }
+
     /// One tree with the settings of all files.
     fn read(&mut self, files: &[(PathBuf, String)]) -> Result<Val, String> {
         let mut all = Val::Map(Vec::new());
+        let files: Vec<&(PathBuf, String)> = match self.source {
+            MigrateSource::Cribl => cribl::own_files(files, self)?,
+            _ => files.iter().collect(),
+        };
+        let (programs, files): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|(path, _)| path.extension().is_some_and(|kind| kind == "vrl"));
+        self.programs = programs.into_iter().cloned().collect();
         for (path, text) in files.iter().filter(|(_, text)| !text.trim().is_empty()) {
             let val = Val::of_file(path, text).map_err(|err| {
                 if path.as_os_str().is_empty() {
@@ -607,8 +673,12 @@ impl MigratedConfig {
             };
             // (a file with nothing but a list or a text is not one with settings)
             if val.as_map().is_some() || files.len() == 1 {
+                let is_change = self.source == MigrateSource::Cribl
+                    && path.components().any(|part| part.as_os_str() == "local");
                 all = if files.len() == 1 {
                     val
+                } else if is_change {
+                    all.changed_by(val)
                 } else {
                     all.merged(val)
                 };
@@ -654,12 +724,15 @@ impl MigratedConfig {
             let default = default
                 .strip_prefix(":-")
                 .or_else(|| default.strip_prefix('-'));
-            if let Some(default) = default {
+            let is_whole = out.is_empty() && after.is_empty() && !name.is_empty();
+            let is_set = || std::env::var_os(name).is_some();
+            if let Some(default) = default.filter(|text| !is_whole || !text.is_empty() && !is_set())
+            {
                 out.push_str(default);
                 self.warnings.push(format!(
-                    "'${{{inner}}}': Hallow has no defaults for variables, so '{default}' stands there now"
+                    "'${{{inner}}}': Hallow has no defaults for variables, so '{default}' stands there now; write env://{name} to use the variable"
                 ));
-            } else if out.is_empty() && after.is_empty() && !name.is_empty() {
+            } else if is_whole {
                 return Some(format!("env://{name}"));
             } else {
                 let _ = write!(out, "${{{inner}}}");
@@ -1324,11 +1397,11 @@ fn render_step(out: &mut String, step: &MigratedStep) {
         }
         MigratedStep::SerializeJson { target_field } => {
             if target_field.is_empty() {
-                out.push_str("{ type = \"serialize_json\" }");
+                out.push_str("{ type = \"serialize_json\", nested = true }");
             } else {
                 let _ = write!(
                     out,
-                    "{{ type = \"serialize_json\", target_field = {} }}",
+                    "{{ type = \"serialize_json\", target_field = {}, nested = true }}",
                     toml_quote(target_field)
                 );
             }
@@ -1413,7 +1486,7 @@ fn unique_name(taken: &mut BTreeSet<String>, raw: &str, fallback: &str) -> Strin
 /// `env://NAME` as a whole value. Returns also the names of those, and of the ones that are not set.
 fn fill_in_variables(
     toml: &str,
-    value_of: impl Fn(&str) -> Option<String>,
+    mut value_of: impl FnMut(&str) -> Option<String>,
 ) -> (String, BTreeSet<String>, BTreeSet<String>) {
     let (mut used, mut missing) = (BTreeSet::new(), BTreeSet::new());
     let mut out = String::with_capacity(toml.len());
@@ -1451,6 +1524,38 @@ fn fill_in_variables(
     }
     out.push_str(rest);
     (out, used, missing)
+}
+
+/// The bytes in `5GB`, `500M` or `1024`.
+fn bytes_in(size: &str) -> Option<u64> {
+    let size = size.trim().to_ascii_uppercase();
+    let end = size.find(|c: char| !c.is_ascii_digit());
+    let (number, unit) = size.split_at(end.unwrap_or(size.len()));
+    let shift = match unit.trim().trim_end_matches('B').trim_end_matches('I') {
+        "" => 0,
+        "K" => 10,
+        "M" => 20,
+        "G" => 30,
+        "T" => 40,
+        _ => return None,
+    };
+    number.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// Whether a variable with this name may have something that should not stand in a file.
+fn is_secret(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASS",
+        "PWD",
+        "KEY",
+        "CREDENTIAL",
+        "AUTH",
+    ]
+    .iter()
+    .any(|word| name.contains(word))
 }
 
 fn split_csv_values(raw: &str) -> Vec<String> {

@@ -12,7 +12,9 @@ use crate::config::{HallowConfig, LogLevel};
 use crate::destinations::fields::{LogFields, RECORD_ATTRIBUTES, for_each_attribute, value_text};
 use crate::destinations::severity_num_to_text;
 use crate::destinations::shape::time_in;
-use crate::expr::{CompiledExpr, number_in, resolve_json_raw, unwind_json_array};
+use crate::expr::{
+    CompiledExpr, end_of_quoted_name, number_in, resolve_json_raw, unwind_json_array,
+};
 use crate::log_types::{LogShapeCache, LogTypeRegistry};
 use crate::logs::mix64;
 use crate::lookup::LookupRegistry;
@@ -24,7 +26,7 @@ use crate::sources::cloud_streams::decode_base64;
 use crate::sources::records::{SEVERITIES, TEXTS};
 use crate::sources::{severity_named, severity_of_level, source_of};
 use crate::stateful::{
-    CorrelateSpec, CorrelatedSession, DEFAULT_MAX_GROUPS, DEFAULT_MAX_SAMPLES_PER_GROUP,
+    AfterStep, CorrelateSpec, DEFAULT_MAX_GROUPS, DEFAULT_MAX_SAMPLES_PER_GROUP, Ending,
     SessionCorrelator, WindowAggregateSpec, WindowAggregator,
 };
 use crate::tape::{
@@ -44,8 +46,8 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const WIRE_VARINT: u8 = 0;
 const WIRE_I64: u8 = 1;
@@ -243,9 +245,12 @@ pub enum TransformStep {
     /// UTF-8-safe truncate a string field (or `body`/`_raw`) to `max_bytes`.
     Truncate { field: String, max_bytes: usize },
     /// Serialize all active event fields as compact JSON into `target_field` (or `body` if empty).
+    /// With `nested`, the field `user.id` is written as `{"user":{"id":1}}`.
     SerializeJson {
         #[serde(default)]
         target_field: String,
+        #[serde(default)]
+        nested: bool,
     },
     /// Serialize all active event fields as `logfmt` `k=v` into `target_field` (or `body` if empty).
     SerializeKv {
@@ -359,7 +364,9 @@ pub enum TransformStep {
         #[serde(default = "default_window_max_samples")]
         max_samples_per_group: usize,
     },
-    /// Bounded multi-event session correlation with `LRU` eviction and optional end marker.
+    /// Bounded multi-event session correlation with `LRU` eviction and optional end marker. The log
+    /// that ends a session gets what the others had. A session that gets nothing for `window_ms`, or
+    /// has to make room, becomes a log of its own, which goes on after this step.
     Correlate {
         key_field: String,
         #[serde(default = "default_correlate_window_ms")]
@@ -733,11 +740,18 @@ fn tokenize_expr(input: &str) -> Result<(Vec<Token>, Vec<usize>), PipelineError>
             }
             _ if is_ident_start(b) => {
                 let start = i;
-                i += 1;
                 while i < bytes.len() && is_ident_cont(bytes[i]) {
-                    i += 1;
+                    i = match bytes[i] {
+                        b'`' => end_of_quoted_name(bytes, i).ok_or_else(|| {
+                            PipelineError::InvalidExpr {
+                                expr: input.to_owned(),
+                                message: "unterminated name".to_owned(),
+                            }
+                        })?,
+                        _ => i + 1,
+                    };
                 }
-                out.push(Token::Ident(input[start..i].to_owned()));
+                out.push(Token::Ident(input[start..i].replace('`', "")));
             }
             b',' | b'+' | b'*' | b'/' | b'%' | b'[' | b']' => {
                 out.push(Token::Other(b));
@@ -760,11 +774,11 @@ pub(crate) fn is_condition(text: &str) -> bool {
 }
 
 const fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'@'
+    b.is_ascii_alphabetic() || matches!(b, b'_' | b'@' | b'`')
 }
 
 const fn is_ident_cont(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'@')
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'@' | b'`')
 }
 
 /// How many `&&` and `||` a condition may have. A chain is as deep as it is long, and the stack has to
@@ -1805,6 +1819,7 @@ enum CompiledOp {
     },
     SerializeJson {
         target_field: Vec<u8>,
+        nested: bool,
     },
     SerializeKv {
         target_field: Vec<u8>,
@@ -1920,6 +1935,9 @@ pub struct PipelineEngine {
     /// What finding the type of a log does, when it is on.
     uses_for_types: Uses,
     metrics: PipelineMetrics,
+    memory: Arc<StepMemory>,
+    /// Where its steps with a memory are from.
+    made_from: Option<PipelinesConfig>,
     /// Makes fields of the text of logs of known types, before the routes.
     log_types: Option<Arc<LogTypeRegistry>>,
 }
@@ -2144,12 +2162,18 @@ impl Uses {
 
 impl PipelineEngine {
     /// Compiles `[pipelines]` and `[log_types]`. The log types of `before` stay, with their
-    /// counts, when their settings are the same.
+    /// counts, when their settings are the same. So does what its steps remember.
     ///
     /// # Errors
     /// Returns what is wrong, and in which of the two parts.
     pub fn for_config(cfg: &HallowConfig, before: Option<&Self>) -> Result<Self, String> {
-        let engine = Self::compile(&cfg.pipelines).map_err(|e| format!("pipelines: {e}"))?;
+        let mut engine = Self::compile(&cfg.pipelines).map_err(|e| format!("pipelines: {e}"))?;
+        if let Some(before) = before
+            && engine.made_from.is_some()
+            && engine.made_from == before.made_from
+        {
+            engine.memory = Arc::clone(&before.memory);
+        }
         let same = before
             .and_then(|before| before.log_types.as_ref())
             .filter(|types| types.is_made_from(&cfg.log_types));
@@ -2274,6 +2298,8 @@ impl PipelineEngine {
             });
         }
         engine.uses = Uses::of(&engine);
+        engine.memory = Arc::new(StepMemory::of(&engine));
+        engine.made_from = cfg.keeps_state().then(|| cfg.clone());
         Ok(engine)
     }
 
@@ -2446,8 +2472,12 @@ impl PipelineEngine {
                 field: field.as_bytes().to_vec(),
                 max_bytes: *max_bytes,
             }),
-            TransformStep::SerializeJson { target_field } => Ok(CompiledOp::SerializeJson {
+            TransformStep::SerializeJson {
+                target_field,
+                nested,
+            } => Ok(CompiledOp::SerializeJson {
                 target_field: target_field.as_bytes().to_vec(),
+                nested: *nested,
             }),
             TransformStep::SerializeKv { target_field } => Ok(CompiledOp::SerializeKv {
                 target_field: target_field.as_bytes().to_vec(),
@@ -2881,6 +2911,47 @@ impl PipelineEngine {
         output_idx
     }
 
+    /// Puts the sessions of `correlate` that end without a last log on the tape, each as a log of its
+    /// own, and runs the steps and routes after it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn end_sessions(
+        &self,
+        tape: &mut EventTape,
+        state: &mut PipelineVmState,
+        pii: Option<&PiiFirewall>,
+        lookups: Option<&LookupRegistry>,
+        now_ms: u64,
+        ending: Ending,
+    ) {
+        for slot in 0..self.correlate_specs.len() {
+            let ended = lock(&state.memory.correlators[slot]).end(ending, now_ms);
+            for (after, session) in ended {
+                let service = session.services.first().map_or("", String::as_str);
+                let event_idx = tape.push_event(
+                    EventKind::Log,
+                    session.last_ts_ns,
+                    session.max_severity,
+                    service.as_bytes(),
+                    session.to_json().as_bytes(),
+                );
+                SessionCorrelator::write_session_to_tape(&session, tape, event_idx);
+                let start = Place {
+                    event_idx,
+                    route_idx: after.route_idx,
+                    op_idx: after.op_idx,
+                    is_copy: after.is_copy,
+                    body_text: BodyText::Read,
+                };
+                let max_len = tape.bytes().len() + MAX_UNWOUND_BYTES;
+                self.run_routes(tape, start, state, pii, lookups, now_ms);
+                if !state.unwound.is_empty() {
+                    self.run_unwound(tape, event_idx, max_len, state, pii, lookups, now_ms);
+                    state.unwound.clear();
+                }
+            }
+        }
+    }
+
     /// Runs the routes that match an event, from `at` on, and gives the output of the last one.
     fn run_routes(
         &self,
@@ -3016,18 +3087,8 @@ impl PipelineEngine {
                     delimiter,
                 } => {
                     if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
-                        let mut hdr_refs: [&str; 64] = [""; 64];
-                        let hlen = headers.len().min(hdr_refs.len());
-                        for (dst, src) in hdr_refs[..hlen].iter_mut().zip(headers.iter()) {
-                            *dst = src.as_str();
-                        }
-                        let read = parse_csv_into(
-                            tape,
-                            event_idx,
-                            &state.scratch_a,
-                            &hdr_refs[..hlen],
-                            *delimiter,
-                        ) > 0;
+                        let text = &state.scratch_a;
+                        let read = parse_csv_into(tape, event_idx, text, headers, *delimiter) > 0;
                         body_text.note_by_position(source, &state.scratch_a, read);
                     }
                 }
@@ -3182,12 +3243,19 @@ impl PipelineEngine {
                         let _ = tape.truncate_field(event_idx, field, *max_bytes);
                     }
                 }
-                CompiledOp::SerializeJson { target_field } => {
+                CompiledOp::SerializeJson {
+                    target_field,
+                    nested,
+                } => {
                     if body_text.is_kept() && is_body_alias(target_field) {
                         continue;
                     }
                     state.scratch_a.clear();
-                    tape.serialize_json_into(event_idx, &mut state.scratch_a);
+                    if *nested {
+                        tape.serialize_nested_json_into(event_idx, &mut state.scratch_a);
+                    } else {
+                        tape.serialize_json_into(event_idx, &mut state.scratch_a);
+                    }
                     set_event_or_field_str(tape, event_idx, target_field, &state.scratch_a);
                 }
                 CompiledOp::SerializeKv { target_field } => {
@@ -3234,7 +3302,8 @@ impl PipelineEngine {
                     window_ms,
                 } => {
                     if copy_source_bytes(tape, event_idx, key_field, &mut state.scratch_a)
-                        && state.suppressors[*slot].should_suppress(
+                        && lock(&state.memory.suppressors[*slot]).should_suppress(
+                            route_idx,
                             &state.scratch_a,
                             now_ms,
                             *window_ms,
@@ -3314,7 +3383,7 @@ impl PipelineEngine {
                     value_field,
                     group_by,
                 } => {
-                    let is_count = state.metric_aggs[*slot].spec.kind == LogMetricKind::Counter;
+                    let is_count = self.metric_specs[*slot].kind == LogMetricKind::Counter;
                     let val = if value_field.is_empty() || is_count {
                         Some(1.0)
                     } else {
@@ -3325,7 +3394,7 @@ impl PipelineEngine {
                         continue;
                     };
                     let mut mask = GroupMask::of(tape, event_idx, pii, &mut state.pii_cache);
-                    state.metric_aggs[*slot].record(
+                    lock(&state.memory.metric_aggs[*slot]).record(
                         tape,
                         event_idx,
                         group_by,
@@ -3392,7 +3461,7 @@ impl PipelineEngine {
                 }
                 CompiledOp::WindowAggregate { slot } => {
                     let mut mask = GroupMask::of(tape, event_idx, pii, &mut state.pii_cache);
-                    state.window_aggs[*slot].record_masked(
+                    lock(&state.memory.window_aggs[*slot]).record_masked(
                         tape,
                         event_idx,
                         now_ms,
@@ -3401,9 +3470,14 @@ impl PipelineEngine {
                     state.tally.metric_points += 1;
                 }
                 CompiledOp::Correlate { slot } => {
-                    if let Some(session) =
-                        state.correlators[*slot].ingest_event(tape, event_idx, now_ms)
-                    {
+                    let after = AfterStep {
+                        route_idx,
+                        op_idx,
+                        is_copy,
+                    };
+                    let session = lock(&state.memory.correlators[*slot])
+                        .ingest_at(tape, event_idx, now_ms, after);
+                    if let Some(session) = session {
                         SessionCorrelator::write_session_to_tape(&session, tape, event_idx);
                     }
                 }
@@ -3529,6 +3603,38 @@ struct PipelineTally {
     metric_points: u64,
 }
 
+/// What `suppress`, `correlate` and the steps that make metrics remember. All cores share it, as each
+/// of them gets only a part of the logs.
+#[derive(Debug, Default)]
+struct StepMemory {
+    suppressors: Vec<Mutex<SuppressTable>>,
+    metric_aggs: Vec<Mutex<LogMetricAggregator>>,
+    window_aggs: Vec<Mutex<WindowAggregator>>,
+    correlators: Vec<Mutex<SessionCorrelator>>,
+}
+
+impl StepMemory {
+    fn of(engine: &PipelineEngine) -> Self {
+        fn each<S: Clone, T>(specs: &[S], new: impl Fn(S) -> T) -> Vec<Mutex<T>> {
+            let specs = specs.iter().cloned();
+            specs.map(|spec| Mutex::new(new(spec))).collect()
+        }
+        let now_ns = crate::sources::unix_now_ns();
+        Self {
+            suppressors: each(&engine.suppress_caps, SuppressTable::new),
+            metric_aggs: each(&engine.metric_specs, |spec| {
+                LogMetricAggregator::new(spec, now_ns)
+            }),
+            window_aggs: each(&engine.window_specs, WindowAggregator::new),
+            correlators: each(&engine.correlate_specs, SessionCorrelator::new),
+        }
+    }
+}
+
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Reusable per-shard VM state eliminating all steady-state heap allocations.
 pub struct PipelineVmState {
     pii_cache: Option<PiiCache>,
@@ -3540,10 +3646,7 @@ pub struct PipelineVmState {
     regex_captures: Vec<Captures>,
     scratch_a: Vec<u8>,
     scratch_b: Vec<u8>,
-    suppressors: Vec<SuppressTable>,
-    metric_aggs: Vec<LogMetricAggregator>,
-    window_aggs: Vec<WindowAggregator>,
-    correlators: Vec<SessionCorrelator>,
+    memory: Arc<StepMemory>,
     /// The events that `unwind` made of the current one.
     unwound: Vec<Place>,
 }
@@ -3553,10 +3656,6 @@ impl fmt::Debug for PipelineVmState {
         f.debug_struct("PipelineVmState")
             .field("has_pii_cache", &self.pii_cache.is_some())
             .field("regex_caches", &self.regex_caches.len())
-            .field("suppressors", &self.suppressors.len())
-            .field("metric_aggs", &self.metric_aggs.len())
-            .field("window_aggs", &self.window_aggs.len())
-            .field("correlators", &self.correlators.len())
             .finish_non_exhaustive()
     }
 }
@@ -3570,29 +3669,6 @@ impl PipelineVmState {
             .iter()
             .map(|&idx| engine.regexes[idx].create_captures())
             .collect();
-        let suppressors = engine
-            .suppress_caps
-            .iter()
-            .map(|&cap| SuppressTable::new(cap))
-            .collect();
-        let now_ns = crate::sources::unix_now_ns();
-        let metric_aggs = engine
-            .metric_specs
-            .iter()
-            .map(|spec| LogMetricAggregator::new(spec.clone(), now_ns))
-            .collect();
-        let window_aggs = engine
-            .window_specs
-            .iter()
-            .cloned()
-            .map(WindowAggregator::new)
-            .collect();
-        let correlators = engine
-            .correlate_specs
-            .iter()
-            .cloned()
-            .map(SessionCorrelator::new)
-            .collect();
         Self {
             pii_cache: pii.map(PiiFirewall::new_cache),
             log_shapes: LogShapeCache::default(),
@@ -3602,10 +3678,7 @@ impl PipelineVmState {
             regex_captures,
             scratch_a: Vec::with_capacity(4096),
             scratch_b: Vec::with_capacity(1024),
-            suppressors,
-            metric_aggs,
-            window_aggs,
-            correlators,
+            memory: Arc::clone(&engine.memory),
             unwound: Vec::new(),
         }
     }
@@ -3622,13 +3695,18 @@ impl PipelineVmState {
         &mut self.log_shapes
     }
 
-    /// Flush all accumulated log-derived metrics and completed tumbling windows across this shard
+    /// Whether the steps remember the same as those of `other`.
+    pub(crate) fn has_memory_of(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.memory, &other.memory)
+    }
+
+    /// Flush all accumulated log-derived metrics and completed tumbling windows of all shards
     /// into an OTLP `ExportMetricsServiceRequest` protobuf wire payload (returns `None` when empty).
     pub fn flush_metrics_otlp(&mut self, now_unix_ns: u64) -> Option<Vec<u8>> {
         let mut req = Vec::new();
         let mut metric_entries = Vec::new();
-        for agg in &mut self.metric_aggs {
-            agg.encode_metric_into(now_unix_ns, &mut metric_entries);
+        for agg in &self.memory.metric_aggs {
+            lock(agg).encode_metric_into(now_unix_ns, &mut metric_entries);
         }
         if !metric_entries.is_empty() {
             let mut scope = Vec::new();
@@ -3650,8 +3728,8 @@ impl PipelineVmState {
 
         let now_ms = now_unix_ns / 1_000_000;
         let mut ready_summaries = Vec::new();
-        for wagg in &mut self.window_aggs {
-            ready_summaries.extend(wagg.flush_ready(now_ms));
+        for wagg in &self.memory.window_aggs {
+            ready_summaries.extend(lock(wagg).flush_ready(now_ms));
         }
         if let Some(win_req) = WindowAggregator::summaries_to_otlp_metrics(&ready_summaries) {
             req.extend_from_slice(&win_req);
@@ -3663,19 +3741,10 @@ impl PipelineVmState {
     /// Force-flush all open tumbling windows (e.g. during graceful drain or preview).
     pub fn flush_all_windows_otlp(&mut self) -> Option<Vec<u8>> {
         let mut all = Vec::new();
-        for wagg in &mut self.window_aggs {
-            all.extend(wagg.flush_all());
+        for wagg in &self.memory.window_aggs {
+            all.extend(lock(wagg).flush_all());
         }
         WindowAggregator::summaries_to_otlp_metrics(&all)
-    }
-
-    /// Evict and return all correlated sessions whose inactivity window elapsed at `now_ms`.
-    pub fn flush_expired_correlations(&mut self, now_ms: u64) -> Vec<CorrelatedSession> {
-        let mut out = Vec::new();
-        for corr in &mut self.correlators {
-            out.extend(corr.flush_expired(now_ms));
-        }
-        out
     }
 }
 
@@ -3683,6 +3752,7 @@ impl PipelineVmState {
 // 5. Bounded Suppression Window & Metrics-from-Logs Aggregator
 // ============================================================================
 
+#[derive(Debug)]
 struct SuppressTable {
     cap: usize,
     entries: HashMap<u64, u64>,
@@ -3696,8 +3766,15 @@ impl SuppressTable {
         }
     }
 
-    fn should_suppress(&mut self, key: &[u8], now_ms: u64, window_ms: u64) -> bool {
-        let hash = fnv1a_64(key);
+    /// A log can go through the same step in more than one route.
+    fn should_suppress(
+        &mut self,
+        route_idx: usize,
+        key: &[u8],
+        now_ms: u64,
+        window_ms: u64,
+    ) -> bool {
+        let hash = fnv1a_64(key) ^ mix64(route_idx as u64);
         if let Some(&last_ms) = self.entries.get(&hash)
             && now_ms.saturating_sub(last_ms) < window_ms
         {
@@ -3757,6 +3834,7 @@ impl LogMetricPoint {
     }
 }
 
+#[derive(Debug)]
 struct LogMetricAggregator {
     spec: MetricSpec,
     window_start_ns: u64,
@@ -5088,9 +5166,14 @@ mod tests {
         tape.set_str(e3, b"sid", b"s-2");
         let _ = engine.execute_event(&mut tape, e3, &mut state, None, None, 3_000);
         assert!(state.flush_all_windows_otlp().is_some());
-        let expired = state.flush_expired_correlations(10_000);
-        assert_eq!(expired.len(), 1);
-        assert_eq!(expired[0].key, "s-2");
+        let mut tape = EventTape::default();
+        engine.end_sessions(&mut tape, &mut state, None, None, 7_999, Ending::Expired);
+        assert!(tape.is_empty());
+        engine.end_sessions(&mut tape, &mut state, None, None, 8_000, Ending::Expired);
+        assert_eq!(tape.len(), 1);
+        assert_eq!(tape.get_str(0, b"correlation.key"), Some(&b"s-2"[..]));
+        assert_eq!(tape.slice(tape.event(0).unwrap().service), b"api");
+        assert_eq!(tape.event(0).unwrap().outputs, 1);
 
         // Compile-time validation errors for new M14 steps
         for bad_step in [
@@ -5178,12 +5261,31 @@ mod tests {
             engine.execute_event(&mut tape, at, &mut state, None, None, 100);
         }
         // (the number 200 and the text "200" have the same label)
-        let counts: Vec<usize> = state
-            .metric_aggs
-            .iter()
-            .map(|agg| agg.series.len())
-            .collect();
+        let aggs = state.memory.metric_aggs.iter();
+        let counts: Vec<usize> = aggs.map(|agg| lock(agg).series.len()).collect();
         assert_eq!(counts, [7]);
+    }
+
+    #[test]
+    fn parsers_lose_nothing_of_a_line() {
+        let fields = |steps: &str, body: &str| {
+            let log = log_after(steps, body);
+            log[log.rfind(" {").unwrap() + 1..].to_owned()
+        };
+        assert_eq!(
+            fields(r#"{type="parse_kv"}"#, "a=1, b=x; c=y,z d=\"q,\" e=,"),
+            r#"{"a":1,"b":"x","c":"y,z","d":"q,","e":""}"#
+        );
+        let names: Vec<String> = (0..70).map(|n| format!("\"n{n}\"")).collect();
+        let values: Vec<String> = (0..70).map(|n| format!("v{n}")).collect();
+        let step = format!("{{type='parse_csv',headers=[{}]}}", names.join(","));
+        let csv = fields(&step, &values.join(","));
+        assert!(csv.ends_with(r#","n68":"v68","n69":"v69"}"#), "{csv}");
+        let xml = r#"<log><user role="a>b">ann</user><user role='c'>bob</user><ip/><user>cleo</user></log>"#;
+        assert_eq!(
+            fields(r#"{type="parse_xml"}"#, xml),
+            r#"{"log.user.@role":"a>b","log.user":"ann","log.user.@role.1":"c","log.user.1":"bob","log.user.2":"cleo"}"#
+        );
     }
 
     #[test]
@@ -5264,8 +5366,8 @@ mod tests {
              {type='aggregate_metric',metric_name='logs',kind='counter',value_field='n'}]}]",
         )
         .unwrap();
-        let engine = PipelineEngine::compile(&cfg).unwrap();
         let before = crate::sources::unix_now_ns();
+        let engine = PipelineEngine::compile(&cfg).unwrap();
         let mut state = PipelineVmState::new(&engine, None);
         for n in [
             "10", "\"2.5\"", "null", "\"NaN\"", "\"inf\"", "\"many\"", "true",
@@ -5276,7 +5378,7 @@ mod tests {
             engine.execute_event(&mut tape, at, &mut state, None, None, 100);
         }
         let of = |slot: usize| {
-            let agg = &state.metric_aggs[slot];
+            let agg = lock(&state.memory.metric_aggs[slot]);
             assert!(agg.window_start_ns >= before);
             let point = agg.series.values().next().unwrap();
             (point.count, point.sum)
@@ -5571,13 +5673,16 @@ mod tests {
             );
             run_steps(&steps, body.as_bytes()) == b"yes"
         };
-        let log = r#"{"path":"/a/app.js","host":"WEB","ip":"10.1.2.3","ms":40}"#;
+        let log = r#"{"path":"/a/app.js","host":"WEB","ip":"10.1.2.3","ms":40,"@type":"web","x-id":"7","app/name":"shop","app":{"k8s/name":"cart"}}"#;
         for expr in [
             r#"ends_with(path, ".js")"#,
             r#"lower(host) == "web""#,
             r#"host == "WEB" && (cidr_match(ip, "10.0.0.0/8") || ms > 90)"#,
             r#"!(ends_with(path, ".css")) && ms * 2 >= 80"#,
             r#"path contains "app" && !is_empty(host) && ms - 1 < 40"#,
+            r#"@type == "web" && x-id == "7" && `x-id` == "7""#,
+            r#"`app/name` == "shop" && lower(`app/name`) == "shop""#,
+            r#"app.`k8s/name` == "cart""#,
         ] {
             assert!(holds(expr, log), "{expr}");
             assert!(!holds(&format!("!({expr})"), log), "{expr}");
@@ -5589,6 +5694,7 @@ mod tests {
             "ms + 1",
             "ends_with(path",
             "path, host",
+            "`path == 1",
             r#"host == "WEB" ends_with(path, ".js")"#,
         ] {
             assert!(!is_condition(bad), "{bad}");
@@ -5956,6 +6062,40 @@ mod tests {
         many.extend(vec![route("true", "as it is", "copy = true"); 9]);
         let out = run_routes(&(many.concat() + PIPELINES + unwind), list.as_bytes());
         assert_eq!(out.lines().count(), MAX_UNWOUND_EVENTS + 1);
+    }
+
+    #[test]
+    fn json_can_be_written_as_it_was_read() {
+        let steps = r#"{type="parse_json"},{type="drop_fields",fields=["secret"]},{type="serialize_json",nested=true}"#;
+        for (body, want) in [
+            (
+                r#"{"a":{"b":{"c":1,"d":[]},"e":"x"},"secret":"s","l":[{"id":1},{"id":2,"t":["p","q"]}],"o":{}}"#,
+                r#"{"a":{"b":{"c":1,"d":[]},"e":"x"},"l":[{"id":1},{"id":2,"t":["p","q"]}],"o":{}}"#,
+            ),
+            (r#"{"0":true,"1":null}"#, r#"{"0":true,"1":null}"#),
+            (
+                r#"{"a":1,"a.b":2,".c":3,"d.":4}"#,
+                r#"{"a":1,"a.b":2,".c":3,"d.":4}"#,
+            ),
+            ("{}", "{}"),
+        ] {
+            let out = run_steps(steps, body.as_bytes());
+            assert_eq!(String::from_utf8_lossy(&out), want);
+        }
+
+        let steps = r#"{type="parse_json"},{type="unflatten",prefix="user_"},{type="set",field="o.in",value="1"},{type="serialize_json",nested=true}"#;
+        let out = run_steps(steps, br#"{"user_name":"x","user_id":7,"o":{}}"#);
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            r#"{"o":{"in":"1"},"user":{"name":"x","id":7}}"#
+        );
+        // (without it each field has its whole name)
+        let steps = r#"{type="parse_json"},{type="serialize_json"}"#;
+        let out = run_steps(steps, br#"{"a":{"b":[1],"c":{},"d":[]}}"#);
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            r#"{"a.b.0":1,"a.c":{},"a.d":[]}"#
+        );
     }
 
     #[test]

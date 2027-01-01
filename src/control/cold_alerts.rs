@@ -282,24 +282,56 @@ impl ColdAlertStore {
         {
             let raw = fs::read_to_string(path)
                 .map_err(|e| format!("failed reading cold alerts '{}': {e}", path.display()))?;
-            let _ = mini_json::for_each_object_field(raw.as_bytes(), |k, v| {
-                if k == "alerts" {
-                    let _ = mini_json::for_each_array_item(v, |item| {
-                        if loaded.len() >= MAX_COLD_ALERTS {
-                            return;
-                        }
-                        if let Some(rule) = parse_persisted_rule(item) {
-                            loaded.push(rule);
-                        }
-                    });
-                }
-            });
+            loaded = Self::parse(&raw);
         }
         Ok(Self {
             persist_path,
             rules: RwLock::new(loaded),
             metrics: Arc::new(ColdAlertMetrics::default()),
         })
+    }
+
+    fn parse(raw: &str) -> Vec<ColdAlertRule> {
+        let mut loaded = Vec::new();
+        let _ = mini_json::for_each_object_field(raw.as_bytes(), |k, v| {
+            if k == "alerts" {
+                let _ = mini_json::for_each_array_item(v, |item| {
+                    if loaded.len() >= MAX_COLD_ALERTS {
+                        return;
+                    }
+                    if let Some(rule) = parse_persisted_rule(item) {
+                        loaded.push(rule);
+                    }
+                });
+            }
+        });
+        loaded
+    }
+
+    /// The alerts for the other leaders, with their tokens.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn stored_json(&self) -> String {
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::format_list_json(&rules, true)
+    }
+
+    /// Take the alerts of another leader, in the form of [`Self::stored_json`].
+    ///
+    /// # Errors
+    /// Returns a message if they cannot be saved.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn replace(&self, raw: &str) -> Result<(), String> {
+        let next = Self::parse(raw);
+        let mut rules = self
+            .rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.persist_slice(&next)?;
+        *rules = next;
+        Ok(())
     }
 
     /// Return the shared atomic metrics handle for Cold Lake alert evaluation and notifications.

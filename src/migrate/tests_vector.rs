@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
 
 use super::*;
+use crate::destinations::DestinationKind;
 
 /// The settings that come out, which Hallow has to accept, and the warnings as one text.
 fn moved(text: &str) -> (String, String) {
@@ -527,4 +528,155 @@ fn null_and_the_severities_of_syslog_mean_the_same() {
         let toml = rule(condition);
         assert!(toml.contains(expected), "{condition}: {toml}");
     }
+}
+
+#[test]
+fn what_hallow_does_not_take_over_is_said() {
+    let (toml, warnings) = moved(
+        r#"
+[sources.in]
+type = "file"
+include = ["/a.log"]
+decoding.codec = "gelf"
+framing.method = "character_delimited"
+[sources.in.multiline]
+start_pattern = '^\d'
+mode = "halt_before"
+condition_pattern = '^\d'
+timeout_ms = 1000
+[transforms.own]
+type = "remap"
+inputs = ["in"]
+file = "/nowhere/own.vrl"
+[sinks.otel]
+type = "opentelemetry"
+inputs = ["own"]
+protocol.type = "grpc"
+protocol.uri = "http://collector:4317"
+protocol.encoding.codec = "otlp"
+[sinks.os]
+type = "elasticsearch"
+inputs = ["own"]
+endpoints = ["https://search"]
+aws.region = "eu-west-1"
+auth = { strategy = "aws", assume_role = "arn:aws:iam::1:role/r" }
+[sinks.keys]
+type = "aws_sqs"
+inputs = ["own"]
+queue_url = "https://sqs.eu-west-1.amazonaws.com/1/q"
+auth = { access_key_id = "AKIA", secret_access_key = "${SQS_SECRET}" }
+encoding.codec = "json"
+encoding.timestamp_format = "unix_ms"
+batch = { max_events = 500, timeout_secs = 2.5 }
+request = { timeout_secs = 30, rate_limit_num = 5, concurrency = "adaptive" }
+acknowledgements.enabled = true
+[sinks.hook]
+type = "http"
+inputs = ["own"]
+uri = "https://hook"
+encoding.codec = "csv"
+request.headers.Authorization = "Bearer ${HOOK_TOKEN}"
+request.headers.X-Key = "a-${HOOK_KEY}"
+auth.strategy = "aws"
+acknowledgements.enabled = false
+"#,
+    );
+    let cfg = HallowConfig::from_toml_str(&toml).unwrap();
+    let to = |name: &str| super::tests::dest(&cfg, name);
+    assert_eq!(to("otel").kind, DestinationKind::OtlpGrpc);
+    assert_eq!(to("os").kind, DestinationKind::Opensearch);
+    assert_eq!(to("os").aws_role_arn, "arn:aws:iam::1:role/r");
+    assert!(to("os").settings_in_vain().is_empty(), "{toml}");
+    let keys = to("keys");
+    assert_eq!(
+        (&*keys.username, &*keys.password_env),
+        ("AKIA", "SQS_SECRET")
+    );
+    assert_eq!((keys.batch_max_rows, keys.batch_max_wait_ms), (500, 2500));
+    assert_eq!(
+        (keys.timeout_ms, &*keys.time_format),
+        (30_000, "milliseconds")
+    );
+    // (a token is a variable, and no secret stands in the file)
+    assert_eq!(to("hook").token_env, "HOOK_TOKEN");
+    assert_eq!(to("hook").extra_headers["X-Key"], "a-${HOOK_KEY}");
+    has_all(
+        &warnings,
+        &[
+            "'in' reads its logs as gelf",
+            "source 'in': 'character_delimited' says where a log ends there",
+            "the patterns of multiline are not taken over",
+            "its program /nowhere/own.vrl was not read",
+            "'keys': not taken over: acknowledgements, request.rate_limit_num",
+            "'hook' writes csv",
+            "'hook' signs its requests with AWS keys",
+            "HOOK_KEY is only a part of a value and may be a secret",
+        ],
+    );
+    assert!(!warnings.contains("'hook': not taken over"), "{warnings}");
+}
+
+#[test]
+fn a_program_in_a_file_of_its_own_is_read() {
+    let folder = std::env::temp_dir().join(format!("hallow-vrl-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("own.vrl"), ".stage = \"prod\"").unwrap();
+    let text = "[sources.in]\ntype = \"syslog\"\n[transforms.own]\ntype = \"remap\"\n\
+                inputs = [\"in\"]\nfile = \"own.vrl\"\n[sinks.out]\ntype = \"http\"\n\
+                inputs = [\"own\"]\nuri = \"http://x\"\n";
+    std::fs::write(folder.join("vector.toml"), text).unwrap();
+    let files = read_files(MigrateSource::Vector, &[folder.join("vector.toml")]).unwrap();
+    let report = migrate_files(MigrateSource::Vector, &files).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(
+        report.toml.contains(r#"field = "stage", value = "prod""#),
+        "{}",
+        report.toml
+    );
+    assert!(!report.warnings.join(" ").contains("was not read"));
+}
+
+#[test]
+fn a_default_counts_where_the_field_is_missing() {
+    let (toml, _) = moved(&format!(
+        r#"{SOURCE}
+[transforms.usual]
+type = "filter"
+inputs = ["in"]
+condition = '(.level ?? "info") == "info"'
+[transforms.other]
+type = "filter"
+inputs = ["in"]
+condition = '(.level ?? "info") == "error"'
+[transforms.any]
+type = "filter"
+inputs = ["in"]
+condition = '''match_any(.app, [r'^a,b$', r'^c$']) && is_json(.doc)'''
+[sinks.usual_out]
+type = "http"
+inputs = ["usual"]
+uri = "http://x"
+[sinks.other_out]
+type = "http"
+inputs = ["other"]
+uri = "http://x"
+[sinks.any_out]
+type = "http"
+inputs = ["any"]
+uri = "http://x"
+"#
+    ));
+    let cfg = HallowConfig::from_toml_str(&toml).unwrap();
+    let to = |fields: &[(&str, &str)]| {
+        let all = [&[("hallow.source", "syslog")], fields].concat();
+        let got = super::tests::sent(&cfg, &all, "x");
+        super::tests::names(&got).join(" ")
+    };
+    assert_eq!(to(&[]), "usual_out", "{toml}");
+    assert_eq!(to(&[("level", "error")]), "other_out");
+    assert_eq!(
+        to(&[("level", "x"), ("app", "a,b"), ("doc", "[1]")]),
+        "any_out"
+    );
+    assert_eq!(to(&[("level", "x"), ("app", "a,b"), ("doc", "{oh")]), "");
 }

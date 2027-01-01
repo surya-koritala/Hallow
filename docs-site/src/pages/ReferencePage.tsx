@@ -83,6 +83,21 @@ export function ReferencePage() {
               <td>Turns the settings of another router, one file, several or a folder, into a <code>hallow.toml</code>. What it could not translate stands at the end of the file.</td>
             </tr>
             <tr>
+              <th scope="row"><code>hallow search</code></th>
+              <td><code>--source</code>, <code>--query</code></td>
+              <td>Searches the archive in a bucket or a folder from the command line. <code>hallow search --help</code> lists all flags.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>hallow test</code></th>
+              <td><code>-c &lt;PATH&gt;</code>, <code>-t &lt;TESTS&gt;</code>, <code>--json</code></td>
+              <td>Sends the logs of a file with tests through the settings and checks what comes out, before a rule is used.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>hallow operator</code></th>
+              <td><code>--leader-url</code>, <code>--namespace</code></td>
+              <td>Gives the leader the sources, pipelines and destinations that are set up as objects in Kubernetes.</td>
+            </tr>
+            <tr>
               <th scope="row"><code>hallow licenses</code></th>
               <td><em>(none)</em></td>
               <td>Prints the licenses of the open source definitions in the program.</td>
@@ -285,7 +300,7 @@ export function ReferencePage() {
           looks at the text. When it does not know the type, or two types fit, the log stays as it is.
         </p>
         <p>
-          The console shows the types that come in under <strong>Connections</strong>, and turns this on and off.{' '}
+          The console shows the types that come in under <strong>Settings</strong>, <strong>Log types</strong>, and turns this on and off.{' '}
           <code>hallow_log_types_logs_total</code> and <code>hallow_log_types_unknown_total</code> count them. The
           definitions, except the one for Fortinet, come from open source projects of Datadog. <code>hallow licenses</code> prints their license.
         </p>
@@ -391,8 +406,10 @@ export function ReferencePage() {
             <tr>
               <th scope="row"><code>&quot;off&quot;</code> (default)</th>
               <td>
-                Unacked batches retry in memory up to <code>max_retries</code>, then go to <code>failover_to</code> /{' '}
-                <code>dlq_uri</code> or drop (<code>hallow_dest_dropped_events_total</code>).
+                Batches wait in memory while the destination is down. When <code>max_queue_bytes</code> is full, senders
+                are slowed down until it is back. A crash or restart loses what waits. With{' '}
+                <code>on_backpressure = &quot;drop&quot;</code> and no <code>failover_to</code> or <code>dlq_uri</code>, a batch
+                is dropped after <code>max_retries</code> (<code>hallow_dest_dropped_events_total</code>).
               </td>
             </tr>
           </tbody>

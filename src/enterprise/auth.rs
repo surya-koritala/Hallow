@@ -15,13 +15,15 @@ use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use ring::{digest, hmac, signature};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const JWT_CLOCK_SKEW_SECS: i64 = 30;
@@ -1519,7 +1521,13 @@ struct AuditInner {
 pub struct AuditLog {
     file_path: Option<PathBuf>,
     inner: Mutex<AuditInner>,
+    /// The first entry that the other leaders do not have.
+    not_shared_from: AtomicU64,
+    changed: Notify,
 }
+
+/// How many entries are in one file of the shared storage.
+const SHARED_ENTRIES: u64 = 500;
 
 impl AuditLog {
     /// Open or create an audit log (in-memory only if `file_path` is `None`).
@@ -1557,7 +1565,104 @@ impl AuditLog {
         Ok(Self {
             file_path,
             inner: Mutex::new(inner),
+            not_shared_from: AtomicU64::new(1),
+            changed: Notify::new(),
         })
+    }
+
+    /// Resolves when there is something for the other leaders.
+    pub(super) async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
+    pub(super) fn note_change(&self) {
+        self.changed.notify_one();
+    }
+
+    /// The files of the shared storage that miss entries, by number, and the entry after the last.
+    pub(super) fn to_share(&self) -> (Vec<(u64, String)>, u64) {
+        let from = self.not_shared_from.load(Ordering::Acquire);
+        let Ok(guard) = self.inner.lock() else {
+            return (Vec::new(), from);
+        };
+        let next = guard.next_seq;
+        if from >= next {
+            return (Vec::new(), next);
+        }
+        let first = (from - 1) / SHARED_ENTRIES * SHARED_ENTRIES + 1;
+        let in_memory = guard.ring.front().is_some_and(|entry| entry.seq <= first);
+        let entries = match &self.file_path {
+            Some(path) if !in_memory => read_audit(path).unwrap_or_default(),
+            _ => guard.ring.iter().cloned().collect(),
+        };
+        drop(guard);
+        let mut files = BTreeMap::<u64, String>::new();
+        for entry in entries.iter().filter(|entry| entry.seq >= first) {
+            let file = files.entry((entry.seq - 1) / SHARED_ENTRIES).or_default();
+            entry.write_json(file);
+            file.push('\n');
+        }
+        (files.into_iter().collect(), next)
+    }
+
+    /// The other leaders have everything before the entry `next`.
+    pub(super) fn was_shared(&self, next: u64) {
+        self.not_shared_from.fetch_max(next, Ordering::AcqRel);
+    }
+
+    /// Go on with what the active leader recorded. Entries of this one that no other leader got stay
+    /// in a file of their own.
+    pub(super) fn take_over(&self, shared: &[String]) -> Result<(), String> {
+        let lines = shared.iter().flat_map(|text| text.lines());
+        let shared = lines
+            .map(AuditEntry::from_json)
+            .collect::<Result<Vec<_>, _>>()?;
+        let (Some(first), Some(last)) = (shared.first(), shared.last()) else {
+            return Ok(());
+        };
+        if first.seq == 1 && !verify_entries_iter(shared.iter()).valid {
+            return Err("somebody changed the audit log in the shared storage".to_owned());
+        }
+        let has = |entries: &[AuditEntry], seq: u64, hash: &str| {
+            entries.iter().any(|e| e.seq == seq && e.entry_hash == hash)
+        };
+        let mut guard = self.inner.lock().map_err(|_| "audit lock poisoned")?;
+        let mut own = match &self.file_path {
+            Some(path) => read_audit(path)?,
+            None => guard.ring.iter().cloned().collect(),
+        };
+        let (own_last, head) = (guard.next_seq - 1, guard.head_hash.clone());
+        self.not_shared_from.store(last.seq + 1, Ordering::Release);
+        if has(&own, last.seq, &last.entry_hash) {
+            return Ok(());
+        }
+        if !own.is_empty() && !has(&shared, own_last, &head) {
+            if let Some(path) = &self.file_path {
+                let aside = path.with_extension(format!("{}.jsonl", unix_now_ns()));
+                fs::rename(path, aside).map_err(|e| format!("audit log: {e}"))?;
+            }
+            own.clear();
+        }
+        let known = own.last().map_or(0, |entry| entry.seq);
+        let new = shared.into_iter().filter(|entry| entry.seq > known);
+        own.extend(new);
+        if let Some(path) = &self.file_path {
+            let mut text = String::new();
+            for entry in own.iter().filter(|entry| entry.seq > known) {
+                entry.write_json(&mut text);
+                text.push('\n');
+            }
+            let file = OpenOptions::new().create(true).append(true).open(path);
+            file.and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(|e| format!("audit log: {e}"))?;
+        }
+        if let Some(last) = own.last() {
+            guard.next_seq = last.seq + 1;
+            guard.head_hash.clone_from(&last.entry_hash);
+        }
+        let extra = own.len().saturating_sub(AUDIT_RING_CAPACITY);
+        guard.ring = own.split_off(extra).into();
+        Ok(())
     }
 
     /// Append a new hash-chained audit record and flush to JSONL if configured.
@@ -1622,6 +1727,8 @@ impl AuditLog {
             let _ = writeln!(f, "{}", entry.to_json());
             let _ = f.flush();
         }
+        drop(guard);
+        self.note_change();
         entry
     }
 
@@ -1739,6 +1846,17 @@ impl AuditLog {
         }
         verify_entries_iter(parsed.iter())
     }
+}
+
+fn read_audit(path: &Path) -> Result<Vec<AuditEntry>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("audit log: {e}"))?;
+    let lines = raw.lines().filter(|line| !line.trim().is_empty());
+    Ok(lines
+        .filter_map(|line| AuditEntry::from_json(line).ok())
+        .collect())
 }
 
 fn verify_entries_iter<'a, I>(entries: I) -> AuditVerifyReport
@@ -2719,5 +2837,63 @@ mod tests {
             Some("STS_SESSION_TOKEN_XYZ"),
         );
         assert!(sigv4.contains("x-amz-security-token"));
+    }
+
+    #[test]
+    fn leaders_go_on_with_one_audit_log() {
+        let dir = std::env::temp_dir().join(format!("hallow-audit-shared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let open = |name: &str| AuditLog::open(Some(dir.join(name).join("audit.jsonl"))).unwrap();
+        let (first, second) = (open("first"), open("second"));
+        let someone = Principal::local_admin();
+        let record = |log: &AuditLog, count: u64| {
+            for i in 0..count {
+                log.record(&someone, "test", &i.to_string(), "ok", "");
+            }
+        };
+        let mut shared = BTreeMap::new();
+        let mut share = |log: &AuditLog| {
+            let (files, next) = log.to_share();
+            log.was_shared(next);
+            let count = files.len();
+            shared.extend(files);
+            (count, shared.values().cloned().collect::<Vec<_>>())
+        };
+        let last = |log: &AuditLog| {
+            let report = log.verify_chain();
+            assert!(report.valid, "{report:?}");
+            report.entries_checked
+        };
+
+        record(&first, 1_200);
+        assert_eq!(share(&first).0, 3);
+        record(&first, 1);
+        let (count, files) = share(&first);
+        assert_eq!(count, 1);
+        assert_eq!(share(&first).0, 0);
+        second.take_over(&files).unwrap();
+        assert_eq!(last(&second), 1_201);
+        // (what it has already is not added again)
+        second.take_over(&files).unwrap();
+        record(&second, 2);
+        assert_eq!(last(&second), 1_203);
+
+        // The first one stopped before the others had its last entry.
+        record(&first, 1);
+        let files = share(&second).1;
+        first.take_over(&files).unwrap();
+        assert_eq!(last(&first), 1_203);
+        assert_eq!(share(&first).0, 0);
+        let aside = fs::read_dir(dir.join("first")).unwrap().count();
+        assert_eq!(aside, 2);
+        // It reads the same after a restart.
+        drop(first);
+        let first = open("first");
+        record(&first, 1);
+        assert_eq!(last(&first), 1_204);
+
+        let changed = files[0].replacen("\"ok\"", "\"no\"", 1);
+        assert!(second.take_over(&[changed]).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

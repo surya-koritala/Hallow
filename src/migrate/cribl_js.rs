@@ -1,7 +1,8 @@
 //! The JavaScript in Cribl's settings, as far as Hallow can say the same.
 
+use super::cribl::MARK;
 use super::looks::{place, with_times};
-use super::vrl::split_top_level_commas;
+use super::vrl::{split_top_level_commas, strip_outer_parens};
 use super::{
     MigratedStep, escape_regex_literal, is_condition, regex_groups, toml_quote,
     unquote_single_js_literal,
@@ -239,7 +240,7 @@ pub(super) fn cribl_filter_to_hallow(raw: &str, of: NameOf<'_>) -> Option<String
     }
 
     let step1 = normalize_js_ops_and_quotes(&with_names(trimmed, of));
-    let step2 = rewrite_js_method_predicates(&step1);
+    let step2 = with_truth(&rewrite_js_method_predicates(&step1));
     if is_condition(&step2) {
         return Some(step2);
     }
@@ -297,6 +298,65 @@ fn push_spaced_op(out: &mut String, op: &str, next: Option<&u8>) {
     }
 }
 
+/// Say of each field that stands alone in a condition that it is there and not empty, 0 or false,
+/// which is what JavaScript asks.
+fn with_truth(js: &str) -> String {
+    let js = js.trim();
+    for op in ["||", "&&"] {
+        let parts = split_outside(js, op);
+        if parts.len() > 1 {
+            let parts: Vec<String> = parts.into_iter().map(with_truth).collect();
+            return parts.join(&format!(" {op} "));
+        }
+    }
+    if let Some(inner) = js.strip_prefix('!').filter(|rest| !rest.starts_with('=')) {
+        let inner = with_truth(inner);
+        return match strip_outer_parens(&inner) {
+            Some(_) => format!("!{inner}"),
+            None => format!("!({inner})"),
+        };
+    }
+    if let Some(inner) = strip_outer_parens(js) {
+        let inner = with_truth(inner);
+        return match strip_outer_parens(&inner) {
+            Some(_) => inner,
+            None => format!("({inner})"),
+        };
+    }
+    if !is_simple_field_ident(js) || matches!(js, "true" | "false" | "null") {
+        return js.to_owned();
+    }
+    if js.starts_with(MARK) {
+        return format!("exists({js})");
+    }
+    format!("(exists({js}) && {js} != \"\" && {js} != 0 && {js} != false)")
+}
+
+/// The parts of `js` between these operators, where no quotes or brackets are around them.
+fn split_outside<'a>(js: &'a str, op: &str) -> Vec<&'a str> {
+    let (mut parts, mut from, mut at, mut depth) = (Vec::new(), 0, 0, 0i32);
+    while let Some(b) = js.as_bytes().get(at) {
+        match b {
+            b'"' | b'\'' | b'`' => {
+                at += end_of_quote(&js[at..]);
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ if depth == 0 && js.as_bytes()[at..].starts_with(op.as_bytes()) => {
+                parts.push(&js[from..at]);
+                at += op.len();
+                from = at;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    parts.push(&js[from..]);
+    parts
+}
+
 /// Rewrite simple JS predicate calls like `field.includes("x")`, `field.startsWith("x")`,
 /// `Boolean(field)`, and `field.match(/pat/)` into Hallow filter syntax.
 fn rewrite_js_method_predicates(input: &str) -> String {
@@ -305,7 +365,7 @@ fn rewrite_js_method_predicates(input: &str) -> String {
         (".includes(", " contains "),
         (".startsWith(", " starts_with "),
     ] {
-        while let Some(pos) = s.find(method) {
+        while let Some(pos) = find_outside_double_quotes(&s, method, 0) {
             let after = &s[pos + method.len()..];
             let Some(close_rel) = find_closing_paren(after) else {
                 break;
@@ -315,16 +375,18 @@ fn rewrite_js_method_predicates(input: &str) -> String {
             s = format!("{}{hallow_op}{arg}{rest}", &s[..pos]);
         }
     }
-    while let Some(pos) = s.find("Boolean(") {
+    while let Some(pos) = find_outside_double_quotes(&s, "Boolean(", 0) {
         let after = &s[pos + "Boolean(".len()..];
         let Some(close_rel) = find_closing_paren(after) else {
             break;
         };
         let arg = after[..close_rel].trim();
         let rest = &after[close_rel + 1..];
-        s = format!("{}exists({arg}){rest}", &s[..pos]);
+        let is_field = is_simple_field_ident(arg);
+        let (open, close) = if is_field { ("", "") } else { ("(", ")") };
+        s = format!("{}{open}{arg}{close}{rest}", &s[..pos]);
     }
-    while let Some(pos) = s.find(".endsWith(") {
+    while let Some(pos) = find_outside_double_quotes(&s, ".endsWith(", 0) {
         let after = &s[pos + ".endsWith(".len()..];
         let Some(close_rel) = find_closing_paren(after) else {
             break;
@@ -337,7 +399,7 @@ fn rewrite_js_method_predicates(input: &str) -> String {
         let rest = &after[close_rel + 1..];
         s = format!("{} ~= {}{rest}", &s[..pos], toml_quote(&pat));
     }
-    while let Some(pos) = s.find(".match(") {
+    while let Some(pos) = find_outside_double_quotes(&s, ".match(", 0) {
         let after = &s[pos + ".match(".len()..];
         let Some(close_rel) = find_closing_paren(after) else {
             break;
@@ -430,7 +492,8 @@ fn rewrite_cribl_c_helpers(input: &str) -> Option<String> {
         ("C.Decode.base64(", "base64_decode("),
         ("C.Encode.hex(", "hex_encode("),
         ("C.Decode.hex(", "hex_decode("),
-        ("Boolean(", "exists("),
+        ("Boolean(hallow_is_", "exists(hallow_is_"),
+        ("Boolean(", "!!("),
         ("Date.now(", "now_ms("),
     ];
 

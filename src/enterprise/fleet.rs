@@ -2,6 +2,7 @@
 //! The leader: groups of machines, signed versions of their settings, staged
 //! rollouts, undo and alerts.
 
+use crate::accept;
 use crate::config::{ClientTlsConfig, HallowConfig, LogLevel, ServerTlsConfig};
 use crate::control::api::{
     ConnectionTest, LiveQuery, SavedQueryStore, extract_query_param, handle_collector_test_body,
@@ -53,8 +54,7 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -427,6 +427,10 @@ const ACCESS_KNOWN: Duration = Duration::from_mins(5);
 
 /// Name of the shared file with people, keys and sessions.
 pub(crate) const ACCOUNTS_FILE: &str = "accounts.json";
+const SAVED_QUERIES_FILE: &str = "saved_queries.json";
+const COLD_ALERTS_FILE: &str = "cold_alerts.json";
+/// The audit log in the shared storage.
+const AUDIT_FOLDER: &str = "audit";
 
 impl FleetManager {
     /// Initialize a [`FleetManager`], reloading any persisted worker groups & audit trail.
@@ -443,9 +447,9 @@ impl FleetManager {
         let company = CompanyLogin::new(&cfg.auth.oidc, &cfg.auth.public_url)?;
         let saml = SamlLogin::new(&cfg.auth.saml, &cfg.auth.public_url)?;
         let audit = Arc::new(AuditLog::open(audit_path)?);
-        let saved_queries_path = cfg.data_dir.as_ref().map(|d| d.join("saved_queries.json"));
+        let saved_queries_path = cfg.data_dir.as_ref().map(|d| d.join(SAVED_QUERIES_FILE));
         let saved_queries = Arc::new(SavedQueryStore::open(saved_queries_path)?);
-        let cold_alerts_path = cfg.data_dir.as_ref().map(|d| d.join("cold_alerts.json"));
+        let cold_alerts_path = cfg.data_dir.as_ref().map(|d| d.join(COLD_ALERTS_FILE));
         let cold_alerts = Arc::new(crate::control::cold_alerts::ColdAlertStore::open(
             cold_alerts_path,
         )?);
@@ -533,6 +537,63 @@ impl FleetManager {
         };
         ha.save_state(ACCOUNTS_FILE, self.auth.accounts.to_json()?)
             .await
+    }
+
+    /// Save what was recorded, searches and alerts for the other leaders.
+    async fn share_records(&self, ha: &HaCoordinator) -> Result<(), String> {
+        let (files, next) = self.audit.to_share();
+        for (number, text) in files {
+            ha.save_state(&format!("{AUDIT_FOLDER}/{number:010}.jsonl"), text)
+                .await?;
+        }
+        self.audit.was_shared(next);
+        ha.save_state(SAVED_QUERIES_FILE, self.saved_queries.list_json())
+            .await?;
+        ha.save_state(COLD_ALERTS_FILE, self.cold_alerts.stored_json())
+            .await
+    }
+
+    /// Keep the other leaders up to date until `stop`. Every change of these leaves a record.
+    async fn keep_records_shared(&self, mut stop: watch::Receiver<bool>) {
+        let Some(ha) = &self.ha else {
+            return;
+        };
+        let mut is_stopping = false;
+        while !is_stopping {
+            tokio::select! {
+                _ = stop.changed() => is_stopping = true,
+                () = self.audit.changed() => {}
+            }
+            // (one that takes over is not active yet when it has the records of the last one)
+            while !ha.is_active() && !is_stopping {
+                tokio::select! {
+                    _ = stop.changed() => is_stopping = true,
+                    () = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
+            }
+            if !ha.is_active() {
+                continue;
+            }
+            if let Err(error) = self.share_records(ha).await {
+                log_event(LogLevel::Warn, "records_not_shared", &[("error", &error)]);
+                self.audit.note_change();
+                tokio::select! {
+                    _ = stop.changed() => is_stopping = true,
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            }
+        }
+    }
+
+    async fn records_from_ha(&self, ha: &HaCoordinator) -> Result<(), String> {
+        self.audit.take_over(&ha.load_states(AUDIT_FOLDER).await?)?;
+        if let Some(searches) = ha.load_state(SAVED_QUERIES_FILE).await? {
+            self.saved_queries.replace(&searches)?;
+        }
+        if let Some(alerts) = ha.load_state(COLD_ALERTS_FILE).await? {
+            self.cold_alerts.replace(&alerts)?;
+        }
+        Ok(())
     }
 
     /// Make the first admin when nobody can sign in yet. Returns the text to print.
@@ -664,6 +725,9 @@ impl FleetManager {
         let eval_ns = unix_now_ns();
         let now_ms = eval_ns / 1_000_000;
         let due_ids = self.cold_alerts.due_rule_ids(now_ms);
+        if !due_ids.is_empty() {
+            self.audit.note_change();
+        }
         for rule_id in due_ids {
             let Some(rule) = self.cold_alerts.get_rule(&rule_id) else {
                 continue;
@@ -784,8 +848,7 @@ impl FleetManager {
         })
     }
 
-    /// Return the active bundle TOML for `group` (or `"default"`) if published, used to push
-    /// `OpAMP` remote configuration to connected `OpenTelemetry` Collectors.
+    /// The settings that the machines of `group` have now, or those of `"default"`.
     pub fn active_bundle_toml(&self, group: &str) -> Option<String> {
         let g = self.inner.read().ok()?;
         let grp = g.groups.get(group).or_else(|| g.groups.get("default"))?;
@@ -864,6 +927,11 @@ impl FleetManager {
         if let Err(error) = self.health_from_ha().await {
             log_event(LogLevel::Warn, "alerts_not_shared", &[("error", &error)]);
         }
+        if let Err(error) = self.records_from_ha(ha).await {
+            log_event(LogLevel::Warn, "records_not_shared", &[("error", &error)]);
+        }
+        // (what only this leader has)
+        self.audit.note_change();
         let remote = ha.load_remote_groups().await?;
         if remote.is_empty() {
             return Ok(0);
@@ -934,10 +1002,16 @@ impl FleetManager {
         let ha = Arc::clone(ha);
         let group_owned = group.to_owned();
         handle.spawn(async move {
-            if let Some((ver, b_json)) = bundle_payload {
-                let _ = ha.persist_bundle_remote(&group_owned, ver, &b_json).await;
+            let share = async || {
+                if let Some((ver, b_json)) = &bundle_payload {
+                    ha.persist_bundle_remote(&group_owned, *ver, b_json).await?;
+                }
+                ha.persist_group_meta_remote(&group_owned, &meta_json).await
+            };
+            if let Err(error) = share().await {
+                let fields = [("group", group_owned.as_str()), ("error", &error)];
+                log_event(LogLevel::Error, "settings_not_shared", &fields);
             }
-            let _ = ha.persist_group_meta_remote(&group_owned, &meta_json).await;
         });
     }
 
@@ -2115,6 +2189,8 @@ pub struct RunningLeader {
     shutdown_tx: Option<watch::Sender<bool>>,
     server_task: Option<JoinHandle<()>>,
     alert_task: Option<JoinHandle<()>>,
+    git_task: JoinHandle<()>,
+    share_task: JoinHandle<()>,
     ha_task: Option<JoinHandle<()>>,
 }
 
@@ -2125,9 +2201,12 @@ impl RunningLeader {
             let _ = tx.send(true);
         }
         self.fleet.machines.close();
+        // (it may wait for an answer)
+        self.git_task.abort();
         if let Some(t) = self.ha_task.take() {
             let _ = t.await;
         }
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.share_task).await;
         if let Some(ref ha) = self.fleet.ha {
             ha.release_lease().await;
         }
@@ -2146,6 +2225,8 @@ impl RunningLeader {
             let _ = tx.send(true);
         }
         self.fleet.machines.close();
+        self.git_task.abort();
+        self.share_task.abort();
         if let Some(t) = self.ha_task.take() {
             t.abort();
             let _ = t.await;
@@ -2170,6 +2251,7 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
     let listener = TcpListener::bind(cfg.bind_addr)
         .await
         .map_err(|e| format!("failed binding leader on {}: {e}", cfg.bind_addr))?;
+    crate::sources::prepare_listener(&socket2::SockRef::from(&listener));
     let addr = listener
         .local_addr()
         .map_err(|e| format!("failed reading leader local_addr: {e}"))?;
@@ -2223,6 +2305,16 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
     let alert_fleet = Arc::clone(&fleet);
     let jwks_enabled = !cfg.auth.jwt.jwks_url.trim().is_empty();
     let mut alert_shutdown = shutdown_rx.clone();
+    let git_fleet = Arc::clone(&fleet);
+    let git_shutdown = shutdown_rx.clone();
+    let git_task = tokio::spawn(async move {
+        let git = &git_fleet.gitops;
+        git.keep_in_sync(&git_fleet, git_shutdown).await;
+    });
+    let share_fleet = Arc::clone(&fleet);
+    let share_shutdown = shutdown_rx.clone();
+    let share_task =
+        tokio::spawn(async move { share_fleet.keep_records_shared(share_shutdown).await });
     let alert_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2257,20 +2349,16 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, peer)) = accepted else { continue };
-                    let _ = stream.set_nodelay(true);
+                (stream, peer, place) = accept::client(&listener) => {
                     let f = Arc::clone(&srv_fleet);
                     let acc = tls_acceptor.clone();
                     let mut c_shut = shutdown_rx.clone();
                     let h = tokio::spawn(async move {
+                        let _place = place;
                         let conn_info = Conn { ip: peer.ip(), tls: acc.is_some() };
                         if let Some(acceptor) = acc {
-                            let Ok(Ok(tls_stream)) = tokio::time::timeout(
-                                Duration::from_secs(5),
-                                acceptor.accept(stream),
-                            )
-                            .await
+                            let Some(tls_stream) =
+                                accept::tls(&acceptor, stream, "leader").await
                             else {
                                 return;
                             };
@@ -2295,7 +2383,7 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
                                     )
                                 }
                             });
-                            let builder = AutoServerBuilder::new(TokioExecutor::new());
+                            let builder = accept::http_server();
                             let mut conn = std::pin::pin!(
                                 builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
                             );
@@ -2316,7 +2404,7 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
                                     )
                                 }
                             });
-                            let builder = AutoServerBuilder::new(TokioExecutor::new());
+                            let builder = accept::http_server();
                             let mut conn = std::pin::pin!(
                                 builder.serve_connection_with_upgrades(TokioIo::new(stream), svc)
                             );
@@ -2346,6 +2434,8 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
         shutdown_tx: Some(shutdown_tx),
         server_task: Some(server_task),
         alert_task: Some(alert_task),
+        git_task,
+        share_task,
         ha_task,
     })
 }
@@ -3295,11 +3385,8 @@ async fn answer_leader_req(
                 );
                 return resp;
             };
-            let active_toml = fleet.active_bundle_toml(&group_name);
-            let desired = active_toml
-                .as_deref()
-                .map(|toml| ("hallow.toml", toml.as_bytes(), "application/toml"));
-            match fleet.opamp.handle_exchange(&body, desired, unix_now_ns()) {
+            // (they are collectors, which cannot read the settings of Hallow)
+            match fleet.opamp.handle_exchange(&body, None, unix_now_ns()) {
                 Ok(wire) => {
                     let mut resp = Response::new(ControlBody::full(Bytes::from(wire)));
                     *resp.status_mut() = StatusCode::OK;
@@ -4161,7 +4248,7 @@ mod tests {
                         hits.fetch_add(1, Ordering::Relaxed);
                         async { Ok::<_, Infallible>(Response::new(Full::new(Bytes::new()))) }
                     });
-                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    let _ = accept::http_server()
                         .serve_connection(TokioIo::new(stream), service)
                         .await;
                 });
@@ -4594,7 +4681,8 @@ mod tests {
         let opamp_bytes = opamp_resp.into_body().collect().await.unwrap().to_bytes();
         let decoded_opamp = crate::enterprise::opamp::decode_server_to_agent(&opamp_bytes).unwrap();
         assert_eq!(decoded_opamp.instance_uid, b"otelcol-test-001");
-        assert!(decoded_opamp.remote_config.is_some());
+        // (a collector cannot read the settings of Hallow)
+        assert!(decoded_opamp.remote_config.is_none());
         assert!(
             call(Method::GET, "/api/v1/opamp/agents", None)
                 .await
@@ -5087,7 +5175,7 @@ mod tests {
                             Ok(r)
                         }
                     });
-                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    let _ = accept::http_server()
                         .serve_connection(TokioIo::new(stream), svc)
                         .await;
                 });
@@ -5103,6 +5191,7 @@ mod tests {
                 path_prefix: "groups".to_owned(),
                 group: "default".to_owned(),
                 auto_deploy: true,
+                poll_interval_ms: 1_000,
                 ..GitOpsConfig::default()
             },
             ..LeaderConfig::default()
@@ -5141,6 +5230,17 @@ mod tests {
             String::from_utf8_lossy(&go_push_resp.into_body().collect().await.unwrap().to_bytes())
                 .into_owned();
         assert!(go_push_body.contains("\"remote_blob_sha\":\"etag-pushed\""));
+        // What changes there is found without being asked.
+        "[pii]\nenabled = false\n".clone_into(&mut go_store.lock().unwrap());
+        for _ in 0..100 {
+            if go_leader.fleet.get_bundle("default", 2).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let found = go_leader.fleet.get_bundle("default", 2).unwrap();
+        assert_eq!(found.config_toml, "[pii]\nenabled = false\n");
+        assert_eq!(found.author, "git");
         go_leader.shutdown().await;
         go_srv.abort();
 
@@ -5662,7 +5762,7 @@ renew_interval_ms = 1000
                                 .unwrap(),
                         )
                     });
-                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    let _ = accept::http_server()
                         .serve_connection(TokioIo::new(stream), svc)
                         .await;
                 });
@@ -5747,7 +5847,7 @@ renew_interval_ms = 1000
                             Ok(json_resp(StatusCode::NOT_FOUND, json_error("not found")))
                         }
                     });
-                    let builder = AutoServerBuilder::new(TokioExecutor::new());
+                    let builder = accept::http_server();
                     let conn = builder.serve_connection(TokioIo::new(stream), svc);
                     tokio::select! {
                         _ = conn_shut.changed() => {}
@@ -5935,7 +6035,7 @@ renew_interval_ms = 1000
                             .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
                         Ok::<_, Infallible>(r)
                     });
-                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    let _ = accept::http_server()
                         .serve_connection(TokioIo::new(stream), svc)
                         .await;
                 });
@@ -6016,7 +6116,7 @@ renew_interval_ms = 1000
                         let resp = json_resp(status, answer.clone());
                         async { Ok::<_, Infallible>(resp) }
                     });
-                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    let _ = accept::http_server()
                         .serve_connection(TokioIo::new(stream), svc)
                         .await;
                 });
@@ -6366,7 +6466,7 @@ renew_interval_ms = 1000
                 };
                 let rec = Arc::clone(&wh_received_bg);
                 tokio::spawn(async move {
-                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    let _ = accept::http_server()
                         .serve_connection(
                             TokioIo::new(stream),
                             service_fn(move |req: Request<Incoming>| {
@@ -6554,6 +6654,78 @@ renew_interval_ms = 1000
 
         wh_task.abort();
         leader.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_next_leader_has_the_records_searches_and_alerts() {
+        let dir = std::env::temp_dir().join(format!("hallow-next-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let settings = |name: &str| LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            data_dir: Some(dir.join(name)),
+            ha: LeaderHaConfig {
+                enabled: true,
+                store_uri: format!("file://{}", dir.join("shared").display()),
+                node_id: name.to_owned(),
+                lease_ttl_ms: 1_000,
+                renew_interval_ms: 250,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let until = async |is_so: &dyn Fn() -> bool| {
+            for _ in 0..200 {
+                if is_so() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        let first = start_leader(settings("first")).await.unwrap();
+        let second = start_leader(settings("second")).await.unwrap();
+        let is_active = |leader: &RunningLeader| leader.fleet.ha.as_ref().unwrap().is_active();
+        assert!(is_active(&first) && !is_active(&second));
+        let person = Principal::local_admin();
+        let record = |leader: &RunningLeader, what: &str| {
+            leader.fleet.audit.record(&person, what, "", "ok", "");
+        };
+        let search = r#"{"name":"errors","query":"severity=ERROR","source":"file:///x"}"#;
+        let alert = r#"{"name":"many","query":"stats count()","source":"file:///x","signal":"logs",
+            "lookback_secs":300,"interval_secs":60,"condition_op":"gte","threshold":3,
+            "notify_kind":"webhook","notify_url":"http://127.0.0.1:1/a","notify_token":"tok-1",
+            "cooldown_secs":300,"enabled":false}"#;
+        first.fleet.saved_queries.upsert_from_json(search).unwrap();
+        first.fleet.cold_alerts.upsert_from_json(alert).unwrap();
+        record(&first, "test.first");
+        let shared = dir.join("shared/state");
+        let has = |file: &str, text: &str| {
+            fs::read_to_string(shared.join(file)).is_ok_and(|saved| saved.contains(text))
+        };
+        let is_shared =
+            || has("cold_alerts.json", "tok-1") && has("audit/0000000000.jsonl", "test.first");
+        assert!(until(&is_shared).await);
+
+        first.crash_without_release().await;
+        assert!(until(&|| is_active(&second)).await);
+        let all = |leader: &RunningLeader, what: &str| {
+            let fleet = &leader.fleet;
+            assert!(fleet.audit.verify_chain().valid);
+            assert!(fleet.saved_queries.list_json().contains("errors"));
+            assert!(fleet.cold_alerts.stored_json().contains("tok-1"));
+            assert_eq!(fleet.audit.query(None, Some("test.first"), 9).len(), 1);
+            assert_eq!(fleet.audit.query(None, Some(what), 9).len(), 1);
+        };
+        record(&second, "test.second");
+        all(&second, "test.second");
+        // One that stops in order says everything before.
+        second.shutdown().await;
+        let first = start_leader(settings("first")).await.unwrap();
+        assert!(until(&|| is_active(&first)).await);
+        all(&first, "test.second");
+        first.shutdown().await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

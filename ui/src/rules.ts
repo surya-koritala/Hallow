@@ -391,7 +391,19 @@ export const STEP_TYPES: readonly StepType[] = [
     ],
   }),
   ...inGroup('Write', {
-    serialize_json: ['Write as JSON', [RESULT]],
+    serialize_json: [
+      'Write as JSON',
+      [
+        RESULT,
+        {
+          key: 'nested',
+          label: 'Write user.id as {"user":{"id":1}}',
+          kind: 'check',
+          std: false,
+          start: true,
+        },
+      ],
+    ],
     serialize_kv: ['Write as key=value', [RESULT]],
   }),
 ];

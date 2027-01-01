@@ -1,4 +1,11 @@
-import { waitingIn, waitingLines, type Connection, type Waiting, type Which } from './connections.ts';
+import {
+  edited,
+  waitingIn,
+  waitingLines,
+  type Connection,
+  type Waiting,
+  type Which,
+} from './connections.ts';
 import { USUAL, lookLines, lookOf, wrongLine, type Look } from './shape.ts';
 import { isTable, readToml, tablesIn, type TomlTable, type TomlValue } from './toml.ts';
 
@@ -73,6 +80,7 @@ export interface FormValues {
   waiting: Waiting;
   space: string;
   syslogProto: 'tcp' | 'udp';
+  gelfPort: GelfPort;
   pollIntervalMs: number;
   oauthTokenUrl: string;
   oauthClientId: string;
@@ -107,6 +115,8 @@ export interface FormValues {
   hmDisk: boolean;
   hmNet: boolean;
 }
+
+export type GelfPort = 'udp' | 'tcp' | 'http';
 
 export const SIGN_IN: [string, string][] = [
   ['none', 'None'],
@@ -329,6 +339,7 @@ export function defaultForm(info: ConnectorShape): FormValues {
     waiting: 'disk',
     space: DISK_SPACE[1],
     syslogProto: 'tcp',
+    gelfPort: 'udp',
     pollIntervalMs: defaultIntervalFor(info.id),
     oauthTokenUrl: info.id === 'databricks' ? '' : (info.defaultOAuthTokenUrl ?? ''),
     oauthClientId: '',
@@ -631,6 +642,7 @@ export function formFromSource(info: ConnectorShape, e: TomlTable): FormValues {
       return {
         ...base,
         connName: str(e.default_service) || base.connName,
+        gelfPort: str(e.udp_addr) ? 'udp' : str(e.tcp_addr) ? 'tcp' : str(e.http_addr) ? 'http' : 'udp',
         endpoint: str(e.udp_addr) || str(e.tcp_addr) || str(e.http_addr),
       };
     case 'src_snmp':
@@ -1094,7 +1106,7 @@ default_service = ${q(name)}
       return `# GELF receiver
 [sources.gelf]
 enabled = true
-udp_addr = ${q(ep)}
+${v.gelfPort}_addr = ${q(ep)}
 default_service = ${q(name)}
 `;
     case 'src_snmp':
@@ -1155,6 +1167,25 @@ export function sourceEntryFrom(toml: string, section: string): TomlTable {
   const sources = isTable(root.sources) ? root.sources : {};
   if (section === 'collectors') return tablesIn(sources.collectors)[0] ?? {};
   return isTable(sources[section]) ? (sources[section] as TomlTable) : {};
+}
+
+/**
+ * Prometheus reads from a list of places and the form shows the first. The others stay as they are, and
+ * so does what the form has no field for.
+ */
+export function withAllTargets(
+  raw: TomlTable,
+  before: TomlTable,
+  after: TomlTable,
+): [before: TomlTable, after: TomlTable] {
+  const all = tablesIn(raw.targets);
+  if (all.length === 0) return [before, after];
+  const was = tablesIn(before.targets)[0] ?? {};
+  const now = tablesIn(after.targets)[0] ?? {};
+  return [
+    { ...before, targets: all },
+    { ...after, targets: [edited(all[0], was, now), ...all.slice(1)] },
+  ];
 }
 
 /** The section key under `[sources]` for a source connector id. */

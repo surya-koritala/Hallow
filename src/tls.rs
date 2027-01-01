@@ -1099,6 +1099,33 @@ fn map_proxy_error(err: hyper_util::client::legacy::Error, is_https: bool) -> Ht
     HttpClientError::ProxyHttp(err)
 }
 
+/// Connect to `host:port`, through the proxy that the settings name, if they name one.
+///
+/// (The proxies in the environment are for HTTP, so that they do not count here.)
+pub(crate) async fn connect_tcp(cfg: &ClientTlsConfig, addr: &str) -> std::io::Result<TcpStream> {
+    use std::io::{Error, ErrorKind};
+    let named = cfg.proxy_url.trim();
+    let tcp = if named.is_empty() || named.eq_ignore_ascii_case("none") {
+        TcpStream::connect(addr).await?
+    } else {
+        let invalid = |text: &str| Error::new(ErrorKind::InvalidInput, text);
+        let proxy = parse_proxy_url(named)
+            .ok_or_else(|| invalid("tls.proxy_url is not a proxy's address"))?;
+        let (host, port) = parse_host_and_port(addr, 0)
+            .filter(|(_, port)| *port != 0)
+            .ok_or_else(|| invalid("the address has no port"))?;
+        let mut tcp = TcpStream::connect((&*proxy.host, proxy.port))
+            .await
+            .map_err(|e| Error::new(e.kind(), format!("proxy {}: {e}", proxy.uri)))?;
+        http_connect_tunnel(&mut tcp, &host, port, proxy.basic_auth.as_deref())
+            .await
+            .map_err(|e| Error::other(format!("proxy {}: {e}", proxy.uri)))?;
+        tcp
+    };
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
 async fn http_connect_tunnel(
     tcp: &mut TcpStream,
     target_host: &str,

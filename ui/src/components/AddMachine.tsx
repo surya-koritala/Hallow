@@ -179,7 +179,7 @@ export default function AddMachine() {
                 <Show when={isCollector()}>
                   <p class="muted">
                     Point the <code>opamp</code> extension of your OpenTelemetry collector at this
-                    address to see its health and send it settings from here.
+                    address to see its version and health here. It keeps its own settings.
                   </p>
                   <div class="secret">
                     <code>POST {collectorUrl()}</code>

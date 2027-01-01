@@ -706,7 +706,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, ExprError> {
             tokens.push(lex_number(src, &mut i)?);
             continue;
         }
-        if b.is_ascii_alphabetic() || b == b'_' {
+        if b.is_ascii_alphabetic() || matches!(b, b'_' | b'@' | b'`') {
             tokens.push(lex_ident_or_keyword(src, &mut i)?);
             continue;
         }
@@ -844,8 +844,11 @@ fn lex_ident_or_keyword(src: &str, i: &mut usize) -> Result<Token, ExprError> {
     let start = *i;
     while *i < bytes.len() {
         let b = bytes[*i];
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@') {
             *i += 1;
+        } else if b == b'`' {
+            *i = end_of_quoted_name(bytes, *i)
+                .ok_or_else(|| ExprError(format!("unterminated name at byte {start}")))?;
         } else if b == b'[' {
             *i += 1;
             let idx_start = *i;
@@ -868,9 +871,21 @@ fn lex_ident_or_keyword(src: &str, i: &mut usize) -> Result<Token, ExprError> {
         "true" => Token::Bool(true),
         "false" => Token::Bool(false),
         "null" => Token::Null,
-        _ => Token::Ident(raw.to_owned()),
+        "@" => {
+            return Err(ExprError(format!(
+                "unexpected character '@' at byte {start}"
+            )));
+        }
+        _ => Token::Ident(raw.replace('`', "")),
     };
     Ok(tok)
+}
+
+/// The end of a name, or of a part of it, that is in backticks because it has a `-`, a `/` or a space.
+pub(crate) fn end_of_quoted_name(bytes: &[u8], start: usize) -> Option<usize> {
+    let rest = bytes.get(start + 1..)?;
+    let len = rest.iter().position(|b| *b == b'`')?;
+    (len > 0).then_some(start + len + 2)
 }
 
 // ============================================================================
@@ -4041,6 +4056,34 @@ mod tests {
             ")".repeat(MAX_EXPR_DEPTH + 2)
         );
         assert!(CompiledExpr::compile(&deep).is_err());
+    }
+
+    #[test]
+    fn a_name_can_have_any_sign() -> Result<(), ExprError> {
+        let mut tape = sample_tape();
+        for name in [
+            "@type",
+            "x-request-id",
+            "app.kubernetes.io/name",
+            "two words",
+        ] {
+            let _ = tape.set_str(0, name.as_bytes(), name.as_bytes());
+        }
+        for src in [
+            "@type == '@type'",
+            "`@type` == '@type'",
+            "`x-request-id` == 'x-request-id'",
+            "app.kubernetes.`io/name` == 'app.kubernetes.io/name'",
+            "upper(`two words`) == 'TWO WORDS'",
+        ] {
+            assert_eq!(eval_src(src, &tape)?, ExprValue::Bool(true), "{src}");
+        }
+        // Without them a `-` takes away.
+        assert_eq!(eval_src("severity-1", &tape)?, ExprValue::Int(16));
+        for src in ["`x-request-id", "``", "a.`"] {
+            assert!(eval_src(src, &tape).is_err(), "{src}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -13,7 +13,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::sources::OtlpMetricBatchEncoder;
+use crate::sources::{NumberKind, OtlpMetricBatchEncoder};
 use crate::wire::{
     MAX_WIRE_DEPTH, WireError, append_len_field, extract_resource_service_name, read_fixed64,
     read_len_delimited, read_tag, read_varint, scan_kv_raw, skip_field,
@@ -106,7 +106,8 @@ pub enum MetricTransformRule {
         pattern: String,
         replacement: String,
     },
-    /// Tumbling-window bounded-memory downsampling for matching numeric metrics (`Gauge` / `Sum`).
+    /// Send only one value for each time window (`Gauge` and `Sum`). `aggregation` is for gauges: of a
+    /// counter with totals the newest one is sent, and one with changes is added up.
     Downsample {
         match_name: String,
         #[serde(default = "default_downsample_window_ms")]
@@ -337,6 +338,7 @@ struct SeriesKey {
     service_name: String,
     metric_name: String,
     labels: Vec<(String, String)>,
+    kind: NumberKind,
 }
 
 #[derive(Debug, Clone)]
@@ -348,11 +350,15 @@ struct SeriesAccumulator {
     max: f64,
     last: f64,
     last_time_unix_nano: u64,
+    /// Since when a counter counts: the first change, or the last total.
+    start_unix_nano: u64,
 }
 
 impl SeriesAccumulator {
-    const fn new(window_start_ms: u64, value: f64, time_unix_nano: u64) -> Self {
+    const fn new(window_start_ms: u64, value: f64, point: &ParsedNumberDataPoint) -> Self {
+        let time_unix_nano = point.time_unix_nano;
         Self {
+            start_unix_nano: point.start_unix_nano,
             window_start_ms,
             count: 1,
             sum: value,
@@ -363,12 +369,19 @@ impl SeriesAccumulator {
         }
     }
 
-    fn update(&mut self, value: f64, time_unix_nano: u64) {
+    fn update(&mut self, value: f64, point: &ParsedNumberDataPoint, kind: NumberKind) {
+        let time_unix_nano = point.time_unix_nano;
+        let is_newest = time_unix_nano == 0 || time_unix_nano >= self.last_time_unix_nano;
+        self.start_unix_nano = match kind {
+            NumberKind::Total { .. } if is_newest => point.start_unix_nano,
+            NumberKind::Total { .. } => self.start_unix_nano,
+            _ => self.start_unix_nano.min(point.start_unix_nano),
+        };
         self.count = self.count.saturating_add(1);
         self.sum += value;
         self.min = self.min.min(value);
         self.max = self.max.max(value);
-        if time_unix_nano == 0 || time_unix_nano >= self.last_time_unix_nano {
+        if is_newest {
             self.last = value;
         }
         if time_unix_nano > self.last_time_unix_nano {
@@ -377,7 +390,12 @@ impl SeriesAccumulator {
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn aggregate(&self, agg: MetricDownsampleAgg) -> f64 {
+    fn aggregate(&self, agg: MetricDownsampleAgg, kind: NumberKind) -> f64 {
+        let agg = match kind {
+            NumberKind::Gauge => agg,
+            NumberKind::Change { .. } => MetricDownsampleAgg::Sum,
+            NumberKind::Total { .. } => MetricDownsampleAgg::Last,
+        };
         match agg {
             MetricDownsampleAgg::Avg => self.sum / (self.count.max(1) as f64),
             MetricDownsampleAgg::Min => self.min,
@@ -411,13 +429,19 @@ impl DownsampleRuleState {
         }
     }
 
-    fn absorb(&self, key: SeriesKey, value: f64, time_unix_nano: u64, now_ms: u64) -> bool {
+    fn absorb(
+        &self,
+        key: SeriesKey,
+        value: f64,
+        point: &ParsedNumberDataPoint,
+        now_ms: u64,
+    ) -> bool {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(acc) = guard.series.get_mut(&key) {
-            acc.update(value, time_unix_nano);
+            acc.update(value, point, key.kind);
             return true;
         }
         if guard.series.len() >= self.max_series {
@@ -425,7 +449,7 @@ impl DownsampleRuleState {
         }
         guard
             .series
-            .insert(key, SeriesAccumulator::new(now_ms, value, time_unix_nano));
+            .insert(key, SeriesAccumulator::new(now_ms, value, point));
         true
     }
 
@@ -453,7 +477,7 @@ impl DownsampleRuleState {
 
         for key in ready_keys {
             if let Some(acc) = guard.series.remove(&key) {
-                let agg_value = acc.aggregate(self.aggregation);
+                let agg_value = acc.aggregate(self.aggregation, key.kind);
                 let ts_ns = if acc.last_time_unix_nano > 0 {
                     acc.last_time_unix_nano
                 } else {
@@ -467,6 +491,8 @@ impl DownsampleRuleState {
                         labels: key.labels,
                         value: agg_value,
                         time_unix_nano: ts_ns,
+                        start_unix_nano: acc.start_unix_nano,
+                        kind: key.kind,
                     });
             }
         }
@@ -478,6 +504,8 @@ struct FlushedSeries {
     labels: Vec<(String, String)>,
     value: f64,
     time_unix_nano: u64,
+    start_unix_nano: u64,
+    kind: NumberKind,
 }
 
 // ============================================================================
@@ -677,10 +705,10 @@ impl MetricTransformEngine {
                         .iter()
                         .map(|(k, v)| (k.as_bytes(), v.as_bytes())),
                 );
-                encoder.push_gauge_or_sum(
+                encoder.push_number(
                     item.metric_name.as_bytes(),
-                    false,
-                    item.time_unix_nano,
+                    item.kind,
+                    [item.start_unix_nano, item.time_unix_nano],
                     item.value,
                     &label_refs,
                 );
@@ -1250,6 +1278,7 @@ impl MetricTransformEngine {
                 }
                 (5 | 7, WIRE_LEN) => {
                     let container = read_len_delimited(buf, &mut pos)?;
+                    let kind = number_kind(field_num, container)?;
                     let mut container_out = Vec::with_capacity(container.len());
                     let mut cpos = 0;
                     while cpos < container.len() {
@@ -1270,8 +1299,9 @@ impl MetricTransformEngine {
                                     service_name: svc_str.clone(),
                                     metric_name: met_str.clone(),
                                     labels,
+                                    kind,
                                 };
-                                if rule_state.absorb(key, val, parsed.time_unix_nano, now_ms) {
+                                if rule_state.absorb(key, val, &parsed, now_ms) {
                                     counters.downsampled_in += 1;
                                 } else {
                                     counters.downsample_overflow_dropped += 1;
@@ -1667,21 +1697,42 @@ fn extract_sorted_labels(
 }
 
 struct ParsedNumberDataPoint {
+    start_unix_nano: u64,
     time_unix_nano: u64,
     value: Option<f64>,
+}
+
+/// What the numbers in a `Gauge` (5) or `Sum` (7) are.
+fn number_kind(field_num: u32, container: &[u8]) -> Result<NumberKind, WireError> {
+    let (mut temporality, mut only_rises) = (0, false);
+    let mut pos = 0;
+    while pos < container.len() {
+        let (field, wire_type) = read_tag(container, &mut pos)?;
+        match (field, wire_type) {
+            (2, WIRE_VARINT) => temporality = read_varint(container, &mut pos)?,
+            (3, WIRE_VARINT) => only_rises = read_varint(container, &mut pos)? != 0,
+            _ => skip_field(container, &mut pos, wire_type)?,
+        }
+    }
+    Ok(match (field_num, temporality) {
+        (7, 1) => NumberKind::Change { only_rises },
+        (7, _) => NumberKind::Total { only_rises },
+        _ => NumberKind::Gauge,
+    })
 }
 
 fn parse_number_datapoint(buf: &[u8], depth: usize) -> Result<ParsedNumberDataPoint, WireError> {
     if depth >= MAX_WIRE_DEPTH {
         return Err(WireError::MaxDepthExceeded);
     }
-    let mut time_unix_nano = 0u64;
+    let (mut start_unix_nano, mut time_unix_nano) = (0u64, 0u64);
     let mut value: Option<f64> = None;
     let mut pos = 0;
 
     while pos < buf.len() {
         let (field_num, wire_type) = read_tag(buf, &mut pos)?;
         match (field_num, wire_type) {
+            (2, WIRE_I64) => start_unix_nano = read_fixed64(buf, &mut pos)?,
             (3, WIRE_I64) => time_unix_nano = read_fixed64(buf, &mut pos)?,
             (4, WIRE_I64) => {
                 let bits = read_fixed64(buf, &mut pos)?;
@@ -1698,6 +1749,7 @@ fn parse_number_datapoint(buf: &[u8], depth: usize) -> Result<ParsedNumberDataPo
     }
 
     Ok(ParsedNumberDataPoint {
+        start_unix_nano,
         time_unix_nano,
         value,
     })
@@ -2742,7 +2794,7 @@ mod tests {
             };
             let eng = MetricTransformEngine::compile(&cfg).unwrap();
 
-            // Batch 1: Gauge as_double (10.0) and Sum as_int (30) for same metric name & unsorted labels
+            // Batch 1: two gauges, as_double (10.0) and as_int (30), for same metric name & unsorted labels
             let b1 = build_request(
                 "worker-svc",
                 vec![
@@ -2754,7 +2806,7 @@ mod tests {
                             10.0,
                         )],
                     ),
-                    sum_metric(
+                    gauge_metric(
                         "cpu_util",
                         vec![dp_int(
                             vec![kv_str("a", "1"), kv_str("b", "2")],
@@ -2837,6 +2889,68 @@ mod tests {
             assert_eq!(gf.data_points[0].time_unix_nano, 20_100_000_000);
             assert_eq!(gf.data_points[0].value, Some(NumVal::AsDouble(7.5)));
         }
+    }
+
+    #[test]
+    fn a_counter_stays_one_when_it_is_thinned_out() {
+        let cfg = MetricTransformsConfig {
+            enabled: true,
+            rules: vec![MetricTransformRule::Downsample {
+                match_name: ".".to_owned(),
+                window_ms: 10_000,
+                aggregation: MetricDownsampleAgg::Avg,
+                max_series: 100,
+            }],
+        };
+        let eng = MetricTransformEngine::compile(&cfg).unwrap();
+        for (second, total, change) in [(1, 100, 5), (2, 110, 10), (3, 140, 30)] {
+            let point = |start: u64, value: i64| NumberDataPoint {
+                start_time_unix_nano: start,
+                ..dp_int(vec![], second * 1_000_000_000, value)
+            };
+            let counter = |name: &str, temporality: i32, point: NumberDataPoint| {
+                let mut metric = sum_metric(name, vec![point]);
+                if let Some(Data::Sum(sum)) = &mut metric.data {
+                    sum.aggregation_temporality = temporality;
+                }
+                metric
+            };
+            let batch = build_request(
+                "shop",
+                vec![
+                    counter("total", 2, point(7, total)),
+                    counter("changes", 1, point(second * 1_000, change)),
+                ],
+            );
+            let batch = batch.encode_to_vec();
+            assert!(eng.process_otlp_metrics(&batch, 1_000).unwrap().is_none());
+        }
+        let sent = eng.flush_downsample(11_000, false);
+        let sent = ExportMetricsServiceRequest::decode(sent[0].as_ref()).unwrap();
+        let metrics = &sent.resource_metrics[0].scope_metrics[0].metrics;
+        let read = |metric: &Metric| {
+            let Some(Data::Sum(sum)) = &metric.data else {
+                panic!("{metric:?}");
+            };
+            let point = &sum.data_points[0];
+            assert!(sum.is_monotonic);
+            assert_eq!(point.time_unix_nano, 3_000_000_000);
+            let start = point.start_time_unix_nano;
+            (
+                metric.name.clone(),
+                sum.aggregation_temporality,
+                start,
+                point.value,
+            )
+        };
+        let number = |value| Some(NumVal::AsDouble(value));
+        assert_eq!(
+            metrics.iter().map(read).collect::<Vec<_>>(),
+            [
+                ("changes".to_owned(), 1, 1_000, number(45.0)),
+                ("total".to_owned(), 2, 7, number(140.0)),
+            ]
+        );
     }
 
     #[test]

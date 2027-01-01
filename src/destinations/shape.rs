@@ -138,6 +138,7 @@ impl<'c> Wanted<'c> {
         let of_splunk: &[&str] = match cfg.kind {
             DestinationKind::SplunkHec => cfg.kept_of_splunk(),
             DestinationKind::SplunkS2s => &[SPLUNK_SOURCE, SPLUNK_SOURCETYPE, "host", "host.name"],
+            DestinationKind::Syslog => &super::wire_sinks::SYSLOG_HEADER,
             _ => &[],
         };
         let mut named: Vec<&str> = cfg

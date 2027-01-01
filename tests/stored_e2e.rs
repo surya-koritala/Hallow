@@ -266,6 +266,24 @@ async fn the_logs_that_were_held_back_come_when_asked() {
     );
     tool.take(3).await;
 
+    // One that wants only some of them gets the others when it asks again, and none twice.
+    let mut got = Vec::new();
+    for (sent, is_cut) in [(12, true), (12, true), (6, false), (0, false)] {
+        let (_, done) = ask("?destination=tool&text=order&limit=12").await;
+        assert_eq!(
+            (&done["sent"], &done["limit_reached"]),
+            (&json!(sent), &json!(is_cut))
+        );
+        got.extend(tool.take(sent).await);
+    }
+    expected.extend(
+        orders(100, 105)
+            .iter()
+            .map(|text| text.replace("amy@example.com", "[REDACTED:EMAIL]")),
+    );
+    expected.sort_unstable();
+    assert_eq!(texts(&got), expected);
+
     for (query, what) in [
         ("", "destination"),
         ("?destination=other", "other"),

@@ -1,12 +1,12 @@
 //! Pure-Rust Kafka SASL authentication (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` per RFC 5802/7677,
-//! `OAUTHBEARER` per RFC 7628, and `AWS_MSK_IAM` `SigV4`) using `ring` (`#![forbid(unsafe_code)]`, 0 C deps).
+//! `OAUTHBEARER` per RFC 7628, and `AWS_MSK_IAM` `SigV4`) using `ring`.
 //!
 //! Shared by both the native Kafka producer (`destinations::wire_sinks`) and the native
 //! Kafka consumer (`sources::streaming`).
 
 use crate::cloud_auth::{
-    AwsAuthEndpoints, AwsCredentialProvider, AwsCredentials, DEFAULT_REFRESH_MARGIN_SECS,
-    global_aws_provider, sts_assume_role,
+    AwsAuthEndpoints, AwsCredentialProvider, AwsCredentials, AwsRoleCache, global_aws_provider,
+    global_aws_role_cache,
 };
 use crate::config::ClientTlsConfig;
 use crate::destinations::push_json_str;
@@ -1356,21 +1356,11 @@ pub fn build_aws_msk_iam_payload(
     Ok(json)
 }
 
-#[derive(Debug, Default)]
-struct AwsRoleCredCache {
-    entries: RwLock<HashMap<String, AwsCredentials>>,
-}
-
-fn global_aws_role_cache() -> &'static AwsRoleCredCache {
-    static CACHE: OnceLock<AwsRoleCredCache> = OnceLock::new();
-    CACHE.get_or_init(AwsRoleCredCache::default)
-}
-
 struct AwsMskAuthProviders<'a, F> {
     oauth_cache: &'a OAuthBearerTokenCache,
     aws_provider: &'a AwsCredentialProvider,
     aws_endpoints: &'a AwsAuthEndpoints,
-    role_cache: &'a AwsRoleCredCache,
+    role_cache: &'a AwsRoleCache,
     now_epoch_secs: u64,
     env_fn: F,
 }
@@ -1424,36 +1414,13 @@ where
         .map(str::trim)
         .filter(|r| !r.is_empty())
     {
-        let cache_key = format!("{region}\0{role_arn}\0{}", base_creds.access_key_id);
-        let cached = {
-            let guard = providers.role_cache.entries.read().await;
-            guard
-                .get(&cache_key)
-                .filter(|c| c.is_fresh(providers.now_epoch_secs, DEFAULT_REFRESH_MARGIN_SECS))
-                .cloned()
-        };
-        if let Some(creds) = cached {
-            creds
-        } else {
-            let sts_url = providers.aws_endpoints.sts_url(&region);
-            let assumed = sts_assume_role(
-                &http_client,
-                &sts_url,
-                &base_creds,
-                &region,
-                role_arn,
-                "hallow-kafka",
-            )
+        let at = (&*region, providers.now_epoch_secs);
+        let role = (role_arn, "hallow-kafka");
+        providers
+            .role_cache
+            .assume(&http_client, providers.aws_endpoints, &base_creds, at, role)
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
-            providers
-                .role_cache
-                .entries
-                .write()
-                .await
-                .insert(cache_key, assumed.clone());
-            assumed
-        }
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?
     } else {
         base_creds
     };
@@ -2805,7 +2772,7 @@ mod tests {
 
         let aws_provider = AwsCredentialProvider::new();
         let aws_endpoints = AwsAuthEndpoints::default();
-        let role_cache = AwsRoleCredCache::default();
+        let role_cache = AwsRoleCache::default();
         let providers = AwsMskAuthProviders {
             oauth_cache: &cache,
             aws_provider: &aws_provider,
@@ -3234,7 +3201,7 @@ mod tests {
             request_timeout: Duration::from_secs(2),
         };
         let aws_provider = AwsCredentialProvider::with_endpoints(aws_endpoints.clone());
-        let role_cache = AwsRoleCredCache::default();
+        let role_cache = AwsRoleCache::default();
         let now = 1_798_200_000u64; // 2026-12-25T12:00:00Z
 
         let providers = AwsMskAuthProviders {
@@ -3617,7 +3584,7 @@ mod tests {
         let cache = OAuthBearerTokenCache::new();
         let aws_provider = AwsCredentialProvider::new();
         let aws_endpoints = AwsAuthEndpoints::default();
-        let role_cache = AwsRoleCredCache::default();
+        let role_cache = AwsRoleCache::default();
         let providers = AwsMskAuthProviders {
             oauth_cache: &cache,
             aws_provider: &aws_provider,

@@ -1,6 +1,7 @@
 //! Pure-safe Syslog source supporting UDP, TCP, and TLS/mTLS with automatic RFC 6587
 //! octet-counting (`<LEN> <MSG>`) and newline framing detection plus RFC 5424 / RFC 3164 parsing.
 
+use crate::accept;
 use crate::byte_marks::ByteMarks;
 use crate::config::ServerTlsConfig;
 use crate::direct_path::{
@@ -1552,9 +1553,7 @@ fn spawn_tcp_loop(
             tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    let _ = stream.set_nodelay(true);
+                (stream, _, place) = accept::client(&listener) => {
                     let acceptor = tls.load();
                     let svc = Arc::clone(&default_service);
                     let sink_c = Arc::clone(&sink);
@@ -1563,8 +1562,9 @@ fn spawn_tcp_loop(
                     let mut conn_shutdown = shutdown_rx.clone();
                     conns.retain(|h| !h.is_finished());
                     conns.push(tokio::spawn(async move {
+                        let _place = place;
                         if let Some(acc) = acceptor {
-                            if let Ok(tls_stream) = acc.accept(stream).await {
+                            if let Some(tls_stream) = accept::tls(&acc, stream, "syslog").await {
                                 read_syslog_stream(
                                     tls_stream,
                                     max_line_bytes,

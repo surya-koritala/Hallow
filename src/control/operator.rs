@@ -15,7 +15,7 @@ use crate::obslog::log_event;
 use crate::sources::{mini_json, unix_now_ns};
 use crate::tls::{HallowHttpClient, build_http_client};
 use bytes::Bytes;
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, LOCATION};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use ring::digest;
@@ -44,7 +44,8 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_K8S_LIST_BYTES: usize = 32 * 1024 * 1024;
-const MAX_API_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_API_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LEADER_HOPS: usize = 2;
 
 // ============================================================================
 // 1. Configuration & CRD Data Model
@@ -639,7 +640,12 @@ pub struct HallowOperator {
     leader_client: HallowHttpClient,
     last_synced: BTreeMap<String, SyncedGroupState>,
     last_patched: BTreeMap<CrdKey, PatchedStatusKey>,
+    /// `last_synced` has what the leader got before this start.
+    knows_before: bool,
 }
+
+/// The settings of a group that has nothing in Kubernetes any more.
+const NOTHING_LEFT: &str = "# Nothing in Kubernetes is for this group any more.\n";
 
 impl HallowOperator {
     /// Validate `cfg` and initialize outbound Kubernetes and Fleet Leader HTTP/TLS clients.
@@ -659,6 +665,7 @@ impl HallowOperator {
             leader_client,
             last_synced: BTreeMap::new(),
             last_patched: BTreeMap::new(),
+            knows_before: false,
         })
     }
 
@@ -700,6 +707,21 @@ impl HallowOperator {
         }
 
         let synced_at = format_rfc3339_utc(unix_now_ns() / 1_000_000_000);
+        if !self.knows_before {
+            match self.synced_before().await {
+                Ok(before) => {
+                    self.last_synced.extend(before);
+                    self.knows_before = true;
+                }
+                Err(err) => log_event(
+                    LogLevel::Warn,
+                    "operator.leader_not_read",
+                    &[("error", &err)],
+                ),
+            }
+        }
+        self.clear_groups_without_items(&by_group, &mut summary)
+            .await;
 
         for (group, group_items) in by_group {
             summary.groups_reconciled += 1;
@@ -900,6 +922,82 @@ impl HallowOperator {
         Ok(summary)
     }
 
+    /// The groups whose settings came from an operator for the same namespaces.
+    async fn synced_before(&self) -> Result<Vec<(String, SyncedGroupState)>, String> {
+        let get = async |path: &str| {
+            let (status, body) = self.ask_leader(Method::GET, path, Bytes::new()).await?;
+            if !status.is_success() {
+                return Err(format!("Leader GET {path} returned HTTP {status}"));
+            }
+            serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| format!("{path}: {e}"))
+        };
+        let all = get("/api/v1/groups").await?;
+        let groups = all["groups"].as_array().into_iter().flatten();
+        let mut found = Vec::new();
+        for group in groups.filter_map(|group| group["name"].as_str()) {
+            let now = get(&format!("/api/v1/groups/{group}/bundles")).await?;
+            let mut bundles = now["bundles"].as_array().into_iter().flatten();
+            let active = bundles.find(|bundle| bundle["version"] == now["active_version"]);
+            let Some(active) = active else {
+                continue;
+            };
+            let text = |name: &str| active[name].as_str().unwrap_or_default();
+            if text("description").starts_with(&self.scope()) {
+                let state = SyncedGroupState {
+                    sha256: text("sha256").to_owned(),
+                    bundle_version: active["version"].as_u64().unwrap_or_default(),
+                };
+                found.push((group.to_owned(), state));
+            }
+        }
+        Ok(found)
+    }
+
+    /// How the description of settings from this operator starts.
+    fn scope(&self) -> String {
+        match self.cfg.namespace.trim() {
+            "" => "From Kubernetes, all namespaces:".to_owned(),
+            namespace => format!("From Kubernetes, namespace {namespace}:"),
+        }
+    }
+
+    /// Take the settings back when everything for a group was deleted or switched off.
+    async fn clear_groups_without_items(
+        &mut self,
+        by_group: &BTreeMap<String, Vec<K8sCrdItem>>,
+        summary: &mut ReconcileSummary,
+    ) {
+        let sha256 = compute_bundle_sha256(NOTHING_LEFT);
+        let has_items = |group: &str| {
+            let items = by_group.get(group).into_iter().flatten();
+            items.into_iter().any(|item| item.enabled)
+        };
+        let synced = self.last_synced.iter();
+        let left = synced.filter(|(group, now)| now.sha256 != sha256 && !has_items(group));
+        let left: Vec<String> = left.map(|(group, _)| group.clone()).collect();
+        for group in left {
+            let cleared = self.sync_group_to_leader(&group, NOTHING_LEFT, 0, &sha256);
+            match cleared.await {
+                Ok((bundle_version, sha256)) => {
+                    summary.bundles_deployed += 1;
+                    let state = SyncedGroupState {
+                        sha256,
+                        bundle_version,
+                    };
+                    self.last_synced.insert(group, state);
+                }
+                Err(err) => {
+                    summary.errors += 1;
+                    log_event(
+                        LogLevel::Warn,
+                        "operator.group_not_cleared",
+                        &[("group", &group), ("error", &err)],
+                    );
+                }
+            }
+        }
+    }
+
     /// Run the periodic reconciliation loop until `shutdown_rx` signals `true` or closes.
     pub async fn run(&mut self, mut shutdown_rx: watch::Receiver<bool>) {
         if *shutdown_rx.borrow() {
@@ -964,7 +1062,7 @@ impl HallowOperator {
                 .body(Full::new(Bytes::new()))
                 .map_err(|err| format!("failed building Kubernetes list request: {err}"))?;
 
-            let (status, body) =
+            let (status, _, body) =
                 send_http_request(&self.k8s_client, req, MAX_K8S_LIST_BYTES).await?;
             if !status.is_success() {
                 return Err(format!(
@@ -985,20 +1083,15 @@ impl HallowOperator {
         crd_count: usize,
         local_sha256: &str,
     ) -> Result<(u64, String), String> {
-        let leader_base = self.cfg.leader_url.trim().trim_end_matches('/');
-
         // 1. Ensure worker group exists (ignoring 400 already-exists / 409 conflict).
         let mut create_body = String::with_capacity(group.len() + 64);
         create_body.push_str("{\"name\":");
         push_json_str(&mut create_body, group);
         create_body.push_str(",\"description\":\"Managed by Hallow Kubernetes Operator\"}");
 
-        let create_req = self.build_leader_json_post(
-            &format!("{leader_base}/api/v1/groups"),
-            Bytes::from(create_body),
-        )?;
-        let (create_status, create_resp) =
-            send_http_request(&self.leader_client, create_req, MAX_API_RESPONSE_BYTES).await?;
+        let (create_status, create_resp) = self
+            .ask_leader(Method::POST, "/api/v1/groups", Bytes::from(create_body))
+            .await?;
         let already_exists = create_status == StatusCode::CONFLICT
             || (create_status == StatusCode::BAD_REQUEST
                 && body_snippet(&create_resp)
@@ -1012,7 +1105,7 @@ impl HallowOperator {
         }
 
         // 2. Publish validated TOML bundle.
-        let desc = format!("reconciled from {crd_count} K8s CRDs");
+        let desc = format!("{} {crd_count} resources", self.scope());
         let mut upload_body = String::with_capacity(merged_toml.len() + desc.len() + 64);
         upload_body.push_str("{\"config_toml\":");
         push_json_str(&mut upload_body, merged_toml);
@@ -1020,12 +1113,10 @@ impl HallowOperator {
         push_json_str(&mut upload_body, &desc);
         upload_body.push('}');
 
-        let upload_req = self.build_leader_json_post(
-            &format!("{leader_base}/api/v1/groups/{group}/bundles"),
-            Bytes::from(upload_body),
-        )?;
-        let (upload_status, upload_resp) =
-            send_http_request(&self.leader_client, upload_req, MAX_API_RESPONSE_BYTES).await?;
+        let upload_path = format!("/api/v1/groups/{group}/bundles");
+        let (upload_status, upload_resp) = self
+            .ask_leader(Method::POST, &upload_path, Bytes::from(upload_body))
+            .await?;
         if !upload_status.is_success() {
             return Err(format!(
                 "Leader POST /api/v1/groups/{group}/bundles returned HTTP {upload_status}: {}",
@@ -1061,12 +1152,10 @@ impl HallowOperator {
         // 3. Promote uploaded bundle to 100% active on the group (fleet.rs requires canary_pct 1..=100;
         //    100 sets active_version = version and clears canary_pct = 0).
         let deploy_body = format!("{{\"version\":{version},\"canary_pct\":100}}");
-        let deploy_req = self.build_leader_json_post(
-            &format!("{leader_base}/api/v1/groups/{group}/deploy"),
-            Bytes::from(deploy_body),
-        )?;
-        let (deploy_status, deploy_resp) =
-            send_http_request(&self.leader_client, deploy_req, MAX_API_RESPONSE_BYTES).await?;
+        let deploy_path = format!("/api/v1/groups/{group}/deploy");
+        let (deploy_status, deploy_resp) = self
+            .ask_leader(Method::POST, &deploy_path, Bytes::from(deploy_body))
+            .await?;
         if !deploy_status.is_success() {
             return Err(format!(
                 "Leader POST /api/v1/groups/{group}/deploy returned HTTP {deploy_status}: {}",
@@ -1087,13 +1176,35 @@ impl HallowOperator {
         Ok((active_version, bundle_sha))
     }
 
-    fn build_leader_json_post(
+    /// Ask the leader. One that waits for its turn says which one is active.
+    async fn ask_leader(
         &self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+    ) -> Result<(StatusCode, Bytes), String> {
+        let base = self.cfg.leader_url.trim().trim_end_matches('/');
+        let mut url = format!("{base}{path}");
+        for _ in 0..=MAX_LEADER_HOPS {
+            let req = self.build_leader_request(method.clone(), &url, body.clone())?;
+            let (status, next, answer) =
+                send_http_request(&self.leader_client, req, MAX_API_RESPONSE_BYTES).await?;
+            match next {
+                Some(next) if status == StatusCode::TEMPORARY_REDIRECT => url = next,
+                _ => return Ok((status, answer)),
+            }
+        }
+        Err(format!("no leader at {base} is active"))
+    }
+
+    fn build_leader_request(
+        &self,
+        method: Method,
         url: &str,
         body: Bytes,
     ) -> Result<Request<Full<Bytes>>, String> {
         let mut req_builder = Request::builder()
-            .method(Method::POST)
+            .method(method)
             .uri(url)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .header(ACCEPT, HeaderValue::from_static("application/json"));
@@ -1197,7 +1308,7 @@ impl HallowOperator {
             .body(Full::new(Bytes::from(payload)))
             .map_err(|err| format!("failed building Kubernetes status PATCH request: {err}"))?;
 
-        let (status, body) =
+        let (status, _, body) =
             send_http_request(&self.k8s_client, req, MAX_API_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(format!(
@@ -1215,23 +1326,26 @@ impl HallowOperator {
 // 5. Internal HTTP, Validation & UTC Formatting Helpers
 // ============================================================================
 
+/// Gives the status, the address in `Location` and the body.
 async fn send_http_request(
     client: &HallowHttpClient,
     req: Request<Full<Bytes>>,
     max_bytes: usize,
-) -> Result<(StatusCode, Bytes), String> {
+) -> Result<(StatusCode, Option<String>, Bytes), String> {
     let resp = tokio::time::timeout(HTTP_REQUEST_TIMEOUT, client.request(req))
         .await
         .map_err(|_| "HTTP request timed out".to_owned())?
         .map_err(|err| format!("HTTP request failed: {err}"))?;
     let status = resp.status();
+    let location = resp.headers().get(LOCATION);
+    let location = location.and_then(|to| to.to_str().ok()).map(str::to_owned);
     let limited = Limited::new(resp.into_body(), max_bytes);
     let body = tokio::time::timeout(HTTP_REQUEST_TIMEOUT, limited.collect())
         .await
         .map_err(|_| "HTTP response body timed out".to_owned())?
         .map_err(|err| format!("failed reading HTTP response body: {err}"))?
         .to_bytes();
-    Ok((status, body))
+    Ok((status, location, body))
 }
 
 fn body_snippet(body: &[u8]) -> String {
@@ -2202,8 +2316,11 @@ udp_addr = "0.0.0.0:5140"
                 "[pii]\nenabled = true\n[sampling]\nprobabilistic_rate = 0.5\n",
             )]);
         }
+        // (nothing is left for "payments-fleet", so its settings are taken back)
         let s3 = op.reconcile_once().await.unwrap();
-        assert_eq!(s3.bundles_deployed, 1);
+        assert_eq!(s3.bundles_deployed, 2);
+        let cleared = leader.fleet.get_bundle("payments-fleet", 2).unwrap();
+        assert_eq!(cleared.config_toml, NOTHING_LEFT);
         assert_eq!(s3.errors, 0);
         assert_eq!(op.last_synced_group("default").unwrap().0, 2);
         assert!(leader.fleet.get_bundle("default", 2).is_some());
@@ -2236,6 +2353,35 @@ udp_addr = "0.0.0.0:5140"
             .unwrap();
         assert!(mock_k8s.state.lock().unwrap().list_calls > calls_before);
         assert_eq!(op.last_synced_group("default").unwrap().0, 3);
+
+        // One that starts again sends nothing that is there already.
+        let mut again = HallowOperator::new(op.config().clone()).unwrap();
+        assert_eq!(again.reconcile_once().await.unwrap().bundles_deployed, 0);
+        assert_eq!(again.last_synced_group("default").unwrap().0, 3);
+        // Without anything for a group its settings are taken back, and the other groups stay.
+        let pipelines = {
+            let mut guard = mock_k8s.state.lock().unwrap();
+            guard.sources_json = crd_list_json(&[]);
+            guard.destinations_json = crd_list_json(&[]);
+            std::mem::replace(&mut guard.pipelines_json, crd_list_json(&[]))
+        };
+        let mut elsewhere = HallowOperator::new(OperatorConfig {
+            namespace: "payments".to_owned(),
+            ..again.config().clone()
+        })
+        .unwrap();
+        assert_eq!(
+            elsewhere.reconcile_once().await.unwrap().bundles_deployed,
+            0
+        );
+        let mut later = HallowOperator::new(again.config().clone()).unwrap();
+        for deployed in [1, 0] {
+            let done = later.reconcile_once().await.unwrap();
+            assert_eq!((done.bundles_deployed, done.errors), (deployed, 0));
+        }
+        let cleared = leader.fleet.get_bundle("default", 4).unwrap();
+        assert_eq!(cleared.config_toml, NOTHING_LEFT);
+        mock_k8s.state.lock().unwrap().pipelines_json = pipelines;
 
         // Already-shut-down receiver exits immediately.
         let (_tx2, rx2) = watch::channel(true);

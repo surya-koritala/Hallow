@@ -2,8 +2,9 @@
 //! hot reload, with failover between leaders.
 
 use crate::agents::AgentsReport;
-use crate::config::{ColdTapConfig, LogLevel};
+use crate::config::{ColdTapConfig, LogLevel, can_write_to, state_dir};
 use crate::control::savings::SavingsReport;
+use crate::control::secrets::save_private;
 use crate::control::upgrade::{SIGNATURE_FILE, UpgradeReport, Upgrader, archive_file};
 use crate::control::{ControlPlaneConfig, hex_decode, hex_encode};
 use crate::destinations::push_json_str;
@@ -20,6 +21,7 @@ use hyper::body::Incoming;
 use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -80,6 +82,69 @@ pub fn verify_bundle_hmac(
     payload.push(b':');
     payload.extend_from_slice(config_toml.as_bytes());
     hmac::verify(&key, &payload, &sig_bytes).is_ok()
+}
+
+/// The last settings from a leader, for a start while it does not answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptSettings {
+    /// The addresses of the leader that they came from.
+    #[serde(default)]
+    pub leaders: Vec<String>,
+    pub group: String,
+    pub version: u64,
+    pub sha256: String,
+    pub signature: String,
+    pub config_toml: String,
+}
+
+impl KeptSettings {
+    fn path() -> PathBuf {
+        state_dir().join("leader_settings.json")
+    }
+
+    /// Those of its leader for the group that this machine is in, if nobody changed them since.
+    pub(crate) fn read(cfg: &ControlPlaneConfig) -> Option<Self> {
+        if !cfg.enabled {
+            return None;
+        }
+        let raw = std::fs::read(Self::path()).ok()?;
+        let kept: Self = serde_json::from_slice(&raw).ok()?;
+        let (text, sha256) = (kept.config_toml.as_str(), kept.sha256.as_str());
+        let is_signed = cfg.resolve_signing_secret().is_none_or(|secret| {
+            let secret = secret.as_bytes();
+            verify_bundle_hmac(
+                secret,
+                &kept.group,
+                kept.version,
+                sha256,
+                text,
+                &kept.signature,
+            )
+        });
+        let is_whole = is_signed && compute_bundle_sha256(text) == sha256;
+        let leaders = cfg.candidate_leader_urls();
+        let is_ours = kept.group == cfg.worker_group
+            && kept.leaders.iter().any(|leader| leaders.contains(leader));
+        (is_whole && is_ours).then_some(kept)
+    }
+
+    /// Tokens of destinations can be in them, so only the user that runs Hallow can read them.
+    pub(crate) fn write(&self) {
+        let raw = serde_json::to_vec(self).unwrap_or_default();
+        if can_write_to(&state_dir())
+            && let Err(error) = save_private(&Self::path(), &raw)
+        {
+            log_event(
+                LogLevel::Warn,
+                "leader_settings_not_kept",
+                &[("error", &error)],
+            );
+        }
+    }
+
+    pub(crate) fn forget() {
+        let _ = std::fs::remove_file(Self::path());
+    }
 }
 
 /// Per-destination telemetry summary reported by a worker in its heartbeat.
@@ -281,6 +346,12 @@ pub trait WorkerTelemetrySource: Send + Sync + 'static {
     /// # Errors
     /// Returns an error string if TOML validation or live reload fails.
     fn apply_policy_bundle(&self, raw_toml: &str) -> Result<(), String>;
+    /// Keep these settings, which work, for the next start.
+    fn keep(&self, _settings: KeptSettings) {}
+    /// The version and the hash of the settings that it started with.
+    fn kept(&self) -> Option<(u64, String)> {
+        None
+    }
     /// What agents did since the start.
     fn agents(&self) -> Option<AgentsReport> {
         None
@@ -375,7 +446,12 @@ pub fn spawn_worker_agent(
 ) -> Result<(Arc<WorkerAgentState>, JoinHandle<()>), String> {
     let client = build_http_client(&cfg.tls, false)
         .map_err(|e| format!("failed building worker agent HTTP client: {e}"))?;
-    let state = Arc::new(WorkerAgentState::default());
+    let (version, sha256) = source.kept().unwrap_or_default();
+    let state = Arc::new(WorkerAgentState {
+        applied_version: version.into(),
+        last_sha256: sha256.into(),
+        ..WorkerAgentState::default()
+    });
     let agent_state = Arc::clone(&state);
     let auth_token = cfg.resolve_auth_token();
     let signing_secret = cfg.resolve_signing_secret().map(String::into_bytes);
@@ -753,6 +829,14 @@ pub(crate) async fn run_worker_sync_cycle_candidates(
                 .applied_version
                 .store(reply.target_version, Ordering::Release);
             state.reloads_succeeded.fetch_add(1, Ordering::Relaxed);
+            source.keep(KeptSettings {
+                leaders: leader_candidates.to_vec(),
+                group: group.to_owned(),
+                version: reply.target_version,
+                sha256: actual_sha.clone(),
+                signature: sig_hdr,
+                config_toml: toml_str.to_owned(),
+            });
             if let Ok(mut g) = state.last_sha256.lock() {
                 *g = actual_sha;
             }

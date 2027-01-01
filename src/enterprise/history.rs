@@ -404,16 +404,20 @@ impl History {
     /// Returns a message if it cannot be read.
     pub fn chart(&self, of: &[Of<'_>], minutes: u32, now_ms: u64) -> Result<Value, String> {
         // The finest level that goes back far enough, and slots per point.
-        let (level, slots) = match minutes {
+        let (mut level, mut slots) = match minutes {
             0..=120 => (0u8, 1),
             121..=1_440 => (0, 5),
             1_441..=10_080 => (SHARED, 3),
             _ => (HOURS, 2),
         };
+        let now = minute_of(now_ms);
+        // (a leader that took over only has the shared level of the time before)
+        if level < SHARED && self.starts_later(of, now.saturating_sub(minutes))? {
+            (level, slots) = (SHARED, 1);
+        }
         let slot_minutes = LEVELS[usize::from(level)].0;
         let step = slot_minutes * slots;
         // The last point goes on until the minute that is being counted.
-        let now = minute_of(now_ms);
         let to = now.div_ceil(step);
         let from = to.saturating_sub(minutes / step);
         let mut points: Vec<Option<Sums>> = vec![None; (to - from) as usize];
@@ -456,6 +460,27 @@ impl History {
             "bytes": list(|s| s.bytes),
             "lost": list(|s| s.lost),
         }))
+    }
+
+    /// Whether the finest level of these series has nothing of a time after `from` that the shared
+    /// level has.
+    fn starts_later(&self, of: &[Of<'_>], from: u32) -> Result<bool, String> {
+        let read = self.db.begin_read().map_err(failed)?;
+        let rows = read.open_table(ROWS).map_err(failed)?;
+        let first = |level: u8, series: &str| {
+            let minutes = LEVELS[usize::from(level)].0;
+            let range = (level, series, from.div_ceil(minutes))..(level, series, u32::MAX);
+            let first = rows.range(range).map_err(failed)?.next();
+            let first = first.transpose().map_err(failed)?;
+            Ok::<_, String>(first.map_or(u32::MAX, |(key, _)| key.value().2 * minutes))
+        };
+        for series in of.iter().copied().map(Of::series) {
+            let slot = LEVELS[usize::from(SHARED)].0;
+            if first(SHARED, &series)?.saturating_add(slot) < first(0, &series)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Give what a series has in the time slots `from..to` of a level to `each`, also what is
@@ -893,5 +918,27 @@ mod tests {
         );
         assert!(dir.join("history.redb.damaged").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_leader_that_takes_over_shows_the_day_before() {
+        let (old, new) = (History::open(None).unwrap(), History::open(None).unwrap());
+        for i in 0..90 {
+            let now = START_MS + i * MINUTE;
+            old.add(&report(i * 10, 0), &report(i * 10 + 10, 0), now);
+            old.keep(now + MINUTE).unwrap();
+        }
+        let now = START_MS + 90 * MINUTE;
+        new.add_day(&old.day_json(day_of(now)).unwrap()).unwrap();
+        for minutes in [120, 1_440] {
+            let sum = |history: &History| {
+                let chart = history.chart(&[Of::Group("web")], minutes, now).unwrap();
+                numbers(&chart, "received")
+                    .into_iter()
+                    .flatten()
+                    .sum::<u64>()
+            };
+            assert_eq!((sum(&old), sum(&new)), (900, 900), "{minutes}");
+        }
     }
 }

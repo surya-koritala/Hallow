@@ -461,7 +461,8 @@ impl PreviewEngine {
                 all_pipe_ns.push(dur_ns(t2.saturating_duration_since(t1)));
                 all_pii_ns.push(dur_ns(t3.saturating_duration_since(t2)));
 
-                if iter + 1 == iterations {
+                // (the others only measure the time: `suppress` has seen the log by then)
+                if iter == 0 {
                     final_dropped = dropped;
                     final_matched = matched_any;
                     final_outputs = outputs;
@@ -734,6 +735,29 @@ steps = [
         assert_eq!(report.events_in, 1);
         assert_eq!(report.pii_redactions_total, 1);
         assert!(!report.diffs[0].after_body.contains("bob@example.com"));
+    }
+
+    #[test]
+    fn a_log_that_comes_once_is_not_suppressed() {
+        let policy = r#"[pipelines]
+enabled = true
+routes = [{ name = "all", filter = "true", pipeline = "once" }]
+[[pipelines.pipelines]]
+name = "once"
+steps = [{ type = "suppress", key_field = "body", window_ms = 60000 }]"#;
+        let event = |body: &str| PreviewInputEvent {
+            body: body.to_owned(),
+            ..PreviewInputEvent::default()
+        };
+        let report = PreviewEngine::run(&PreviewRequest {
+            config_toml: policy.to_owned(),
+            events: vec![event("a"), event("b"), event("a")],
+            iterations: 20,
+            ..PreviewRequest::default()
+        })
+        .unwrap();
+        let dropped = report.diffs.iter().map(|diff| diff.dropped);
+        assert_eq!(dropped.collect::<Vec<_>>(), [false, false, true]);
     }
 
     #[test]

@@ -18,9 +18,9 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
@@ -306,6 +306,9 @@ pub struct HaCoordinator {
     lease_path: ObjPath,
     lock_path: ObjPath,
     active: AtomicBool,
+    /// Until when the lease can be relied on, in milliseconds since `started`.
+    sure_until_ms: AtomicU64,
+    started: Instant,
     state: RwLock<HaRuntimeState>,
     lease_op_lock: AsyncMutex<()>,
 }
@@ -348,15 +351,37 @@ impl HaCoordinator {
             lease_path,
             lock_path,
             active: AtomicBool::new(false),
+            sure_until_ms: AtomicU64::new(0),
+            started: Instant::now(),
             state: RwLock::new(HaRuntimeState::default()),
             lease_op_lock: AsyncMutex::new(()),
         }
     }
 
-    /// Return `true` iff this replica currently holds a valid Active leader lease.
+    /// Return `true` iff this replica currently holds a valid Active leader lease. When it cannot be
+    /// renewed for a while this ends before another leader can take over.
     #[inline]
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+            && self.running_ms() < self.sure_until_ms.load(Ordering::Acquire)
+    }
+
+    fn running_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// The lease was asked for at `asked_ms`. A quarter of its time is left for clocks that differ.
+    fn rely_on_lease(&self, asked_ms: u64) {
+        let sure = self.lease_ttl_ms - self.lease_ttl_ms / 4;
+        self.sure_until_ms
+            .store(asked_ms.saturating_add(sure), Ordering::Release);
+    }
+
+    fn check_active(&self) -> Result<(), String> {
+        if self.is_active() {
+            return Ok(());
+        }
+        Err("another leader may have taken over, so this one does not save it".to_owned())
     }
 
     /// Return this replica's resolved HA node identifier.
@@ -469,6 +494,9 @@ impl HaCoordinator {
             self.renew_active_lease().await;
             return false;
         }
+        if self.active.load(Ordering::Acquire) {
+            self.demote_to_standby();
+        }
         self.try_acquire_lease(on_promote).await
     }
 
@@ -511,7 +539,7 @@ impl HaCoordinator {
     }
 
     async fn renew_active_lease(&self) {
-        let now_ms = unix_now_ms();
+        let (now_ms, asked_ms) = (unix_now_ms(), self.running_ms());
         let (held_version, cur_epoch, cur_expires_ms) = {
             let Ok(guard) = self.state.read() else {
                 self.demote_to_standby();
@@ -554,6 +582,7 @@ impl HaCoordinator {
         };
 
         if let Ok(put_res) = self.cas_update_lease(&ver, &expected, &renewed).await {
+            self.rely_on_lease(asked_ms);
             if let Ok(mut g) = self.state.write() {
                 g.lease_expires_ms = new_expires_ms;
                 g.held_version = Some(UpdateVersion {
@@ -573,7 +602,7 @@ impl HaCoordinator {
         F: FnOnce() -> Fut,
         Fut: Future<Output = ()>,
     {
-        let now_ms = unix_now_ms();
+        let (now_ms, asked_ms) = (unix_now_ms(), self.running_ms());
         match self.store.get(&self.lease_path).await {
             Err(StoreError::NotFound { .. }) => {
                 let rec = HaLeaseRecord {
@@ -589,7 +618,8 @@ impl HaCoordinator {
                     .await
                 {
                     Ok(put_res) => {
-                        self.promote_after_win(rec, put_res, on_promote).await;
+                        self.promote_after_win(asked_ms, rec, put_res, on_promote)
+                            .await;
                         true
                     }
                     Err(StoreError::AlreadyExists { .. } | StoreError::Precondition { .. }) => {
@@ -622,7 +652,8 @@ impl HaCoordinator {
                 };
                 match self.cas_update_lease(&meta_ver, &old, &new_rec).await {
                     Ok(put_res) => {
-                        self.promote_after_win(new_rec, put_res, on_promote).await;
+                        self.promote_after_win(asked_ms, new_rec, put_res, on_promote)
+                            .await;
                         true
                     }
                     Err(StoreError::Precondition { .. } | StoreError::AlreadyExists { .. }) => {
@@ -636,13 +667,19 @@ impl HaCoordinator {
         }
     }
 
-    async fn promote_after_win<F, Fut>(&self, rec: HaLeaseRecord, put_res: PutResult, on_promote: F)
-    where
+    async fn promote_after_win<F, Fut>(
+        &self,
+        asked_ms: u64,
+        rec: HaLeaseRecord,
+        put_res: PutResult,
+        on_promote: F,
+    ) where
         F: FnOnce() -> Fut,
         Fut: Future<Output = ()>,
     {
         // Reload remote groups/bundles BEFORE exposing `is_active() == true`!
         on_promote().await;
+        self.rely_on_lease(asked_ms);
         if let Ok(mut g) = self.state.write() {
             g.role = HaRole::Active;
             g.leader_id = rec.leader_id;
@@ -816,6 +853,7 @@ impl HaCoordinator {
         meta_json: &str,
     ) -> Result<(), String> {
         validate_ha_group_name(group_name)?;
+        self.check_active()?;
         let path = join_prefixed_path(
             &self.prefix,
             &format!("state/groups/{group_name}/meta.json"),
@@ -841,15 +879,29 @@ impl HaCoordinator {
         if version == 0 {
             return Err("bundle version must be >= 1".to_owned());
         }
+        self.check_active()?;
         let path = join_prefixed_path(
             &self.prefix,
             &format!("state/groups/{group_name}/v{version}.json"),
         );
-        self.store
-            .put(&path, PutPayload::from(Bytes::from(bundle_json.to_owned())))
-            .await
-            .map(|_| ())
-            .map_err(|e| format!("failed replicating HA bundle '{group_name}:v{version}': {e}"))
+        let failed =
+            |e: StoreError| format!("failed replicating HA bundle '{group_name}:v{version}': {e}");
+        let bundle = PutPayload::from(Bytes::from(bundle_json.to_owned()));
+        // (a version never changes, so one that is there already is of another leader)
+        let create = PutOptions::from(PutMode::Create);
+        match self.store.put_opts(&path, bundle, create).await {
+            Ok(_) => Ok(()),
+            Err(StoreError::AlreadyExists { .. } | StoreError::Precondition { .. }) => {
+                let there = self.store.get(&path).await.map_err(failed)?;
+                if there.bytes().await.map_err(failed)? == bundle_json.as_bytes() {
+                    return Ok(());
+                }
+                Err(format!(
+                    "another leader has made version {version} of '{group_name}' too"
+                ))
+            }
+            Err(e) => Err(failed(e)),
+        }
     }
 
     /// Save a file next to the groups, such as the people and keys.
@@ -880,6 +932,29 @@ impl HaCoordinator {
         String::from_utf8(raw.to_vec())
             .map(Some)
             .map_err(|e| format!("{name} in the shared storage is damaged: {e}"))
+    }
+
+    /// Read all files that were saved with [`Self::save_state`] in the folder `name`, by their names.
+    ///
+    /// # Errors
+    /// Returns a message if the shared storage cannot be read.
+    pub async fn load_states(&self, name: &str) -> Result<Vec<String>, String> {
+        let root = join_prefixed_path(&self.prefix, &format!("state/{name}"));
+        let failed = |e: StoreError| format!("cannot read {name} from the shared storage: {e}");
+        let listed = match self.store.list_with_delimiter(Some(&root)).await {
+            Ok(listed) => listed,
+            Err(StoreError::NotFound { .. }) => return Ok(Vec::new()),
+            Err(e) => return Err(failed(e)),
+        };
+        let mut paths: Vec<_> = listed.objects.into_iter().map(|of| of.location).collect();
+        paths.sort();
+        let mut texts = Vec::with_capacity(paths.len());
+        for path in paths {
+            let found = self.store.get(&path).await.map_err(failed)?;
+            let raw = found.bytes().await.map_err(failed)?;
+            texts.push(String::from_utf8_lossy(&raw).into_owned());
+        }
+        Ok(texts)
     }
 
     /// Load all replicated groups and their bundle JSON payloads from `<prefix>/state/groups/`.
@@ -1404,5 +1479,39 @@ mod tests {
         assert!(groups[0].2.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_leader_that_cannot_renew_stops_before_another_one_starts() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let leader = |name: &str| {
+            let cfg = LeaderHaConfig {
+                enabled: true,
+                node_id: name.to_owned(),
+                lease_ttl_ms: 1_000,
+                ..LeaderHaConfig::default()
+            };
+            HaCoordinator::with_store(&cfg, Arc::clone(&store), "leaders")
+        };
+        let (first, second) = (leader("first"), leader("second"));
+        assert!(first.step_election().await);
+        let save = async |by: &HaCoordinator, text: &str| {
+            let bundle = by.persist_bundle_remote("web", 1, text).await;
+            bundle.and(by.persist_group_meta_remote("web", "{}").await)
+        };
+        save(&first, "one").await.unwrap();
+        save(&first, "one").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!first.is_active());
+        assert!(!second.step_election().await);
+        assert!(save(&first, "one").await.is_err());
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(second.step_election().await);
+        // A version that is there already stays as it is.
+        let error = save(&second, "two").await.unwrap_err();
+        assert!(error.contains("version 1 of 'web'"), "{error}");
+        assert!(!first.step_election().await);
+        assert!(!first.is_active() && second.is_active());
     }
 }

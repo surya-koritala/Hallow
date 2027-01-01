@@ -157,10 +157,6 @@ spec:
             - --namespace
             - {{ .Values.operator.namespace | quote }}
             {{- end }}
-            {{- if and $tokenSecret $tokenKey }}
-            - --leader-token
-            - "$(HALLOW_LEADER_TOKEN)"
-            {{- end }}
           {{- if or (and $tokenSecret $tokenKey) .Values.operator.extraEnv }}
           env:
             {{- if and $tokenSecret $tokenKey }}

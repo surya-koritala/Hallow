@@ -199,6 +199,14 @@ fn encode_span(raw: &[u8]) -> Result<Vec<u8>, String> {
             }
             Ok(())
         }
+        "events" => append_each(11, val, "Span.events", encode_span_event, &mut out),
+        "droppedEventsCount" | "dropped_events_count" => {
+            append_count(12, val, "Span.droppedEventsCount", &mut out)
+        }
+        "links" => append_each(13, val, "Span.links", encode_span_link, &mut out),
+        "droppedLinksCount" | "dropped_links_count" => {
+            append_count(14, val, "Span.droppedLinksCount", &mut out)
+        }
         "status" => {
             let status_buf = encode_status(val)?;
             append_len_field(15, &status_buf, &mut out);
@@ -209,6 +217,45 @@ fn encode_span(raw: &[u8]) -> Result<Vec<u8>, String> {
             if f != 0 {
                 append_fixed32_field(16, f, &mut out);
             }
+            Ok(())
+        }
+        _ => Ok(()),
+    })?;
+    Ok(out)
+}
+
+fn encode_span_event(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for_each_obj(raw, "Span.Event", |key, val| match key {
+        "timeUnixNano" | "time_unix_nano" => append_time(1, val, "Event.timeUnixNano", &mut out),
+        "name" => {
+            append_str_if_nonempty(2, &parse_json_str(val, "Event.name")?, &mut out);
+            Ok(())
+        }
+        "attributes" => encode_kv_list(3, val, 0, &mut out),
+        "droppedAttributesCount" | "dropped_attributes_count" => {
+            append_count(4, val, "Event.droppedAttributesCount", &mut out)
+        }
+        _ => Ok(()),
+    })?;
+    Ok(out)
+}
+
+fn encode_span_link(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for_each_obj(raw, "Span.Link", |key, val| match key {
+        "traceId" | "trace_id" => append_id::<16>(1, val, "Link.traceId", &mut out),
+        "spanId" | "span_id" => append_id::<8>(2, val, "Link.spanId", &mut out),
+        "traceState" | "trace_state" => {
+            append_str_if_nonempty(3, &parse_json_str(val, "Link.traceState")?, &mut out);
+            Ok(())
+        }
+        "attributes" => encode_kv_list(4, val, 0, &mut out),
+        "droppedAttributesCount" | "dropped_attributes_count" => {
+            append_count(5, val, "Link.droppedAttributesCount", &mut out)
+        }
+        "flags" => {
+            append_fixed32_field(6, parse_u32_value(val, "Link.flags")?, &mut out);
             Ok(())
         }
         _ => Ok(()),
@@ -444,6 +491,14 @@ fn encode_metric(raw: &[u8]) -> Result<Vec<u8>, String> {
             append_len_field(9, &h_buf, &mut out);
             Ok(())
         }
+        "exponentialHistogram" | "exponential_histogram" => {
+            append_len_field(10, &encode_exponential_histogram(val)?, &mut out);
+            Ok(())
+        }
+        "summary" => {
+            append_len_field(11, &encode_summary(val)?, &mut out);
+            Ok(())
+        }
         "metadata" => encode_kv_list(12, val, 0, &mut out),
         _ => Ok(()),
     })?;
@@ -517,6 +572,7 @@ fn encode_number_data_point(raw: &[u8]) -> Result<Vec<u8>, String> {
             append_sfixed64_field(6, v, &mut out);
             Ok(())
         }
+        "exemplars" => append_each(5, val, "exemplars", encode_exemplar, &mut out),
         "attributes" => encode_kv_list(7, val, 0, &mut out),
         "flags" => {
             let f = parse_u32_value(val, "NumberDataPoint.flags")?;
@@ -603,6 +659,7 @@ fn encode_histogram_data_point(raw: &[u8]) -> Result<Vec<u8>, String> {
             }
             Ok(())
         }
+        "exemplars" => append_each(8, val, "exemplars", encode_exemplar, &mut out),
         "attributes" => encode_kv_list(9, val, 0, &mut out),
         "flags" => {
             let f = parse_u32_value(val, "HistogramDataPoint.flags")?;
@@ -626,9 +683,190 @@ fn encode_histogram_data_point(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn encode_exemplar(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for_each_obj(raw, "Exemplar", |key, val| match key {
+        "timeUnixNano" | "time_unix_nano" => append_time(2, val, "Exemplar.timeUnixNano", &mut out),
+        "asDouble" | "as_double" => append_double(3, val, "Exemplar.asDouble", &mut out),
+        "spanId" | "span_id" => append_id::<8>(4, val, "Exemplar.spanId", &mut out),
+        "traceId" | "trace_id" => append_id::<16>(5, val, "Exemplar.traceId", &mut out),
+        "asInt" | "as_int" => {
+            append_sfixed64_field(6, parse_i64_value(val, "Exemplar.asInt")?, &mut out);
+            Ok(())
+        }
+        "filteredAttributes" | "filtered_attributes" => encode_kv_list(7, val, 0, &mut out),
+        _ => Ok(()),
+    })?;
+    Ok(out)
+}
+
+fn encode_exponential_histogram(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for_each_obj(raw, "ExponentialHistogram", |key, val| match key {
+        "dataPoints" | "data_points" => {
+            append_each(1, val, "dataPoints", encode_exponential_point, &mut out)
+        }
+        "aggregationTemporality" | "aggregation_temporality" => {
+            append_varint_field(2, parse_aggregation_temporality(val)?.into(), &mut out);
+            Ok(())
+        }
+        _ => Ok(()),
+    })?;
+    Ok(out)
+}
+
+fn encode_exponential_point(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for_each_obj(raw, "ExponentialHistogramDataPoint", |key, val| match key {
+        "attributes" => encode_kv_list(1, val, 0, &mut out),
+        "startTimeUnixNano" | "start_time_unix_nano" => {
+            append_time(2, val, "startTimeUnixNano", &mut out)
+        }
+        "timeUnixNano" | "time_unix_nano" => append_time(3, val, "timeUnixNano", &mut out),
+        "count" => append_time(4, val, "count", &mut out),
+        "sum" => append_double(5, val, "sum", &mut out),
+        "scale" => append_sint32(6, val, "scale", &mut out),
+        "zeroCount" | "zero_count" => append_time(7, val, "zeroCount", &mut out),
+        "positive" => {
+            append_len_field(8, &encode_buckets(val)?, &mut out);
+            Ok(())
+        }
+        "negative" => {
+            append_len_field(9, &encode_buckets(val)?, &mut out);
+            Ok(())
+        }
+        "flags" => append_count(10, val, "flags", &mut out),
+        "exemplars" => append_each(11, val, "exemplars", encode_exemplar, &mut out),
+        "min" => append_double(12, val, "min", &mut out),
+        "max" => append_double(13, val, "max", &mut out),
+        "zeroThreshold" | "zero_threshold" => append_double(14, val, "zeroThreshold", &mut out),
+        _ => Ok(()),
+    })?;
+    Ok(out)
+}
+
+fn encode_buckets(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for_each_obj(raw, "Buckets", |key, val| match key {
+        "offset" => append_sint32(1, val, "offset", &mut out),
+        "bucketCounts" | "bucket_counts" => {
+            let mut packed = Vec::new();
+            for_each_arr(val, "Buckets.bucketCounts", |item| {
+                encode_varint(parse_u64_value(item, "bucketCounts item")?, &mut packed);
+                Ok(())
+            })?;
+            append_len_field(2, &packed, &mut out);
+            Ok(())
+        }
+        _ => Ok(()),
+    })?;
+    Ok(out)
+}
+
+fn encode_summary(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for_each_obj(raw, "Summary", |key, val| match key {
+        "dataPoints" | "data_points" => {
+            append_each(1, val, "dataPoints", encode_summary_point, &mut out)
+        }
+        _ => Ok(()),
+    })?;
+    Ok(out)
+}
+
+fn encode_summary_point(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for_each_obj(raw, "SummaryDataPoint", |key, val| match key {
+        "startTimeUnixNano" | "start_time_unix_nano" => {
+            append_time(2, val, "startTimeUnixNano", &mut out)
+        }
+        "timeUnixNano" | "time_unix_nano" => append_time(3, val, "timeUnixNano", &mut out),
+        "count" => append_time(4, val, "count", &mut out),
+        "sum" => append_double(5, val, "sum", &mut out),
+        "quantileValues" | "quantile_values" => {
+            append_each(6, val, "quantileValues", encode_quantile, &mut out)
+        }
+        "attributes" => encode_kv_list(7, val, 0, &mut out),
+        "flags" => append_count(8, val, "flags", &mut out),
+        _ => Ok(()),
+    })?;
+    Ok(out)
+}
+
+fn encode_quantile(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for_each_obj(raw, "ValueAtQuantile", |key, val| match key {
+        "quantile" => append_double(1, val, "quantile", &mut out),
+        "value" => append_double(2, val, "value", &mut out),
+        _ => Ok(()),
+    })?;
+    Ok(out)
+}
+
 // ============================================================================
 // Common OTLP Messages
 // ============================================================================
+
+/// Each item of a list as a message of its own.
+fn append_each(
+    field_number: u32,
+    list: &[u8],
+    ctx: &str,
+    encode: fn(&[u8]) -> Result<Vec<u8>, String>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    for_each_arr(list, ctx, |item| {
+        append_len_field(field_number, &encode(item)?, out);
+        Ok(())
+    })
+}
+
+fn append_id<const N: usize>(
+    field_number: u32,
+    raw: &[u8],
+    ctx: &str,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let hex = parse_json_str(raw, ctx)?;
+    if !hex.is_empty() {
+        append_len_field(field_number, &decode_hex_exact::<N>(&hex, ctx)?, out);
+    }
+    Ok(())
+}
+
+/// A time or a count with 8 bytes.
+fn append_time(field_number: u32, raw: &[u8], ctx: &str, out: &mut Vec<u8>) -> Result<(), String> {
+    append_fixed64_field(field_number, parse_u64_value(raw, ctx)?, out);
+    Ok(())
+}
+
+fn append_count(field_number: u32, raw: &[u8], ctx: &str, out: &mut Vec<u8>) -> Result<(), String> {
+    append_varint_field(field_number, parse_u32_value(raw, ctx)?.into(), out);
+    Ok(())
+}
+
+fn append_double(
+    field_number: u32,
+    raw: &[u8],
+    ctx: &str,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    append_double_field(field_number, parse_f64_value(raw, ctx)?, out);
+    Ok(())
+}
+
+fn append_sint32(
+    field_number: u32,
+    raw: &[u8],
+    ctx: &str,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let number =
+        i32::try_from(parse_i64_value(raw, ctx)?).map_err(|_| format!("{ctx}: out of range"))?;
+    let zigzag = ((number << 1) ^ (number >> 31)).cast_unsigned();
+    append_varint_field(field_number, zigzag.into(), out);
+    Ok(())
+}
 
 fn encode_resource(raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(raw.len());
@@ -845,8 +1083,10 @@ where
     F: FnMut(&str, &'a [u8]) -> Result<(), String>,
 {
     let mut first_err: Option<String> = None;
+    // (in the JSON of Protobuf `null` is the same as a field that is not there)
     let ok = mini_json::for_each_object_field(raw, |key, val| {
         if first_err.is_none()
+            && val != b"null"
             && let Err(e) = f(key, val)
         {
             first_err = Some(e);
@@ -1089,7 +1329,7 @@ mod tests {
     use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
     use opentelemetry_proto::tonic::common::v1::any_value::Value as AnyVal;
     use opentelemetry_proto::tonic::metrics::v1::{
-        metric::Data, number_data_point::Value as NumVal,
+        exponential_histogram_data_point, metric::Data, number_data_point::Value as NumVal,
     };
     use prost::Message;
 
@@ -1561,5 +1801,126 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn exceptions_and_links_of_spans_are_kept() -> Result<(), Box<dyn std::error::Error>> {
+        let trace = "0102030405060708090a0b0c0d0e0f10";
+        let span = "1112131415161718";
+        let json = format!(
+            r#"{{"resourceSpans":[{{"resource":null,"scopeSpans":[{{"schemaUrl":null,"spans":[{{
+              "traceId":"{trace}","spanId":"{span}","parentSpanId":null,"name":"pay","status":null,
+              "events":[{{"timeUnixNano":"5","name":"exception","droppedAttributesCount":1,
+                "attributes":[{{"key":"exception.type","value":{{"stringValue":"Timeout"}}}}]}}],
+              "droppedEventsCount":2,
+              "links":[{{"traceId":"{trace}","spanId":"{span}","traceState":"a=b","flags":1,
+                "attributes":[{{"key":"why","value":null}}],"droppedAttributesCount":4}}],
+              "droppedLinksCount":3}}]}}]}}]}}"#
+        );
+        let wire = transcode_otlp_json_traces(json.as_bytes())?;
+        let request = ExportTraceServiceRequest::decode(wire)?;
+        let found = &request.resource_spans[0].scope_spans[0].spans[0];
+        assert!(found.parent_span_id.is_empty() && found.status.is_none());
+        let (event, link) = (&found.events[0], &found.links[0]);
+        assert_eq!(
+            (event.time_unix_nano, event.name.as_str()),
+            (5, "exception")
+        );
+        assert_eq!(event.attributes[0].key, "exception.type");
+        assert_eq!(event.dropped_attributes_count, 1);
+        assert_eq!(
+            (&link.trace_id, &link.span_id),
+            (&found.trace_id, &found.span_id)
+        );
+        assert_eq!((link.trace_state.as_str(), link.flags), ("a=b", 1));
+        assert_eq!(
+            (
+                link.attributes[0].key.as_str(),
+                link.dropped_attributes_count
+            ),
+            ("why", 4)
+        );
+        assert_eq!(
+            (found.dropped_events_count, found.dropped_links_count),
+            (2, 3)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn examples_and_all_kinds_of_metrics_are_kept() -> Result<(), Box<dyn std::error::Error>> {
+        let trace = "0102030405060708090a0b0c0d0e0f10";
+        let span = "1112131415161718";
+        let exemplar = format!(
+            r#"{{"timeUnixNano":"6","asDouble":0.5,"traceId":"{trace}","spanId":"{span}",
+              "filteredAttributes":[{{"key":"user","value":{{"intValue":"7"}}}}]}}"#
+        );
+        let json = format!(
+            r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[
+              {{"name":"g","gauge":{{"dataPoints":[{{"asInt":"1","exemplars":[{exemplar}]}}]}}}},
+              {{"name":"h","histogram":{{"dataPoints":[{{"count":"1","exemplars":[{exemplar}]}}]}}}},
+              {{"name":"e","exponentialHistogram":{{"aggregationTemporality":1,"dataPoints":[{{
+                "startTimeUnixNano":"1","timeUnixNano":"2","count":"9","sum":4.5,"scale":-2,
+                "zeroCount":"3","positive":{{"offset":-1,"bucketCounts":["1","300"]}},
+                "negative":{{"offset":2,"bucketCounts":[4]}},"flags":1,"exemplars":[{exemplar}],
+                "min":0.1,"max":2,"zeroThreshold":0.01,
+                "attributes":[{{"key":"k","value":{{"stringValue":"v"}}}}]}}]}}}},
+              {{"name":"s","summary":{{"dataPoints":[{{"startTimeUnixNano":"1","timeUnixNano":"2",
+                "count":"9","sum":4.5,"quantileValues":[{{"quantile":0.99,"value":1.5}}],"flags":1,
+                "attributes":[{{"key":"k","value":{{"stringValue":"v"}}}}]}}]}}}}
+            ]}}]}}]}}"#
+        );
+        let wire = transcode_otlp_json_metrics(json.as_bytes())?;
+        let request = ExportMetricsServiceRequest::decode(wire)?;
+        let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+        let data = metrics.iter().filter_map(|metric| metric.data.as_ref());
+        let [
+            Data::Gauge(gauge),
+            Data::Histogram(histogram),
+            Data::ExponentialHistogram(powers),
+            Data::Summary(summary),
+        ] = data.collect::<Vec<_>>()[..]
+        else {
+            return Err("a metric is missing".into());
+        };
+        let power = &powers.data_points[0];
+        for exemplar in [
+            &gauge.data_points[0].exemplars[0],
+            &histogram.data_points[0].exemplars[0],
+            &power.exemplars[0],
+        ] {
+            assert_eq!(exemplar.time_unix_nano, 6);
+            assert_eq!((exemplar.trace_id.len(), exemplar.span_id.len()), (16, 8));
+            assert_eq!(exemplar.filtered_attributes[0].key, "user");
+            assert!(exemplar.value.is_some());
+        }
+        assert_eq!(powers.aggregation_temporality, 1);
+        assert_eq!((power.count, power.zero_count, power.scale), (9, 3, -2));
+        assert_eq!((power.start_time_unix_nano, power.time_unix_nano), (1, 2));
+        assert_eq!(
+            (power.sum, power.min, power.max),
+            (Some(4.5), Some(0.1), Some(2.0))
+        );
+        assert_eq!((power.flags, power.attributes.len()), (1, 1));
+        let buckets = |of: &Option<_>| {
+            let of: &exponential_histogram_data_point::Buckets = of.as_ref().expect("buckets");
+            (of.offset, of.bucket_counts.clone())
+        };
+        assert_eq!(buckets(&power.positive), (-1, vec![1, 300]));
+        assert_eq!(buckets(&power.negative), (2, vec![4]));
+        let point = &summary.data_points[0];
+        assert_eq!(
+            (point.count, point.flags, point.attributes.len()),
+            (9, 1, 1)
+        );
+        assert_eq!((point.start_time_unix_nano, point.time_unix_nano), (1, 2));
+        let quantile = &point.quantile_values[0];
+        assert_eq!(
+            [point.sum, quantile.quantile, quantile.value],
+            [4.5, 0.99, 1.5]
+        );
+        Ok(())
     }
 }

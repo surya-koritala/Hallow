@@ -31,7 +31,9 @@ export default function FullCopyPart(props: { leader: boolean; archives: Archive
   const isOn = () => setting(at('enabled'), false);
   const place = () =>
     placeIn(setting(at('destination'), 'file:///tmp/hallow-cold'), setting(at('endpoint'), ''));
-  const off = () => !can('editor') || !isOn();
+  /** A leader cannot change this on its machines. */
+  const canChange = () => can('editor') && !props.leader;
+  const off = () => !canChange() || !isOn();
 
   /** What it does now. Changes that are not saved yet do not count. */
   const state = () => {
@@ -86,10 +88,15 @@ export default function FullCopyPart(props: { leader: boolean; archives: Archive
             </Show>
           }
           value={isOn()}
-          disabled={!can('editor')}
+          disabled={!canChange()}
           hint={needs('editor')}
           onChange={turn}
         />
+        <p class="muted card-body">
+          {props.leader
+            ? 'Each machine reads this from its own settings file. Change it there, in the part [cold_tap], and restart Hallow.'
+            : 'Save a change here, then restart Hallow. It works from then on.'}
+        </p>
         <Show when={isOn()}>
           <Setting title="Where">
             <select

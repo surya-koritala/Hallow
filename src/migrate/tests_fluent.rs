@@ -1149,3 +1149,123 @@ fn a_field_that_is_there_is_only_replaced_by_the_hard_rules() {
         );
     }
 }
+
+#[test]
+fn buffers_annotations_and_other_sections_are_not_forgotten() {
+    let text = "
+[SERVICE]
+    Flush 1
+    Log_Level info
+    storage.path /var/log/flb
+    Custom_Thing 5
+
+[MULTILINE_PARSER]
+    Name java
+    Type regex
+
+[INPUT]
+    Name tail
+    Path /var/log/containers/*.log
+    Tag kube.*
+    storage.type filesystem
+    multiline.parser java
+
+[FILTER]
+    Name kubernetes
+    Match kube.*
+    K8S-Logging.Exclude On
+    Labels Off
+
+[FILTER]
+    Name grep
+    Alias both
+    Match *
+    Logical_Op and
+    Exclude a ^1$
+    Exclude b ^2$
+
+[FILTER]
+    Name modify
+    Match_Regex ^kube\\.var\\.log\\.containers\\.web-.*
+    Set team web
+
+[FILTER]
+    Name modify
+    Alias odd
+    Match_Regex kube.(a|b)
+    Set odd yes
+
+[OUTPUT]
+    Name es
+    Match *
+    Host search
+    AWS_Auth On
+    AWS_Region eu-west-1
+    AWS_Role_ARN arn:aws:iam::1:role/r
+    storage.total_limit_size 5G
+    Replace_Dots On
+
+[OUTPUT]
+    Name http
+    Match *
+    Host hook
+    Header Authorization Bearer abc
+    Retry_Limit no_retries
+";
+    let (cfg, warnings) = migrated(MigrateSource::FluentBit, text);
+    let es = dest(&cfg, "es_0");
+    assert_eq!(es.kind, DestinationKind::Opensearch);
+    assert_eq!(es.aws_role_arn, "arn:aws:iam::1:role/r");
+    assert!(es.settings_in_vain().is_empty());
+    assert_eq!(
+        (&*es.wal_mode, es.wal_max_bytes.as_u64()),
+        ("on_backpressure", 5 << 30)
+    );
+    assert_eq!(dest(&cfg, "http_1").token, "abc");
+
+    let got = |path: &str, fields: &[(&str, &str)]| {
+        let file = [("hallow.source", "files"), ("log.file.path", path)];
+        sent(&cfg, &[&file, fields].concat(), "x")
+    };
+    let web = got("/var/log/containers/web-1.log", &[]);
+    assert_eq!(web.len(), 2);
+    assert!(
+        web.iter().all(|log| log.contains(r#""team":"web""#)),
+        "{web:?}"
+    );
+    let db = got("/var/log/containers/db-1.log", &[("a", "1")]);
+    assert_eq!(db.len(), 2);
+    assert!(
+        !db.iter()
+            .any(|log| log.contains("team") || log.contains("odd")),
+        "{db:?}"
+    );
+    // (only what fits both is left out)
+    assert!(got("/var/log/containers/db-1.log", &[("a", "1"), ("b", "2")]).is_empty());
+    assert_warns(
+        &warnings,
+        &[
+            "[SERVICE]: not taken over: Custom_Thing",
+            "[MULTILINE_PARSER] 'java'",
+            "does not read the annotation fluentbit.io/exclude",
+            "[FILTER] 'odd': the files that Match_Regex 'kube.(a|b)' means need a rule by hand; until then it takes none of them",
+            "'es_0': not taken over: Replace_Dots",
+            "'http_1' sends each log once",
+        ],
+    );
+}
+
+#[test]
+fn variables_of_yaml_are_put_in_their_places() {
+    let text = "
+env: {HOST_OF_ES: search, PORT_OF_ES: 9201}
+service: {flush: 1}
+pipeline:
+  inputs: [{name: forward, tag: a}]
+  outputs: [{name: es, match: '*', host: '${HOST_OF_ES}', port: '${PORT_OF_ES}', logstash_prefix: 'p-${HOST_OF_ES}', logstash_format: on}]
+";
+    let (cfg, _) = migrated(MigrateSource::FluentBit, text);
+    let es = dest(&cfg, "es_0");
+    assert_eq!(es.endpoint, "http://search:9201");
+    assert!(es.index.starts_with("p-search-"), "{}", es.index);
+}

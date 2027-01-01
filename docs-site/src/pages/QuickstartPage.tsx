@@ -116,7 +116,7 @@ export function QuickstartPage(props: QuickstartPageProps) {
               ClickHouse (native LEB128 <code>RowBinary</code> &amp; <code>JSONEachRow</code>), Splunk HEC/S2S, Datadog,
               Elasticsearch/OpenSearch, Loki, PromRW, Kafka/Redpanda (Zstd <code>RecordBatch v2</code>), NATS, Kinesis,
               Pub/Sub, Event Hubs, Syslog, Snowflake, BigQuery, Databricks, Sentinel, LogScale, Google SecOps, Slack, PagerDuty,
-              Webhooks, plus S3/GCS/Azure Zstd Parquet + Iceberg REST + <code>hallow replay</code>.
+              Webhooks, plus Zstd Parquet in S3/GCS/Azure with <code>hallow search</code> and <code>hallow replay</code>.
             </p>
           </div>
           <div class="cap-card">

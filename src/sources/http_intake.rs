@@ -7,6 +7,7 @@
 //! - **Grafana Loki:** `POST /loki/api/v1/push` (JSON, or Protobuf with Snappy)
 //! - **Generic HTTP Webhook:** `POST /webhook`, `POST /ingest`, `POST /ingest/{service}`
 
+use crate::accept;
 use crate::config::ServerTlsConfig;
 use crate::direct_path::{
     DirectLogContext, DirectLogState, HecDirectOutcome, HecEvent, HecRawFields,
@@ -27,8 +28,7 @@ use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -173,21 +173,20 @@ pub fn spawn_http_intake_source_with_direct(
             tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    let _ = stream.set_nodelay(true);
+                (stream, _, place) = accept::client(&listener) => {
                     let acceptor = tls.load();
                     let st = state.clone();
                     let mut conn_shutdown = shutdown_rx.clone();
                     conns.retain(|h| !h.is_finished());
                     conns.push(tokio::spawn(async move {
+                        let _place = place;
                         let svc = service_fn(move |req| {
                             let st = st.clone();
                             async move { Ok::<_, Infallible>(handle_intake_request(req, &st).await) }
                         });
                         if let Some(acc) = acceptor {
-                            if let Ok(tls_s) = acc.accept(stream).await {
-                                let builder = AutoServerBuilder::new(TokioExecutor::new());
+                            if let Some(tls_s) = accept::tls(&acc, stream, "sources.http").await {
+                                let builder = accept::http_server();
                                 let conn = builder.serve_connection(TokioIo::new(tls_s), svc);
                                 tokio::pin!(conn);
                                 tokio::select! {
@@ -199,7 +198,7 @@ pub fn spawn_http_intake_source_with_direct(
                                 }
                             }
                         } else {
-                            let builder = AutoServerBuilder::new(TokioExecutor::new());
+                            let builder = accept::http_server();
                             let conn = builder.serve_connection(TokioIo::new(stream), svc);
                             tokio::pin!(conn);
                             tokio::select! {
@@ -802,18 +801,27 @@ pub fn decode_datadog_series(body: &[u8]) -> Option<(Bytes, usize)> {
                 }
                 "points" => {
                     let _ = mini_json::for_each_array_item(sv, |pt| {
-                        let mut ts_s = 0u64;
-                        let mut val = 0.0f64;
-                        let _ = mini_json::for_each_object_field(pt, |pk, pv| match pk {
-                            "timestamp" => {
-                                ts_s = mini_json::value_as_string(pv).parse::<u64>().unwrap_or(0);
+                        let number = |raw| mini_json::value_as_string(raw).parse::<f64>().ok();
+                        let (mut time, mut value) = (None, None);
+                        // (version 1 has `[time, value]`)
+                        if pt.starts_with(b"[") {
+                            let mut both = Vec::new();
+                            let _ =
+                                mini_json::for_each_array_item(pt, |part| both.push(number(part)));
+                            if let [first, second] = both[..] {
+                                (time, value) = (first, second);
                             }
-                            "value" => {
-                                val = mini_json::value_as_string(pv).parse::<f64>().unwrap_or(0.0);
-                            }
-                            _ => {}
-                        });
-                        points.push((ts_s.saturating_mul(1_000_000_000), val));
+                        } else {
+                            let _ = mini_json::for_each_object_field(pt, |pk, pv| match pk {
+                                "timestamp" => time = number(pv),
+                                "value" => value = number(pv),
+                                _ => {}
+                            });
+                        }
+                        if let (Some(time), Some(value)) = (time, value) {
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            points.push(((time.max(0.0) * 1e9) as u64, value));
+                        }
                     });
                 }
                 _ => {}
@@ -1008,6 +1016,7 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
     use std::io::Write;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
@@ -1513,12 +1522,17 @@ mod tests {
         let sent = String::from_utf8_lossy(&sent).into_owned();
         assert!(sent.contains("order.id") && sent.contains("buyer") && sent.contains("amy"));
         assert!(decode_datadog_series(b"bad").is_none());
-        assert!(
-            decode_datadog_series(
-                br#"{"series":[{"metric":"m1","type":"count","points":[[1700000000,7.5]]}]}"#
-            )
-            .is_some()
-        );
+        for points in [
+            "[[1700000000,7.5]]",
+            r#"[{"timestamp":1700000000,"value":7.5},{"timestamp":1700000000}]"#,
+        ] {
+            let series =
+                format!(r#"{{"series":[{{"metric":"m1","type":"count","points":{points}}}]}}"#);
+            let (otlp, count) = decode_datadog_series(series.as_bytes()).unwrap();
+            let point = crate::destinations::extract_otlp_metrics(&otlp).remove(0);
+            assert_eq!((count, point.value), (1, 7.5), "{points}");
+            assert_eq!(point.timestamp_ns, 1_700_000_000_000_000_000);
+        }
         assert!(decode_webhook_payload(b"   ", "d").is_none());
         assert!(decode_webhook_payload(br#"{"single":"obj"}"#, "d").is_some());
         assert!(decode_webhook_payload(b"line1\nline2\n", "d").is_some());

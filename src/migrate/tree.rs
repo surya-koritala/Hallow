@@ -97,20 +97,29 @@ impl Val {
 
     /// This with what `more` has. Where both have a map, the result has the entries of both.
     pub(super) fn merged(self, more: Self) -> Self {
+        self.with(more, false)
+    }
+
+    /// The same, but a list of `more` stands in the place of the one that was there.
+    pub(super) fn changed_by(self, more: Self) -> Self {
+        self.with(more, true)
+    }
+
+    fn with(self, more: Self, is_change: bool) -> Self {
         match (self, more) {
             (Self::Map(mut entries), Self::Map(more)) => {
                 for (name, val) in more {
                     match entries.iter_mut().find(|(known, _)| *known == name) {
                         Some((_, known)) => {
                             let old = std::mem::replace(known, Self::Seq(Vec::new()));
-                            *known = old.merged(val);
+                            *known = old.with(val, is_change);
                         }
                         None => entries.push((name, val)),
                     }
                 }
                 Self::Map(entries)
             }
-            (Self::Seq(mut items), Self::Seq(more)) => {
+            (Self::Seq(mut items), Self::Seq(more)) if !is_change => {
                 items.extend(more);
                 Self::Seq(items)
             }
@@ -191,6 +200,10 @@ impl<'a> Opts<'a> {
         }
     }
 
+    pub(super) const fn val(&self) -> &'a Val {
+        self.val
+    }
+
     /// What is at `path`, such as `auth.user`.
     pub(super) fn get(&self, path: &str) -> Option<&'a Val> {
         self.read.borrow_mut().insert(path.to_ascii_lowercase());
@@ -248,6 +261,26 @@ impl<'a> Opts<'a> {
             text.to_ascii_lowercase().as_str(),
             "true" | "on" | "yes" | "1"
         )
+    }
+
+    /// Whether what is at `path` is not there, empty or switched off.
+    pub(super) fn is_off(&self, path: &str) -> bool {
+        let found = self.val.get(path).or_else(|| {
+            let mut names = path.split('.');
+            names.try_fold(self.val, |at, name| at.get(name))
+        });
+        found.is_none_or(|val| match val {
+            Val::Scalar(text) => {
+                let text = text.trim().to_ascii_lowercase();
+                matches!(text.as_str(), "" | "0" | "false" | "off" | "no" | "none")
+            }
+            Val::Seq(all) => all.is_empty(),
+            Val::Map(all) => {
+                let is_on = |name: &str| val.get_str(name).as_deref() == Some("true");
+                let has_switch = val.get("enabled").is_some();
+                all.is_empty() || is_on("disabled") || (has_switch && !is_on("enabled"))
+            }
+        })
     }
 
     /// The names of the settings that nobody read, without `known`, which need no words.

@@ -65,9 +65,10 @@ worker:
     mountHostLogs: true
     # Mount host /proc and /sys read-only under /hostfs for [sources.host_metrics] (host_root = "/hostfs").
     mountHostFs: false
-    # Mount host systemd-journald directories read-only for [sources.journald].
+    # Mount host systemd-journald directories read-only for [sources.journald]. It needs
+    # directory = "/var/log/journal" there (or "/run/log/journal"), and hostLogsReadAsRoot below.
     mountJournald: false
-    # Set true if your cluster's host /var/log/pods requires UID 0 read access.
+    # Set true if your cluster's host /var/log/pods requires UID 0 read access. The journal does.
     # Defaults to false (hardened runAsNonRoot: true).
     hostLogsReadAsRoot: false
     priorityClassName: ""

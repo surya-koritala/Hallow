@@ -1,4 +1,4 @@
-//! Pure-Rust cached Cloud IAM credential provider chain (`#![forbid(unsafe_code)]`, 0 C deps):
+//! Pure-Rust cached Cloud IAM credential provider chain:
 //! `AWS` (`Env` -> `EKS` `IRSA` -> `ECS` Task Role -> `EC2` `IMDSv2` -> `STS` `AssumeRole`),
 //! `GCP` (Metadata / Service Account), and `Azure` (Managed Identity `IMDS`).
 
@@ -597,6 +597,79 @@ pub async fn sts_assume_role(
     let xml = std::str::from_utf8(&resp_bytes)
         .map_err(|e| format!("STS AssumeRole XML response is not valid UTF-8: {e}"))?;
     parse_sts_xml_credentials(xml, Some(effective_region.to_owned()))
+}
+
+/// The credentials of roles, each used until it is time for new ones.
+#[derive(Debug, Default)]
+pub(crate) struct AwsRoleCache(RwLock<HashMap<String, AwsCredentials>>);
+
+impl AwsRoleCache {
+    /// The credentials of `role`, which `base` may assume, at `now`. The session gets a name, which
+    /// AWS writes into its log.
+    pub(crate) async fn assume(
+        &self,
+        client: &HallowHttpClient,
+        endpoints: &AwsAuthEndpoints,
+        base: &AwsCredentials,
+        (region, now): (&str, u64),
+        (role, session): (&str, &str),
+    ) -> Result<AwsCredentials, String> {
+        let sts_url = endpoints.sts_url(region);
+        let key = format!(
+            "{sts_url}\0{}\0{session}\0{}",
+            role.trim(),
+            base.access_key_id
+        );
+        let known = self.0.read().await.get(&key).cloned();
+        if let Some(fresh) = &known
+            && fresh.is_fresh(now, DEFAULT_REFRESH_MARGIN_SECS)
+        {
+            return Ok(fresh.clone());
+        }
+        match sts_assume_role(client, &sts_url, base, region, role, session).await {
+            Ok(new) => {
+                let mut all = self.0.write().await;
+                all.retain(|_, old| old.is_unexpired(now));
+                all.insert(key, new.clone());
+                Ok(new)
+            }
+            // (the old ones still work for a moment)
+            Err(reason) => known
+                .filter(|old| old.is_unexpired(now))
+                .ok_or_else(|| format!("the role {} could not be assumed: {reason}", role.trim())),
+        }
+    }
+}
+
+/// The roles that this process has assumed.
+pub(crate) fn global_aws_role_cache() -> &'static AwsRoleCache {
+    static CACHE: OnceLock<AwsRoleCache> = OnceLock::new();
+    CACHE.get_or_init(AwsRoleCache::default)
+}
+
+/// Assume `role` with `base`, or without it with the credentials of this machine.
+pub(crate) async fn assume_role(
+    client: &HallowHttpClient,
+    endpoints: &AwsAuthEndpoints,
+    base: Option<AwsCredentials>,
+    region: &str,
+    role: &str,
+) -> Result<AwsCredentials, String> {
+    let base = match base {
+        Some(base) => base,
+        None => global_aws_provider()
+            .get_credentials(client)
+            .await
+            .ok_or_else(|| format!("no AWS credentials to assume the role {} with", role.trim()))?,
+    };
+    let region = match region.trim() {
+        "" => "us-east-1",
+        region => region,
+    };
+    let at = (region, current_epoch_secs());
+    global_aws_role_cache()
+        .assume(client, endpoints, &base, at, (role, "hallow"))
+        .await
 }
 
 fn sign_sts_sigv4(
@@ -1230,7 +1303,7 @@ async fn send_http(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::ClientTlsConfig;
     use crate::tls::build_http_client;
@@ -1242,7 +1315,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpListener;
 
-    fn test_http_client() -> HallowHttpClient {
+    pub(crate) fn test_http_client() -> HallowHttpClient {
         build_http_client(
             &ClientTlsConfig {
                 proxy_url: "none".to_owned(),
@@ -1253,7 +1326,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn spawn_mock_http<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    pub(crate) async fn spawn_mock_http<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
     where
         F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
@@ -1882,6 +1955,78 @@ mod tests {
         assert!(parse_sts_xml_credentials("<Bad/>", None).is_err());
 
         srv.abort();
+    }
+
+    /// The endpoints of an STS that gives `KEY-1` until 20:00 on 2026-12-25, then `KEY-2`, and so on,
+    /// until it has answered `most` times.
+    pub(crate) async fn fake_sts(most: usize) -> (AwsAuthEndpoints, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let (address, _) = spawn_mock_http(move |_| {
+            let turn = count.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                let mut answer = Response::new(Full::new(Bytes::from(format!(
+                    "<Credentials><AccessKeyId>KEY-{turn}</AccessKeyId><SecretAccessKey>s\
+                     </SecretAccessKey><SessionToken>role-session</SessionToken>\
+                     <Expiration>2026-12-25T20:00:00Z</Expiration></Credentials>"
+                ))));
+                if turn > most {
+                    *answer.status_mut() = StatusCode::FORBIDDEN;
+                }
+                answer
+            }
+        })
+        .await;
+        let endpoints = AwsAuthEndpoints {
+            sts_endpoint_template: address,
+            ..AwsAuthEndpoints::default()
+        };
+        (endpoints, asked)
+    }
+
+    #[tokio::test]
+    async fn a_role_is_assumed_once_until_its_keys_are_old() {
+        let (endpoints, asked) = fake_sts(2).await;
+        let client = test_http_client();
+        let roles = AwsRoleCache::default();
+        let base = AwsCredentials {
+            access_key_id: "BASE".to_owned(),
+            secret_access_key: "s".to_owned(),
+            session_token: None,
+            region: None,
+            expires_at_epoch_secs: None,
+        };
+        let end = parse_iso8601_epoch_secs("2026-12-25T20:00:00Z").unwrap();
+        let assume = |role: &'static str, now: u64| {
+            roles.assume(
+                &client,
+                &endpoints,
+                &base,
+                ("eu-west-1", now),
+                (role, "hallow"),
+            )
+        };
+        assert_eq!(
+            assume("a", end - 3600).await.unwrap().access_key_id,
+            "KEY-1"
+        );
+        assert_eq!(
+            assume("a", end - 1800).await.unwrap().access_key_id,
+            "KEY-1"
+        );
+        assert_eq!(
+            assume("b", end - 1800).await.unwrap().access_key_id,
+            "KEY-2"
+        );
+        // (nobody gives new ones, so that the old ones are used to their end)
+        assert_eq!(assume("a", end - 30).await.unwrap().access_key_id, "KEY-1");
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        let reason = assume("a", end + 1).await.unwrap_err();
+        assert!(
+            reason.contains("the role a could not be assumed"),
+            "{reason}"
+        );
+        assert!(reason.contains("403"), "{reason}");
     }
 
     #[tokio::test]

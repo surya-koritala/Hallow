@@ -11,21 +11,18 @@ use super::{
 };
 use crate::sources::tail::glob_matches;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Settings that Hallow does by itself or that do not change what arrives.
 const NO_WORDS: [&str; 25] = [
     "type",
     "inputs",
-    "acknowledgements",
-    "batch",
     "buffer.max_events",
     "buffer.max_size",
     "buffer.type",
     "connection_limit",
     "dangerously_allow_unconfined_template_resolution",
     "data_dir",
-    "encoding.timestamp_format",
     "fingerprint",
     "glob_minimum_cooldown_ms",
     "healthcheck",
@@ -36,10 +33,13 @@ const NO_WORDS: [&str; 25] = [
     "max_length",
     "max_read_bytes",
     "receive_buffer_bytes",
-    "request",
+    "request.concurrency",
+    "request.adaptive_concurrency",
+    "request.retry_initial_backoff_secs",
+    "request.retry_jitter_mode",
+    "request.retry_max_duration_secs",
     "rotate_wait_secs",
     "shutdown_timeout_secs",
-    "framing",
 ];
 
 pub(super) fn migrate(root: &Val, ir: &mut MigratedConfig) -> Result<(), String> {
@@ -146,13 +146,47 @@ pub(super) fn in_its_place(path: &Path, val: Val) -> Val {
 }
 
 fn tell_unread(what: &str, id: &str, opts: &Opts<'_>, ir: &mut MigratedConfig) {
-    let unread = opts.unread(&NO_WORDS);
+    let codec = opts.text("framing.method").unwrap_or_default();
+    let _ = opts.get("framing");
+    if !matches!(codec.as_str(), "" | "bytes" | "newline_delimited") {
+        ir.warnings.push(format!(
+            "vector {what} '{id}': '{codec}' says where a log ends there; in Hallow a log ends with its line"
+        ));
+    }
+    let mut unread = opts.unread(&NO_WORDS);
+    unread.retain(|path| !opts.is_off(path));
     if !unread.is_empty() {
         ir.warnings.push(format!(
             "vector {what} '{id}': not taken over: {}",
             unread.join(", ")
         ));
     }
+}
+
+/// The programs that `remap` has in files of their own.
+pub(super) fn programs(files: &[(PathBuf, String)]) -> Vec<(PathBuf, String)> {
+    let mut found: Vec<(PathBuf, String)> = Vec::new();
+    for (path, text) in files {
+        let Ok(val) = Val::of_file(path, text) else {
+            continue;
+        };
+        let val = in_its_place(path, val);
+        let steps = val.get("transforms").and_then(Val::as_map);
+        for (_, step) in steps.unwrap_or_default() {
+            let Some(name) = step.get_str("file") else {
+                continue;
+            };
+            let folder = path.parent().unwrap_or(path);
+            let places = [PathBuf::from(&name), folder.join(&name)];
+            let read = |place: PathBuf| Some((std::fs::read_to_string(&place).ok()?, place));
+            if let Some((text, place)) = places.into_iter().find_map(read)
+                && !found.iter().any(|(known, _)| *known == place)
+            {
+                found.push((place, text));
+            }
+        }
+    }
+    found
 }
 
 /// The files of Vector's patterns, without those of `exclude`.
@@ -275,6 +309,9 @@ fn source(id: &str, opts: &Opts<'_>, graph: &mut Graph, ir: &mut MigratedConfig)
         "file" => {
             if opts.get("multiline").is_some() {
                 ir.files.get_or_insert_default().multiline = true;
+                ir.warnings.push(format!(
+                    "vector source '{id}': Hallow finds by itself which lines belong together, such as a stack trace; the patterns of multiline are not taken over"
+                ));
             }
             if opts.text("read_from").as_deref() == Some("end") {
                 ir.files.get_or_insert_default().from_end = true;
@@ -407,7 +444,13 @@ fn source(id: &str, opts: &Opts<'_>, graph: &mut Graph, ir: &mut MigratedConfig)
         }
     };
     ir.mapped_sources += 1;
-    let is_json = opts.text("decoding.codec").as_deref() == Some("json");
+    let codec = opts.text("decoding.codec").unwrap_or_default();
+    let is_json = codec == "json";
+    if !matches!(codec.as_str(), "" | "json" | "bytes") {
+        ir.warnings.push(format!(
+            "vector source '{id}' reads its logs as {codec}; Hallow takes the text, so add a step that reads it"
+        ));
+    }
     if is_json {
         // The fields are there before the first step.
         let name = format!("{id} (decoding)");
@@ -550,6 +593,37 @@ fn condition_of(val: &Val, names: &Names) -> (String, Condition) {
     (program, condition)
 }
 
+/// The steps of a `remap`.
+fn program(
+    id: &str,
+    opts: &Opts<'_>,
+    names: &mut Names,
+    ir: &mut MigratedConfig,
+) -> Vec<MigratedStep> {
+    let file = opts.text("file");
+    let source = opts.text("source").or_else(|| ir.program(file.as_deref()?));
+    if source.is_none() {
+        ir.warnings.push(format!(
+            "vector remap transform '{id}': its program {} was not read, so its logs pass unchanged; put it into 'source'",
+            file.unwrap_or_default()
+        ));
+    }
+    let source = source.unwrap_or_default();
+    if source.contains("!(") {
+        ir.warn_once("where a function with ! fails, vector stops the program for that log; Hallow goes on with the next step");
+    }
+    let (known, unknown) = steps_of(&source, names);
+    if !unknown.is_empty() {
+        let first: String = unknown[0].chars().take(80).collect();
+        ir.warnings.push(format!(
+            "vector remap transform '{id}' contains {} VRL statement(s) requiring manual Hallow-QL review, the first is: {}",
+            unknown.len(),
+            first.replace('\n', " ")
+        ));
+    }
+    known
+}
+
 fn transform(
     id: &str,
     opts: &Opts<'_>,
@@ -562,17 +636,7 @@ fn transform(
     let mut steps = Vec::new();
     match kind.as_str() {
         "remap" => {
-            let source = opts.text("source").unwrap_or_default();
-            let (known, unknown) = steps_of(&source, names);
-            steps = known;
-            if !unknown.is_empty() {
-                let first: String = unknown[0].chars().take(80).collect();
-                ir.warnings.push(format!(
-                    "vector remap transform '{id}' contains {} VRL statement(s) requiring manual Hallow-QL review, the first is: {}",
-                    unknown.len(),
-                    first.replace('\n', " ")
-                ));
-            }
+            steps = program(id, opts, names, ir);
         }
         "filter" => {
             let condition = opts.get("condition").map(|val| condition_of(val, names));
@@ -803,8 +867,26 @@ fn sink(id: &str, opts: &Opts<'_>, names: &Names, ir: &mut MigratedConfig) {
     look(id, opts, names, &mut dest, ir);
     sign_in(id, opts, &mut dest, ir);
     for (name, value) in opts.map("request.headers") {
-        dest.headers
-            .extend(value.text().map(|value| (name.clone(), value)));
+        if let Some(value) = value.text() {
+            dest.set_header(name, &value, id, ir);
+        }
+    }
+    for (theirs, ours, each) in [
+        ("batch.max_bytes", "batch_max_bytes", 1.0),
+        ("batch.max_events", "batch_max_rows", 1.0),
+        ("batch.timeout_secs", "batch_max_wait_ms", 1000.0),
+        ("request.timeout_secs", "timeout_ms", 1000.0),
+    ] {
+        let number = opts.text(theirs).and_then(|text| text.parse::<f64>().ok());
+        if let Some(number) = number.filter(|number| (0.001..1e12).contains(number)) {
+            dest.more.push((ours, format!("{:.0}", number * each)));
+        }
+    }
+    let codec = opts.text("encoding.codec").unwrap_or_default();
+    if !matches!(codec.as_str(), "" | "json" | "text" | "raw_message") {
+        ir.warnings.push(format!(
+            "vector sink '{id}' writes {codec}; Hallow has another form there"
+        ));
     }
     ir.destinations.push(dest);
     ir.mapped_destinations += 1;
@@ -881,6 +963,22 @@ fn look(
         dest.fields_at(".");
     }
     dest.keep_names(&names, time);
+    if !time.is_empty() {
+        let form = match opts.text("encoding.timestamp_format").as_deref() {
+            Some("unix" | "unix_float") => "seconds",
+            Some("unix_ms") => "milliseconds",
+            None | Some("rfc3339") => "",
+            Some(form) => {
+                ir.warnings.push(format!(
+                    "vector sink '{id}' writes times as {form}; Hallow writes them like 2026-12-01T08:00:00Z"
+                ));
+                ""
+            }
+        };
+        if !form.is_empty() {
+            dest.more.push(("time_format", toml_quote(form)));
+        }
+    }
     ir.warn_once("vector gives each log a field source_type; Hallow does not send one, and in rules it is hallow.source");
     if names.fields.iter().any(|(_, theirs)| theirs == "facility") {
         ir.warn_once("the facility and the severity of syslog have other values in Hallow: a facility is a number (auth is 4), and a severity is ERROR and not err");
@@ -890,7 +988,25 @@ fn look(
 
 /// Passwords, tokens and certificates.
 fn sign_in(id: &str, opts: &Opts<'_>, dest: &mut MigratedDest, ir: &mut MigratedConfig) {
-    let _ = opts.text("auth.strategy");
+    let strategy = opts.text("auth.strategy");
+    if strategy.as_deref() == Some("aws") {
+        if dest.kind == "elastic_bulk" {
+            dest.sign_for_aws(opts.text_of(&["aws.region", "auth.region"]));
+        } else if matches!(dest.kind, "webhook" | "prom_remote_write" | "loki") {
+            ir.warnings.push(format!(
+                "vector sink '{id}' signs its requests with AWS keys; Hallow does not for a destination of this kind"
+            ));
+        }
+    }
+    dest.more.extend(
+        opts.text("auth.assume_role")
+            .map(|role| ("aws_role_arn", toml_quote(&role))),
+    );
+    if let Some(key) = opts.text("auth.access_key_id") {
+        dest.username = key;
+        let secret = opts.text("auth.secret_access_key").unwrap_or_default();
+        dest.set_password(&secret, id, ir);
+    }
     if let Some(user) = opts.text_of(&["auth.user", "sasl.username"]) {
         dest.username = user;
     }
@@ -1135,14 +1251,24 @@ fn sink_kind(
             dest.endpoint = text("endpoint", "http://127.0.0.1:9090/api/v1/write");
         }
         "opentelemetry" => {
-            dest.kind = "otlp_http";
-            let uri = opts.text_of(&["protocol.uri", "endpoint"]);
-            let uri = uri.unwrap_or_else(|| "http://127.0.0.1:4318".to_owned());
+            let is_grpc = opts.text("protocol.type").as_deref() == Some("grpc");
+            let (name, usual) = if is_grpc {
+                ("otlp_grpc", "http://127.0.0.1:4317")
+            } else {
+                ("otlp_http", "http://127.0.0.1:4318")
+            };
+            dest.kind = name;
+            let uri = opts.text_of(&["protocol.uri", "protocol.endpoint", "endpoint"]);
+            let uri = uri.unwrap_or_else(|| usual.to_owned());
+            for (name, value) in opts.map("protocol.request.headers") {
+                if let Some(value) = value.text() {
+                    dest.set_header(name, &value, id, ir);
+                }
+            }
             // (Hallow adds the path of each kind of data)
             let paths = ["/v1/logs", "/v1/metrics", "/v1/traces"];
             let base = paths.iter().find_map(|path| uri.strip_suffix(path));
             base.unwrap_or(&uri).clone_into(&mut dest.endpoint);
-            let _ = opts.text("protocol.type");
             let _ = opts.text("protocol.method");
             let _ = opts.get("protocol.encoding");
         }

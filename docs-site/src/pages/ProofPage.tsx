@@ -31,12 +31,12 @@ export function ProofPage() {
           <div class="ledger-item">
             <span class="ledger-label">Memory Safety</span>
             <strong class="ledger-value"><code>#![forbid(unsafe_code)]</code></strong>
-            <p>Enforced at crate root (<code>src/main.rs</code> &amp; <code>src/lib.rs</code>). Hallow&apos;s own code has no unsafe blocks. Compression, the memory allocator and cryptography come from C and assembly libraries.</p>
+            <p>Enforced at crate root (<code>src/main.rs</code> &amp; <code>src/lib.rs</code>). Four small libraries of ours have unsafe blocks, because they use CPU and system functions: search in text, gzip, the network layer of the Linux releases, and Windows. Compression, the memory allocator and cryptography come from C and assembly libraries.</p>
           </div>
           <div class="ledger-item">
             <span class="ledger-label">Hot-Path Allocations</span>
             <strong class="ledger-value">0 B steady-state</strong>
-            <p>Verified by counting allocator across all 6 phases: <code>EventTape</code>, <code>PiiFirewall</code>, Drain, HLL, K8s index, and <code>Hallow-QL</code>.</p>
+            <p>Verified by counting allocator across all 6 phases: <code>EventTape</code>, <code>PiiFirewall</code>, HLL, K8s index, and <code>Hallow-QL</code>.</p>
           </div>
           <div class="ledger-item">
             <span class="ledger-label">Test Coverage Gate</span>

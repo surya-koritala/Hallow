@@ -573,15 +573,68 @@ pub fn hide_secrets(text: &str) -> String {
     .map_or_else(|_| String::new(), |()| doc.to_string())
 }
 
+/// Where each text is, and the text.
+fn texts_in(doc: &DocumentMut) -> Vec<(Vec<String>, String)> {
+    let mut texts = Vec::new();
+    let _ = each_text(
+        doc.clone().as_table_mut(),
+        &mut Vec::new(),
+        &mut |path, value| {
+            texts.push((path.to_vec(), value.to_owned()));
+            None
+        },
+    );
+    texts
+}
+
 /// Put the tokens and passwords back that [`hide_secrets`] took out.
 fn fill_hidden(mut doc: DocumentMut, current: &DocumentMut) -> Result<DocumentMut, ChangeError> {
+    let (after, before) = (texts_in(&doc), texts_in(current));
+    // The same place in an entry with the same address that had another name, if no other entry can be
+    // meant.
+    let renamed = |path: &[String], value: &str| {
+        let was_here = |old: &[String]| {
+            let others = path
+                .iter()
+                .zip(old)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b);
+            let [(at, _)] = others.collect::<Vec<_>>()[..] else {
+                return false;
+            };
+            let (new, old_entry) = (&path[..=at], &old[..=at]);
+            let same_address = before.iter().all(|(place, address)| {
+                let Some([key]) = place.strip_prefix(old_entry) else {
+                    return true;
+                };
+                let shown = hidden(None, key, address).unwrap_or_else(|| address.clone());
+                !["endpoint", "url"].contains(&key.as_str())
+                    || after.iter().any(|(place, now)| {
+                        now == &shown && place.strip_prefix(new) == Some(std::slice::from_ref(key))
+                    })
+            });
+            at > 0
+                && at + 1 < path.len()
+                && old.len() == path.len()
+                && same_address
+                && !after.iter().any(|(new, _)| new.starts_with(old_entry))
+        };
+        let (parent, key) = last_two(path);
+        let fits = |known: &str| hidden(parent, key, known).as_deref() == Some(value);
+        let mut found = before
+            .iter()
+            .filter(|(old, known)| was_here(old) && fits(known));
+        let (_, known) = found.next()?;
+        found.next().is_none().then_some(known.as_str())
+    };
     each_text(doc.as_table_mut(), &mut Vec::new(), &mut |path, value| {
         if !value.contains(HIDDEN) {
             return None;
         }
         let (parent, key) = last_two(path);
         let known = find_text(current.as_table(), path)
-            .filter(|known| hidden(parent, key, known).as_deref() == Some(value));
+            .filter(|known| hidden(parent, key, known).as_deref() == Some(value))
+            .or_else(|| renamed(path, value));
         Some(known.map(str::to_owned).ok_or_else(|| {
             ChangeError::Wrong(format!(
                 "{} is hidden and there is no such value yet. Type it in.",
@@ -1470,8 +1523,12 @@ endpoint = "https://me:pass@files/in?sig=xyz&day=1"
         assert!(shown.contains("https://me:(hidden)@files/in?sig=(hidden)&day=1"));
         assert!(!shown.contains("abc-123") && !shown.contains("pass@"));
         assert_eq!(restore_secrets(&shown, NOW).unwrap(), NOW);
-        // In another place, or for a changed address, there is nothing to put back.
+        // A connection with another name keeps them.
         let moved = shown.replace("name = \"splunk\"", "name = \"splunk-eu\"");
+        let wanted = NOW.replace("name = \"splunk\"", "name = \"splunk-eu\"");
+        assert_eq!(restore_secrets(&moved, NOW).unwrap(), wanted);
+        // In another place, or for a changed address, there is nothing to put back.
+        let moved = moved.replacen("endpoint = \"", "endpoint = \"https://elsewhere/", 1);
         let error = restore_secrets(&moved, NOW).unwrap_err();
         assert!(
             error

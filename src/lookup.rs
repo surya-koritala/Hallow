@@ -336,8 +336,8 @@ impl CsvLookupTable {
         prefix: &[u8],
     ) -> bool {
         let Some(row_idx) = tape
-            .get_str(event_idx, match_field)
-            .and_then(|k| self.find_row(k))
+            .text_of(event_idx, match_field)
+            .and_then(|k| self.find_row(&k))
         else {
             return false;
         };
@@ -1669,9 +1669,8 @@ impl LookupRegistry {
             return false;
         };
         let Some(key) = tape
-            .get_str(event_idx, key_field)
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .map(str::to_owned)
+            .text_of(event_idx, key_field)
+            .and_then(|key| String::from_utf8(key.into_owned()).ok())
         else {
             return false;
         };
@@ -1692,9 +1691,8 @@ impl LookupRegistry {
             return false;
         };
         let Some(key) = tape
-            .get_str(event_idx, key_field)
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .map(str::to_owned)
+            .text_of(event_idx, key_field)
+            .and_then(|key| String::from_utf8(key.into_owned()).ok())
         else {
             return false;
         };
@@ -2093,6 +2091,16 @@ mod tests {
             tape.get_str(ev, b"asset.owner"),
             Some(b"checkout".as_slice())
         );
+
+        let codes = CsvLookupTable::from_csv_bytes("codes", b"code,text\n404,gone\n", "code", b',');
+        let codes = codes.unwrap();
+        tape.set_field(ev, b"status", FieldValue::Int(404));
+        assert!(codes.enrich_event(&mut tape, ev, b"status", b"http."));
+        assert_eq!(tape.get_str(ev, b"http.text"), Some(b"gone".as_slice()));
+        let owners =
+            CsvLookupTable::from_csv_bytes("owners", b"name,team\napi,core\n", "name", b',');
+        assert!(owners.unwrap().enrich_event(&mut tape, ev, b"service", b""));
+        assert_eq!(tape.get_str(ev, b"team"), Some(b"core".as_slice()));
 
         assert!(CsvLookupTable::from_csv_bytes("bad", b"", "host", b',').is_err());
         assert!(CsvLookupTable::from_csv_bytes("bad", b"a,b\n1,2\n", "missing", b',').is_err());

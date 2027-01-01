@@ -9,6 +9,7 @@ use crate::config::LogLevel;
 use crate::destinations::severity_num_to_text;
 use crate::obslog::RateLimitedLog;
 use memchr::{memchr, memchr2, memchr3};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -458,6 +459,30 @@ impl EventTape {
         }
     }
 
+    /// What a field says as text, also one that is a number. `service` and `body` are those of the
+    /// log.
+    pub fn text_of(&self, event_idx: usize, key: &[u8]) -> Option<Cow<'_, [u8]>> {
+        let of_log = |part: fn(&TapeEvent) -> ByteRange| {
+            let text = self.event(event_idx).map(|event| self.slice(part(event)));
+            text.filter(|text| !text.is_empty()).map(Cow::Borrowed)
+        };
+        let number = |text: String| Some(Cow::Owned(text.into_bytes()));
+        match self.get_field(event_idx, key) {
+            Some(FieldValue::Str(text) | FieldValue::Json(text)) => {
+                Some(Cow::Borrowed(self.slice(text)))
+            }
+            Some(FieldValue::Int(value)) => number(value.to_string()),
+            Some(FieldValue::Float(value)) => number(value.to_string()),
+            Some(FieldValue::Bool(value)) => number(value.to_string()),
+            Some(FieldValue::Null) => None,
+            None => match key {
+                b"service" | b"_service" | b"service.name" => of_log(|event| event.service),
+                b"body" | b"_raw" => of_log(|event| event.body),
+                _ => None,
+            },
+        }
+    }
+
     /// Append a new field or overwrite an existing active field on `event_idx`.
     /// Enforces `MAX_FIELDS_PER_EVENT` and `MAX_KEY_BYTES`.
     pub fn set_field(&mut self, event_idx: usize, key: &[u8], value: FieldValue) -> bool {
@@ -765,28 +790,95 @@ impl EventTape {
             first = false;
             write_json_escaped(k, out);
             out.push(b':');
-            match v {
-                FieldValue::Str(r) => write_json_escaped(self.slice(r), out),
-                FieldValue::Json(r) => out.extend_from_slice(self.slice(r)),
-                FieldValue::Int(n) => {
-                    let mut buf = [0u8; 32];
-                    let s = fmt_i64_buf(n, &mut buf);
-                    out.extend_from_slice(s);
-                }
-                FieldValue::Float(x) => {
-                    if x.is_finite() {
-                        let _ = write!(ByteFmt(out), "{x}");
-                    } else {
-                        out.extend_from_slice(b"null");
-                    }
-                }
-                FieldValue::Bool(b) => {
-                    out.extend_from_slice(if b { b"true" } else { b"false" });
-                }
-                FieldValue::Null => out.extend_from_slice(b"null"),
-            }
+            self.write_json_value(v, out);
         }
         out.push(b'}');
+    }
+
+    fn write_json_value(&self, value: FieldValue, out: &mut Vec<u8>) {
+        match value {
+            FieldValue::Str(r) => write_json_escaped(self.slice(r), out),
+            FieldValue::Json(r) => out.extend_from_slice(self.slice(r)),
+            FieldValue::Int(n) => {
+                let mut buf = [0u8; 32];
+                let s = fmt_i64_buf(n, &mut buf);
+                out.extend_from_slice(s);
+            }
+            FieldValue::Float(x) => {
+                if x.is_finite() {
+                    let _ = write!(ByteFmt(out), "{x}");
+                } else {
+                    out.extend_from_slice(b"null");
+                }
+            }
+            FieldValue::Bool(b) => out.extend_from_slice(if b { b"true" } else { b"false" }),
+            FieldValue::Null => out.extend_from_slice(b"null"),
+        }
+    }
+
+    /// The same with `{"user":{"id":1}}` for the field `user.id`, and a list for the fields
+    /// `roles.0`, `roles.1` and so on.
+    pub fn serialize_nested_json_into(&self, event_idx: usize, out: &mut Vec<u8>) {
+        let fields = self.iter_fields(event_idx).collect::<Vec<_>>();
+        self.write_nested_json(&fields, true, out);
+    }
+
+    fn write_nested_json(&self, fields: &[(&[u8], FieldValue)], is_top: bool, out: &mut Vec<u8>) {
+        #[derive(Default)]
+        struct Member<'a> {
+            value: Option<FieldValue>,
+            inner: Vec<(&'a [u8], FieldValue)>,
+        }
+        let mut members: Vec<(&[u8], Member<'_>)> = Vec::new();
+        let mut places = std::collections::HashMap::new();
+        for (name, value) in fields {
+            let dot = name.iter().position(|b| *b == b'.');
+            let split = dot.filter(|dot| *dot > 0 && dot + 1 < name.len());
+            let member = split.map_or(*name, |dot| &name[..dot]);
+            let place = *places.entry(member).or_insert_with(|| {
+                members.push((member, Member::default()));
+                members.len() - 1
+            });
+            match split {
+                Some(dot) => members[place].1.inner.push((&name[dot + 1..], *value)),
+                None => members[place].1.value = Some(*value),
+            }
+        }
+        let mut number = [0u8; 32];
+        let is_list = !is_top
+            && (0i64..)
+                .zip(&members)
+                .all(|(at, (name, _))| *name == fmt_i64_buf(at, &mut number));
+        out.push(if is_list { b'[' } else { b'{' });
+        let mut is_first = true;
+        let mut start = |name: &[&[u8]], out: &mut Vec<u8>| {
+            if !std::mem::take(&mut is_first) {
+                out.push(b',');
+            }
+            if !is_list {
+                write_json_escaped(&name.concat(), out);
+                out.push(b':');
+            }
+        };
+        for (name, member) in &members {
+            // (a name with a value of its own can have nothing in it, unless that was empty before)
+            let is_empty = |value: &FieldValue| matches!(value, FieldValue::Json(r) if r.len == 2);
+            let value = member
+                .value
+                .filter(|v| member.inner.is_empty() || !is_empty(v));
+            if let Some(value) = value {
+                start(&[name], out);
+                self.write_json_value(value, out);
+                for (inner, value) in &member.inner {
+                    start(&[name, b".", inner], out);
+                    self.write_json_value(*value, out);
+                }
+            } else {
+                start(&[name], out);
+                self.write_nested_json(&member.inner, false, out);
+            }
+        }
+        out.push(if is_list { b']' } else { b'}' });
     }
 
     /// Serialize an event's active fields as `logfmt` `key=value` pairs into `out`.
@@ -1195,6 +1287,16 @@ impl JsonParser<'_> {
         }
     }
 
+    /// An object or a list with nothing in it has no fields of its own, so it is one.
+    fn keep_empty(&mut self, tape: &mut EventTape, event_idx: usize, ks: &KeyStack, text: &[u8]) {
+        if ks.len > 0 {
+            let text = tape.push_bytes(text);
+            if tape.set_field(event_idx, ks.as_slice(), FieldValue::Json(text)) {
+                self.fields_added += 1;
+            }
+        }
+    }
+
     fn parse_object(
         &mut self,
         tape: &mut EventTape,
@@ -1209,6 +1311,7 @@ impl JsonParser<'_> {
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.keep_empty(tape, event_idx, ks, b"{}");
             return Ok(());
         }
         loop {
@@ -1255,6 +1358,7 @@ impl JsonParser<'_> {
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.keep_empty(tape, event_idx, ks, b"[]");
             return Ok(());
         }
         let mut idx = 0i64;
@@ -1643,6 +1747,11 @@ pub fn parse_kv_into(tape: &mut EventTape, event_idx: usize, input: &[u8]) -> us
                 pos += 1;
             }
             let raw_v = &input[v_start..pos];
+            // (`a=1, b=2`: what separates the pairs is not in the value)
+            let raw_v = raw_v
+                .strip_suffix(b",")
+                .or_else(|| raw_v.strip_suffix(b";"))
+                .unwrap_or(raw_v);
             classify_scalar(tape, raw_v)
         };
         if tape.set_field(event_idx, key, val) {
@@ -1685,7 +1794,7 @@ pub fn parse_csv_into(
     tape: &mut EventTape,
     event_idx: usize,
     input: &[u8],
-    headers: &[&str],
+    headers: &[impl AsRef<str>],
     delimiter: u8,
 ) -> usize {
     let trimmed = trim_crlf(input);
@@ -1746,7 +1855,7 @@ pub fn parse_csv_into(
         };
 
         let key_bytes: &[u8] = if let Some(h) = headers.get(col) {
-            h.as_bytes()
+            h.as_ref().as_bytes()
         } else {
             let mut num_buf = [0u8; 32];
             #[allow(clippy::cast_possible_wrap)]
@@ -2286,6 +2395,7 @@ pub fn parse_xml_into(
     let mut depth = 0usize;
     let mut added = 0usize;
     let mut saw_tag = false;
+    let before = tape.raw_fields(event_idx).len();
 
     while pos < n {
         let Some(lt_rel) = memchr(b'<', &input[pos..]) else {
@@ -2293,8 +2403,8 @@ pub fn parse_xml_into(
         };
         let text = trim_ascii(&input[pos..pos + lt_rel]);
         if !text.is_empty() && depth > 0 {
-            let r = push_xml_unescaped(tape, text);
-            if tape.set_field(event_idx, ks.as_slice(), FieldValue::Str(r)) {
+            let r = FieldValue::Str(push_xml_unescaped(tape, text));
+            if set_xml_field(tape, event_idx, ks.as_slice(), r, before) {
                 added += 1;
             }
         }
@@ -2318,7 +2428,8 @@ pub fn parse_xml_into(
             let end = find_subslice(&input[pos + 8..], b"]]>").ok_or(ParseError::Syntax)?;
             if depth > 0 {
                 let cdata = &input[pos + 8..pos + 8 + end];
-                if tape.set_str(event_idx, ks.as_slice(), cdata) {
+                let r = FieldValue::Str(tape.push_bytes(cdata));
+                if set_xml_field(tape, event_idx, ks.as_slice(), r, before) {
                     added += 1;
                 }
             }
@@ -2326,7 +2437,7 @@ pub fn parse_xml_into(
             continue;
         }
 
-        let gt_rel = memchr(b'>', &input[pos..]).ok_or(ParseError::Syntax)?;
+        let gt_rel = end_of_tag(&input[pos..]).ok_or(ParseError::Syntax)?;
         let tag_inner = trim_ascii(&input[pos..pos + gt_rel]);
         pos += gt_rel + 1;
         if tag_inner.is_empty() {
@@ -2360,7 +2471,7 @@ pub fn parse_xml_into(
             return Err(ParseError::DepthExceeded);
         }
         let saved = ks.push_segment(tag_name).unwrap_or(ks.len);
-        added += parse_xml_attrs(tape, event_idx, &mut ks, attrs);
+        added += parse_xml_attrs(tape, event_idx, &mut ks, attrs, before);
 
         if self_closing {
             ks.len = saved;
@@ -2376,11 +2487,47 @@ pub fn parse_xml_into(
     Ok(added)
 }
 
+/// Where the `>` is that ends a tag. One in quotes does not.
+fn end_of_tag(tag: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += memchr3(b'>', b'"', b'\'', &tag[at..])?;
+        if tag[at] == b'>' {
+            return Some(at);
+        }
+        at += memchr(tag[at], &tag[at + 1..])? + 2;
+    }
+}
+
+/// Set a field that an element or an attribute has. An element can come several times: the second one
+/// is `name.1`, and so on. `before` is how many fields there were at the start.
+fn set_xml_field(
+    tape: &mut EventTape,
+    event_idx: usize,
+    name: &[u8],
+    value: FieldValue,
+    before: usize,
+) -> bool {
+    let is_new = |tape: &EventTape, name: &[u8]| {
+        let fields = tape.raw_fields(event_idx).get(before..).unwrap_or_default();
+        let mut names = fields.iter().filter(|field| field.active);
+        !names.any(|field| tape.slice(field.key) == name)
+    };
+    if is_new(tape, name) {
+        return tape.set_field(event_idx, name, value);
+    }
+    let next = (1..MAX_FIELDS_PER_EVENT)
+        .map(|n| [name, b".", n.to_string().as_bytes()].concat())
+        .find(|name| is_new(tape, name));
+    next.is_some_and(|name| tape.set_field(event_idx, &name, value))
+}
+
 fn parse_xml_attrs(
     tape: &mut EventTape,
     event_idx: usize,
     ks: &mut KeyStack,
     attrs: &[u8],
+    before: usize,
 ) -> usize {
     let mut pos = 0usize;
     let n = attrs.len();
@@ -2420,8 +2567,8 @@ fn parse_xml_attrs(
             attr_key[0] = b'@';
             attr_key[1..=name.len()].copy_from_slice(name);
             if let Some(saved) = ks.push_segment(&attr_key[..=name.len()]) {
-                let r = push_xml_unescaped(tape, raw_v);
-                if tape.set_field(event_idx, ks.as_slice(), FieldValue::Str(r)) {
+                let r = FieldValue::Str(push_xml_unescaped(tape, raw_v));
+                if set_xml_field(tape, event_idx, ks.as_slice(), r, before) {
                     added += 1;
                 }
                 ks.len = saved;
@@ -3414,7 +3561,7 @@ mod tests {
         assert_eq!(tape.get_str(ev_k, b"trailing"), Some(b"".as_slice()));
 
         // CSV: empty line, unclosed quote, quoted last col
-        assert_eq!(parse_csv_into(&mut tape, ev_k, b"\r\n", &[], b','), 0);
+        assert_eq!(parse_csv_into(&mut tape, ev_k, b"\r\n", &[""; 0], b','), 0);
         assert_eq!(
             parse_csv_into(&mut tape, ev_k, b"\"unclosed", &["a"], b','),
             1
