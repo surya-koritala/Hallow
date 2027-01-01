@@ -450,6 +450,7 @@ impl SecretsResolver {
             || ns.contains("..")
             || name.contains("..")
             || key.contains("..")
+            || key.contains('/')
         {
             return Err("invalid k8s-secret:// namespace, name, or key".to_owned());
         }
@@ -1179,12 +1180,11 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(
-            resolver
-                .resolve("k8s-secret://../etc/passwd")
-                .await
-                .is_err()
-        );
+        for outside in ["../etc/passwd", "a/b//etc/passwd", "a/b/c/d"] {
+            let secret = format!("k8s-secret://{outside}");
+            let error = resolver.resolve(&secret).await.unwrap_err();
+            assert!(error.contains("invalid k8s-secret"), "{outside}: {error}");
+        }
         assert!(
             resolver
                 .resolve("k8s-secret://prod/splunk/missing")

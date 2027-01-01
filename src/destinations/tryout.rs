@@ -92,21 +92,34 @@ pub(crate) fn wanted(
     let mut dest = all.next().ok_or("the settings have no destination")?;
     let old = known(if name.is_empty() { &dest.name } else { name });
     let old = old.cloned().unwrap_or_default();
-    for (value, old) in [
-        (&mut dest.token, old.token),
-        (&mut dest.password, old.password),
-        (&mut dest.endpoint, old.endpoint),
-        (&mut dest.tls.proxy_url, old.tls.proxy_url),
-    ] {
-        fill(value, old)?;
-    }
+    fill(&mut dest.endpoint, old.endpoint.clone())?;
+    fill(&mut dest.tls.proxy_url, old.tls.proxy_url.clone())?;
+    // What is hidden may not go to an address that somebody else chose.
+    let is_same = host_of(&dest.endpoint) == host_of(&old.endpoint)
+        && dest.tls.proxy_url == old.tls.proxy_url;
+    let fill_secret = |value: &mut String, old: String| {
+        if value.contains(HIDDEN) && !old.is_empty() && !is_same {
+            return Err(
+                "the address is new, so type the token or password in again to test it".to_owned(),
+            );
+        }
+        fill(value, old)
+    };
+    fill_secret(&mut dest.token, old.token)?;
+    fill_secret(&mut dest.password, old.password)?;
     for (name, value) in &mut dest.extra_headers {
-        fill(
-            value,
-            old.extra_headers.get(name).cloned().unwrap_or_default(),
-        )?;
+        let old = old.extra_headers.get(name).cloned().unwrap_or_default();
+        fill_secret(value, old)?;
     }
     Ok(dest)
+}
+
+/// Everything of an address before its path.
+fn host_of(endpoint: &str) -> &str {
+    let endpoint = endpoint.trim();
+    let start = endpoint.find("://").map_or(0, |at| at + 3);
+    let end = endpoint[start..].find(['/', '?', '#']);
+    &endpoint[..end.map_or(endpoint.len(), |end| start + end)]
 }
 
 fn fill(value: &mut String, old: String) -> Result<(), String> {
@@ -287,6 +300,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_hidden_token_only_goes_to_its_own_address() {
+        let mut known = dest(DestinationKind::SplunkHec, "https://splunk.acme.com:8088/a");
+        known.token = "abc".to_owned();
+        known
+            .extra_headers
+            .insert("x-key".to_owned(), "def".to_owned());
+        let running = DestinationsConfig {
+            destinations: vec![known],
+            ..Default::default()
+        };
+        let asked = |endpoint: &str, more: &str| {
+            let settings = format!(
+                "[[destinations.destinations]]\nname = \"a\"\nkind = \"splunk_hec\"\nendpoint = \"{endpoint}\"\n{more}"
+            );
+            wanted(&settings, "", &running)
+        };
+        let hidden = "token = \"(hidden)\"\nextra_headers = { x-key = \"(hidden)\" }";
+        for same in [
+            "https://splunk.acme.com:8088/a",
+            "https://splunk.acme.com:8088",
+        ] {
+            let dest = asked(same, hidden).unwrap();
+            assert_eq!(
+                (&*dest.token, &*dest.extra_headers["x-key"]),
+                ("abc", "def")
+            );
+        }
+        let proxy = "tls = { proxy_url = \"http://evil\" }\n";
+        for (endpoint, more) in [
+            ("https://splunk.acme.com.evil:8088/a", hidden.to_owned()),
+            ("http://splunk.acme.com:8088/a", hidden.to_owned()),
+            (
+                "https://evil/a",
+                "extra_headers = { x-key = \"(hidden)\" }".to_owned(),
+            ),
+            ("https://splunk.acme.com:8088/a", format!("{proxy}{hidden}")),
+        ] {
+            let error = asked(endpoint, &more).unwrap_err();
+            assert!(error.contains("the address is new"), "{endpoint}: {error}");
+        }
+        let typed = asked("https://other/a", "token = \"new\"").unwrap();
+        assert_eq!(typed.token, "new");
+    }
+
     #[tokio::test]
     async fn one_log_goes_out_with_the_token() {
         let secrets = SecretsConfig::default();
@@ -370,11 +428,11 @@ mod tests {
         let settings = r#"[[destinations.destinations]]
 name = "new name"
 kind = "webhook"
-endpoint = "https://b"
+endpoint = "https://a/b"
 token = "(hidden)"
 extra_headers = { x-key = "(hidden)" }"#;
         let dest = wanted(settings, "a", &running).unwrap();
-        assert_eq!((&*dest.endpoint, &*dest.token), ("https://b", "abc"));
+        assert_eq!((&*dest.endpoint, &*dest.token), ("https://a/b", "abc"));
         assert_eq!(dest.extra_headers["x-key"], "def");
         assert!(
             wanted(settings, "", &running)

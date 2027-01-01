@@ -3133,17 +3133,20 @@ impl PipelineEngine {
                 }
                 CompiledOp::Sample { rate, key_field } => {
                     if *rate > 1 {
-                        let choice = if key_field.is_empty() {
-                            // (with its time, or a line that never changes is kept or dropped for good)
+                        let key = match resolve_event_value(tape, event_idx, key_field) {
+                            _ if key_field.is_empty() => None,
+                            Some(ResolvedVal::Str(s)) => Some(fnv1a_64(s)),
+                            Some(ResolvedVal::Int(v)) => Some(fnv1a_64(v.to_string().as_bytes())),
+                            Some(ResolvedVal::Float(v)) => Some(fnv1a_64(v.to_string().as_bytes())),
+                            Some(ResolvedVal::Bool(v)) => Some(fnv1a_64(v.to_string().as_bytes())),
+                            Some(ResolvedVal::Null) | None => None,
+                        };
+                        // (with its time, or a line that never changes is kept or dropped for good)
+                        let choice = key.unwrap_or_else(|| {
                             tape.event(event_idx).map_or(0, |e| {
                                 mix64(fnv1a_64(tape.slice(e.body)) ^ mix64(e.timestamp_ns))
                             })
-                        } else {
-                            match resolve_event_value(tape, event_idx, key_field) {
-                                Some(ResolvedVal::Str(s)) => fnv1a_64(s),
-                                _ => fnv1a_64(&[]),
-                            }
-                        };
+                        });
                         if !choice.is_multiple_of(u64::from(*rate)) {
                             if let Some(ev) = tape.event_mut(event_idx) {
                                 ev.dropped = true;
@@ -3703,11 +3706,17 @@ impl LogMetricAggregator {
         key_scratch: &mut Vec<u8>,
         mask: &mut GroupMask<'_>,
     ) {
+        use std::io::Write as _;
         key_scratch.clear();
         for field in group_by {
-            if let Some(ResolvedVal::Str(v)) = resolve_event_value(tape, event_idx, field) {
-                key_scratch.extend_from_slice(&mask.value(field, v));
-            }
+            // (writing to a `Vec` does not fail)
+            let _ = match resolve_event_value(tape, event_idx, field) {
+                Some(ResolvedVal::Str(v)) => key_scratch.write_all(&mask.value(field, v)),
+                Some(ResolvedVal::Int(v)) => write!(key_scratch, "{v}"),
+                Some(ResolvedVal::Float(v)) => write!(key_scratch, "{v}"),
+                Some(ResolvedVal::Bool(v)) => write!(key_scratch, "{v}"),
+                Some(ResolvedVal::Null) | None => Ok(()),
+            };
             key_scratch.push(0x1F);
         }
         let fp = fnv1a_64(key_scratch);
@@ -5071,6 +5080,72 @@ mod tests {
             tape.str_slice(event.body).unwrap(),
             String::from_utf8(fields).unwrap()
         )
+    }
+
+    #[test]
+    fn metrics_by_any_kind_of_field_are_counted_apart() {
+        let cfg: PipelinesConfig = toml::from_str(
+            "enabled = true\nroutes = [{name='r',filter='true',pipeline='p'}]\n\
+             pipelines = [{name='p',steps=[{type='parse_json'},{type='aggregate_metric',\
+             metric_name='requests',kind='counter',group_by=['by']}]}]",
+        )
+        .unwrap();
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let mut state = PipelineVmState::new(&engine, None);
+        for by in [
+            "200", "404", "200", "1.5", "true", "false", r#""200""#, r#""ok""#, "null",
+        ] {
+            let mut tape = EventTape::default();
+            let log = format!(r#"{{"by":{by}}}"#);
+            let at = tape.push_event(EventKind::Log, 1, 9, b"svc", log.as_bytes());
+            engine.execute_event(&mut tape, at, &mut state, None, None, 100);
+        }
+        // (the number 200 and the text "200" have the same label)
+        let counts: Vec<usize> = state
+            .metric_aggs
+            .iter()
+            .map(|agg| agg.series.len())
+            .collect();
+        assert_eq!(counts, [7]);
+    }
+
+    #[test]
+    fn a_sample_by_any_kind_of_field_keeps_its_part() {
+        let kept = |rate: u32, key: &str, log: &dyn Fn(usize) -> String| {
+            let cfg: PipelinesConfig = toml::from_str(&format!(
+                "enabled = true\nroutes = [{{name='r',filter='true',pipeline='p'}}]\n\
+                 pipelines = [{{name='p',steps=[{{type='parse_json'}},{{type='sample',rate={rate},key_field='{key}'}}]}}]"
+            ))
+            .unwrap();
+            let engine = PipelineEngine::compile(&cfg).unwrap();
+            let mut state = PipelineVmState::new(&engine, None);
+            let logs = (0..4000).map(log).filter(|log| {
+                let mut tape = EventTape::default();
+                let at = tape.push_event(EventKind::Log, 5_000_000_000, 9, b"svc", log.as_bytes());
+                engine.execute_event(&mut tape, at, &mut state, None, None, 100);
+                !tape.event(at).unwrap().dropped
+            });
+            logs.count()
+        };
+        for rate in [2, 4, 5, 10] {
+            let part = 4000 / rate as usize;
+            for log in [
+                (&|n| format!(r#"{{"id":{n}}}"#)) as &dyn Fn(usize) -> String,
+                &|n| format!(r#"{{"id":{n}.5}}"#),
+                &|n| format!(r#"{{"id":"{n}"}}"#),
+                &|n| format!(r#"{{"id":null,"n":{n}}}"#),
+                &|n| format!(r#"{{"n":{n}}}"#),
+            ] {
+                let kept = kept(rate, "id", log);
+                let close = part * 8 / 10..part * 12 / 10;
+                assert!(close.contains(&kept), "1 in {rate} of {}: {kept}", log(7));
+            }
+        }
+        // The same number is always kept or always dropped.
+        for n in 0..20 {
+            let all = kept(3, "id", &|_| format!(r#"{{"id":{n}}}"#));
+            assert!([0, 4000].contains(&all), "{n}: {all}");
+        }
     }
 
     #[test]

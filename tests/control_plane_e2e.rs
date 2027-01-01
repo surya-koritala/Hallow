@@ -180,6 +180,13 @@ async fn live_fleet_canary_rollout_sse_capture_preview_rbac_and_rollback() {
                     ..Default::default()
                 },
                 TokenRule {
+                    subject: "machine".to_owned(),
+                    token: "tok-machine".to_owned(),
+                    role: Role::Machine,
+                    groups: vec!["*".to_owned()],
+                    ..Default::default()
+                },
+                TokenRule {
                     subject: "readonly-viewer".to_owned(),
                     token: "tok-viewer".to_owned(),
                     role: Role::Viewer,
@@ -238,6 +245,33 @@ async fn live_fleet_canary_rollout_sse_capture_preview_rbac_and_rollback() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
+    // Settings go to machines with the secrets in them, and to people without.
+    let with_secret = r#"{"config_toml":"[destinations]\nenabled = true\n[[destinations.destinations]]\nname = \"s\"\nkind = \"splunk_hec\"\nendpoint = \"http://127.0.0.1:1\"\ntoken = \"s3cret\"\n","description":"x"}"#;
+    let (st, _) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/groups/default/bundles"),
+        Some("tok-admin"),
+        Some(with_secret),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    for (token, sees_it) in [
+        ("tok-machine", true),
+        ("tok-admin", true),
+        ("tok-worker", false),
+    ] {
+        let url = format!("{leader_url}/api/v1/bundles/default/1");
+        let (st, settings) = http_req(&client, Method::GET, &url, Some(token), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(settings.contains("s3cret"), sees_it, "{token}: {settings}");
+        assert_eq!(
+            settings.contains("(hidden)"),
+            !sees_it,
+            "{token}: {settings}"
+        );
+    }
+
     // 4. Start 2 real live Hallow data-plane workers attached to the Leader!
     let make_worker_cfg = |wid: &str| {
         let toml_cfg = format!(
@@ -272,7 +306,7 @@ enabled = true
 leader_url = "{leader_url}"
 worker_group = "prod-fleet"
 worker_id = "{wid}"
-auth_token = "tok-worker"
+auth_token = "tok-machine"
 signing_secret = "{signing_secret}"
 heartbeat_interval_ms = 120
 "#

@@ -266,8 +266,9 @@ async fn handle_intake_request(
     }
 
     // Route-specific authentication enforcement before reading request body.
+    // (without a token of their own, these take the one for all)
     if is_splunk_path(path) {
-        if let Some(ref expected) = state.splunk_token
+        if let Some(expected) = state.splunk_token.as_ref().or(state.bearer_token.as_ref())
             && !check_splunk_auth(&parts.headers, expected)
         {
             state.metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
@@ -277,8 +278,9 @@ async fn handle_intake_request(
             );
         }
     } else if is_datadog_path(path) {
-        if let Some(ref expected) = state.datadog_key
+        if let Some(expected) = state.datadog_key.as_ref().or(state.bearer_token.as_ref())
             && !check_datadog_auth(&parts.headers, expected)
+            && (state.datadog_key.is_some() || !has_token(&parts.headers, expected))
         {
             state.metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
             return json_resp(StatusCode::FORBIDDEN, r#"{"errors":["Forbidden"]}"#);
@@ -1506,6 +1508,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_token_is_asked_for_on_every_path() {
+        let (tx, rx) = watch::channel(false);
+        let cfg = HttpIntakeConfig {
+            enabled: true,
+            addr: "127.0.0.1:0".to_owned(),
+            bearer_token: "secret".to_owned(),
+            ..Default::default()
+        };
+        let sink = Arc::new(TestSink::default()) as Arc<dyn SourceSink>;
+        let handle = spawn_http_intake_source(&cfg, sink, Arc::default(), rx).unwrap();
+        let addr = handle.addr.unwrap();
+        let client = Client::builder(TokioExecutor::new()).build_http();
+        for (path, body, good) in [
+            (
+                "/services/collector/event",
+                r#"{"event":"a"}"#,
+                ("authorization", "Splunk secret"),
+            ),
+            (
+                "/services/collector/event",
+                r#"{"event":"a"}"#,
+                ("authorization", "Bearer secret"),
+            ),
+            (
+                "/api/v2/logs",
+                r#"[{"message":"a"}]"#,
+                ("dd-api-key", "secret"),
+            ),
+            (
+                "/api/v2/logs",
+                r#"[{"message":"a"}]"#,
+                ("authorization", "Bearer secret"),
+            ),
+            (
+                "/webhook",
+                r#"{"message":"a"}"#,
+                ("authorization", "Bearer secret"),
+            ),
+        ] {
+            for (name, value) in [good, (good.0, "Bearer wrong"), ("x-none", "secret")] {
+                let request = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{addr}{path}"))
+                    .header(name, value)
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap();
+                let status = client.request(request).await.unwrap().status();
+                let is_good = (name, value) == good;
+                assert_eq!(
+                    status.is_success(),
+                    is_good,
+                    "{path} {name} {value}: {status}"
+                );
+            }
+        }
+        let _ = tx.send(true);
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn agents_find_the_server_that_they_know() {
         use crate::destinations::snappy_compress;
@@ -1616,8 +1677,11 @@ mod tests {
         // Splunk's have a version in the path, and Datadog's ask with an empty log.
         assert_eq!(get("/services/collector/health/1.0", &[]).await.0, 200);
         let event = br#"{"event":"x"}"#.to_vec();
-        let sent = ask(Method::POST, "/services/collector/event/1.0", &[], event).await;
-        assert_eq!(sent.0, 200);
+        for (headers, status) in [(&[token][..], 200), (&[][..], 403)] {
+            let path = "/services/collector/event/1.0";
+            let sent = ask(Method::POST, path, headers, event.clone()).await;
+            assert_eq!(sent.0, status);
+        }
         let key = ("dd-api-key", "dd");
         assert_eq!(get("/api/v1/validate", &[key]).await.0, 200);
         assert_eq!(get("/api/v1/validate", &[]).await.0, 403);

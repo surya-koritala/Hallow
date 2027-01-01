@@ -398,7 +398,7 @@ export function formFromDestination(
   );
   const tlsTable = isTable(e.tls) ? e.tls : {};
   const trusted = str(tlsTable.trusted_cert_sha256);
-  const caFile = str(tlsTable.ca_file);
+  const caFile = str(tlsTable.ca_path);
   const certMode: CertMode = trusted ? 'pinned' : caFile ? 'ca_file' : 'usual';
   const envSecret = str(e.password_env) || str(e.token_env);
   const inlineSecret = Boolean(str(e.token) || str(e.password));
@@ -786,7 +786,7 @@ spool_dir = "/var/lib/hallow/archive"
   const tlsParts: string[] = [];
   if (proxy) tlsParts.push(`proxy_url = ${q(proxy)}`);
   if (v.certMode === 'ca_file' && v.caFile.trim()) {
-    tlsParts.push(`ca_file = ${q(v.caFile.trim())}`);
+    tlsParts.push(`ca_path = ${q(v.caFile.trim())}`);
   }
   if (v.certMode === 'pinned' && v.trustedCertSha256.trim()) {
     tlsParts.push(`trusted_cert_sha256 = ${q(v.trustedCertSha256.trim())}`);

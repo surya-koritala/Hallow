@@ -25,6 +25,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Maximum parser recursion depth preventing stack overflows on adversarial inputs.
 const MAX_EXPR_DEPTH: usize = 64;
+/// How many operators an expression may have. A chain such as `a + b + c` is as deep as it is long.
+const MAX_EXPR_OPERATORS: usize = 1000;
 /// Maximum `JSON` path traversal depth.
 const MAX_PATH_DEPTH: usize = 32;
 /// Maximum byte length of a sanitized dynamic template segment.
@@ -301,6 +303,7 @@ impl CompiledExpr {
             tokens,
             pos: 0,
             depth: 0,
+            operators: 0,
         };
         let root = parser.parse_ternary()?;
         if parser.pos < parser.tokens.len() {
@@ -878,6 +881,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    operators: usize,
 }
 
 impl Parser {
@@ -933,10 +937,22 @@ impl Parser {
         Ok(cond)
     }
 
+    /// Goes past an operator between two values.
+    fn next_operator(&mut self) -> Result<(), ExprError> {
+        self.pos += 1;
+        self.operators += 1;
+        if self.operators > MAX_EXPR_OPERATORS {
+            return Err(ExprError(format!(
+                "more than {MAX_EXPR_OPERATORS} operators in one expression"
+            )));
+        }
+        Ok(())
+    }
+
     fn parse_or(&mut self) -> Result<Ast, ExprError> {
         let mut lhs = self.parse_and()?;
         while matches!(self.peek(), Some(Token::Or)) {
-            self.pos += 1;
+            self.next_operator()?;
             let rhs = self.parse_and()?;
             lhs = Ast::Binary {
                 op: BinOp::Or,
@@ -950,7 +966,7 @@ impl Parser {
     fn parse_and(&mut self) -> Result<Ast, ExprError> {
         let mut lhs = self.parse_eq()?;
         while matches!(self.peek(), Some(Token::And)) {
-            self.pos += 1;
+            self.next_operator()?;
             let rhs = self.parse_eq()?;
             lhs = Ast::Binary {
                 op: BinOp::And,
@@ -969,7 +985,7 @@ impl Parser {
                 Some(Token::Neq) => BinOp::Neq,
                 _ => break,
             };
-            self.pos += 1;
+            self.next_operator()?;
             let rhs = self.parse_cmp()?;
             lhs = Ast::Binary {
                 op,
@@ -990,7 +1006,7 @@ impl Parser {
                 Some(Token::Ge) => BinOp::Ge,
                 _ => break,
             };
-            self.pos += 1;
+            self.next_operator()?;
             let rhs = self.parse_add()?;
             lhs = Ast::Binary {
                 op,
@@ -1009,7 +1025,7 @@ impl Parser {
                 Some(Token::Minus) => BinOp::Sub,
                 _ => break,
             };
-            self.pos += 1;
+            self.next_operator()?;
             let rhs = self.parse_mul()?;
             lhs = Ast::Binary {
                 op,
@@ -1029,7 +1045,7 @@ impl Parser {
                 Some(Token::Percent) => BinOp::Rem,
                 _ => break,
             };
-            self.pos += 1;
+            self.next_operator()?;
             let rhs = self.parse_unary()?;
             lhs = Ast::Binary {
                 op,
@@ -3980,6 +3996,19 @@ mod tests {
             ")".repeat(MAX_EXPR_DEPTH + 2)
         );
         assert!(CompiledExpr::compile(&deep).is_err());
+    }
+
+    #[test]
+    fn a_long_chain_is_refused_before_it_is_too_deep() {
+        for operator in ["+", "*", "||", "&&", "==", "<"] {
+            let chain = |operators: usize| format!("1{}", format!("{operator}1").repeat(operators));
+            let longest = CompiledExpr::compile(&chain(MAX_EXPR_OPERATORS)).unwrap();
+            let mut tape = EventTape::default();
+            let event = tape.push_event(EventKind::Log, 1, 9, b"svc", b"text");
+            let _ = longest.eval(&tape, event);
+            let error = CompiledExpr::compile(&chain(200_000)).unwrap_err();
+            assert!(error.to_string().contains("more than 1000 operators"));
+        }
     }
 
     #[test]

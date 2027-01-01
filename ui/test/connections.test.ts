@@ -95,11 +95,11 @@ test('a changed connection keeps what the form does not know', () => {
 });
 
 test('a changed table keeps what the form does not know', () => {
-  const tls = { ca_file: '/etc/ca.pem', proxy_url: 'http://proxy' };
+  const tls = { ca_path: '/etc/ca.pem', proxy_url: 'http://proxy' };
   const form = { name: 'a', tls: { proxy_url: 'http://proxy' } };
   assert.deepEqual(edited({ name: 'a', tls }, form, { name: 'a' }), {
     name: 'a',
-    tls: { ca_file: '/etc/ca.pem' },
+    tls: { ca_path: '/etc/ca.pem' },
   });
   assert.deepEqual(edited(form, form, { name: 'a' }), { name: 'a' });
   const other = { name: 'a', tls: { proxy_url: 'http://other' } };

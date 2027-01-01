@@ -108,7 +108,7 @@ enabled = true
 name = "splunk"
 kind = "splunk_hec"
 endpoint = "https://splunk.acme.com:8088"
-tls = { proxy_url = "http://proxy:8080", ca_file = "/etc/ssl/acme.pem" }
+tls = { proxy_url = "http://proxy:8080", ca_path = "/etc/ssl/acme.pem" }
 `,
   };
   const entry = entryIn(from, 'splunk')!;
@@ -116,13 +116,14 @@ tls = { proxy_url = "http://proxy:8080", ca_file = "/etc/ssl/acme.pem" }
   assert.equal(loaded.certMode, 'ca_file');
   assert.equal(loaded.caFile, '/etc/ssl/acme.pem');
   assert.equal(loaded.tlsProxyUrl, 'http://proxy:8080');
+  assert.match(buildToml(SPLUNK, loaded, true), /ca_path = "\/etc\/ssl\/acme.pem"/);
 
   const before = destinationEntryFrom(buildToml(SPLUNK, loaded, true));
   const resetCert = { ...loaded, certMode: 'usual' as const };
   const after = destinationEntryFrom(buildToml(SPLUNK, resetCert, true));
   const saved = withEntry(from, 'splunk', edited(entry, before, after)).config_toml!;
   assert.match(saved, /proxy_url = "http:\/\/proxy:8080"/);
-  assert.doesNotMatch(saved, /ca_file/);
+  assert.doesNotMatch(saved, /ca_path/);
 });
 
 test('kafka source preserves multiple topics on edit', () => {
