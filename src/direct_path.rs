@@ -17127,4 +17127,272 @@ final_route = true
             router_t.shutdown().await;
         }
     }
+
+    /// Steps that turn values into other kinds. Each is a type for `name=value` and one for JSON.
+    const VALUE_STEPS: &[&str] = &[
+        r#"{"type":"attribute-remapper","sources":["code"],"target":"code_text","preserve_source":true,"target_format":"string"},
+            {"type":"attribute-remapper","sources":["ratio"],"target":"ratio","override_on_conflict":true,"target_format":"string"},
+            {"type":"attribute-remapper","sources":["flag","other"],"target":"net.flag"}"#,
+        r#"{"type":"service-remapper","sources":["app"]},{"type":"status-remapper","sources":["lvl"]}"#,
+        r#"{"type":"trace-id-remapper","sources":["trace"]},{"type":"span-id-remapper","sources":["span"]}"#,
+        r#"{"type":"string-builder-processor","target":"summary","template":"%{code}/%{amount}/%{n} %{who}","replace_missing":true}"#,
+        r#"{"type":"string-builder-processor","target":"team","template":"ops@example.com","replace_missing":true},
+            {"type":"string-builder-processor","target":"place","template":"here","replace_missing":true}"#,
+        r#"{"type":"lookup-processor","source":"amount","target":"amount_name","lookup_table":[["42","answer"],["7","ann@example.com"]],"default_lookup":"other"}"#,
+        r#"{"type":"category-processor","target":"size","categories":[{"name":"small","query":"@n:[0 TO 99]"},{"name":"large","query":"@n:>=100"}]}"#,
+        r#"{"type":"attribute-remapper","sources":["amount"],"target":"amount_whole","target_format":"integer","preserve_source":true},
+            {"type":"attribute-remapper","sources":["code"],"target":"code_number","target_format":"double","preserve_source":true},
+            {"type":"arithmetic-processor","expression":"n * 1000","target":"n_milli"},
+            {"type":"message-remapper","sources":["msg"]}"#,
+    ];
+
+    fn write_value_types() -> std::path::PathBuf {
+        const PAIRS: &str = r#"{"type":"grok-parser","match_rules":"pairs %{data::keyvalueText(\"=\", \"/:=,{\")}"},"#;
+        let dir = std::env::temp_dir().join(format!("hallow-values-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (at, steps) in VALUE_STEPS.iter().enumerate() {
+            for (kind, is_json, first) in [("pairs", false, PAIRS), ("json", true, "")] {
+                let id = format!("{kind}-{at}");
+                let def = format!(
+                    r#"{{"id":"{id}","name":"{id}","upstream_repo":"","upstream_commit":"","upstream_path":"","license":"","sources":["{id}"],"detect_literals":["zz_marker"],"json_hint":{is_json},"processors":[{first}{steps}]}}"#
+                );
+                std::fs::write(dir.join(format!("{id}.json")), def).unwrap();
+            }
+        }
+        dir
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn values_of_every_kind_are_written_as_on_the_slow_path() {
+        const PLAIN: &[&str] = &[
+            "0",
+            "7",
+            "443",
+            "-7",
+            "1.5",
+            "-0.25",
+            "013",
+            "1e5",
+            "+6",
+            "true",
+            "false",
+            "word",
+            "10.1.2.3",
+            "1234567890123",
+            "1234567890123456789",
+            "99999999999999999999",
+            "a@example.com",
+        ];
+        const QUOTED: &[&str] = &[
+            r#""plain""#,
+            r#""two words""#,
+            r#""ann@example.com""#,
+            r#""say \"hi\" \\ ann@example.com end""#,
+            r#""4111111111111111""#,
+        ];
+        const JSON: &[&str] = &[
+            "0",
+            "7",
+            "443",
+            "-7",
+            "1.5",
+            "1e5",
+            "true",
+            "false",
+            "null",
+            "1234567890123",
+            r#""word""#,
+            r#""013""#,
+            r#""12""#,
+            r#""ann@example.com""#,
+            r#"["a","b"]"#,
+            r#"{"in":1}"#,
+        ];
+        const NAMES: [&str; 12] = [
+            "code", "amount", "ratio", "flag", "app", "trace", "span", "lvl", "n", "who", "msg",
+            "proc_id",
+        ];
+        let dir = write_value_types();
+        let mut rng = DirectTestRng::new(0x5EED_0FA1_1C1A_5500);
+        let mut logs: Vec<(bool, String)> = Vec::new();
+        for round in 0..8_400 {
+            // (most logs have the values of the first one, but for two, so that layouts are learned)
+            let is_json = round % 2 == 0;
+            let mut values: Vec<&str> = NAMES
+                .iter()
+                .map(|name| match (*name, is_json) {
+                    ("trace", _) => r#""4bf92f3577b34da6a3ce929d0e0e4736""#,
+                    ("span", _) => r#""00f067aa0ba902b7""#,
+                    ("who" | "msg", _) => r#""ann""#,
+                    ("app" | "lvl", false) => "info",
+                    ("app" | "lvl", true) => r#""info""#,
+                    _ => "42",
+                })
+                .collect();
+            for _ in 0..rng.below(3) {
+                let pool = match (is_json, rng.below(3)) {
+                    (true, _) => JSON,
+                    (false, 0) => QUOTED,
+                    (false, _) => PLAIN,
+                };
+                let at = rng.below(NAMES.len());
+                values[at] = rng.pick(pool);
+            }
+            let pairs = NAMES.iter().zip(&values);
+            // (now and then a name that no other log has)
+            let extra = format!("only_{round}");
+            let extra = (round % 7 == 0).then_some((&extra[..], "42"));
+            let pairs = pairs.map(|(n, v)| (*n, *v)).chain(extra);
+            logs.push((
+                is_json,
+                if is_json {
+                    let all: Vec<String> = pairs.map(|(n, v)| format!(r#""{n}":{v}"#)).collect();
+                    format!(r#"{{"zz_marker":1,{}}}"#, all.join(","))
+                } else {
+                    let all: Vec<String> = pairs.map(|(n, v)| format!("{n}={v}")).collect();
+                    format!("zz_marker=1 {}", all.join(" "))
+                },
+            ));
+        }
+
+        let only_email = PiiConfig {
+            enabled: true,
+            detect_email: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            ..Default::default()
+        };
+        let all_kinds = PiiConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        // A rule for values that Hallow writes by itself too: the type, the severity and the ids.
+        let own_rule = |action| PiiConfig {
+            skip_fields: Vec::new(),
+            custom_rules: vec![crate::pii::CustomPiiRule {
+                name: "own".to_owned(),
+                pattern: "json-[0-4]|info|4bf92f[0-9a-f]+|here".to_owned(),
+                action,
+                ..Default::default()
+            }],
+            ..all_kinds.clone()
+        };
+        let mut table = test_dest("ch", DestinationKind::Clickhouse, "http://127.0.0.1:1");
+        table.format = "json_each_row".to_owned();
+        table.attributes_field = Some("attributes".to_owned());
+        let splunk = || test_dest("sp", DestinationKind::SplunkHec, "http://127.0.0.1:1");
+        let webhook = || test_dest("wh", DestinationKind::Webhook, "http://127.0.0.1:1/w");
+        for (label, dests, pii) in [
+            ("webhook, no rules", vec![webhook()], PiiConfig::default()),
+            ("webhook, email", vec![webhook()], only_email.clone()),
+            ("splunk, email", vec![splunk()], only_email),
+            ("splunk, all rules", vec![splunk()], all_kinds.clone()),
+            (
+                "webhook, own rule",
+                vec![webhook()],
+                own_rule(PiiAction::Mask),
+            ),
+            (
+                "splunk, own rule",
+                vec![splunk()],
+                own_rule(PiiAction::DropField),
+            ),
+            (
+                "table and splunk, all rules",
+                vec![table, splunk()],
+                all_kinds.clone(),
+            ),
+        ] {
+            let mut cfg = make_direct_type_cfg(dests, Vec::new(), pii);
+            cfg.log_types.definitions_dir = dir.display().to_string();
+            let pii_d = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let pii_t = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+            let router_d = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let router_t = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+            let state_d = state_for(&cfg, Arc::clone(&pii_d), Arc::clone(&router_d), None);
+            let state_t = state_for(&cfg, Arc::clone(&pii_t), Arc::clone(&router_t), None);
+            let mut sess_d = DirectBatchSession::new(&state_d);
+            let mut sess_t = DirectBatchSession::new(&state_t);
+            sess_t.set_direct_type_output_disabled(true);
+            let (mut ready_d, mut ready_t) = (Vec::new(), Vec::new());
+            let mut marks = ByteMarks::default();
+            let (mut now_d, mut now_t) = (1_767_225_600_000_000_000u64, 1_767_225_600_000_000_000);
+            let mut uid_seq = 200_000u64;
+            for (at, (is_json, log)) in logs.iter().enumerate() {
+                pin_empty_batch_uids(&mut sess_d, &mut sess_t, &mut uid_seq);
+                let kind = if *is_json { "json" } else { "pairs" };
+                let app = &format!("{kind}-{}", at / 2 % VALUE_STEPS.len());
+                if at % 4 < 2 {
+                    let line = format!("<134>1 2026-04-12T10:00:00Z host-1 {app} 42 - - {log}");
+                    marks.keep(0);
+                    marks.cover(line.as_bytes(), line.len());
+                    let text = LogText::marked(line.as_bytes(), 0..line.len(), &marks);
+                    for (sess, state, now, ready) in [
+                        (&mut sess_d, &state_d, &mut now_d, &mut ready_d),
+                        (&mut sess_t, &state_t, &mut now_t, &mut ready_t),
+                    ] {
+                        sess.push_syslog_text_at(text, b"syslog", state, 10_000, now, ready);
+                    }
+                } else {
+                    // (a log without a service gets the one that a field of it says)
+                    let named = at % 3 == 0;
+                    let rec = DirectLogRecord {
+                        timestamp_ns: 1_767_225_600_000_000_000 + at as u64,
+                        severity_number: 9,
+                        severity_text: b"INFO",
+                        service_name: if named { b"" } else { app.as_bytes() },
+                        body: log.as_bytes(),
+                    };
+                    let has: [(&[u8], &[u8]); 4] = [
+                        (b"hallow.log_type", app.as_bytes()),
+                        (b"host", b"h-1"),
+                        (b"ratio", b"kept"),
+                        (b"trace_id", b"kept too"),
+                    ];
+                    let fields = LogFields {
+                        list: match (named, at % 8 < 4) {
+                            (true, true) => &has,
+                            (true, false) => &has[..1],
+                            (false, true) => &has[1..],
+                            (false, false) => &[],
+                        },
+                        ..Default::default()
+                    };
+                    sess_d.push_record(&rec, &fields, &state_d, &mut ready_d);
+                    sess_t.push_record(&rec, &fields, &state_t, &mut ready_t);
+                }
+                if ready_d.len() >= 8 || at % 100 == 99 || at + 1 == logs.len() {
+                    let cd = sess_d.flush_all(&state_d, &mut ready_d);
+                    let ct = sess_t.flush_all(&state_t, &mut ready_t);
+                    assert_direct_types_batches_equal(
+                        &format!("{label}, up to log {at}"),
+                        cd,
+                        ct,
+                        &ready_d,
+                        &ready_t,
+                        &pii_d,
+                        &pii_t,
+                        &state_d,
+                        &state_t,
+                    );
+                    ready_d.clear();
+                    ready_t.clear();
+                }
+            }
+            let by_layout = sess_d.direct_layout_hits();
+            assert!(
+                by_layout > 1_500,
+                "{label}: {by_layout} logs by their layout"
+            );
+            router_d.shutdown().await;
+            router_t.shutdown().await;
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

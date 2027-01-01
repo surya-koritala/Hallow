@@ -6075,4 +6075,169 @@ mod tests {
         );
         assert_eq!(events, vec![(false, "disk full on db-01".to_owned()); 2]);
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_filter_reads_a_log_the_same_with_and_without_a_tape() {
+        use crate::destinations::fields::{SyslogHeader, SyslogNumbers};
+        fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
+            let mut out = vec![(number << 3) | 2, u8::try_from(bytes.len()).unwrap()];
+            out.extend_from_slice(bytes);
+            out
+        }
+        let pair = |name: &str, any: &[u8]| [field(1, name.as_bytes()), field(2, any)].concat();
+        let text = |s: &str| field(1, s.as_bytes());
+        let half = [vec![0x21], 0.5f64.to_le_bytes().to_vec()].concat();
+        let inside = [
+            pair("word", &text("deep")),
+            pair("count", &[0x18, 7]),
+            pair("half", &half),
+            pair("yes", &[0x10, 1]),
+            pair("no", &[0x10, 0]),
+        ];
+        let inside: Vec<u8> = inside.iter().flat_map(|pair| field(1, pair)).collect();
+        let record: Vec<u8> = [
+            pair("r.text", &text("from the record")),
+            pair("r.yes", &[0x10, 1]),
+            pair("r.count", &[0x18, 42]),
+            pair("r.half", &half),
+            pair("r.map", &field(6, &inside)),
+            pair("r.list", &field(5, &field(1, &text("one")))),
+            pair("r.bytes", &field(7, b"raw")),
+            pair("r.none", &[]),
+        ]
+        .iter()
+        .flat_map(|pair| field(6, pair))
+        .collect();
+
+        let header = SyslogHeader {
+            numbers: Some(SyslogNumbers {
+                priority: 134,
+                version: Some(1),
+            }),
+            host: Some(b"edge-1"),
+            app: Some(b"shop"),
+            process: Some(b"42"),
+            message: Some(b"ID7"),
+            words: b"",
+            has_data: false,
+        };
+        let mut made = EventTape::default();
+        let ev = made.push_event(EventKind::Log, 1, 9, b"shop", b"text");
+        let _ = made.set_str(ev, b"t.text", b"from a step");
+        let json = made.push_bytes(br#"{"a":{"b":5}}"#);
+        for (name, value) in [
+            (&b"t.count"[..], FieldValue::Int(42)),
+            (b"t.half", FieldValue::Float(0.5)),
+            (b"t.yes", FieldValue::Bool(true)),
+            (b"t.none", FieldValue::Null),
+            (b"t.json", FieldValue::Json(json)),
+            (b"host", FieldValue::Null),
+        ] {
+            let _ = made.set_field(ev, name, value);
+        }
+        let own = [(&b"o.text"[..], "said by Hallow".to_owned())];
+        let plain = LogFields {
+            list: &[(b"l.text", b"from the source"), (b"l.a.b", b"42")],
+            own: &own,
+            syslog: Some(&header),
+            record: &record,
+            ..Default::default()
+        };
+        let with_tape = LogFields {
+            tape: Some((&made, ev)),
+            ..plain
+        };
+        let replaced = LogFields {
+            tape_replaces: true,
+            ..with_tape
+        };
+
+        let names = [
+            "service",
+            "body",
+            "severity",
+            "timestamp_ns",
+            "host",
+            "app_name",
+            "proc_id",
+            "msg_id",
+            "syslog",
+            "syslog.priority",
+            "syslog.facility",
+            "syslog.severity",
+            "syslog.version",
+            "l.text",
+            "l.a",
+            "l.a.b",
+            "o.text",
+            "r.text",
+            "r.yes",
+            "r.count",
+            "r.half",
+            "r.map",
+            "r.map.word",
+            "r.map.count",
+            "r.map.half",
+            "r.map.yes",
+            "r.map.no",
+            "r.map.other",
+            "r.list",
+            "r.bytes",
+            "r.none",
+            "r",
+            "t",
+            "t.text",
+            "t.count",
+            "t.half",
+            "t.yes",
+            "t.none",
+            "t.json",
+            "t.json.a.b",
+            "nowhere",
+        ];
+        let mut filters: Vec<String> = Vec::new();
+        for name in names {
+            filters.push(format!("exists({name})"));
+            filters.push(format!(r#"{name} contains "e""#));
+            filters.push(format!(r#"{name} ~= "^(from|edge|deep)""#));
+            for right in [
+                "42",
+                "7",
+                "0.5",
+                "true",
+                "false",
+                r#""shop""#,
+                r#""134""#,
+                r#""""#,
+            ] {
+                filters.push(format!("{name} == {right}"));
+                filters.push(format!("{name} != {right}"));
+            }
+            filters.push(format!("{name} >= 1 && !({name} > 42)"));
+            filters.push(format!(r#"{name} == 42 || service == "nobody""#));
+        }
+        let mut found = 0;
+        let mut tape = EventTape::default();
+        for filter in filters {
+            let made = AlwaysSendFilters::compile(std::slice::from_ref(&filter)).unwrap();
+            assert!(made.can_eval_direct(), "{filter}");
+            let mut caches = made.create_caches();
+            for (kind, fields) in [("plain", &plain), ("tape", &with_tape), ("new", &replaced)] {
+                let log = LogOf {
+                    service: b"shop",
+                    severity: 9,
+                    timestamp_ns: 1,
+                    text: b"text of the log",
+                    fields,
+                    outputs: 0,
+                };
+                let direct = made.matches_log(&log, &mut caches);
+                let by_tape = made.matches_log_on_tape(&log, &mut tape, &mut caches);
+                assert_eq!(direct, by_tape, "{filter} ({kind})");
+                found += u32::from(direct);
+            }
+        }
+        assert!(found > 500, "only {found} found something");
+    }
 }
