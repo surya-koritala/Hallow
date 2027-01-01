@@ -11,11 +11,12 @@
 //! 5. **`NetFlow` v5 / v9 & `IPFIX`** (UDP): v5 fixed 48-byte records + bounded template-cached
 //!    v9/IPFIX data decoding -> structured JSON flow logs ready for IOC/OCSF pipelines.
 
-use crate::config::ServerTlsConfig;
+use crate::config::{LogLevel, ServerTlsConfig};
 use crate::io_uring_transport::{
     IoUringConfig, IoUringMetrics, TcpChunkEvent, TcpStreamHandler, TransportBackend,
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
 };
+use crate::obslog::RateLimitedLog;
 use crate::sources::records::{Around, Records};
 use crate::sources::{
     OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, StreamStop,
@@ -41,6 +42,7 @@ const MAX_NETFLOW_TEMPLATES: usize = 4_096;
 const MAX_FLUENT_FRAME: usize = 16 * 1024 * 1024;
 const MAX_S2S_FRAME: usize = 8 * 1024 * 1024;
 const S2S_SIG_LEN: usize = 128;
+const S2S_SIGNATURE: &[u8] = b"--splunk-cooked-mode-";
 
 // ============================================================================
 // 1. Prometheus Remote Write (Pure-Rust Snappy + prompb.WriteRequest)
@@ -685,6 +687,7 @@ pub fn spawn_statsd_source_with_transport(
                 let mut conns: Vec<JoinHandle<()>> = Vec::new();
                 loop {
                     tokio::select! {
+                        biased;
                         _ = srx.changed() => break,
                         acc = listener.accept() => {
                             let Ok((mut stream, _)) = acc else { continue };
@@ -1529,37 +1532,139 @@ pub fn encode_fluent_ack(chunk: &str) -> Vec<u8> {
     out
 }
 
-/// Decode one Fluent Forward v1 frame (`Message`, `Forward`, `PackedForward`, or gzip
-/// `CompressedPackedForward`) into an OTLP log batch plus optional ACK chunk ID.
-pub fn decode_fluent_frame(
-    val: &MsgPackVal,
+/// Goes through a `MessagePack` value, which may come in parts, without making anything of it.
+#[derive(Debug, Clone, Copy)]
+struct MsgPackScan {
+    /// How much of it is there.
+    at: usize,
+    /// How many values are to come, also those inside others.
+    left: u64,
+}
+
+impl MsgPackScan {
+    const fn new() -> Self {
+        Self { at: 0, left: 1 }
+    }
+
+    /// Whether the value is whole in `raw`, which has more at its end each time. `None` if it is no
+    /// `MessagePack`.
+    fn is_whole(&mut self, raw: &[u8]) -> Option<bool> {
+        while self.left > 0 {
+            let Some((&marker, rest)) = raw.get(self.at..).and_then(<[u8]>::split_first) else {
+                return Some(false);
+            };
+            let length = |bytes: usize| -> Option<usize> {
+                let digits = rest.get(..bytes)?.iter();
+                Some(digits.fold(0, |all, digit| all << 8 | usize::from(*digit)))
+            };
+            // (the bytes that belong to it, and the values inside)
+            let parts = match marker {
+                0x00..=0x7F | 0xE0..=0xFF | 0xC0 | 0xC2 | 0xC3 => Some((0, 0)),
+                0x80..=0x8F => Some((0, 2 * usize::from(marker & 0x0F))),
+                0x90..=0x9F => Some((0, usize::from(marker & 0x0F))),
+                0xA0..=0xBF => Some((usize::from(marker & 0x1F), 0)),
+                0xC1 => return None,
+                0xC4 | 0xD9 => length(1).map(|len| (1 + len, 0)),
+                0xC5 | 0xDA => length(2).map(|len| (2 + len, 0)),
+                0xC6 | 0xDB => length(4).map(|len| (4 + len, 0)),
+                0xC7 => length(1).map(|len| (2 + len, 0)),
+                0xC8 => length(2).map(|len| (3 + len, 0)),
+                0xC9 => length(4).map(|len| (5 + len, 0)),
+                0xCC | 0xD0 => Some((1, 0)),
+                0xCD | 0xD1 | 0xD4 => Some((2, 0)),
+                0xD5 => Some((3, 0)),
+                0xCA | 0xCE | 0xD2 => Some((4, 0)),
+                0xD6 => Some((5, 0)),
+                0xCB | 0xCF | 0xD3 => Some((8, 0)),
+                0xD7 => Some((9, 0)),
+                0xD8 => Some((17, 0)),
+                0xDC => length(2).map(|len| (2, len)),
+                0xDD => length(4).map(|len| (4, len)),
+                0xDE => length(2).map(|len| (2, 2 * len)),
+                0xDF => length(4).map(|len| (4, 2 * len)),
+            };
+            let Some((bytes, inside)) = parts.filter(|(bytes, _)| *bytes <= rest.len()) else {
+                return Some(false);
+            };
+            self.at += 1 + bytes;
+            self.left = self.left - 1 + inside as u64;
+        }
+        Some(true)
+    }
+
+    /// Take the first value off `raw`.
+    fn split<'a>(raw: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let mut scan = Self::new();
+        scan.is_whole(raw)?.then(|| {
+            let (value, rest) = raw.split_at(scan.at);
+            *raw = rest;
+            value
+        })
+    }
+}
+
+/// How many values are in the array that `raw` starts with, and where they start.
+fn msgpack_array(raw: &[u8]) -> Option<(usize, &[u8])> {
+    let (marker, rest) = raw.split_first()?;
+    let (len, rest) = match marker {
+        0x90..=0x9F => (usize::from(marker & 0x0F), rest),
+        0xDC => {
+            let (len, rest) = rest.split_first_chunk()?;
+            (usize::from(u16::from_be_bytes(*len)), rest)
+        }
+        0xDD => {
+            let (len, rest) = rest.split_first_chunk()?;
+            (usize::try_from(u32::from_be_bytes(*len)).ok()?, rest)
+        }
+        _ => return None,
+    };
+    Some((len, rest))
+}
+
+/// What a sender put into one message.
+#[derive(Debug, Default)]
+struct FluentMessage {
+    /// As OTLP, and how many there are.
+    logs: Option<(Bytes, usize)>,
+    /// Logs that are broken or far too large.
+    bad: u64,
+    /// The sender wants to hear this when its logs are here.
+    ack: Option<String>,
+}
+
+/// Read a message of Fluent Forward v1: one log (`Message`), a list (`Forward`), or logs one after
+/// the other in a binary value (`PackedForward`), which can be compressed. Each log is read for itself,
+/// so that one that is broken does not take the others with it.
+fn read_fluent_message(
+    message: &[u8],
     default_service: &str,
     max_decompressed: usize,
-) -> Option<(Bytes, usize, Option<String>)> {
-    let MsgPackVal::Array(arr) = val else {
-        return None;
+) -> Option<FluentMessage> {
+    let value_of = |raw: &[u8]| match decode_msgpack(raw) {
+        MsgPackDecode::Ok(value, _) => Some(value),
+        _ => None,
     };
-    if arr.len() < 2 {
-        return None;
+    let (len, mut rest) = msgpack_array(message).filter(|(len, _)| (2..=8).contains(len))?;
+    let mut parts = [&b""[..]; 8];
+    for part in &mut parts[..len] {
+        *part = MsgPackScan::split(&mut rest)?;
     }
-    let tag = arr[0].as_str().unwrap_or(default_service);
+    let tag = value_of(parts[0])?;
+    let tag = tag.as_str().unwrap_or(default_service);
     let svc = if tag.is_empty() { default_service } else { tag };
 
-    // Extract optional `option` map (last element if Map).
-    let mut chunk_ack: Option<String> = None;
+    let mut out = FluentMessage::default();
     let mut compressed_gzip = false;
-    if let Some(MsgPackVal::Map(opts)) = arr.last()
-        && arr.len() >= 3
+    if len >= 3
+        && let Some(MsgPackVal::Map(opts)) = value_of(parts[len - 1])
     {
-        for (k, v) in opts {
-            if k.as_str() == Some("chunk")
-                && let Some(c) = v.as_str()
-            {
-                chunk_ack = Some(c.to_owned());
-            } else if k.as_str() == Some("compressed")
-                && v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("gzip"))
-            {
-                compressed_gzip = true;
+        for (k, v) in &opts {
+            match (k.as_str(), v.as_str()) {
+                (Some("chunk"), Some(chunk)) => out.ack = Some(chunk.to_owned()),
+                (Some("compressed"), Some(kind)) => {
+                    compressed_gzip = kind.eq_ignore_ascii_case("gzip");
+                }
+                _ => {}
             }
         }
     }
@@ -1582,56 +1687,50 @@ pub fn decode_fluent_frame(
             records.push_fluent(enc, record, &around);
         }
     };
-    match &arr[1] {
-        // Forward mode: [tag, [[time, record], ...], option?]
-        MsgPackVal::Array(entries) => {
-            for entry in entries {
-                if let MsgPackVal::Array(pair) = entry
-                    && pair.len() >= 2
-                {
-                    push(&pair[0], &pair[1]);
-                }
+    if let Some((_, entries)) = msgpack_array(parts[1]) {
+        out.bad = read_fluent_entries(entries, &mut push);
+    } else {
+        match value_of(parts[1])? {
+            packed @ (MsgPackVal::Bin(_) | MsgPackVal::Str(_)) if len <= 3 => {
+                let packed = match packed {
+                    MsgPackVal::Str(text) => text.into_bytes(),
+                    MsgPackVal::Bin(bytes) => bytes,
+                    _ => Vec::new(),
+                };
+                let packed = if compressed_gzip {
+                    decompress_http_body("gzip", &packed, max_decompressed).ok()?
+                } else {
+                    packed
+                };
+                out.bad = read_fluent_entries(&packed, &mut push);
             }
+            time if len >= 3 => push(&time, &value_of(parts[2])?),
+            _ => return None,
         }
-        // PackedForward / CompressedPackedForward: [tag, bin_or_str, option?]
-        MsgPackVal::Bin(raw) => {
-            let unpacked = if compressed_gzip {
-                decompress_http_body("gzip", raw, max_decompressed).ok()?
-            } else {
-                raw.clone()
-            };
-            decode_fluent_packed_entries(&unpacked, &mut push);
-        }
-        MsgPackVal::Str(raw) if arr.len() <= 3 => {
-            let unpacked = if compressed_gzip {
-                decompress_http_body("gzip", raw.as_bytes(), max_decompressed).ok()?
-            } else {
-                raw.as_bytes().to_vec()
-            };
-            decode_fluent_packed_entries(&unpacked, &mut push);
-        }
-        // Message mode: [tag, time, record, option?]
-        time_val if arr.len() >= 3 => {
-            push(time_val, &arr[2]);
-        }
-        _ => return None,
     }
-
-    let (wire, n) = enc.finish()?;
-    Some((wire, n, chunk_ack))
+    out.logs = enc.finish();
+    Some(out)
 }
 
-fn decode_fluent_packed_entries(raw: &[u8], push: &mut impl FnMut(&MsgPackVal, &MsgPackVal)) {
-    let mut off = 0usize;
-    while off < raw.len() {
-        match decode_msgpack(&raw[off..]) {
-            MsgPackDecode::Ok(MsgPackVal::Array(pair), consumed) if pair.len() >= 2 => {
-                push(&pair[0], &pair[1]);
-                off += consumed;
-            }
-            _ => break,
+/// Read `[time, record]` pairs that come one after the other. Returns how many could not be read.
+fn read_fluent_entries(mut entries: &[u8], push: &mut impl FnMut(&MsgPackVal, &MsgPackVal)) -> u64 {
+    let mut bad = 0;
+    while !entries.is_empty() {
+        let (value, len) = match decode_msgpack(entries) {
+            MsgPackDecode::Ok(value, len) => (Some(value), len),
+            // (if its end is not known, nothing after it is either)
+            _ => (
+                None,
+                MsgPackScan::split(&mut &*entries).map_or(entries.len(), <[u8]>::len),
+            ),
+        };
+        entries = &entries[len..];
+        match value {
+            Some(MsgPackVal::Array(pair)) if pair.len() >= 2 => push(&pair[0], &pair[1]),
+            _ => bad += 1,
         }
     }
+    bad
 }
 
 /// Bind and spawn the `Fluentd` / `Fluent Bit` Forward TCP/TLS listener.
@@ -1667,6 +1766,7 @@ pub fn spawn_fluent_source(
         let mut conns: Vec<JoinHandle<()>> = Vec::new();
         loop {
             tokio::select! {
+                biased;
                 _ = shutdown_rx.changed() => break,
                 acc = listener.accept() => {
                     let Ok((stream, _)) = acc else { continue };
@@ -1712,64 +1812,76 @@ async fn serve_fluent_stream<S>(
 {
     let mut read_buf = vec![0u8; 16 * 1024];
     let mut acc = Vec::with_capacity(16 * 1024);
+    let mut scan = MsgPackScan::new();
     let mut stop = StreamStop::new(shutdown_rx);
     loop {
-        tokio::select! {
+        let n = tokio::select! {
             _ = shutdown_rx.changed() => break,
-            r = stream.read(&mut read_buf) => {
-                match r {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if acc.len().saturating_add(n) > max_frame {
-                            metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
-                            break;
-                        }
-                        acc.extend_from_slice(&read_buf[..n]);
-                        loop {
-                            if acc.is_empty() {
-                                break;
-                            }
-                            match decode_msgpack(&acc) {
-                                MsgPackDecode::Ok(val, consumed) => {
-                                    acc.drain(..consumed);
-                                    if let Some((wire, count, ack)) =
-                                        decode_fluent_frame(&val, default_service, max_frame)
-                                    {
-                                        if send_logs_blocking_until_shutdown(
-                                            wire,
-                                            count,
-                                            "fluent_tcp",
-                                            sink,
-                                            metrics,
-                                            &metrics.fluent_events,
-                                            &mut stop,
-                                        )
-                                        .await
-                                            && let Some(chunk) = ack
-                                        {
-                                            let ack_bytes = encode_fluent_ack(&chunk);
-                                            let _ = stream.write_all(&ack_bytes).await;
-                                        }
-                                    } else {
-                                        metrics
-                                            .rejected_bad_payload
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                                MsgPackDecode::Incomplete => break,
-                                MsgPackDecode::Invalid => {
-                                    metrics
-                                        .rejected_bad_payload
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    return;
-                                }
-                            }
-                        }
-                    }
+            read = stream.read(&mut read_buf) => match read {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            },
+        };
+        if acc.len().saturating_add(n) > max_frame {
+            metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
+            log_bad_fluent("message larger than max_frame_bytes", 1);
+            break;
+        }
+        acc.extend_from_slice(&read_buf[..n]);
+        while !acc.is_empty() {
+            match scan.is_whole(&acc) {
+                Some(true) => {}
+                Some(false) => break,
+                None => {
+                    metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
+                    log_bad_fluent("not MessagePack", 1);
+                    return;
+                }
+            }
+            let message = read_fluent_message(&acc[..scan.at], default_service, max_frame);
+            acc.drain(..scan.at);
+            scan = MsgPackScan::new();
+            let Some(message) = message else {
+                metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
+                log_bad_fluent("message of an unknown form", 1);
+                continue;
+            };
+            if message.bad > 0 {
+                let bad = &metrics.rejected_bad_payload;
+                bad.fetch_add(message.bad, Ordering::Relaxed);
+                log_bad_fluent("logs that are broken or too large", message.bad);
+            }
+            if let Some((wire, count)) = message.logs {
+                let is_sent = send_logs_blocking_until_shutdown(
+                    wire,
+                    count,
+                    "fluent_tcp",
+                    sink,
+                    metrics,
+                    &metrics.fluent_events,
+                    &mut stop,
+                )
+                .await;
+                if !is_sent {
+                    continue;
+                }
+            }
+            // (sending what is broken again would not mend it)
+            if let Some(chunk) = message.ack {
+                let ack = encode_fluent_ack(&chunk);
+                if stream.write_all(&ack).await.is_err() || stream.flush().await.is_err() {
+                    return;
                 }
             }
         }
     }
+}
+
+fn log_bad_fluent(what: &str, count: u64) {
+    static LOG: RateLimitedLog = RateLimitedLog::new();
+    let count = count.to_string();
+    let fields = [("what", what), ("count", count.as_str())];
+    LOG.emit(LogLevel::Error, "fluent_logs_not_read", &fields);
 }
 
 // ============================================================================
@@ -1953,6 +2065,7 @@ pub fn spawn_splunk_s2s_source(
         let mut conns: Vec<JoinHandle<()>> = Vec::new();
         loop {
             tokio::select! {
+                biased;
                 _ = shutdown_rx.changed() => break,
                 acc = listener.accept() => {
                     let Ok((stream, _)) = acc else { continue };
@@ -2011,7 +2124,9 @@ async fn serve_s2s_stream<S>(
                     Ok(n) => {
                         acc.extend_from_slice(&read_buf[..n]);
                         if !checked_sig {
-                            if acc.starts_with(b"--splunk-cooked-mode-") {
+                            // (the first part may only have the start of it)
+                            let start = acc.len().min(S2S_SIGNATURE.len());
+                            if acc[..start] == S2S_SIGNATURE[..start] {
                                 if acc.len() < S2S_SIG_LEN {
                                     continue;
                                 }
@@ -2835,6 +2950,131 @@ mod tests {
         ));
     }
 
+    /// A text with up to 31 letters.
+    fn short_text(text: &str) -> Vec<u8> {
+        let mut out = vec![0xA0 | u8::try_from(text.len()).unwrap()];
+        out.extend_from_slice(text.as_bytes());
+        out
+    }
+
+    /// `[1700000000, {"log": text, "n": 1, ...}]` with so many fields
+    fn fluent_entry(text: &str, fields: u16) -> Vec<u8> {
+        let mut out = vec![0x92, 0xCE];
+        out.extend_from_slice(&1_700_000_000u32.to_be_bytes());
+        out.push(0xDE);
+        out.extend_from_slice(&(fields + 1).to_be_bytes());
+        out.extend([short_text("log"), short_text(text)].concat());
+        for field in 0..fields {
+            out.extend(short_text(&format!("f{field}")));
+            out.push(0x01);
+        }
+        out
+    }
+
+    /// `[tag, entries, {"chunk": "c1"}]`
+    fn fluent_message(entries: &[Vec<u8>], is_packed: bool) -> Vec<u8> {
+        let mut out = vec![0x93];
+        out.extend(short_text("shop"));
+        let all = entries.concat();
+        let (marker, len) = if is_packed {
+            (0xC6, all.len())
+        } else {
+            (0xDD, entries.len())
+        };
+        out.push(marker);
+        out.extend_from_slice(&u32::try_from(len).unwrap().to_be_bytes());
+        out.extend(all);
+        out.push(0x81);
+        out.extend([short_text("chunk"), short_text("c1")].concat());
+        out
+    }
+
+    #[test]
+    fn one_bad_log_of_a_fluent_message_does_not_take_the_others_with_it() {
+        let texts = |message: &[u8]| {
+            let message = read_fluent_message(message, "d", 1024 * 1024).unwrap();
+            assert_eq!(message.ack.as_deref(), Some("c1"));
+            let logs = message.logs.map_or_else(Vec::new, |(otlp, count)| {
+                let logs = crate::destinations::extract_otlp_logs(&otlp);
+                assert_eq!(logs.len(), count);
+                logs
+            });
+            let texts: Vec<String> = logs.into_iter().map(|log| log.body).collect();
+            (texts.join(" "), message.bad)
+        };
+        let log = |text: &str| fluent_entry(text, 2);
+        let huge = || fluent_entry("huge", 30_000);
+        for is_packed in [false, true] {
+            let read = |entries: &[Vec<u8>]| texts(&fluent_message(entries, is_packed));
+            assert_eq!(read(&[]), (String::new(), 0));
+            assert_eq!(read(&[log("one"), log("two")]), ("one two".to_owned(), 0));
+            let mixed = [log("one"), huge(), vec![0xC0], log("two")];
+            assert_eq!(read(&mixed), ("one two".to_owned(), 2));
+        }
+        // Nobody knows where this one ends.
+        let broken = [log("one"), vec![0xC1], log("two")];
+        assert_eq!(texts(&fluent_message(&broken, true)), ("one".to_owned(), 1));
+    }
+
+    #[tokio::test]
+    async fn fluent_bit_can_send_many_logs_in_one_message() {
+        let (sink, metrics) = (
+            Arc::new(TestSink::default()),
+            Arc::<SourceMetrics>::default(),
+        );
+        let (stop, mut stopped) = watch::channel(false);
+        let (mut sender, stream) = tokio::io::duplex(64 * 1024);
+        let server = {
+            let sink = Arc::clone(&sink) as Arc<dyn SourceSink>;
+            let metrics = Arc::clone(&metrics);
+            tokio::spawn(async move {
+                serve_fluent_stream(stream, "d", 8 << 20, &sink, &metrics, &mut stopped).await;
+            })
+        };
+        // (30,000 values, and each part of it comes for itself)
+        let logs: Vec<_> = (0..1_000).map(|_| fluent_entry("a log", 12)).collect();
+        for is_packed in [false, true] {
+            sender
+                .write_all(&fluent_message(&logs, is_packed))
+                .await
+                .unwrap();
+            let mut ack = [0u8; 8];
+            sender.read_exact(&mut ack).await.unwrap();
+            assert_eq!(ack.to_vec(), encode_fluent_ack("c1"));
+        }
+        assert_eq!(metrics.fluent_events.load(Ordering::Relaxed), 2_000);
+        assert_eq!(metrics.rejected_bad_payload.load(Ordering::Relaxed), 0);
+        stop.send(true).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_splunk_forwarder_can_send_its_first_bytes_one_by_one() {
+        let (sink, metrics) = (
+            Arc::new(TestSink::default()),
+            Arc::<SourceMetrics>::default(),
+        );
+        let (_stop, mut stopped) = watch::channel(false);
+        let (mut sender, stream) = tokio::io::duplex(1);
+        let server = {
+            let sink = Arc::clone(&sink) as Arc<dyn SourceSink>;
+            let metrics = Arc::clone(&metrics);
+            tokio::spawn(async move {
+                serve_s2s_stream(stream, "d", 8 << 20, &sink, &metrics, &mut stopped).await;
+            })
+        };
+        let mut hello = vec![0u8; S2S_SIG_LEN];
+        hello[..25].copy_from_slice(b"--splunk-cooked-mode-v3--");
+        sender.write_all(&hello).await.unwrap();
+        // A frame that is too long ends the connection, and one that is not would wait for more.
+        sender.write_all(&[0, 0, 0, 9, 1]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!server.is_finished());
+        drop(sender);
+        server.await.unwrap();
+        assert_eq!(metrics.rejected_bad_payload.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn live_splunk_s2s_and_netflow_v5_v9_ipfix_decode_end_to_end() {
@@ -3018,16 +3258,18 @@ mod tests {
             encode_fluent_ack(&"x".repeat(300)).starts_with(&[0x81, 0xA3, b'a', b'c', b'k', 0xDA])
         );
 
-        // Fluent PackedForward as Str + malformed Fluent frames
-        let packed_str_frame = MsgPackVal::Array(vec![
-            MsgPackVal::Str("tag".to_owned()),
-            MsgPackVal::Str("invalid-packed".to_owned()),
-        ]);
-        assert!(decode_fluent_frame(&packed_str_frame, "d", 4096).is_none());
-        assert!(decode_fluent_frame(&MsgPackVal::Nil, "d", 4096).is_none());
-        assert!(
-            decode_fluent_frame(&MsgPackVal::Array(vec![MsgPackVal::Nil]), "d", 4096).is_none()
-        );
+        for sample in mp_samples {
+            let mut scan = MsgPackScan::new();
+            for end in 0..sample.len() {
+                assert_eq!(scan.is_whole(&sample[..end]), Some(false), "{sample:?}");
+            }
+            assert_eq!(scan.is_whole(sample), Some(true), "{sample:?}");
+            assert_eq!(scan.at, sample.len());
+        }
+        assert_eq!(MsgPackScan::new().is_whole(&[0x92, 0x01, 0xC1]), None);
+        for message in [&[0xC0][..], &[0x91, 0xC0], &[0x92, 0xC0, 0xC0]] {
+            assert!(read_fluent_message(message, "d", 4096).is_none());
+        }
 
         // Regression for ASan fuzzer OOM: 24-deep nested Map-as-Map-key exponential escaping bomb
         let mut bomb = vec![0x81; 24]; // fixmap(1) where key is another fixmap(1)

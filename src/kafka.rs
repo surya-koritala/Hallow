@@ -437,13 +437,7 @@ impl Access {
         let _ = tcp.set_nodelay(true);
         let mut stream: Box<dyn KafkaIo> = if let Some(tls) = &self.tls {
             let tls = crate::tls::build_client_config(tls).map_err(|e| invalid(e.to_string()))?;
-            let host = broker.rsplit_once(':').map_or(broker, |(host, _)| host);
-            let host = host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_owned();
-            let name =
-                rustls_pki_types::ServerName::try_from(host).map_err(|e| invalid(e.to_string()))?;
+            let name = crate::tls::server_name(broker)?;
             let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
             Box::new(connector.connect(name, tcp).await?)
         } else {

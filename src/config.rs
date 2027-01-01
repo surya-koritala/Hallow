@@ -28,8 +28,32 @@ const MAX_SINGLE_SPAN_BYTES: u64 = 4 * MIB;
 pub(crate) fn state_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     let env = |name: &str| std::env::var(name).unwrap_or_default();
-    DIR.get_or_init(|| find_state_dir(env, Path::new("/var/lib/hallow")))
+    DIR.get_or_init(|| find_state_dir(env, &usual_state_dir()))
         .clone()
+}
+
+#[cfg(not(windows))]
+fn usual_state_dir() -> PathBuf {
+    PathBuf::from("/var/lib/hallow")
+}
+
+/// Versions before 0.31.1 had their folder in the root of the drive.
+#[cfg(windows)]
+fn usual_state_dir() -> PathBuf {
+    let old = Path::new("/var/lib/hallow");
+    if old.is_dir() {
+        old.to_owned()
+    } else {
+        program_data()
+    }
+}
+
+/// Where the Windows service keeps everything.
+#[cfg(windows)]
+#[must_use]
+pub fn program_data() -> PathBuf {
+    let root = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
+    PathBuf::from(root).join("Hallow")
 }
 
 /// The settings that the console saves when nobody names a file.
@@ -1450,6 +1474,18 @@ impl HallowConfig {
                 ingress.admin_addr,
                 ingress.admin_addr.port()
             ));
+        }
+        for dest in &self.destinations.destinations {
+            let in_vain = dest.signals_in_vain();
+            if !in_vain.is_empty() {
+                out.push(format!(
+                    "Destination '{}' ({}) takes no {}, so none go there although its `signals` ask \
+                     for them.",
+                    dest.name.trim(),
+                    dest.kind.as_str(),
+                    in_vain.join(" and ")
+                ));
+            }
         }
         if self.destinations.sends_only_new() && !self.cold_tap.keeps_all() {
             out.push(

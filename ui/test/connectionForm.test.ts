@@ -159,3 +159,30 @@ test('validation points to the tab that holds the invalid field', () => {
   };
   assert.equal(validateForm(SPLUNK, badNames)?.tab, 'fields');
 });
+
+test('a syslog source only opens the port that was asked for', () => {
+  const shape: ConnectorShape = {
+    ...KAFKA_SRC,
+    id: 'src_syslog',
+    name: 'Syslog',
+    defaultEndpoint: '0.0.0.0:6514',
+    isKafka: false,
+  };
+  const form = (proto: 'tcp' | 'udp', endpoint: string) => ({
+    ...defaultForm(shape),
+    syslogProto: proto,
+    endpoint,
+  });
+  const tcp = sourceEntryFrom(buildToml(shape, form('tcp', '0.0.0.0:6514'), false), 'syslog');
+  assert.deepEqual([tcp.tcp_addr, tcp.udp_addr], ['0.0.0.0:6514', '']);
+  const udp = sourceEntryFrom(buildToml(shape, form('udp', '0.0.0.0:5140'), false), 'syslog');
+  assert.deepEqual([udp.tcp_addr, udp.udp_addr], ['', '0.0.0.0:5140']);
+
+  // One that has both keeps the other when it is changed.
+  const both = { enabled: true, tcp_addr: '0.0.0.0:6514', udp_addr: '0.0.0.0:5140' };
+  const before = formFromSource(shape, both);
+  const after = { ...before, endpoint: '0.0.0.0:7000' };
+  const entries = [before, after].map((v) => sourceEntryFrom(buildToml(shape, v, true), 'syslog'));
+  const merged = edited(both, entries[0], entries[1]);
+  assert.deepEqual([merged.tcp_addr, merged.udp_addr], ['0.0.0.0:7000', '0.0.0.0:5140']);
+});

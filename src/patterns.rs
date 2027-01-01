@@ -859,7 +859,7 @@ impl PatternTable {
             let slot = &mut self.slots[at as usize];
             let mut changing = Vec::new();
             for (at, (pattern, word)) in slot.words.iter_mut().zip(words).enumerate() {
-                if pattern != word {
+                if pattern != word && *pattern != WILDCARD_HASH {
                     changing.push((at, *pattern));
                     *pattern = WILDCARD_HASH;
                 }
@@ -1652,6 +1652,27 @@ mod tests {
         }
         let sent = |user: &u32| look.see(9, &login(*user)) != Seen::Repeat;
         assert_eq!((2_000..3_000).filter(sent).count(), 0);
+    }
+
+    #[test]
+    fn two_words_that_change_are_not_news_again_and_again() {
+        let patterns = patterns(&LogsConfig::default(), 1);
+        let mut look = Look::new(&patterns);
+        let text = |user: u32, city: u32| {
+            let (user, city) = (name(user), name(city));
+            format!("the front door let in {user} from {city} late at night")
+        };
+        // First one of them changes, then the other one too, then both.
+        for n in 0..4_000 {
+            let (user, city) = match n / 1_000 {
+                0 => (n, 0),
+                1 => (0, n),
+                _ => (n % 60, n % 50),
+            };
+            look.see(9, &text(user, city));
+        }
+        let sent = |n: &u32| look.see(9, &text(n % 60, n % 50)) != Seen::Repeat;
+        assert_eq!((4_000..7_000).filter(sent).count(), 0);
     }
 
     #[test]

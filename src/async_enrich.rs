@@ -21,7 +21,6 @@ use http::header::ACCEPT;
 use http::{HeaderName, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use memchr::memchr;
-use rustls_pki_types::ServerName;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
@@ -432,15 +431,6 @@ fn parse_resp_map(
 trait RedisIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> RedisIo for T {}
 
-fn extract_host(addr: &str) -> String {
-    let trimmed = addr.trim();
-    let host_part = trimmed.rsplit_once(':').map_or(trimmed, |(h, _)| h);
-    host_part
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_owned()
-}
-
 async fn connect_redis(cfg: &RedisEnrichConfig) -> Result<Box<dyn RedisIo>, String> {
     let tcp = TcpStream::connect(cfg.addr.trim())
         .await
@@ -448,7 +438,7 @@ async fn connect_redis(cfg: &RedisEnrichConfig) -> Result<Box<dyn RedisIo>, Stri
     let _ = tcp.set_nodelay(true);
     if cfg.tls_enabled {
         let tls_cfg = build_client_config(&cfg.tls).map_err(|e| e.to_string())?;
-        let sni = ServerName::try_from(extract_host(&cfg.addr))
+        let sni = crate::tls::server_name(&cfg.addr)
             .map_err(|e| format!("invalid Redis TLS server name: {e}"))?;
         let tls_stream = TlsConnector::from(Arc::new(tls_cfg))
             .connect(sni, tcp)
@@ -1677,8 +1667,6 @@ mod tests {
             "http://127.0.0.1/u/x%2Fy"
         );
         assert!(build_http_url("  ", "k").is_err());
-        assert_eq!(extract_host("[::1]:6379"), "::1");
-        assert_eq!(extract_host("redis.local:6380"), "redis.local");
         assert_eq!(effective_auth_header_name(""), "Authorization");
     }
 

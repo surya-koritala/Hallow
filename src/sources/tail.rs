@@ -26,7 +26,7 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -125,10 +125,18 @@ struct Machine {
     node: Arc<str>,
 }
 
-/// The files, and how far they were read, that a file source leaves for the one that replaces it when
-/// the settings change. That one waits until the lock is free.
+/// What a file source leaves for the one that replaces it when the settings change. That one waits
+/// until the lock is free.
 #[derive(Debug, Clone, Default)]
-pub struct FileTailTurn(Arc<tokio::sync::Mutex<Vec<Watched>>>);
+pub struct FileTailTurn(Arc<tokio::sync::Mutex<Option<Left>>>);
+
+/// The files, and how far they were read.
+#[derive(Debug)]
+struct Left {
+    files: Vec<Watched>,
+    /// Where they were looked for.
+    paths: Vec<String>,
+}
 
 /// Handle to live file tailer task.
 #[derive(Debug)]
@@ -340,8 +348,8 @@ impl Origin {
     }
 }
 
-/// Tells files apart whatever their paths are. The device is not in checkpoints, and systems
-/// without inodes have 0 for all files.
+/// Tells files apart whatever their paths are. The device is not in checkpoints, and file systems
+/// without such numbers have 0 for all files.
 #[derive(Debug, Clone, Copy)]
 struct FileId {
     device: Option<u64>,
@@ -349,23 +357,43 @@ struct FileId {
 }
 
 impl FileId {
-    fn of(meta: &Metadata) -> Self {
+    /// The file that `path` names now, and its length.
+    fn at(path: &Path) -> Option<(Self, u64)> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            Self {
-                device: Some(meta.dev()),
-                inode: meta.ino(),
-            }
+            let meta = std::fs::metadata(path).ok()?;
+            meta.is_file().then(|| (Self::of(&meta), meta.len()))
         }
+        // (Windows only tells it for an open file)
         #[cfg(not(unix))]
         {
-            let _ = meta;
-            Self {
-                device: None,
-                inode: 0,
-            }
+            let file = File::open(path).ok()?;
+            let meta = file.metadata().ok()?;
+            meta.is_file().then(|| (Self::of_open(&file), meta.len()))
         }
+    }
+
+    #[cfg(unix)]
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: Some(meta.dev()),
+            inode: meta.ino(),
+        }
+    }
+
+    fn of_open(file: &File) -> Self {
+        let unknown = Self {
+            device: None,
+            inode: 0,
+        };
+        #[cfg(unix)]
+        return file.metadata().map_or(unknown, |meta| Self::of(&meta));
+        #[cfg(not(unix))]
+        return winevents::files::id_of(file).map_or(unknown, |(device, inode)| Self {
+            device: Some(device),
+            inode,
+        });
     }
 
     fn is_same(self, other: Self) -> bool {
@@ -510,11 +538,9 @@ impl Watched {
             if !is_rotated_name(&self.path, &path) {
                 return None;
             }
-            let meta = std::fs::metadata(&path).ok()?;
-            let same = self.id.is_same(FileId::of(&meta)) && meta.len() >= self.offset;
-            (same && meta.is_file())
-                .then(|| File::open(&path).ok())
-                .flatten()
+            let (id, len) = FileId::at(&path)?;
+            let same = self.id.is_same(id) && len >= self.offset;
+            same.then(|| File::open(&path).ok()).flatten()
         })
     }
 
@@ -522,8 +548,8 @@ impl Watched {
         if self.file.is_none() {
             let file = File::open(&self.path).ok()?;
             // The path may name another file by now.
-            let id = FileId::of(&file.metadata().ok()?);
-            self.file = self.id.may_be(id).then_some(file);
+            let same = self.id.may_be(FileId::of_open(&file));
+            self.file = same.then_some(file);
         }
         self.file.as_mut()
     }
@@ -566,6 +592,7 @@ impl Watched {
                     file: index,
                     origin: Arc::clone(&self.origin),
                     range: start..start + end,
+                    offset,
                     read_ns: unix_now_ns(),
                 });
                 return true;
@@ -630,6 +657,8 @@ struct Part {
     file: usize,
     origin: Arc<Origin>,
     range: Range<usize>,
+    /// Where they start in the file.
+    offset: u64,
     /// When they were read, for lines without a time.
     read_ns: u64,
 }
@@ -708,10 +737,9 @@ impl Reader {
         let mut arrivals = Vec::new();
         let mut gone = Vec::new();
         for path in expand_watch_paths(&cfg.paths) {
-            let Ok(meta) = std::fs::metadata(&path) else {
+            let Some((id, len)) = FileId::at(&path) else {
                 continue;
             };
-            let (id, len) = (FileId::of(&meta), meta.len());
             match known.remove(&path) {
                 Some(mut file) if file.id.may_be(id) => {
                     file.is_there(id, len, now);
@@ -822,11 +850,28 @@ impl Reader {
         std::mem::take(&mut self.files)
     }
 
-    fn save(&self, path: &str) {
+    /// Go on with what a reader with other settings left.
+    fn go_on(&mut self, left: Left, cfg: &FileTailConfig) {
+        // (a new path can have files that were there before)
+        self.has_looked = left.paths == cfg.paths;
+        if left.files.is_empty() {
+            return;
+        }
+        self.files = left.files;
+        for file in &mut self.files {
+            let path = Path::new(&file.origin.path);
+            let origin = Origin::new(path, &cfg.default_service, self.machine.clone());
+            file.origin = Arc::new(origin);
+        }
+    }
+
+    /// `open` says for each path where a log starts that is read, but can still get more lines.
+    fn save(&self, path: &str, open: &HashMap<String, u64>) {
         let cursors = self.files.iter().filter(|file| !file.replaced).map(|file| {
+            let start = open.get(&file.origin.path).copied().unwrap_or(u64::MAX);
             let cursor = FileCursor {
                 inode: file.id.inode,
-                offset: file.offset,
+                offset: file.offset.min(start),
             };
             (file.path.to_string_lossy().into_owned(), cursor)
         });
@@ -901,9 +946,10 @@ struct Lines<'a> {
 }
 
 impl Lines<'_> {
-    /// Call `emit` with the time (0 if it has none), the stream and the text of each log.
+    /// Call `emit` with the place in `text`, the time (0 if it has none), the stream and the text of
+    /// each log.
     #[inline]
-    fn for_each(self, mut emit: impl FnMut(u64, &str, LogText<'_>)) {
+    fn for_each(self, mut emit: impl FnMut(usize, u64, &str, LogText<'_>)) {
         let Self {
             text,
             range,
@@ -914,22 +960,32 @@ impl Lines<'_> {
             counts,
         } = self;
         let mut from = range.start;
+        // Where the first line is that has only a part of a log.
+        let mut first_part = None;
         while from < range.end {
+            let start = from;
             let end = marks.next_line_end(text, from).unwrap_or(range.end);
             let end = end.min(range.end);
             let line = &text[from..end];
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let whole = LogText::marked(text, from..from + line.len(), marks);
             from = end + 1;
+            let mut is_part = true;
             let in_envelope = cri.push_line_ref(line, format, |ts_ns, stream, message, parts| {
+                is_part = false;
                 counts.unwrapped += 1;
                 counts.joined += u64::from(parts > 0);
                 if keep_empty || !message.is_empty() {
-                    emit(ts_ns, stream, whole.part(message));
+                    let at = first_part.filter(|_| parts > 0).unwrap_or(start);
+                    emit(at, ts_ns, stream, whole.part(message));
                 }
             });
-            if !in_envelope && (keep_empty || !line.is_empty()) {
-                emit(0, "", whole);
+            if !in_envelope {
+                if keep_empty || !line.is_empty() {
+                    emit(start, 0, "", whole);
+                }
+            } else if is_part {
+                first_part.get_or_insert(start);
             }
         }
         // Only when a line has more parts than fit, or its end never came.
@@ -937,6 +993,7 @@ impl Lines<'_> {
             counts.unwrapped += 1;
             if keep_empty || !log.message.is_empty() {
                 emit(
+                    first_part.unwrap_or(range.start),
                     log.timestamp_ns,
                     &log.stream,
                     LogText::unmarked(&log.message),
@@ -952,8 +1009,8 @@ enum Output {
     Standard {
         encoder: OtlpLogBatchEncoder,
         ready: Vec<(Bytes, usize)>,
-        /// Lines that may go on, for each file.
-        open_events: HashMap<String, (Arc<Origin>, MultilineAssembler)>,
+        /// The last log of each file, which may get more lines.
+        open_events: HashMap<String, OpenEvent>,
     },
     /// To their destinations, encoded for them.
     Direct {
@@ -962,6 +1019,21 @@ enum Output {
         ready: Vec<ReadyDirectBatch>,
         attributes: EncodedAttributes,
     },
+}
+
+struct OpenEvent {
+    origin: Arc<Origin>,
+    lines: MultilineAssembler,
+    first: FirstLine,
+}
+
+/// What the first line of a log with several lines says about it.
+#[derive(Debug, Clone, Copy, Default)]
+struct FirstLine {
+    /// Where it is in the file.
+    start: u64,
+    ts_ns: u64,
+    stream: &'static str,
 }
 
 fn push_otlp(
@@ -1118,7 +1190,7 @@ impl Worker {
                     attributes.set_file(origin, state);
                     let service = origin.service.as_bytes();
                     let mut read_ns = part.read_ns;
-                    lines.for_each(|ts_ns, stream, body| {
+                    lines.for_each(|_, ts_ns, stream, body| {
                         let ts_ns = if ts_ns == 0 {
                             // Later lines get later times, so that they stay in order.
                             read_ns += 1;
@@ -1144,24 +1216,38 @@ impl Worker {
                     open_events,
                 } if cfg.multiline => {
                     if !open_events.contains_key(&origin.path) {
-                        let lines =
-                            MultilineAssembler::new(cfg.multiline_max_lines.max(2), 128 * 1024);
-                        open_events.insert(origin.path.clone(), (Arc::clone(origin), lines));
+                        let max_lines = cfg.multiline_max_lines.max(2);
+                        let event = OpenEvent {
+                            origin: Arc::clone(origin),
+                            lines: MultilineAssembler::new(max_lines, 128 * 1024),
+                            first: FirstLine::default(),
+                        };
+                        open_events.insert(origin.path.clone(), event);
                     }
-                    let Some((_, event)) = open_events.get_mut(&origin.path) else {
+                    let Some(event) = open_events.get_mut(&origin.path) else {
                         continue;
                     };
-                    lines.for_each(|ts_ns, stream, line| {
-                        event.push_line(line.text(), |event| {
+                    lines.for_each(|at, ts_ns, stream, line| {
+                        let this = FirstLine {
+                            start: part.offset + (at - part.range.start) as u64,
+                            ts_ns,
+                            stream: STREAMS.into_iter().find(|s| *s == stream).unwrap_or(""),
+                        };
+                        if event.lines.is_empty() {
+                            event.first = this;
+                        }
+                        let first = &mut event.first;
+                        event.lines.push_line(line.text(), |event| {
                             if !event.is_empty() {
-                                let log = (ts_ns, stream, event);
+                                let log = (first.ts_ns, first.stream, event);
                                 push_otlp(encoder, ready, cfg.batch_max_lines, origin, log);
                             }
+                            *first = this;
                         });
                     });
                 }
                 Output::Standard { encoder, ready, .. } => {
-                    lines.for_each(|ts_ns, stream, body| {
+                    lines.for_each(|_, ts_ns, stream, body| {
                         let log = (ts_ns, stream, body.text());
                         push_otlp(encoder, ready, cfg.batch_max_lines, origin, log);
                     });
@@ -1221,6 +1307,17 @@ impl Worker {
         }
     }
 
+    /// Where the logs start that may get more lines, and the paths of their files.
+    fn open_events(&self) -> impl Iterator<Item = (String, u64)> {
+        let open = match &self.output {
+            Output::Standard { open_events, .. } => Some(open_events),
+            Output::Direct { .. } => None,
+        };
+        let open = open.into_iter().flatten();
+        open.filter(|(_, event)| !event.lines.is_empty())
+            .map(|(path, event)| (path.clone(), event.first.start))
+    }
+
     /// Pass on everything. With `idle`, events that could still go on are taken as complete.
     async fn flush(&mut self, shared: &Shared, idle: bool) {
         match &mut self.output {
@@ -1230,10 +1327,12 @@ impl Worker {
                 open_events,
             } => {
                 if idle {
-                    for (origin, mut event) in open_events.drain().map(|(_, open)| open) {
-                        event.flush(|event| {
-                            if !event.is_empty() {
-                                push_otlp(encoder, ready, usize::MAX, &origin, (0, "", event));
+                    for (_, mut event) in open_events.drain() {
+                        let first = event.first;
+                        event.lines.flush(|text| {
+                            if !text.is_empty() {
+                                let log = (first.ts_ns, first.stream, text);
+                                push_otlp(encoder, ready, usize::MAX, &event.origin, log);
                             }
                         });
                     }
@@ -1298,16 +1397,18 @@ pub fn spawn_file_tail_source_with_direct(
     };
     let shared = Arc::new(shared);
     let task = tokio::spawn(async move {
-        let mut files = turn.0.lock().await;
+        let mut turn = turn.0.lock().await;
         shared.with_reader(|reader| {
-            if files.is_empty() {
-                *reader = Reader::new(&shared.cfg);
-            } else {
-                reader.files = std::mem::take(&mut files);
+            *reader = Reader::new(&shared.cfg);
+            if let Some(left) = turn.take() {
+                reader.go_on(left, &shared.cfg);
             }
         });
         if follow_files(&shared).await {
-            *files = shared.with_reader(Reader::take_files);
+            *turn = Some(Left {
+                files: shared.with_reader(Reader::take_files),
+                paths: shared.cfg.paths.clone(),
+            });
         }
     });
     Ok(FileTailHandle { task: Some(task) })
@@ -1357,7 +1458,8 @@ async fn follow_files(shared: &Arc<Shared>) -> bool {
                 return !shared.keeps_position();
             }
             if shared.keeps_position() {
-                shared.with_reader(|reader| reader.save(&shared.cfg.checkpoint_path));
+                let open = workers.iter().flat_map(Worker::open_events).collect();
+                shared.with_reader(|reader| reader.save(&shared.cfg.checkpoint_path, &open));
             }
             // Joined lines are sent once nothing more comes.
             held = (!idle && shared.cfg.multiline).then(Instant::now);
@@ -1550,7 +1652,7 @@ mod tests {
                     keep_empty: false,
                     counts: &mut LineCounts::default(),
                 }
-                .for_each(|_, _, body| {
+                .for_each(|_, _, _, body| {
                     logs.push(format!("{name}: {}", String::from_utf8_lossy(body.text())));
                 });
             }
@@ -1623,6 +1725,105 @@ mod tests {
     }
 
     #[test]
+    fn other_settings_do_not_lose_the_machine_or_new_files() {
+        let dir = Dir::new("tail-reload");
+        let cfg = FileTailConfig {
+            start_at_beginning: false,
+            host: Some("old-name".to_owned()),
+            ..dir.cfg("*.log")
+        };
+        dir.append("app.log", "before\n");
+        let mut reader = Reader::new(&cfg);
+        assert_eq!(read_all(&mut reader, &cfg), [""; 0]);
+        let mut left = Left {
+            files: reader.take_files(),
+            paths: cfg.paths.clone(),
+        };
+        let mut cfg = FileTailConfig {
+            host: Some("web-1".to_owned()),
+            ..cfg
+        };
+        dir.append("app.log", "one\n");
+        dir.append("new.log", "two\n");
+        let mut reader = Reader::new(&cfg);
+        reader.go_on(left, &cfg);
+        let mut logs = read_all(&mut reader, &cfg);
+        logs.sort();
+        assert_eq!(logs, ["app.log: one", "new.log: two"]);
+        let hosts = reader.files.iter().map(|file| &*file.origin.machine.host);
+        assert_eq!(hosts.collect::<Vec<_>>(), ["web-1"; 2]);
+
+        // What is in a folder that was not looked at before is not new.
+        left = Left {
+            files: reader.take_files(),
+            paths: cfg.paths.clone(),
+        };
+        dir.append("other.txt", "old\n");
+        cfg.paths.extend(dir.cfg("*.txt").paths);
+        let mut reader = Reader::new(&cfg);
+        reader.go_on(left, &cfg);
+        assert_eq!(read_all(&mut reader, &cfg), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_log_that_can_get_more_lines_is_read_again_after_a_crash() {
+        let dir = Dir::new("tail-open");
+        let cfg = FileTailConfig {
+            multiline: true,
+            ..dir.cfg("*.log")
+        };
+        let at = |second: u32| format!("2026-12-25T10:15:{second}.5Z stdout");
+        let text = format!(
+            "{} F one\n{} P Error: \n{} F two\n{} F \tat a\n",
+            at(30),
+            at(31),
+            at(32),
+            at(33)
+        );
+        dir.append("app.log", text);
+        let (_stop, shutdown_rx) = watch::channel(false);
+        let sink = Arc::new(CaptureSink::default());
+        let shared = Shared {
+            reader: Mutex::new(Reader::new(&cfg)),
+            sink: Arc::clone(&sink) as Arc<dyn SourceSink>,
+            metrics: Arc::new(SourceMetrics::default()),
+            direct: None,
+            shutdown_rx,
+            runtime: Handle::current(),
+            cfg,
+        };
+        let cfg = &shared.cfg;
+        let mut worker = Worker::new(&shared, None);
+        shared.with_reader(|reader| {
+            reader.refresh(cfg);
+            reader.fill(&mut worker.chunk, true);
+        });
+        worker.split(&shared);
+        worker.flush(&shared, false).await;
+        let open = worker.open_events().collect();
+        shared.with_reader(|reader| reader.save(&cfg.checkpoint_path, &open));
+        let mut reader = Reader::new(cfg);
+        let left = ["app.log: Error: two", "app.log: \tat a"];
+        assert_eq!(read_all(&mut reader, cfg), left);
+
+        // It has the time of its first line.
+        worker.flush(&shared, true).await;
+        assert_eq!(worker.open_events().count(), 0);
+        let sent = sink.logs.lock().unwrap();
+        let logs = sent
+            .iter()
+            .flat_map(|otlp| crate::destinations::extract_otlp_logs(otlp));
+        let logs: Vec<_> = logs
+            .map(|log| (log.timestamp_ns % 60_000_000_000 / 1_000_000, log.body))
+            .collect();
+        let text = |body: &str| body.to_owned();
+        assert_eq!(
+            logs,
+            [(30_500, text("one")), (31_500, text("Error: two\n\tat a"))]
+        );
+    }
+
+    #[test]
     fn a_rotated_file_is_read_to_its_end_and_not_again() {
         let dir = Dir::new("tail-rotate");
         // The pattern also matches the new name of the old file.
@@ -1683,7 +1884,7 @@ mod tests {
         let mut reader = Reader::new(&cfg);
         dir.append("app.log", "one\n");
         assert_eq!(read_all(&mut reader, &cfg), ["app.log: one"]);
-        reader.save(&cfg.checkpoint_path);
+        reader.save(&cfg.checkpoint_path, &HashMap::new());
         drop(reader);
         dir.append("app.log", "two\n");
         dir.rename("app.log", "app.log.20261227-101530");
@@ -1693,7 +1894,7 @@ mod tests {
             read_all(&mut reader, &cfg),
             ["app.log: two", "app.log: three"]
         );
-        reader.save(&cfg.checkpoint_path);
+        reader.save(&cfg.checkpoint_path, &HashMap::new());
         let mut reader = Reader::new(&cfg);
         assert_eq!(read_all(&mut reader, &cfg), [""; 0]);
         assert!(is_rotated_name(
@@ -1933,7 +2134,7 @@ mod tests {
             let paths = expand_watch_paths(&[format!("{}/{pattern}", root.display())]);
             let names = paths.iter().map(|path| path.strip_prefix(&root).unwrap());
             names
-                .map(|name| name.display().to_string())
+                .map(|name| name.display().to_string().replace('\\', "/"))
                 .collect::<Vec<_>>()
         };
         assert_eq!(found("a/*/*.log"), ["a/1/x.log", "a/2/y.log"]);

@@ -11,8 +11,8 @@ use crate::config::{ClientTlsConfig, LogLevel};
 use crate::kafka::{self, Code, EARLIEST, Failure, LATEST, Link, Partition, Seat, Topic};
 use crate::obslog::RateLimitedLog;
 use crate::sources::{
-    API_TIMEOUT, OtlpLogBatchEncoder, SourceMetrics, SourceSink, decompress_http_body, mini_json,
-    resolve_secret, wire_protocols::lz4_decompress,
+    API_TIMEOUT, OtlpLogBatchEncoder, SourceMetrics, SourceSink, StreamStop, decompress_http_body,
+    mini_json, resolve_secret, send_logs_blocking_until_shutdown, wire_protocols::lz4_decompress,
 };
 use crate::tls::read_body;
 use bytes::Bytes;
@@ -523,6 +523,7 @@ const KAFKA_COMMIT_EVERY: Duration = Duration::from_secs(1);
 /// The most that an answer has for all partitions together.
 const KAFKA_ANSWER_BYTES: i32 = 4 * 1024 * 1024;
 static KAFKA_LOG: RateLimitedLog = RateLimitedLog::new();
+static S3_SQS_LOG: RateLimitedLog = RateLimitedLog::new();
 
 /// Reads the topics of a `[sources.kafka]` until a shutdown.
 struct KafkaReader {
@@ -1228,41 +1229,55 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Extract `(bucket, percent_decoded_key)` pairs from an S3 Event Notification JSON body.
-pub fn parse_s3_notification_records(body: &[u8]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    mini_json::for_each_object_field(body, |k, v| {
-        if k == "Records" {
-            let _ = mini_json::for_each_array_item(v, |rec| {
-                let _ = mini_json::for_each_object_field(rec, |rk, rv| {
-                    if rk == "s3" {
-                        let mut bucket = String::new();
-                        let mut key = String::new();
-                        let _ = mini_json::for_each_object_field(rv, |sk, sv| {
-                            if sk == "bucket" {
-                                let _ = mini_json::for_each_object_field(sv, |bk, bv| {
-                                    if bk == "name" {
-                                        bucket = mini_json::value_as_string(bv);
-                                    }
-                                });
-                            } else if sk == "object" {
-                                let _ = mini_json::for_each_object_field(sv, |ok, ov| {
-                                    if ok == "key" {
-                                        key =
-                                            percent_decode_s3_key(&mini_json::value_as_string(ov));
-                                    }
-                                });
-                            }
-                        });
-                        if !bucket.is_empty() && !key.is_empty() {
-                            out.push((bucket, key));
-                        }
-                    }
-                });
-            });
+/// What a message in the queue says about objects in S3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum S3Message {
+    /// Each with its bucket and its name.
+    Objects(Vec<(String, String)>),
+    /// The one that S3 sends when notifications are turned on.
+    Test,
+    Unknown,
+}
+
+/// Read a message from S3, also when it came through SNS or `EventBridge`.
+pub fn parse_s3_message(body: &[u8]) -> S3Message {
+    let Ok(message) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return S3Message::Unknown;
+    };
+    // (SNS puts the message as text into its own)
+    if let Some(inner) = message.get("Message").and_then(serde_json::Value::as_str) {
+        return parse_s3_message(inner.as_bytes());
+    }
+    if message
+        .get("Event")
+        .is_some_and(|event| event == "s3:TestEvent")
+    {
+        return S3Message::Test;
+    }
+    let object_of = |s3: &serde_json::Value, is_encoded: bool| {
+        let bucket = s3.pointer("/bucket/name")?.as_str()?;
+        let key = s3.pointer("/object/key")?.as_str()?;
+        let key = if is_encoded {
+            percent_decode_s3_key(key)
+        } else {
+            key.to_owned()
+        };
+        (!bucket.is_empty() && !key.is_empty()).then(|| (bucket.to_owned(), key))
+    };
+    let records = message.get("Records").and_then(serde_json::Value::as_array);
+    let objects: Vec<_> = match (records, message.get("detail")) {
+        (Some(records), _) => {
+            let s3 = records.iter().filter_map(|record| record.get("s3"));
+            s3.filter_map(|s3| object_of(s3, true)).collect()
         }
-    });
-    out
+        (None, Some(detail)) => object_of(detail, false).into_iter().collect(),
+        (None, None) => Vec::new(),
+    };
+    if objects.is_empty() {
+        S3Message::Unknown
+    } else {
+        S3Message::Objects(objects)
+    }
 }
 
 fn percent_decode_s3_key(s: &str) -> String {
@@ -1297,13 +1312,15 @@ fn percent_decode_s3_key(s: &str) -> String {
 
 /// Decode an S3 log object (optionally gzipped) covering AWS `CloudTrail` (`{"Records":[...]}`),
 /// AWS VPC Flow Logs (v2 space-delimited), and generic NDJSON / ALB access log lines.
+/// Returns batches with the number of their logs, or nothing if it cannot be read.
 #[allow(clippy::too_many_lines)]
 pub fn decode_s3_object_logs(
     key: &str,
     raw_bytes: &[u8],
     default_service: &str,
     max_decompressed: usize,
-) -> Option<(Bytes, usize)> {
+) -> Option<Vec<(Bytes, usize)>> {
+    const BATCH_LOGS: usize = 4096;
     let is_gz = raw_bytes.len() >= 2 && raw_bytes[0] == 0x1F && raw_bytes[1] == 0x8B;
     let decomp;
     let data = if is_gz {
@@ -1315,9 +1332,7 @@ pub fn decode_s3_object_logs(
 
     let mut enc = OtlpLogBatchEncoder::new("hallow.source.s3_sqs");
     let trimmed = trim_ascii_ws(data);
-    if trimmed.is_empty() {
-        return None;
-    }
+    let mut batches = Vec::new();
 
     // 1. AWS CloudTrail JSON (`{"Records": [ ... ]}`)
     if trimmed.starts_with(b"{") {
@@ -1328,7 +1343,13 @@ pub fn decode_s3_object_logs(
                     let mut ev_name = String::new();
                     let mut ev_src = String::new();
                     let mut region = String::new();
+                    let mut time_ns = 0;
                     let _ = mini_json::for_each_object_field(rec, |rk, rv| match rk {
+                        "eventTime" => {
+                            let time = mini_json::value_as_string(rv);
+                            let time = crate::tape::parse_timestamp_ns(time.as_bytes(), 1970);
+                            time_ns = time.unwrap_or(0);
+                        }
                         "eventName" => ev_name = mini_json::value_as_string(rv),
                         "eventSource" => ev_src = mini_json::value_as_string(rv),
                         "awsRegion" => region = mini_json::value_as_string(rv),
@@ -1341,7 +1362,7 @@ pub fn decode_s3_object_logs(
                     };
                     enc.push_record(
                         svc.as_bytes(),
-                        0,
+                        time_ns,
                         9,
                         b"INFO",
                         rec,
@@ -1353,11 +1374,15 @@ pub fn decode_s3_object_logs(
                         ],
                     );
                     ct_count += 1;
+                    if enc.is_full(BATCH_LOGS) {
+                        batches.extend(enc.finish());
+                    }
                 });
             }
         });
         if ct_count > 0 {
-            return enc.finish();
+            batches.extend(enc.finish());
+            return Some(batches);
         }
     }
 
@@ -1403,8 +1428,12 @@ pub fn decode_s3_object_logs(
                 body.as_bytes(),
                 &[(b"aws.source", b"vpc_flow"), (b"s3.key", key.as_bytes())],
             );
+            if enc.is_full(BATCH_LOGS) {
+                batches.extend(enc.finish());
+            }
         }
-        return enc.finish();
+        batches.extend(enc.finish());
+        return Some(batches);
     }
 
     // 3. NDJSON / ALB / GuardDuty / generic newline-delimited logs
@@ -1419,9 +1448,13 @@ pub fn decode_s3_object_logs(
                 l,
                 &[(b"s3.key", key.as_bytes())],
             );
+            if enc.is_full(BATCH_LOGS) {
+                batches.extend(enc.finish());
+            }
         }
     }
-    enc.finish()
+    batches.extend(enc.finish());
+    Some(batches)
 }
 
 fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
@@ -1546,6 +1579,48 @@ async fn sqs_form_post_with_creds(
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Read one file and pass on its logs. Returns whether all of them arrived.
+async fn take_s3_object(
+    cfg: &S3SqsSourceConfig,
+    (bucket, key): (&str, &str),
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<SourceMetrics>,
+    stop: &mut StreamStop,
+) -> bool {
+    let max = cfg.max_object_bytes.max(4096);
+    let read = async {
+        let store = build_s3_reader(cfg, bucket)?;
+        let path = ObjPath::parse(key).map_err(|e| e.to_string())?;
+        let found = store.get(&path).await.map_err(|e| e.to_string())?;
+        let size = found.meta.size;
+        if size > max as u64 {
+            return Err(format!(
+                "it has {size} bytes, and max_object_bytes is {max}"
+            ));
+        }
+        let raw = found.bytes().await.map_err(|e| e.to_string())?;
+        let batches = decode_s3_object_logs(key, &raw, &cfg.default_service, max);
+        batches
+            .ok_or_else(|| "it is damaged, or unpacked it is larger than max_object_bytes".into())
+    };
+    let batches = match read.await {
+        Ok(batches) => batches,
+        Err(error) => {
+            let fields = [("bucket", bucket), ("key", key), ("error", &*error)];
+            S3_SQS_LOG.emit(LogLevel::Error, "s3_sqs_file_not_read", &fields);
+            return false;
+        }
+    };
+    let events = &metrics.s3_sqs_events;
+    for (otlp, n) in batches {
+        if !send_logs_blocking_until_shutdown(otlp, n, "s3_sqs", sink, metrics, events, stop).await
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Spawn the AWS S3 + SQS event-driven puller (`CloudTrail`, VPC Flow Logs, ALB, NDJSON).
 ///
 /// # Errors
@@ -1572,10 +1647,10 @@ pub fn spawn_s3_sqs_source(
     let task = tokio::spawn(async move {
         let poll_dur = Duration::from_millis(cfg.poll_interval_ms.clamp(20, 30_000));
         let max_msgs = cfg.max_messages_per_poll.clamp(1, 10);
-        let max_obj = cfg.max_object_bytes.max(4096);
         let recv_form = format!(
             "Action=ReceiveMessage&MaxNumberOfMessages={max_msgs}&WaitTimeSeconds=1&Version=2012-11-05"
         );
+        let mut stop = StreamStop::new(&shutdown_rx);
 
         loop {
             if *shutdown_rx.borrow() {
@@ -1595,36 +1670,20 @@ pub fn spawn_s3_sqs_source(
             }
 
             for (receipt_handle, body) in msgs {
-                let objs = parse_s3_notification_records(body.as_bytes());
-                let mut all_ok = !objs.is_empty();
-                for (bucket, key) in objs {
-                    let Ok(store) = build_s3_reader(&cfg, &bucket) else {
-                        all_ok = false;
+                let objs = match parse_s3_message(body.as_bytes()) {
+                    S3Message::Objects(objects) => objects,
+                    S3Message::Test => Vec::new(),
+                    S3Message::Unknown => {
+                        S3_SQS_LOG.emit(LogLevel::Error, "s3_sqs_message_unknown", &[]);
                         continue;
-                    };
-                    let Ok(obj_path) = ObjPath::parse(&key) else {
-                        all_ok = false;
-                        continue;
-                    };
-                    let Ok(get_res) = store.get(&obj_path).await else {
-                        all_ok = false;
-                        continue;
-                    };
-                    let Ok(raw) = get_res.bytes().await else {
-                        all_ok = false;
-                        continue;
-                    };
-                    if let Some((otlp, n)) =
-                        decode_s3_object_logs(&key, &raw, &cfg.default_service, max_obj)
-                    {
-                        if sink.send_logs(otlp) {
-                            metrics.s3_sqs_events.fetch_add(n as u64, Ordering::Relaxed);
-                        } else {
-                            metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
-                            all_ok = false;
-                        }
                     }
+                };
+                let mut all_ok = true;
+                for (bucket, key) in objs {
+                    let parts = (bucket.as_str(), key.as_str());
+                    all_ok &= take_s3_object(&cfg, parts, &sink, &metrics, &mut stop).await;
                 }
+                // (what stays in the queue comes again, and the queue can put it aside then)
                 if all_ok {
                     let del_form = format!(
                         "Action=DeleteMessage&ReceiptHandle={}&Version=2012-11-05",
@@ -1784,6 +1843,8 @@ mod tests {
         std::fs::write(dir.join("logs/vpc.log.gz"), gz2.finish().unwrap()).unwrap();
 
         std::fs::write(dir.join("logs/app.ndjson"), b"{\"a\":1}\n{\"a\":2}\n").unwrap();
+        std::fs::write(dir.join("logs/cut.gz"), b"\x1f\x8b\x08cut").unwrap();
+        std::fs::write(dir.join("logs/large.log"), "a line\n".repeat(1_000)).unwrap();
 
         // Spawn mock SQS HTTP endpoint returning 1 S3 notification covering all 3 objects, then tracking DeleteMessage
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1817,8 +1878,14 @@ mod tests {
                             } else if srv.fetch_add(1, Ordering::Relaxed) == 0 {
                                 let notif = r#"{"Records":[{"s3":{"bucket":{"name":"test-bkt"},"object":{"key":"logs%2Fct.json.gz"}}},{"s3":{"bucket":{"name":"test-bkt"},"object":{"key":"logs/vpc.log.gz"}}},{"s3":{"bucket":{"name":"test-bkt"},"object":{"key":"logs/app.ndjson"}}}]}"#;
                                 let escaped = notif.replace('"', "&quot;");
+                                // A file that cannot be read stays in the queue.
+                                let cut = r#"{"detail":{"bucket":{"name":"b"},"object":{"key":"logs/cut.gz"}}}"#;
+                                // (and so does one that is too large)
+                                let large =
+                                    cut.replace("cut.gz", "large.log").replace('"', "&quot;");
+                                let cut = cut.replace('"', "&quot;");
                                 format!(
-                                    "<ReceiveMessageResponse><ReceiveMessageResult><Message><ReceiptHandle>rh-123</ReceiptHandle><Body>{escaped}</Body></Message></ReceiveMessageResult></ReceiveMessageResponse>"
+                                    "<ReceiveMessageResponse><ReceiveMessageResult><Message><ReceiptHandle>rh-cut</ReceiptHandle><Body>{cut}</Body></Message><Message><ReceiptHandle>rh-large</ReceiptHandle><Body>{large}</Body></Message><Message><ReceiptHandle>rh-123</ReceiptHandle><Body>{escaped}</Body></Message></ReceiveMessageResult></ReceiveMessageResponse>"
                                 )
                             } else {
                                 "<ReceiveMessageResponse><ReceiveMessageResult/></ReceiveMessageResponse>"
@@ -1869,6 +1936,7 @@ mod tests {
                 enabled: true,
                 sqs_queue_url: format!("http://{sqs_addr}/123456789012/test-q"),
                 s3_endpoint_override: format!("file://{}", dir.display()),
+                max_object_bytes: 4096,
                 poll_interval_ms: 25,
                 ..Default::default()
             },
@@ -1911,6 +1979,35 @@ mod tests {
         ));
         assert!(auth.contains("Signature="));
         assert_eq!(percent_decode_s3_key("a+b%2Fc%ZZ"), "a b/c%ZZ");
+    }
+
+    #[test]
+    fn a_message_about_s3_is_read_however_it_came() {
+        let from_s3 = r#"{"Records":[{"s3":{"bucket":{"name":"b"},"object":{"key":"a%2Fb+c"}}},{"s3":{"bucket":{"name":"b"},"object":{"key":"d"}}}]}"#;
+        let object = |key: &str| ("b".to_owned(), key.to_owned());
+        let both = S3Message::Objects(vec![object("a/b c"), object("d")]);
+        assert_eq!(parse_s3_message(from_s3.as_bytes()), both);
+        let from_sns = serde_json::json!({ "Type": "Notification", "Message": from_s3 });
+        assert_eq!(parse_s3_message(from_sns.to_string().as_bytes()), both);
+        let from_event_bridge = r#"{"detail-type":"Object Created","detail":{"bucket":{"name":"b"},"object":{"key":"a+b"}}}"#;
+        let one = S3Message::Objects(vec![object("a+b")]);
+        assert_eq!(parse_s3_message(from_event_bridge.as_bytes()), one);
+        let test = br#"{"Service":"Amazon S3","Event":"s3:TestEvent","Bucket":"b"}"#;
+        assert_eq!(parse_s3_message(test), S3Message::Test);
+        for unknown in [
+            "",
+            "nonsense",
+            "{}",
+            "[]",
+            r#"{"Records":[]}"#,
+            r#"{"Message":"hi"}"#,
+        ] {
+            assert_eq!(
+                parse_s3_message(unknown.as_bytes()),
+                S3Message::Unknown,
+                "{unknown}"
+            );
+        }
     }
 
     async fn wait_until<F: Fn() -> bool>(cond: F, timeout: Duration) {
@@ -1963,12 +2060,22 @@ mod tests {
             ..Default::default()
         };
         assert!(build_s3_reader(&s3_cfg, "demo-bucket").is_ok());
-        assert!(decode_s3_object_logs("empty.log", b"   ", "s", 1024).is_none());
+        assert_eq!(
+            decode_s3_object_logs("empty.log", b"   ", "s", 1024),
+            Some(vec![])
+        );
+        assert!(decode_s3_object_logs("cut.gz", b"\x1f\x8b\x08cut", "s", 1024).is_none());
+        let lines = "a line\n".repeat(10_000);
+        let batches = decode_s3_object_logs("app.log", lines.as_bytes(), "s", 1024).unwrap();
+        let counts: Vec<usize> = batches.iter().map(|(_, count)| *count).collect();
+        assert_eq!(counts, [4096, 4096, 1808]);
+        let trail = br#"{"Records":[{"eventTime":"2026-12-25T10:15:30Z","eventName":"X"}]}"#;
+        let (otlp, _) = &decode_s3_object_logs("ct.json", trail, "s", 1024).unwrap()[0];
+        let log = crate::destinations::extract_otlp_logs(otlp).remove(0);
+        assert_eq!(log.timestamp_ns, 1_798_193_730_000_000_000);
         let vpc_ok = b"version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end action log-status\n2 111122223333 eni-1 10.0.0.1 10.0.0.2 123 443 6 1 64 1700000000 1700000001 ACCEPT OK\nshort line\n";
         assert_eq!(
-            decode_s3_object_logs("vpc.log", vpc_ok, "s", 4096)
-                .unwrap()
-                .1,
+            decode_s3_object_logs("vpc.log", vpc_ok, "s", 4096).unwrap()[0].1,
             1
         );
         assert_eq!(civil_from_days(-1), (1969, 12, 31));

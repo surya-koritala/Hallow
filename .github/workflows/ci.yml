@@ -221,6 +221,9 @@ jobs:
           cargo test --lib sources::windows_events
           cargo test -p hallow-winevents
           cargo test --test windows_live_e2e -- --nocapture
+          cargo test --lib sources::tail
+      - name: Install the Windows service, send logs through it and stop it
+        run: ./scripts/check_windows_service.ps1 -BinaryPath target/debug/hallow.exe
 
   macos-check:
     name: Native macOS Build

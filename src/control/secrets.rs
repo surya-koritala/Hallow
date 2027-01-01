@@ -14,7 +14,8 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -919,6 +920,30 @@ fn utc_sigv4_timestamps() -> (String, String) {
     let date_stamp = format!("{year:04}{m:02}{d:02}");
     let amz_date = format!("{date_stamp}T{hour:02}{min:02}{sec:02}Z");
     (amz_date, date_stamp)
+}
+
+/// Write next to the old file and swap, so a crash never leaves half a file. Only the user that
+/// runs Hallow can read it.
+pub(crate) fn save_private(path: &Path, raw: &[u8]) -> Result<(), String> {
+    let tmp = {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".tmp");
+        PathBuf::from(name)
+    };
+    let write = || -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
+        file.write_all(raw)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    };
+    write().map_err(|e| format!("cannot save {}: {e}", path.display()))
 }
 
 #[cfg(test)]

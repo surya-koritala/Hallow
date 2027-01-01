@@ -4,6 +4,7 @@
 use super::api::LiveQuery;
 use super::live::{CapturedEvent, LiveCaptureHub};
 use crate::destinations::push_json_str;
+use crate::expr::without_variables;
 use crate::log_types::{LogTypeRegistry, LogTypesConfig};
 use crate::lookup::LookupRegistry;
 use crate::pii::{PiiConfig, PiiFirewall};
@@ -362,7 +363,7 @@ impl PreviewEngine {
             .map_err(|e| format!("invalid [pii] configuration: {e}"))?;
         let types = LogTypeRegistry::compile(&parsed.log_types)
             .map_err(|e| format!("invalid [log_types] configuration: {e}"))?;
-        let pipelines = PipelineEngine::compile(&parsed.pipelines)
+        let pipelines = without_variables(|| PipelineEngine::compile(&parsed.pipelines))
             .map_err(|e| format!("invalid [pipelines] configuration: {e}"))?
             .with_log_types(Arc::new(types));
         let lookups = LookupRegistry::default();
@@ -733,6 +734,32 @@ steps = [
         assert_eq!(report.events_in, 1);
         assert_eq!(report.pii_redactions_total, 1);
         assert!(!report.diffs[0].after_body.contains("bob@example.com"));
+    }
+
+    #[test]
+    fn a_preview_does_not_read_variables() {
+        let hash_with = |key: &str| {
+            let config_toml = format!(
+                "[pipelines]\nenabled = true\nroutes = [{{name='r',filter='true',pipeline='p'}}]\n\
+                 pipelines = [{{name='p',steps=[{{type='eval',field='hash',\
+                 expr=\"hmac_sha256('x', '{key}')\"}}]}}]"
+            );
+            let request =
+                serde_json::json!({ "config_toml": config_toml, "events": [{ "body": "x" }] });
+            let request = parse_preview_request_json(&request.to_string()).unwrap();
+            PreviewEngine::run(&request).unwrap().to_json()
+        };
+        let name = ["PATH", "HOME"]
+            .into_iter()
+            .find(|name| std::env::var_os(name).is_some());
+        let (name, value) = (name.unwrap(), std::env::var(name.unwrap()).unwrap());
+        let hmac_of = |key: &str| {
+            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_bytes());
+            crate::control::hex_encode(ring::hmac::sign(&key, b"x").as_ref())
+        };
+        let shown = hash_with(name);
+        assert!(shown.contains(&hmac_of(name)), "{shown}");
+        assert!(!shown.contains(&hmac_of(&value)));
     }
 
     #[test]

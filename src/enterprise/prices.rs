@@ -3,7 +3,7 @@
 
 use crate::agents::ModelPrice;
 use crate::control::parse_query_params;
-use crate::enterprise::accounts::save_private;
+use crate::control::secrets::save_private;
 use crate::enterprise::auth::Action;
 use crate::enterprise::fleet::FleetManager;
 use crate::enterprise::health::{Refusal, read_body};

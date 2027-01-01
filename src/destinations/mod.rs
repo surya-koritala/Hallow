@@ -342,6 +342,18 @@ impl DestinationKind {
         matches!(self, Self::DatadogSeries | Self::PromRemoteWrite)
     }
 
+    /// Whether this kind of destination has a form for the signal.
+    const fn takes(self, signal: DestSignal) -> bool {
+        if matches!(self, Self::OtlpHttp | Self::OtlpGrpc | Self::Databricks) {
+            return true;
+        }
+        match signal {
+            DestSignal::Logs => !self.is_metric_sink(),
+            DestSignal::Metrics => self.is_metric_sink(),
+            DestSignal::Traces => false,
+        }
+    }
+
     /// Recommended vendor-safe per-destination batching defaults respecting each vendor's
     /// documented HTTP/API request size limits.
     #[allow(clippy::too_many_lines)]
@@ -1103,35 +1115,24 @@ impl DestinationConfig {
 
     /// Returns `true` if this destination accepts `signal`.
     pub fn accepts_signal(&self, signal: DestSignal) -> bool {
-        if self.kind == DestinationKind::SumoLogic && signal != DestSignal::Logs {
-            return false;
-        }
-        if self.signals.is_empty() {
-            return match signal {
-                DestSignal::Metrics => {
-                    self.kind.is_metric_sink()
-                        || matches!(
-                            self.kind,
-                            DestinationKind::OtlpHttp
-                                | DestinationKind::OtlpGrpc
-                                | DestinationKind::Databricks
-                        )
-                }
-                DestSignal::Logs => !self.kind.is_metric_sink(),
-                DestSignal::Traces => {
-                    matches!(
-                        self.kind,
-                        DestinationKind::OtlpHttp
-                            | DestinationKind::OtlpGrpc
-                            | DestinationKind::Databricks
-                    )
-                }
-            };
-        }
-        let target = signal.as_str();
-        self.signals
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(target) || s == "*")
+        self.kind.takes(signal) && (self.signals.is_empty() || self.asks_for(signal))
+    }
+
+    /// Whether `signals` has this one.
+    fn asks_for(&self, signal: DestSignal) -> bool {
+        let mut asked = self.signals.iter();
+        asked.any(|s| s.eq_ignore_ascii_case(signal.as_str()) || s == "*")
+    }
+
+    /// What `signals` asks for, but this kind of destination cannot take.
+    pub(crate) fn signals_in_vain(&self) -> Vec<&'static str> {
+        let all = [DestSignal::Logs, DestSignal::Metrics, DestSignal::Traces];
+        let in_vain = |signal: &DestSignal| {
+            let name = signal.as_str();
+            self.signals.iter().any(|s| s.eq_ignore_ascii_case(name)) && !self.kind.takes(*signal)
+        };
+        let in_vain = all.into_iter().filter(in_vain);
+        in_vain.map(DestSignal::as_str).collect()
     }
 
     /// Whether this is an SQS queue that keeps the order of its messages.
@@ -1477,6 +1478,8 @@ pub struct SingleDestMetrics {
     pub held_back_events: AtomicU64,
     pub disk_buffer_bytes: AtomicU64,
     pub disk_buffer_spilled: AtomicU64,
+    /// Places in the files of the disk buffer that could not be read.
+    pub disk_buffer_damaged: AtomicU64,
     pub disk_buffer_replayed: AtomicU64,
     /// Number of oldest WAL segments evicted when `on_backpressure = "drop"` exceeds `wal_max_bytes`.
     pub wal_evicted_segments: AtomicU64,
@@ -1611,7 +1614,7 @@ impl DestinationsMetrics {
 }
 
 fn render_single_dest_prometheus(out: &mut String, name: &str, k: &str, m: &SingleDestMetrics) {
-    let counters: [(&str, &AtomicU64); 27] = [
+    let counters: [(&str, &AtomicU64); 28] = [
         ("hallow_dest_events_sent_total", &m.events_sent),
         ("hallow_dest_batches_sent_total", &m.batches_sent),
         ("hallow_dest_bytes_sent_total", &m.bytes_sent),
@@ -1630,6 +1633,10 @@ fn render_single_dest_prometheus(out: &mut String, name: &str, k: &str, m: &Sing
         (
             "hallow_dest_disk_buffer_spilled_total",
             &m.disk_buffer_spilled,
+        ),
+        (
+            "hallow_dest_disk_buffer_damaged_total",
+            &m.disk_buffer_damaged,
         ),
         (
             "hallow_dest_disk_buffer_replayed_total",

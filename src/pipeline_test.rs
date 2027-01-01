@@ -9,6 +9,7 @@ use crate::config::HallowConfig;
 use crate::destinations::{
     DestSignal, DestinationConfig, DestinationsConfig, name_matches, push_json_str, takes_all,
 };
+use crate::expr::without_variables;
 use crate::lookup::LookupRegistry;
 use crate::pii::PiiFirewall;
 use crate::pipeline::{PipelineEngine, PipelineVmState, SOURCE_FIELD};
@@ -588,10 +589,10 @@ pub fn run_pipeline_tests_api(
     if let Some(raw_cfg) = req.config_toml.as_deref() {
         let cfg = HallowConfig::from_toml_str(raw_cfg)
             .map_err(|err| format!("invalid config_toml: {err}"))?;
-        return run_pipeline_tests(&cfg, &req.suite_toml);
+        return without_variables(|| run_pipeline_tests(&cfg, &req.suite_toml));
     }
     if let Some(cfg) = fallback_cfg {
-        return run_pipeline_tests(cfg, &req.suite_toml);
+        return without_variables(|| run_pipeline_tests(cfg, &req.suite_toml));
     }
     let default_cfg = HallowConfig::default();
     run_pipeline_tests(&default_cfg, &req.suite_toml)

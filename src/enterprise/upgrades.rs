@@ -5,9 +5,9 @@
 use crate::VERSION;
 use crate::config::LogLevel;
 use crate::control::api::json_resp;
+use crate::control::secrets::save_private;
 use crate::control::upgrade::{SIGNATURE_FILE, archive_file, check_signature, is_newer};
 use crate::control::{ControlBody, parse_query_params};
-use crate::enterprise::accounts::save_private;
 use crate::enterprise::alerts::{Found, Problem};
 use crate::enterprise::auth::{Action, Principal};
 use crate::enterprise::fleet::{FleetInner, FleetManager, WorkerRecord};

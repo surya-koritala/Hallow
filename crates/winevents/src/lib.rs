@@ -3,6 +3,9 @@
 //! On non-Windows targets this crate is intentionally empty.
 #![cfg(windows)]
 
+pub mod files;
+pub mod service;
+
 use std::collections::HashMap;
 use std::io;
 use std::ptr;

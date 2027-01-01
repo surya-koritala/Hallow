@@ -3,6 +3,7 @@
 
 use crate::config::HallowConfig;
 use crate::control::live::{CaptureFilter, LiveCaptureHub, Seen};
+use crate::control::secrets::save_private;
 use crate::control::{ControlBody, json_error, parse_query_params, ui_assets};
 use crate::destinations::{push_json_str, tryout};
 use crate::sources::collectors::{dry_run_collector, parse_collector_dry_run_request};
@@ -137,20 +138,7 @@ impl SavedQueryStore {
         let Some(ref path) = self.persist_path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed creating saved queries dir '{}': {e}",
-                    parent.display()
-                )
-            })?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let json = Self::format_list_json(items);
-        fs::write(&tmp, json.as_bytes())
-            .map_err(|e| format!("failed writing saved queries '{}': {e}", tmp.display()))?;
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("failed persisting saved queries '{}': {e}", path.display()))
+        save_private(path, Self::format_list_json(items).as_bytes())
     }
 
     /// Render all saved queries as `{"queries":[...]}`.
@@ -436,6 +424,10 @@ pub(crate) fn parse_probe_target(
         .unwrap_or_default();
     if first.is_empty() {
         return Err("endpoint must not be empty".to_owned());
+    }
+    // (the path goes into a request as it is)
+    if first.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err("endpoint must not have spaces or line breaks".to_owned());
     }
     let (scheme, rest) = if let Some(r) = first.strip_prefix("https://") {
         ("https", r)

@@ -2,6 +2,70 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [Unreleased]
+> **Action required if people or programs sign in with a token of your own sign-in service (JWT):** A token needs an end (`exp`) now, and its role has to be one that Hallow knows. One without is refused.
+>
+> **Look at your filters if they compare a number with `==` or `!=`:** `status == "500"`, `status == 500` and `status == 500.0` now mean the same, whether the log has a number or a text. Before, a rule such as `status != "500"` was true for the number 500.
+
+### Security
+- **A filter with many brackets no longer stops Hallow:** 0.31.0 set a limit for expressions, but not for the filters of routes. More than 64 brackets around each other, or 1,000 times `&&` and `||`, are refused now.
+- **A token without an end is refused,** and so is one with a role that does not exist, which was read as `viewer` before. An empty list of groups now means no group, and not all of them.
+- **The limit for guessing passwords cannot be got around:** Who tried very many names could make Hallow forget the count for a name. It is kept for 15 minutes now.
+- **More secrets are hidden:** In the changes that others see, headers of destinations and the secret addresses of Discord and Microsoft Teams were shown in full. So was the address that stored alerts are sent to.
+- **Files with secrets can only be read by Hallow,** also those of alerts, savings, saved searches and bundles of the leader.
+- **The preview cannot read variables of the machine:** `hmac_sha256` in an expression could ask for one.
+- **A collector only follows the next page on the same server.** An answer with an address of another server got the token before.
+- **The test of a connection refuses addresses with spaces or line breaks.**
+- **The console opens only the syslog port you ask for:** A source for TCP also opened UDP 5140, and the other way round. Save such a source again to close the port.
+
+### Fixed (Logs That Were Lost)
+- **A full or broken disk is no success:** When the disk queue could not be written, some senders heard that their logs were safe. They are told to try again now, and the log of Hallow says why.
+- **One damaged place in the disk queue does not take what comes after it:** The batches behind it are read, and the damage is counted in `hallow_dest_disk_buffer_damaged_total`.
+- **`[hot_export.wal]` goes on after a batch that is refused:** One batch that the other side would never take held up all after it.
+- **The full copy keeps what waits for it:** After a crash, a file that could not be read for a moment was deleted. With `on_backpressure = "drop"`, a full queue left files that stayed for ever, and the lost logs were not counted.
+- **S3 with SQS:** Messages that came through SNS or EventBridge, and files that could not be read, were deleted from the queue without their logs. A large file is sent in parts now, `max_object_bytes` counts for every file, and logs of CloudTrail have the time of their event.
+- **Kinesis:** New shards are found, a shard that was split is read to its end, and credentials of the machine are renewed.
+- **CloudWatch Logs:** Logs that arrive up to two minutes late are found, also when there are very many.
+- **Fluent Bit and Fluentd:** A message with very many logs (about a thousand with seven fields each) was refused, and the connection closed. One broken log no longer takes the others with it, and it is counted.
+- **Files with `multiline = true`:** After a crash, a log that could still get more lines is read again. Such logs also have the time of their first line now, not that of the next log.
+- **New files after a change of the settings:** They had no name of the machine, and with `start_at_beginning = false` their first lines were left out.
+- **Databricks:** A batch that grew over the limit of 10 MB stopped its task, and its logs were lost.
+- **Unix socket:** All fields of a JSON log are kept. Before, only its service, level and message were.
+- **Metrics of a `downsample` rule** that waited were lost when the settings changed and when Hallow stopped.
+- **Traces:** When a trace is kept, all of it is: a very large span, or very many spans, could take the others with them. A batch larger than the queue is taken when the queue is empty.
+- **A source that is changed keeps its port open:** A sender that connected at that moment was cut off. With `reuse_port = false`, the change failed. This works on Linux 5.6 and later.
+- **Slack and PagerDuty:** A message shows up to 20 logs and says how many more there are. Before, it showed one.
+
+### Fixed (Wrong Results)
+- **Traces kept the service of someone else:** When many services send, a span could get the resource of another service. It now has its own, always.
+- **ClickHouse with a table for each service (`table = "logs_${service}"`):** Logs of several services could all go to the table of the first. So did failed logs that were sent again.
+- **Numbers in filters and expressions** are equal however they are written, see above. `NaN` and `infinity` in a text are no numbers.
+- **`aggregate_metric` with `value_field`:** A log without the number counted as 1. It adds nothing now.
+- **`set` takes more than one field:** `value = "${host}-${port}"` did nothing before.
+- **`rename` from `body`, `service` or `severity`** did nothing. It copies them now.
+- **`auto_timestamp` reads the time of PostgreSQL logs,** also with a zone such as `+02`.
+- **Lists and objects stay what they are when something in them is hidden,** and no longer become a text.
+- **`only_new`:** Logs in which two words change were taken for news more often than they are.
+- **`[sources.http]`:** `/write` reads the `precision` of InfluxDB. Without that, seconds were stored as 1970. A webhook can send JSON over several lines.
+- **Logs of the OpenTelemetry Collector in the form of Elasticsearch** are read the same in any order of their fields.
+- **Splunk forwarders** whose first bytes come in small pieces are no longer cut off.
+- **Settings that cannot be used change nothing:** When a new destination could not start, new sources and certificates stayed in use.
+- **Redis:** When it did not answer in time, or had no memory left, a batch was sent again at once, and some logs came twice.
+- **TLS to an IPv6 address** works for syslog, Splunk and Redis.
+- **Collectors:** A page without logs made a log of the answer itself, and the number of the page went up each time.
+- **Sending stored logs again (`/-/replay`):** All settings of the destination count, also brokers, TLS and region. Before, some were left out without a word, and so was a folder whose path has `logs` or `traces` in it.
+- **A signal that a destination does not take** is named in a warning at the start.
+
+### Fixed (Moving to Hallow)
+- **Cribl:** A mask works on the fields that it names. Before, it turned on the rules for all personal data in all logs. `__e.name.length` is read.
+- **Vector:** `is_null` is also true for a field that is null, and `.severity == "crit"` means the severity that syslog logs have in Hallow.
+- **OpenTelemetry Collector:** Every `IsMatch` of a condition is moved, not only the first. A `sampling_percentage` of 0 sends no logs, and not all of them.
+- **Fluent Bit:** `Rename` and `Copy` leave a field that is there as it is. Only `Hard_rename` and `Hard_copy` replace it.
+
+### Fixed (Windows)
+- **The Windows service starts:** Hallow did not answer Windows as a service has to, so `install-service.ps1` failed. It writes its log to `C:\ProgramData\Hallow\logs\hallow.log`, and keeps its files in `C:\ProgramData\Hallow`. A folder `C:\var\lib\hallow` of an older version stays in use.
+- **Files that are replaced by new ones with the same name** are noticed, and files that were moved are not read twice.
+
 ## [0.31.0] - 2027-01-01
 > **Action required if a machine signs in to the leader with a key of the role `operator` or `editor`:** Give it a machine key before you update the leader. With another key it goes on with the settings it has, but gets no new ones. Machine keys and admin tokens work as before.
 >

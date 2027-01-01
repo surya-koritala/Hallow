@@ -3,9 +3,9 @@
 
 use crate::config::LogLevel;
 use crate::control::api::json_resp;
+use crate::control::secrets::save_private;
 use crate::control::worker::{WorkerDestSnapshot, WorkerHeartbeat};
 use crate::control::{ControlBody, json_error, parse_query_params};
-use crate::enterprise::accounts::save_private;
 use crate::enterprise::alerts::{ALERTS_FILE, Alert, Found, Problem};
 use crate::enterprise::auth::{Action, AuthError, Principal};
 use crate::enterprise::fleet::{FleetManager, WorkerRecord, auth_err_resp};

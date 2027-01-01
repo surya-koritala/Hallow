@@ -49,7 +49,11 @@ pub mod search_index;
 pub mod server;
 pub mod sources;
 pub mod stateful;
+#[cfg(not(unix))]
+pub mod stop;
 pub mod tape;
+#[cfg(test)]
+pub(crate) mod test_server;
 pub mod tls;
 pub mod wal;
 pub mod wire;
@@ -803,7 +807,7 @@ fn run_operator_cli<W: Write, E: Write>(
             } => {}
         }
         #[cfg(not(unix))]
-        let _ = tokio::signal::ctrl_c().await;
+        stop::told_to_stop().await;
 
         let _ = tx.send(true);
         let _ = op_task.await;
@@ -1739,7 +1743,7 @@ mod tests {
         let pass_tests = dir.join("pass.toml");
         fs::write(
             &pass_tests,
-            "[[tests]]\nname = \"pii_ok\"\n[tests.input]\nservice = \"auth\"\nseverity = \"ERROR\"\nbody = \"email=alice@example.com\"\n[tests.expect]\ndropped = false\nbody_not_contains = [\"alice@example.com\"]\npii_redactions_min = 1\n",
+            "[[tests]]\nname = \"mask_ok\"\n[tests.input]\nservice = \"auth\"\nseverity = \"ERROR\"\nbody = \"a secret of alice@example.com\"\n[tests.expect]\ndropped = false\nbody_contains = [\"a [REDACTED] of alice@example.com\"]\n",
         )
         .unwrap();
         let mut out = Vec::new();

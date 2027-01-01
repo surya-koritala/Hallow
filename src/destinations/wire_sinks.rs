@@ -232,9 +232,7 @@ pub(super) async fn connect_wire_tcp(
     if cfg.tls_enabled {
         let tls_cfg = crate::tls::build_client_config(&cfg.tls)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-        let host = addr.split(':').next().unwrap_or("localhost").to_owned();
-        let sni = rustls_pki_types::ServerName::try_from(host)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        let sni = crate::tls::server_name(addr)?;
         let conn = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg))
             .connect(sni, tcp)
             .await?;

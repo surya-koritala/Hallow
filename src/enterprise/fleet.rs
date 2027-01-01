@@ -13,7 +13,7 @@ use crate::control::change::{
 };
 use crate::control::channel::CONNECT_PATH;
 use crate::control::preview::{LIVE_LOGS, PreviewEngine, parse_preview_request_json};
-use crate::control::secrets::{SecretsConfig, fill_in};
+use crate::control::secrets::{SecretsConfig, fill_in, save_private};
 use crate::control::worker::{
     ArchivePlace, HeartbeatReply, VolumeCut, WorkerHeartbeat, compute_bundle_sha256,
     sign_bundle_hmac,
@@ -1963,10 +1963,7 @@ fn persist_bundle_file(dir: &Path, group: &str, bundle: &BundleVersion) -> Resul
     let gdir = dir.join("groups").join(group);
     fs::create_dir_all(&gdir).map_err(|e| format!("failed creating group dir: {e}"))?;
     let path = gdir.join(format!("v{}.toml", bundle.version));
-    let tmp = gdir.join(format!("v{}.toml.tmp", bundle.version));
-    fs::write(&tmp, &bundle.config_toml).map_err(|e| format!("failed writing bundle: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("failed committing bundle: {e}"))?;
-    Ok(())
+    save_private(&path, bundle.config_toml.as_bytes())
 }
 
 fn serialize_group_meta_json(grp: &WorkerGroupState) -> String {
@@ -2025,12 +2022,10 @@ fn parse_group_meta_json(raw: &[u8]) -> Option<WorkerGroupState> {
 fn persist_group_meta(dir: &Path, grp: &WorkerGroupState) -> Result<(), String> {
     let gdir = dir.join("groups").join(&grp.name);
     fs::create_dir_all(&gdir).map_err(|e| format!("failed creating group dir: {e}"))?;
-    let json = serialize_group_meta_json(grp);
-    let path = gdir.join("meta.json");
-    let tmp = gdir.join("meta.json.tmp");
-    fs::write(&tmp, json).map_err(|e| format!("failed writing group meta: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("failed committing group meta: {e}"))?;
-    Ok(())
+    save_private(
+        &gdir.join("meta.json"),
+        serialize_group_meta_json(grp).as_bytes(),
+    )
 }
 
 fn load_groups_from_disk(
@@ -2413,7 +2408,7 @@ pub async fn run_leader_until_signal<W: std::io::Write>(
         }
     }
     #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
+    crate::stop::told_to_stop().await;
 
     leader.shutdown().await;
     Ok(())
@@ -4914,6 +4909,10 @@ mod tests {
         .await;
         assert_eq!(bad_res.0, StatusCode::BAD_REQUEST);
         assert!(!probe_connection("kafka", "").await.reachable);
+        // An address cannot add lines to the request.
+        for bad in ["http://a/x HTTP/1.1\r\nHost: b", "http://a/x y", "a\t:80"] {
+            assert!(parse_probe_target("webhook", bad).is_err(), "{bad:?}");
+        }
         assert!(!probe_connection("clickhouse", "http://").await.reachable);
         assert!(
             !probe_connection("clickhouse", "http://127.0.0.1:1")

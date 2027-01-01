@@ -148,88 +148,17 @@ pub fn parse_replay_request(raw: &str) -> Result<ReplayRequest, String> {
     }
 }
 
+/// The names of the settings count, so that one that Hallow does not know is not left out in silence.
+/// The kind of the target can have a short name.
 fn parse_replay_request_json(raw: &str) -> Result<ReplayRequest, String> {
-    let mut req = ReplayRequest::default();
-    if !mini_json::for_each_object_field(raw.as_bytes(), |k, v| match k {
-        "source" => req.source = mini_json::value_as_string(v),
-        "region" => req.region = mini_json::value_as_string(v),
-        "endpoint" => req.endpoint = mini_json::value_as_string(v),
-        "allow_http" => req.allow_http = v == b"true",
-        "signal" => req.signal = mini_json::value_as_string(v),
-        "from_ns" => req.from_ns = std::str::from_utf8(v).ok().and_then(|s| s.parse().ok()),
-        "to_ns" => req.to_ns = std::str::from_utf8(v).ok().and_then(|s| s.parse().ok()),
-        "service" => req.service = mini_json::value_as_string(v),
-        "trace_id_hex" => req.trace_id_hex = mini_json::value_as_string(v),
-        "min_severity" => {
-            req.min_severity = std::str::from_utf8(v)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-        }
-        "body_regex" => req.body_regex = mini_json::value_as_string(v),
-        "max_events_per_sec" => {
-            req.max_events_per_sec = std::str::from_utf8(v)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-        }
-        "batch_size" => {
-            req.batch_size = std::str::from_utf8(v)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(512);
-        }
-        "target" => parse_target_json(v, &mut req.target),
-        _ => {}
-    }) {
-        return Err("invalid replay JSON object".to_owned());
+    let invalid = |e: serde_json::Error| format!("invalid replay JSON: {e}");
+    let mut request: serde_json::Value = serde_json::from_str(raw).map_err(invalid)?;
+    if let Some(kind) = request.pointer_mut("/target/kind")
+        && let Some(known) = kind.as_str().and_then(parse_destination_kind)
+    {
+        *kind = known.as_str().into();
     }
-    Ok(req)
-}
-
-fn parse_target_json(raw: &[u8], target: &mut DestinationConfig) {
-    let _ = mini_json::for_each_object_field(raw, |k, v| match k {
-        "name" => target.name = mini_json::value_as_string(v),
-        "kind" => {
-            let s = mini_json::value_as_string(v);
-            if let Some(kind) = parse_destination_kind(&s) {
-                target.kind = kind;
-            }
-        }
-        "endpoint" => target.endpoint = mini_json::value_as_string(v),
-        "auth_mode" => target.auth_mode = mini_json::value_as_string(v),
-        "auth_header" => target.auth_header = mini_json::value_as_string(v),
-        "token" => target.token = mini_json::value_as_string(v),
-        "token_env" => target.token_env = mini_json::value_as_string(v),
-        "username" => target.username = mini_json::value_as_string(v),
-        "password" => target.password = mini_json::value_as_string(v),
-        "oauth_token_url" => target.oauth_token_url = mini_json::value_as_string(v),
-        "oauth_client_id" => target.oauth_client_id = mini_json::value_as_string(v),
-        "oauth_client_secret_env" => {
-            target.oauth_client_secret_env = mini_json::value_as_string(v);
-        }
-        "oauth_scope" => target.oauth_scope = mini_json::value_as_string(v),
-        "compression" => target.compression = mini_json::value_as_string(v),
-        "format" => target.format = mini_json::value_as_string(v),
-        "index" => target.index = mini_json::value_as_string(v),
-        "table" => target.table = mini_json::value_as_string(v),
-        "database" => target.database = mini_json::value_as_string(v),
-        "topic" => target.topic = mini_json::value_as_string(v),
-        "syslog_protocol" => target.syslog_protocol = mini_json::value_as_string(v),
-        "max_retries" => {
-            target.max_retries = std::str::from_utf8(v)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(3);
-        }
-        "timeout_ms" => {
-            target.timeout_ms = std::str::from_utf8(v)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(5_000);
-        }
-        _ => {}
-    });
+    serde_json::from_value(request).map_err(invalid)
 }
 
 /// Resolve a snake-case CLI/JSON destination kind identifier into [`DestinationKind`].
@@ -515,9 +444,12 @@ async fn list_candidate_objects(
         };
         for sub in listed.common_prefixes {
             let sub_str = sub.as_ref();
-            // Prune opposite signal directory (`traces/` when replaying `logs`, etc.)
+            // Prune opposite signal directory (`traces/` when replaying `logs`, etc.), but not the one
+            // that was asked for.
             if !other_signal_dir.is_empty()
                 && sub_str
+                    .strip_prefix(prefix)
+                    .unwrap_or(sub_str)
                     .split('/')
                     .any(|seg| seg.eq_ignore_ascii_case(other_signal_dir))
             {
@@ -1468,6 +1400,18 @@ mod tests {
         assert_eq!(json_req.target.kind, DestinationKind::SplunkHec);
         assert_eq!(json_req.min_severity, 17);
         assert_eq!(json_req.batch_size, 64);
+        let brokers = r#"{"target":{"kind":"redpanda","brokers":["b:9093"],"tls_enabled":true,"region":"eu-west-1"}}"#;
+        let request = parse_replay_request(brokers).unwrap();
+        assert_eq!(request.target.kind, DestinationKind::Kafka);
+        assert_eq!(request.target.brokers, ["b:9093"]);
+        assert!(request.target.tls_enabled);
+        assert_eq!(request.target.region, "eu-west-1");
+        for bad in [
+            r#"{"target":{"kind":"none_such"}}"#,
+            r#"{"sorce":"file:///tmp"}"#,
+        ] {
+            assert!(parse_replay_request(bad).is_err(), "{bad}");
+        }
 
         let toml_req = parse_replay_request(
             "source = \"file:///tmp/x\"\nsignal = \"traces\"\n[target]\nkind = \"loki\"\nendpoint = \"http://127.0.0.1:3100\"\n",
