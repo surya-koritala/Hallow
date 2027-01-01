@@ -4,7 +4,7 @@ use super::gate::{Gate, MIN_TEXT};
 use super::kind::LogType;
 use crate::logs::mix64;
 use aho_corasick::AhoCorasick;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// How many types one log is tried with at most.
 const MAX_FOUND: usize = 24;
@@ -26,6 +26,9 @@ struct Text {
     /// The name of a JSON field that no other type would have.
     json_key: bool,
     quoted: bool,
+    /// The name of a program, like `haproxy[` or `postfix/`, which a log starts with. Anywhere else
+    /// it may be a folder.
+    program: bool,
     types: Vec<usize>,
 }
 
@@ -63,6 +66,11 @@ pub(super) struct Scratch {
     pub(super) found: Vec<Found>,
     /// The same for logs that have the same texts.
     pub(super) all_texts: u64,
+    /// For [`Detector::may_find`]: the round, that in which a text was last seen, and for each type
+    /// that in which it was last seen with how many texts.
+    first: u32,
+    first_texts: Vec<u32>,
+    first_types: Vec<(u32, u32)>,
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +79,8 @@ pub(super) struct Detector {
     /// For the texts with a weight that a log without JSON may have, and for all of them. `None`
     /// when it has to stay open.
     gates: [Option<Gate>; 2],
+    /// The numbers of the texts of the second gate.
+    in_gate: Vec<usize>,
     texts: Vec<Text>,
 }
 
@@ -97,6 +107,13 @@ impl Detector {
         }
         let finder = AhoCorasick::new(types_of.keys())
             .map_err(|e| format!("cannot search for the texts of all log types: {e}"))?;
+        let names: HashSet<&str> = types_of.keys().copied().collect();
+        let is_program = |text: &str| {
+            let name = text.strip_suffix(['[', '/']);
+            name.is_some_and(|name| {
+                names.contains(&*format!("{name}[")) && names.contains(&*format!("{name}/"))
+            })
+        };
         let texts: Vec<_> = types_of
             .into_iter()
             .map(|(text, types)| {
@@ -117,6 +134,7 @@ impl Detector {
                     strong: unique && is_strong_compound_literal(text),
                     json_key: unique && is_compound_json_key_literal(text),
                     quoted: text.starts_with('"'),
+                    program: is_program(text),
                     types,
                 }
             })
@@ -128,9 +146,11 @@ impl Detector {
             let texts = texts.iter().filter(is_wanted);
             Gate::new(texts.map(|text| text.itself.as_str()))
         };
+        let weighty = texts.iter().enumerate().filter(|(_, text)| text.weight > 0);
         Ok(Self {
             finder: Some(finder),
             gates: [gate(false), gate(true)],
+            in_gate: weighty.map(|(number, _)| number).collect(),
             texts,
         })
     }
@@ -143,14 +163,45 @@ impl Detector {
         self.texts.get(number).is_some_and(|text| text.unique)
     }
 
-    /// Whether a log may have text that few types have. A type is never found without.
-    pub(super) fn may_find(&self, log: &[u8]) -> bool {
+    /// Whether a log may have as much text that few types have as it takes. A type is never found
+    /// without.
+    pub(super) fn may_find(&self, log: &[u8], scratch: &mut Scratch) -> bool {
         // (some characters that are not ASCII are spaces too)
         let start = log.iter().find(|b| !matches!(b, b'\t'..=b'\r' | b' '));
         let may_be_json = start.is_some_and(|b| *b == b'{' || !b.is_ascii());
-        self.gates[usize::from(may_be_json)]
-            .as_ref()
-            .is_none_or(|gate| gate.is_open(log))
+        let Some(gate) = &self.gates[usize::from(may_be_json)] else {
+            return true;
+        };
+        if start != Some(&b'{') {
+            return gate.is_open(log);
+        }
+        // Many programs have a field like those of others, so one is seldom enough, see
+        // `Found::has_enough`.
+        if scratch.first_texts.len() != self.texts.len() || scratch.first == u32::MAX {
+            scratch.first = 0;
+            scratch.first_texts = vec![0; self.texts.len()];
+            scratch.first_types.clear();
+        }
+        scratch.first += 1;
+        let round = scratch.first;
+        gate.finds(log, |number| {
+            let number = self.in_gate[number];
+            let text = &self.texts[number];
+            if std::mem::replace(&mut scratch.first_texts[number], round) == round {
+                return false;
+            }
+            text.strong
+                || text.json_key
+                || text.types.iter().any(|&type_idx| {
+                    if scratch.first_types.len() <= type_idx {
+                        scratch.first_types.resize(type_idx + 1, (0, 0));
+                    }
+                    let (seen, hits) = &mut scratch.first_types[type_idx];
+                    *hits = if *seen == round { *hits + 1 } else { 1 };
+                    *seen = round;
+                    *hits >= 2
+                })
+        })
     }
 
     /// Puts the types that `log` may be of into `scratch.found`, the most likely first.
@@ -171,7 +222,11 @@ impl Detector {
             let number = hit.pattern().as_usize();
             let text = &self.texts[number];
             // The name of a field inside of a text in the JSON, not one of the log.
-            if text.quoted && hit.start() > 0 && log.as_bytes()[hit.start() - 1] == b'\\' {
+            let before = log.as_bytes()[..hit.start()].last();
+            if text.quoted && before == Some(&b'\\') {
+                continue;
+            }
+            if text.program && before.is_some_and(|b| !matches!(b, b' ' | b'\t' | b'>')) {
                 continue;
             }
             if std::mem::replace(&mut scratch.texts[number], round) == round {

@@ -330,12 +330,18 @@ impl Gate {
 
     /// Whether `log` has one of the texts.
     pub(super) fn is_open(&self, log: &[u8]) -> bool {
+        self.finds(log, |_| true)
+    }
+
+    /// Calls `is_enough` with the number of each text that `log` has, until it says so.
+    pub(super) fn finds(&self, log: &[u8], mut is_enough: impl FnMut(usize) -> bool) -> bool {
         #[cfg(target_arch = "x86_64")]
         if let Some(simd) = pulp::x86::V4::try_new() {
             return simd.vectorize(x86::Scan512 {
                 simd,
                 gate: self,
                 log,
+                is_enough: &mut is_enough,
             });
         }
         #[cfg(target_arch = "x86_64")]
@@ -344,9 +350,10 @@ impl Gate {
                 simd,
                 gate: self,
                 log,
+                is_enough: &mut is_enough,
             });
         }
-        self.scan(log, PlainMarks(&self.sets))
+        self.scan(log, PlainMarks(&self.sets), &mut is_enough)
     }
 
     #[inline(always)]
@@ -355,7 +362,12 @@ impl Gate {
         clippy::cast_possible_truncation,
         clippy::needless_pass_by_value
     )]
-    fn scan(&self, log: &[u8], marks: impl Marks) -> bool {
+    fn scan(
+        &self,
+        log: &[u8],
+        marks: impl Marks,
+        is_enough: &mut impl FnMut(usize) -> bool,
+    ) -> bool {
         let mut last = [0; SETS];
         let mut last_runs = 0;
         let mut places = [0_u8; BLOCK];
@@ -393,7 +405,7 @@ impl Gate {
             if count > 0
                 && places
                     .into_iter()
-                    .any(|p| self.has_text(log, from, usize::from(*p)))
+                    .any(|p| self.has_text(log, from, usize::from(*p), is_enough))
             {
                 return true;
             }
@@ -402,7 +414,13 @@ impl Gate {
     }
 
     #[inline(never)]
-    fn has_text(&self, log: &[u8], from: usize, place: usize) -> bool {
+    fn has_text(
+        &self,
+        log: &[u8],
+        from: usize,
+        place: usize,
+        is_enough: &mut impl FnMut(usize) -> bool,
+    ) -> bool {
         // (the first block has bytes before the log)
         let at = from.wrapping_add(place);
         if at >= log.len() {
@@ -416,6 +434,7 @@ impl Gate {
                 let start = at.checked_sub(part.at as usize);
                 let text = &*self.texts[part.text as usize];
                 start.is_some_and(|start| log[start..].starts_with(text))
+                    && is_enough(part.text as usize)
             }
         })
     }
@@ -471,13 +490,14 @@ mod x86 {
         }
     }
 
-    pub(super) struct Scan512<'a> {
+    pub(super) struct Scan512<'a, F> {
         pub(super) simd: V4,
         pub(super) gate: &'a Gate,
         pub(super) log: &'a [u8],
+        pub(super) is_enough: &'a mut F,
     }
 
-    impl pulp::NullaryFnOnce for Scan512<'_> {
+    impl<F: FnMut(usize) -> bool> pulp::NullaryFnOnce for Scan512<'_, F> {
         type Output = bool;
 
         #[inline(always)]
@@ -496,7 +516,7 @@ mod x86 {
                 first: all._mm512_broadcast_i32x4(pulp::cast::<[u8; 16], __m128i>(FIRST_HALVES)),
                 low: all._mm512_set1_epi8(0x0F),
             };
-            self.gate.scan(self.log, marks)
+            self.gate.scan(self.log, marks, self.is_enough)
         }
     }
 
@@ -540,13 +560,14 @@ mod x86 {
         }
     }
 
-    pub(super) struct Scan256<'a> {
+    pub(super) struct Scan256<'a, F> {
         pub(super) simd: V3,
         pub(super) gate: &'a Gate,
         pub(super) log: &'a [u8],
+        pub(super) is_enough: &'a mut F,
     }
 
-    impl pulp::NullaryFnOnce for Scan256<'_> {
+    impl<F: FnMut(usize) -> bool> pulp::NullaryFnOnce for Scan256<'_, F> {
         type Output = bool;
 
         #[inline(always)]
@@ -566,7 +587,7 @@ mod x86 {
                 first: avx2._mm256_broadcastsi128_si256(first),
                 low: avx._mm256_set1_epi8(0x0F),
             };
-            self.gate.scan(self.log, marks)
+            self.gate.scan(self.log, marks, self.is_enough)
         }
     }
 }
@@ -590,11 +611,27 @@ mod tests {
 
     fn all_ways(gate: &Gate, log: &[u8]) -> bool {
         let is_open = gate.is_open(log);
-        let plain = gate.scan(log, PlainMarks(&gate.sets));
+        let plain = gate.scan(log, PlainMarks(&gate.sets), &mut |_| true);
         assert_eq!(is_open, plain, "{}", String::from_utf8_lossy(log));
+        let mut found = std::collections::BTreeSet::new();
+        let is_enough = gate.finds(log, |number| {
+            found.insert(number);
+            false
+        });
+        assert!(!is_enough);
+        let is_in = |text: &[u8]| log.windows(text.len()).any(|part| part == text);
+        let all = gate.texts.iter().enumerate();
+        let has: Vec<usize> = all.filter(|(_, t)| is_in(t)).map(|(n, _)| n).collect();
+        assert_eq!(found.iter().copied().collect::<Vec<_>>(), has);
         #[cfg(target_arch = "x86_64")]
         if let Some(simd) = pulp::x86::V3::try_new() {
-            assert_eq!(is_open, simd.vectorize(x86::Scan256 { simd, gate, log }));
+            let scan = x86::Scan256 {
+                simd,
+                gate,
+                log,
+                is_enough: &mut |_| true,
+            };
+            assert_eq!(is_open, simd.vectorize(scan));
         }
         is_open
     }

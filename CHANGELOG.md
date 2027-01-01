@@ -38,10 +38,12 @@ All notable changes to **Hallow** are documented in this file.
 ### Performance
 - **Log types are found and read almost six times faster:** With `[log_types]` on, two cores now take 1.02 million real firewall and network logs a second (0.17 before; Vector does 0.09 with the same work). Hallow learns how the logs of a type are built, and then writes their fields straight into the output. The output is the same as before, byte for byte.
 - **The full copy is written up to 50% faster and needs 120 MB less memory:** With it on, two cores now take 0.71 million real firewall and network logs a second (0.47 before), and 0.41 million of 1 KB (0.32). Its files have the same format.
+- **JSON logs of your own programs are read more than twice as fast with `[log_types]` on:** Two cores now take 1.07 million a second of 570 bytes that are of no known type (0.50 before).
 - **After an outage, the disk queue is sent twice as fast:** When a log tool was away for a minute and 250,000 logs a second kept coming, Hallow has caught up after 28 seconds on four cores (61 before). All cores now work on what waited on disk.
 - **Compressed logs are sent up to 54% faster on Intel and AMD, and are about 20% smaller:** The Linux downloads and the Docker image now compress with ISA-L, the open source library of Intel. On two cores with gzip on, 1 KB logs go from 0.70 to 1.08 million a second, and real firewall and network logs from 1.29 to 1.70 million. Building from source uses zlib as before, unless you add `--features fast-gzip`.
 
 ### Fixed
+- **A folder is not a program:** A log with a path such as `/release/vault/123` was taken for one of HashiCorp Vault. The name of a program now only counts where a log says who wrote it.
 - **A broken date in a log no longer stops the program that reads it:** With `[log_types]` on, a date such as `Jan 01 10:00:€`, with a sign where a digit belongs, was read past its end.
 - **A stop right after the start loses nothing:** What waited for a destination that had not begun yet was dropped without a word.
 - **`trace_id=abc*` finds the traces that start with `abc`:** It found nothing before, only `trace_id=abc` did.
