@@ -286,3 +286,6 @@ switch ($Action) {
         Write-Host "Preserved config and data directories under '$(Join-Path $env:ProgramData 'Hallow')'."
     }
 }
+
+# (the last question to sc.exe was whether the service is gone, which has a code of its own)
+exit 0
