@@ -77,10 +77,10 @@ bind_addr = "0.0.0.0:9095"
 # ---------------------------------------------------------------------------------------------
 # Upgrades: "Fleet" in the console upgrades the machines of a group to the version of this leader.
 # Machines get the files from the leader and check their signature. Without a way to GitHub, put
-# the files of a release into the data folder, in releases/v0.30.0/, or say where a copy is.
+# the files of a release into the data folder, in releases/v0.31.0/, or say where a copy is.
 # ---------------------------------------------------------------------------------------------
 # [upgrades]
-# source = "https://mirror.example.com/hallow" # with the folder v0.30.0
+# source = "https://mirror.example.com/hallow" # with the folder v0.31.0
 
 # ---------------------------------------------------------------------------------------------
 # Secrets from Vault or OpenBao. Any setting can then say where its secret is, for example

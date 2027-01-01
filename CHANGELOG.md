@@ -2,7 +2,10 @@
 
 All notable changes to **Hallow** are documented in this file.
 
-## [Unreleased]
+## [0.31.0] - 2027-01-01
+> **Action required if a machine signs in to the leader with a key of the role `operator` or `editor`:** Give it a machine key before you update the leader. With another key it goes on with the settings it has, but gets no new ones. Machine keys and admin tokens work as before.
+>
+> **Action required if `[sources.http]` has a `bearer_token`, but no `splunk_hec_token` or `datadog_api_key`:** Splunk and Datadog senders need that token now as well. Until now they could send without one.
 
 ### Added (Savings)
 - **Filters that are never held back (`always_send` under `[logs]`):** List filters in the same language as `[[pipelines.routes]]`, such as `'service == "payments"'`, and matching logs are always sent on `only_new` routes even when nothing about them is new.
@@ -40,9 +43,20 @@ All notable changes to **Hallow** are documented in this file.
 - **The full copy is written up to 50% faster and needs 120 MB less memory:** With it on, two cores now take 0.71 million real firewall and network logs a second (0.47 before), and 0.41 million of 1 KB (0.32). Its files have the same format.
 - **Logs of your own programs are read up to three times as fast with `[log_types]` on:** Two cores now take 1.73 million JSON logs a second of 570 bytes that are of no known type (0.50 before), and 1.47 million `name=value` logs (0.61 before). On a processor without AVX-512 it is 0.88 million (0.39) and 0.86 million (0.39). With `[log_types]` off and email addresses hidden, two cores with AVX-512 take 3.13 million of the same JSON logs (1.85 before).
 - **After an outage, the disk queue is sent twice as fast:** When a log tool was away for a minute and 250,000 logs a second kept coming, Hallow has caught up after 28 seconds on four cores (61 before). All cores now work on what waited on disk.
+- **With a memory limit, it catches up in less than a minute instead of 13:** With 512 MB and the same test it takes 44 seconds. Hallow gave every freed piece of memory back to Linux at once there, and that took most of the time. Below 512 MB it still does, because that is safest, and the test takes 102 seconds.
 - **Compressed logs are sent up to 54% faster on Intel and AMD, and are about 20% smaller:** The Linux downloads and the Docker image now compress with ISA-L, the open source library of Intel. On two cores with gzip on, 1 KB logs go from 0.70 to 1.08 million a second, and real firewall and network logs from 1.29 to 1.70 million. Building from source uses zlib as before, unless you add `--features fast-gzip`.
 
+### Security
+- **Only machines and admins get settings with the secrets in them:** People with the roles `operator` and `editor` could fetch the settings of their groups with all tokens and passwords.
+- **A test of a connection sends a hidden token only to the address it belongs to:** With a new address, the token has to be typed in again.
+- **Metrics that are thinned out are masked too:** With `[pii]` on, metrics of a `downsample` rule went out with the email addresses and other personal data in their labels.
+- **`[sources.http]` asks for the `bearer_token` on every path,** also for Splunk and Datadog senders that have no token of their own.
+- **A very long expression no longer stops Hallow:** One with more than 1,000 operators is refused. Before, the preview in the console took any length.
+- **`k8s-secret://` only reads secrets,** and no other files of the machine.
+
 ### Fixed
+- **`sample` and `aggregate_metric` work with numbers:** With a number as `key_field`, or without that field, `sample` kept all logs or dropped all. Metrics by a field such as `status` counted all its numbers as one.
+- **Your own certificate authority can be set in the console:** It wrote a setting that Hallow does not know.
 - **A folder is not a program:** A log with a path such as `/release/vault/123` was taken for one of HashiCorp Vault. The name of a program now only counts where a log says who wrote it.
 - **A broken date in a log no longer stops the program that reads it:** With `[log_types]` on, a date such as `Jan 01 10:00:€`, with a sign where a digit belongs, was read past its end.
 - **A stop right after the start loses nothing:** What waited for a destination that had not begun yet was dropped without a word.

@@ -1012,6 +1012,14 @@ impl LiveTransformSnapshot {
         }))
     }
 
+    /// The metrics of `downsample` rules that are due, or all. They were kept as they came in, so
+    /// they are masked here.
+    fn thinned_metrics(&self, now_ms: u64, all: bool) -> impl Iterator<Item = Bytes> {
+        let due = self.metric_transforms.flush_downsample(now_ms, all);
+        due.into_iter()
+            .map(|batch| mask_otlp(&self.pii, ExportKind::Metrics, batch))
+    }
+
     fn log_types_report(&self) -> LogTypesReport {
         let types = self.pipelines.log_types();
         let mut report = types.map(LogTypeRegistry::report).unwrap_or_default();
@@ -2380,8 +2388,8 @@ fn spawn_metric_downsample_flusher(
             let epoch_ns = unix_now_ns();
             let now_ms = epoch_ns / 1_000_000;
             let now_secs = epoch_ns / 1_000_000_000;
-            let engine = Arc::clone(&transform_rx.borrow().metric_transforms);
-            for batch in engine.flush_downsample(now_ms, force) {
+            let snap = Arc::clone(&transform_rx.borrow());
+            for batch in snap.thinned_metrics(now_ms, force) {
                 let forwarded = match cardinality.process_otlp_metrics(&batch, now_secs) {
                     Ok(Cow::Borrowed(_)) => batch,
                     Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
@@ -5878,6 +5886,30 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
+
+    #[test]
+    fn metrics_that_are_thinned_out_are_masked() {
+        let cfg: HallowConfig = toml::from_str(
+            "[pii]\nenabled = true\n[metric_transforms]\nenabled = true\n\
+             [[metric_transforms.rules]]\ntype = 'downsample'\nmatch_name = '^cpu'\n\
+             aggregation = 'max'\n",
+        )
+        .unwrap();
+        let snap = LiveTransformSnapshot::build(&cfg, None).unwrap();
+        let mut metrics = crate::sources::OtlpMetricBatchEncoder::new("test", b"svc");
+        let labels: [(&[u8], &[u8]); 1] = [(b"user", b"alice@example.com")];
+        metrics.push_gauge_or_sum(b"cpu", false, 1_000_000_000, 1.0, &labels);
+        let (payload, _) = metrics.finish().unwrap();
+        let now = snap
+            .metric_transforms
+            .process_otlp_metrics(&payload, 1_000)
+            .unwrap();
+        assert!(now.is_none_or(|now| !String::from_utf8_lossy(&now).contains("alice")));
+        let later: Vec<Bytes> = snap.thinned_metrics(1_000, true).collect();
+        let later = String::from_utf8_lossy(&later.concat()).into_owned();
+        assert!(later.contains("cpu") && later.contains("user"), "{later}");
+        assert!(!later.contains("alice"), "{later}");
+    }
 
     #[test]
     fn decode_content_handles_identity_gzip_zstd_and_blocks_decompression_bombs() {

@@ -92,9 +92,10 @@ impl Action {
     pub const fn min_role(self) -> Role {
         match self {
             Self::Read | Self::Preview => Role::Viewer,
-            Self::Work | Self::Operate => Role::Operator,
+            Self::Operate => Role::Operator,
             Self::Edit => Role::Editor,
-            Self::Admin => Role::Admin,
+            // (and a machine. The settings that it gets have tokens and passwords in them)
+            Self::Work | Self::Admin => Role::Admin,
         }
     }
 }
@@ -1885,15 +1886,22 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
+        // What a machine gets has the secrets in it, so people with other roles do not.
+        assert_eq!(
+            auth.authorize(&h_editor, Action::Work, Some("prod-us"))
+                .unwrap_err()
+                .status_code(),
+            StatusCode::FORBIDDEN
+        );
+
         let mut h_admin = HeaderMap::new();
         h_admin.insert(
             AUTHORIZATION,
             HeaderValue::from_static("Bearer tok-admin-999"),
         );
-        assert!(
-            auth.authorize(&h_admin, Action::Admin, Some("any-group"))
-                .is_ok()
-        );
+        for action in [Action::Admin, Action::Work] {
+            assert!(auth.authorize(&h_admin, action, Some("any-group")).is_ok());
+        }
         assert_eq!(Role::parse("operator"), Some(Role::Operator));
         assert_eq!(Role::parse("unknown"), None);
     }

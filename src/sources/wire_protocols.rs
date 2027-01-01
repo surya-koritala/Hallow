@@ -56,7 +56,8 @@ pub fn snappy_decompress(src: &[u8], max_out: usize) -> Result<Vec<u8>, &'static
     if expected > max_out {
         return Err("snappy decompressed payload exceeds limit");
     }
-    let mut out = Vec::with_capacity(expected);
+    // (64 bytes are the most that three can stand for, whatever the header says)
+    let mut out = Vec::with_capacity(expected.min(src.len().saturating_mul(22)));
 
     while pos < src.len() {
         let tag = src[pos];
