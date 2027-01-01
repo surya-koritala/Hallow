@@ -279,7 +279,8 @@ pub struct LogShapeCache {
     recent: Vec<RecentType>,
     /// The same for logs that only look like a type.
     asked: Vec<RecentType>,
-    /// Which texts logs had that are of no type or of more than one, and how many there were.
+    /// Which texts logs of a service had that are of no type or of more than one, and how many there
+    /// were.
     no_type: HashMap<u64, (Known, u32)>,
     /// The last log was not tried with all types.
     is_skipped: bool,
@@ -1396,11 +1397,13 @@ impl LogTypeRegistry {
         if let Some(number) = self.asked_before(service, text.as_bytes(), is_json, cache) {
             return Err(Known::Asked(number));
         }
-        if let Some((known, is_skipped)) = self.without_trying(text, is_json, cache) {
-            cache.is_skipped = is_skipped;
-            return Err(known);
-        }
-        let texts = cache.scratch.all_texts;
+        let texts = match self.without_trying(service, text, is_json, cache) {
+            Ok((known, is_skipped)) => {
+                cache.is_skipped = is_skipped;
+                return Err(known);
+            }
+            Err(texts) => texts,
+        };
         if let Some((_, count)) = cache.no_type.get_mut(&texts) {
             *count = count.wrapping_add(1);
         }
@@ -1776,7 +1779,7 @@ impl LogTypeRegistry {
             return DirectEval::NotMatched;
         }
         // Most logs that get here are of no type.
-        let Some((known, is_skipped)) = self.without_trying(text, is_json, cache) else {
+        let Ok((known, is_skipped)) = self.without_trying(service, text, is_json, cache) else {
             return DirectEval::Fallback;
         };
         if !is_skipped {
@@ -1789,30 +1792,35 @@ impl LogTypeRegistry {
         DirectEval::NotMatched
     }
 
-    /// Looks for the texts of all types in a log. What is known about it at once, because no type
-    /// has enough of them, or because all types were tried in vain for many logs with the same
-    /// texts. The second part of the answer says that it is for the latter.
+    /// What is known about a log at once, because all types were tried in vain for many logs of its
+    /// service with the same texts, or because no type has enough of them. The second part of the answer says that
+    /// it is for the first reason. Otherwise the types it may be of are in `cache.scratch.found`, and
+    /// the error has the key of its texts.
     fn without_trying(
         &self,
+        service: &[u8],
         text: &str,
         is_json: bool,
         cache: &mut LogShapeCache,
-    ) -> Option<(Known, bool)> {
+    ) -> Result<(Known, bool), u64> {
+        let (service, scratch) = (hash_bytes(service), &mut cache.scratch);
+        let texts = self.detector.key_of_texts(service, text, is_json, scratch);
+        // To try all types takes long, so only one of many is tried then.
+        if let Some((known, count)) = cache.no_type.get_mut(&texts) {
+            let next = count.wrapping_add(1);
+            if next > IN_VAIN && !next.is_multiple_of(IN_VAIN) {
+                *count = next;
+                return Ok((*known, true));
+            }
+        }
         self.detector
             .find(text, is_json, &self.types, &mut cache.scratch);
         // No steps can make up for text that is missing.
         let may_be = |found: &Found| found.has_enough(is_json, self.types[found.type_idx].least);
         if !cache.scratch.found.iter().any(may_be) {
-            return Some((Known::Unknown, false));
+            return Ok((Known::Unknown, false));
         }
-        // To try all types takes long, so only one of many is tried then.
-        let (known, count) = cache.no_type.get_mut(&cache.scratch.all_texts)?;
-        let next = count.wrapping_add(1);
-        if next <= IN_VAIN || next.is_multiple_of(IN_VAIN) {
-            return None;
-        }
-        *count = next;
-        Some((*known, true))
+        Err(texts)
     }
 
     /// Commit caches and counters for an accepted [`DirectMatched`] result.

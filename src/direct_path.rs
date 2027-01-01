@@ -2919,7 +2919,7 @@ impl<'a> FastOut<'a> {
     pub(crate) fn write_json_text_marked(&mut self, body: LogText<'_>, mut part: Range<usize>) {
         self.ensure(part.len().saturating_mul(2).saturating_add(64));
         let text = &body.text[part.clone()];
-        if let Some((read, written)) = hwide::escape(text, &mut self.buf[self.pos..]) {
+        if let Some((read, written)) = hwide::escape::<false>(text, &mut self.buf[self.pos..]) {
             self.pos += written;
             part.start += read;
         }
@@ -3106,7 +3106,13 @@ impl<'a> FastOut<'a> {
 
 /// Same as [`push_json_text`] for `body.text[part]`, going from mark to mark.
 #[inline]
-fn push_json_part(out: &mut Vec<u8>, body: LogText<'_>, part: Range<usize>) {
+fn push_json_part(out: &mut Vec<u8>, body: LogText<'_>, mut part: Range<usize>) {
+    if let Some(read) = hwide::escape_to(&body.text[part.clone()], out) {
+        part.start += read;
+        if part.is_empty() {
+            return;
+        }
+    }
     let Some((marks, at)) = body.marks else {
         push_json_text(out, &body.text[part]);
         return;
@@ -7027,8 +7033,21 @@ fn copy_body_fast(
     let check_email = !matches!(email, FastEmail::Off);
     let (mut s, mut d, mut cursor, mut hits) = (0, 0, 0, 0);
     loop {
-        let n = copy_plain_json(&src[s..], &mut dst[d..], check_email);
-        (s, d) = (s + n, d + n);
+        let (from, to) = (&src[s..], &mut dst[d..]);
+        let copied = if check_email {
+            hwide::escape::<true>(from, to)
+        } else {
+            hwide::escape::<false>(from, to)
+        };
+        let (read, written) = copied.unwrap_or_default();
+        (s, d) = (s + read, d + written);
+        // (at the end of `dst`, or on another processor)
+        let is_plain =
+            |b: &u8| (0x20..0x80).contains(b) && !matches!(b, b'"' | b'\\' | b'@' | b'%');
+        if src.get(s).is_some_and(is_plain) {
+            let n = copy_plain_json(&src[s..], &mut dst[d..], check_email);
+            (s, d) = (s + n, d + n);
+        }
         if s == src.len() {
             return if at_end {
                 FastStep::Incomplete

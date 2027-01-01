@@ -5,6 +5,7 @@ use super::kind::LogType;
 use crate::logs::mix64;
 use aho_corasick::AhoCorasick;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 /// How many types one log is tried with at most.
 const MAX_FOUND: usize = 24;
@@ -64,13 +65,34 @@ pub(super) struct Scratch {
     /// The round in which a type was last seen, and its place in `found`.
     types: Vec<(u32, usize)>,
     pub(super) found: Vec<Found>,
-    /// The same for logs that have the same texts.
-    pub(super) all_texts: u64,
     /// For [`Detector::may_find`]: the round, that in which a text was last seen, and for each type
     /// that in which it was last seen with how many texts.
     first: u32,
     first_texts: Vec<u32>,
     first_types: Vec<(u32, u32)>,
+    places: Room,
+}
+
+#[derive(Debug)]
+struct Room(Box<hwide::Places>);
+
+impl Default for Room {
+    fn default() -> Self {
+        Self(Box::new([0; _]))
+    }
+}
+
+impl Scratch {
+    /// Starts to look for some of so many texts.
+    fn start(&mut self, texts: usize) -> u32 {
+        if self.first_texts.len() != texts || self.first == u32::MAX {
+            self.first = 0;
+            self.first_texts = vec![0; texts];
+            self.first_types.clear();
+        }
+        self.first += 1;
+        self.first
+    }
 }
 
 #[derive(Debug, Default)]
@@ -78,9 +100,9 @@ pub(super) struct Detector {
     finder: Option<AhoCorasick>,
     /// For the texts with a weight that a log without JSON may have, and for all of them. `None`
     /// when it has to stay open.
-    gates: [Option<Gate>; 2],
-    /// The numbers of the texts of the second gate.
-    in_gate: Vec<usize>,
+    gates: [Option<Arc<Gate>>; 2],
+    /// The numbers of the texts of each gate.
+    in_gate: [Vec<usize>; 2],
     texts: Vec<Text>,
 }
 
@@ -139,18 +161,20 @@ impl Detector {
                 }
             })
             .collect();
-        let gate = |with_json: bool| {
-            let is_wanted = |text: &&Text| {
+        let in_gate = [false, true].map(|with_json| {
+            let is_wanted = |text: &Text| {
                 text.weight > 0 && (with_json || !text.types.iter().all(|kind| is_json(*kind)))
             };
-            let texts = texts.iter().filter(is_wanted);
-            Gate::new(texts.map(|text| text.itself.as_str()))
+            let wanted = texts.iter().enumerate().filter(|(_, text)| is_wanted(text));
+            wanted.map(|(number, _)| number).collect::<Vec<_>>()
+        });
+        let gate = |numbers: &Vec<usize>| {
+            Gate::new(numbers.iter().map(|number| texts[*number].itself.as_str()))
         };
-        let weighty = texts.iter().enumerate().filter(|(_, text)| text.weight > 0);
         Ok(Self {
             finder: Some(finder),
-            gates: [gate(false), gate(true)],
-            in_gate: weighty.map(|(number, _)| number).collect(),
+            gates: in_gate.each_ref().map(gate),
+            in_gate,
             texts,
         })
     }
@@ -173,30 +197,30 @@ impl Detector {
             return true;
         };
         if start != Some(&b'{') {
-            return gate.is_open(log);
+            return gate.finds(log, &mut scratch.places.0, |_| true);
         }
         // Many programs have a field like those of others, so one is seldom enough, see
         // `Found::has_enough`.
-        if scratch.first_texts.len() != self.texts.len() || scratch.first == u32::MAX {
-            scratch.first = 0;
-            scratch.first_texts = vec![0; self.texts.len()];
-            scratch.first_types.clear();
-        }
-        scratch.first += 1;
-        let round = scratch.first;
-        gate.finds(log, |number| {
-            let number = self.in_gate[number];
+        let round = scratch.start(self.texts.len());
+        let Scratch {
+            first_texts,
+            first_types,
+            places,
+            ..
+        } = scratch;
+        gate.finds(log, &mut places.0, |number| {
+            let number = self.in_gate[1][number];
             let text = &self.texts[number];
-            if std::mem::replace(&mut scratch.first_texts[number], round) == round {
+            if std::mem::replace(&mut first_texts[number], round) == round {
                 return false;
             }
             text.strong
                 || text.json_key
                 || text.types.iter().any(|&type_idx| {
-                    if scratch.first_types.len() <= type_idx {
-                        scratch.first_types.resize(type_idx + 1, (0, 0));
+                    if first_types.len() <= type_idx {
+                        first_types.resize(type_idx + 1, (0, 0));
                     }
-                    let (seen, hits) = &mut scratch.first_types[type_idx];
+                    let (seen, hits) = &mut first_types[type_idx];
                     *hits = if *seen == round { *hits + 1 } else { 1 };
                     *seen = round;
                     *hits >= 2
@@ -204,10 +228,33 @@ impl Detector {
         })
     }
 
+    /// The same number for logs that have the same texts of those that few types have, and the same
+    /// `start`.
+    pub(super) fn key_of_texts(
+        &self,
+        start: u64,
+        log: &str,
+        is_json: bool,
+        scratch: &mut Scratch,
+    ) -> u64 {
+        let mut all = start ^ u64::from(is_json);
+        if let Some(gate) = &self.gates[usize::from(is_json)] {
+            let round = scratch.start(self.texts.len());
+            let (first_texts, places) = (&mut scratch.first_texts, &mut scratch.places.0);
+            gate.finds(log.as_bytes(), places, |number| {
+                let number = self.in_gate[usize::from(is_json)][number];
+                if std::mem::replace(&mut first_texts[number], round) != round {
+                    all = all.wrapping_add(mix64(number as u64 + 1));
+                }
+                false
+            });
+        }
+        all
+    }
+
     /// Puts the types that `log` may be of into `scratch.found`, the most likely first.
     pub(super) fn find(&self, log: &str, is_json: bool, types: &[LogType], scratch: &mut Scratch) {
         scratch.found.clear();
-        scratch.all_texts = u64::from(is_json);
         let Some(finder) = &self.finder else {
             return;
         };
@@ -232,7 +279,6 @@ impl Detector {
             if std::mem::replace(&mut scratch.texts[number], round) == round {
                 continue;
             }
-            scratch.all_texts = scratch.all_texts.wrapping_add(mix64(number as u64 + 1));
             for &type_idx in &text.types {
                 if !is_json && types[type_idx].json_hint {
                     continue;
