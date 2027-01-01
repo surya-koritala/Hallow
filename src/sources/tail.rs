@@ -2134,7 +2134,7 @@ mod tests {
             let paths = expand_watch_paths(&[format!("{}/{pattern}", root.display())]);
             let names = paths.iter().map(|path| path.strip_prefix(&root).unwrap());
             names
-                .map(|name| name.display().to_string())
+                .map(|name| name.display().to_string().replace('\\', "/"))
                 .collect::<Vec<_>>()
         };
         assert_eq!(found("a/*/*.log"), ["a/1/x.log", "a/2/y.log"]);
