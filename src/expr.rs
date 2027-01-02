@@ -1987,9 +1987,11 @@ fn eval_net_url_ua_fn(func: NetFn, args: &[Ast], tape: &EventTape, event_idx: us
             Err(_) => ExprValue::Null,
         },
         NetFn::IsPrivateIp => ExprValue::Bool(is_private_ip_str(&s)),
-        NetFn::IsLoopbackIp => {
-            ExprValue::Bool(s.trim().parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
-        }
+        NetFn::IsLoopbackIp => ExprValue::Bool(
+            s.trim()
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical().is_loopback()),
+        ),
         NetFn::IsIpv4 => ExprValue::Bool(s.trim().parse::<Ipv4Addr>().is_ok()),
         NetFn::IsIpv6 => ExprValue::Bool(s.trim().parse::<Ipv6Addr>().is_ok()),
         NetFn::CidrMatch => {
@@ -2626,25 +2628,17 @@ fn match_cidr(ip_str: &str, cidr_str: &str) -> bool {
     let Ok(prefix) = prefix_str.parse::<u32>() else {
         return false;
     };
-    match (ip, net) {
-        (IpAddr::V4(ip4), IpAddr::V4(net4)) if prefix <= 32 => {
-            if prefix == 0 {
-                true
-            } else {
-                let mask = u32::MAX << (32 - prefix);
-                (u32::from(ip4) & mask) == (u32::from(net4) & mask)
-            }
-        }
-        (IpAddr::V6(ip6), IpAddr::V6(net6)) if prefix <= 128 => {
-            if prefix == 0 {
-                true
-            } else {
-                let mask = u128::MAX << (128 - prefix);
-                (u128::from(ip6) & mask) == (u128::from(net6) & mask)
-            }
-        }
-        _ => false,
+    // (all as IPv6, because `::ffff:192.0.2.9` is the address 192.0.2.9)
+    let bits = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => u128::from(ip.to_ipv6_mapped()),
+        IpAddr::V6(ip) => u128::from(ip),
+    };
+    let (start, most) = if net.is_ipv4() { (96, 32) } else { (0, 128) };
+    if prefix > most || (ip.is_ipv4() && start + prefix < 96) {
+        return false;
     }
+    let mask = u128::MAX.checked_shl(128 - start - prefix).unwrap_or(0);
+    bits(ip) & mask == bits(net) & mask
 }
 
 fn is_bot_ua(ua: &str) -> bool {
@@ -4665,6 +4659,17 @@ mod tests {
             eval_src("is_loopback_ip('::1')", &tape)?,
             ExprValue::Bool(true)
         );
+        for (src, wanted) in [
+            ("is_loopback_ip('::ffff:127.0.0.1')", true),
+            ("cidr_match('192.0.2.9', '::ffff:192.0.2.0/120')", true),
+            ("cidr_match('::ffff:192.0.2.9', '192.0.2.0/24')", true),
+            ("cidr_match('192.0.3.9', '::ffff:192.0.2.0/120')", false),
+            ("cidr_match('192.0.2.9', '::/0')", false),
+            ("cidr_match('2001:db8::1', '0.0.0.0/0')", false),
+            ("cidr_match('192.0.2.9', '192.0.2.0/33')", false),
+        ] {
+            assert_eq!(eval_src(src, &tape)?, ExprValue::Bool(wanted), "{src}");
+        }
         assert_eq!(
             eval_src("is_loopback_ip('8.8.8.8')", &tape)?,
             ExprValue::Bool(false)

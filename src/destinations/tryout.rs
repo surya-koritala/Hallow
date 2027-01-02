@@ -189,6 +189,11 @@ async fn send_test(cfg: &DestinationConfig) -> Result<&'static str, String> {
         .map_err(|e| e.to_string())?;
     let payload = test_payload(signal)?;
     if cfg.kind == DestinationKind::Pagerduty {
+        // (what is packed cannot be changed)
+        let cfg = &DestinationConfig {
+            compression: "none".to_owned(),
+            ..cfg.clone()
+        };
         let batch = encode_http_destination_batch(cfg, signal, &payload)
             .map(|batch| without_a_call(&batch))
             .ok_or("there was nothing to send")?;
@@ -361,6 +366,7 @@ mod tests {
 
         // Nobody gets a call
         cfg.kind = DestinationKind::Pagerduty;
+        cfg.compression = "gzip".to_owned();
         assert!(try_out(&cfg, &secrets).await.is_ok());
         let request = seen.recv().await.unwrap();
         assert!(

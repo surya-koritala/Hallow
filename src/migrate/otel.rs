@@ -7,8 +7,8 @@ use super::vrl::{Condition, Names};
 use super::{
     MigratedConfig, MigratedDest, MigratedFluent, MigratedHttp, MigratedKafka, MigratedPromScrape,
     MigratedStatsd, MigratedStep, MigratedSyslog, ensure_http_scheme, files_rule,
-    is_valid_human_duration, normalize_compression, parse_named_groups, toml_quote, toml_str_array,
-    unquote_single_js_literal,
+    is_valid_human_duration, keep_share, normalize_compression, parse_named_groups, toml_quote,
+    toml_str_array, unquote_single_js_literal,
 };
 use crate::config::HumanDuration;
 use crate::pipeline::text_regex;
@@ -641,15 +641,9 @@ fn processor(
             let percent = percent.and_then(|text| text.parse::<f64>().ok()).unwrap_or(100.0);
             if signal == "traces" {
                 ir.probabilistic_rate = Some(format!("{:.4}", (percent / 100.0).clamp(0.0, 1.0)));
-            } else if percent <= 0.0 {
-                steps.push(MigratedStep::DropEvent);
             } else if percent < 100.0 {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let rate = (100.0 / percent).round() as u32;
-                steps.push(MigratedStep::Sample {
-                    rate,
-                    key_field: String::new(),
-                });
+                let of = format!("OTel processor '{id}'");
+                steps.push(keep_share(percent / 100.0, String::new(), &of, ir));
             }
             let _ = (opts.get("hash_seed"), opts.get("mode"));
         }

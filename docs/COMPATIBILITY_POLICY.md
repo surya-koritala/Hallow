@@ -47,7 +47,7 @@ Hallow follows Semantic Versioning (`MAJOR.MINOR.PATCH`) with heightened stabili
 
 ## 5. Cold Zstd Parquet Schema Compatibility
 
-Cold archives written by `[cold_tap]` represent long-term compliance and replay records queried by DuckDB, AWS Athena, ClickHouse, Snowflake, and `hallow replay`.
+Cold archives written by `[cold_tap]` represent long-term compliance and replay records queried by DuckDB, AWS Athena, ClickHouse, Snowflake, and `hallow replay`. Spark reads them with `spark.sql.legacy.parquet.nanosAsLong=true`, because the times have nanoseconds.
 
 - **Canonical Logs Parquet columns** (immutable names and Arrow types):
   - `time_unix_nano` (`Timestamp(Nanosecond, UTC)`, non-null)

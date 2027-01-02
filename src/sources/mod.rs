@@ -910,6 +910,11 @@ pub trait SourceSink: Send + Sync + 'static {
     fn send_logs(&self, otlp_payload: Bytes) -> bool;
     /// Enqueue a pre-encoded OTLP `ExportMetricsServiceRequest` wire batch (`false` on backpressure).
     fn send_metrics(&self, otlp_payload: Bytes) -> bool;
+    /// The same from a source that cannot send it again, so everybody with room for it gets it.
+    /// `false` when nobody has.
+    fn send_metrics_once(&self, otlp_payload: Bytes) -> bool {
+        self.send_metrics(otlp_payload)
+    }
 }
 
 /// Lock-free Prometheus counters shared across all non-OTLP telemetry sources.
@@ -1083,7 +1088,7 @@ pub(crate) async fn send_metrics_blocking_until_shutdown(
 ) -> bool {
     let added = u64::try_from(count).unwrap_or(u64::MAX);
     let sent = stop.retry(|| sink.send_metrics(payload.clone())).await;
-    if sent {
+    if sent || sink.send_metrics_once(payload) {
         counter.fetch_add(added, Ordering::Relaxed);
     } else {
         metrics.record_backpressure_drop(source, added, "shutdown_timeout");

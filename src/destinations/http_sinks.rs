@@ -737,7 +737,9 @@ pub fn encode_http_destination_batch_from_items(
             if logs.is_empty() {
                 return None;
             }
-            let raw = encode_cloud_or_alert_json(cfg.kind, &logs, &cfg.index);
+            let key = resolve_secret(&cfg.token_env, &cfg.token).filter(|_| token_is_in_body(cfg));
+            let key = key.as_deref().unwrap_or(&cfg.index);
+            let raw = encode_cloud_or_alert_json(cfg.kind, &logs, key);
             let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
             Some(EncodedHttpBatch {
@@ -3095,12 +3097,23 @@ fn own_key_header(cfg: &DestinationConfig) -> Option<(HeaderName, &'static str)>
     }
 }
 
+/// The console and the other destinations call the key of `PagerDuty` a token. Who has the key in
+/// `index`, or an `auth_mode` such as `bearer`, has a token for a proxy.
+fn token_is_in_body(cfg: &DestinationConfig) -> bool {
+    let has_index = !matches!(cfg.index.trim(), "" | "hallow-logs");
+    let mode = cfg.auth_mode.trim().to_ascii_lowercase();
+    cfg.kind == DestinationKind::Pagerduty
+        && !has_index
+        && matches!(mode.as_str(), "" | "auto" | "none" | "api_key")
+}
+
 fn apply_dest_auth(
     mut rb: http::request::Builder,
     cfg: &DestinationConfig,
     token: Option<&str>,
     password: Option<&str>,
 ) -> http::request::Builder {
+    let token = token.filter(|_| !token_is_in_body(cfg));
     let trimmed = cfg.auth_mode.trim();
     let owned_mode;
     let mode = if trimmed.eq_ignore_ascii_case("auto") || trimmed.is_empty() {
@@ -3243,6 +3256,43 @@ mod tests {
         assert!(text.ends_with("\nand 40 more"));
         let one = encode(DestinationKind::Slack, &logs[..1]);
         assert!(!one["text"].as_str().unwrap().contains('\n'));
+
+        // The key may be a token, as the console saves it.
+        let usual = DestinationConfig::default().index;
+        for (index, auth_mode, token, wanted, header) in [
+            ("in-index", "auto", "", "in-index", None),
+            (&*usual, "auto", "in-token", "in-token", None),
+            (&*usual, "api_key", "in-token", "in-token", None),
+            ("in-index", "api_key", "proxy", "in-index", None),
+            (
+                "in-index",
+                "bearer",
+                "proxy",
+                "in-index",
+                Some("Bearer proxy"),
+            ),
+            (&*usual, "bearer", "proxy", &*usual, Some("Bearer proxy")),
+        ] {
+            let cfg = DestinationConfig {
+                kind: DestinationKind::Pagerduty,
+                index: index.to_owned(),
+                token: token.to_owned(),
+                auth_mode: auth_mode.to_owned(),
+                compression: "none".to_owned(),
+                ..DestinationConfig::default()
+            };
+            let batch =
+                encode_http_destination_batch(&cfg, DestSignal::Logs, &three_logs()).unwrap();
+            let sent: serde_json::Value = serde_json::from_slice(&batch.body).unwrap();
+            assert_eq!(sent["routing_key"], wanted);
+            let req = apply_dest_auth(Request::builder(), &cfg, Some(token), None);
+            let req = req.body(()).unwrap();
+            let has = req
+                .headers()
+                .get(AUTHORIZATION)
+                .map(http::HeaderValue::as_bytes);
+            assert_eq!(has, header.map(str::as_bytes));
+        }
 
         let pager = encode(DestinationKind::Pagerduty, &logs);
         let payload = &pager["payload"];

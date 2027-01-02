@@ -130,23 +130,61 @@ pub(crate) struct RuledLogs {
 /// again gets what is new since then and nothing twice.
 #[derive(Debug, Default)]
 pub struct StoredSender {
-    /// What was sent of the files for each subject.
-    sent: tokio::sync::Mutex<BTreeMap<String, BTreeMap<ObjPath, Sent>>>,
+    subjects: tokio::sync::Mutex<BTreeMap<String, Subject>>,
+}
+
+/// What was sent for requests that want the same logs.
+#[derive(Debug, Default)]
+struct Subject {
+    /// The longest time that somebody asked for. Files of it are remembered.
+    longest_ns: u64,
+    sent: BTreeMap<ObjPath, Sent>,
 }
 
 /// What was sent of a file.
 #[derive(Debug, Clone, Copy)]
-enum Sent {
-    All,
-    /// So many of the logs since this time.
-    First {
-        logs: usize,
-        from_ns: u64,
-    },
+struct Sent {
+    /// All logs since this time.
+    all_from_ns: u64,
+    /// The older ones, where an earlier time had to stop.
+    part: Option<Part>,
+}
+
+/// Some of the logs of a file, from one time to another.
+#[derive(Debug, Clone, Copy)]
+struct Part {
+    from_ns: u64,
+    before_ns: u64,
+    /// How many of them are done.
+    done: usize,
+}
+
+impl Sent {
+    const NOTHING: Self = Self {
+        all_from_ns: u64::MAX,
+        part: None,
+    };
+
+    /// What to send next to somebody who wants the logs since `from_ns`.
+    fn next(self, from_ns: u64) -> Option<Part> {
+        let older = (from_ns < self.all_from_ns).then_some(Part {
+            from_ns,
+            before_ns: self.all_from_ns,
+            done: 0,
+        });
+        self.part.or(older)
+    }
+
+    /// Whether everything in `other` is in this too.
+    fn has(self, other: Self) -> bool {
+        let others = other.part.map_or(other.all_from_ns, |part| part.from_ns);
+        self.part.is_none() && self.all_from_ns <= others
+    }
 }
 
 impl StoredSender {
     const MAX_SUBJECTS: usize = 256;
+    const MAX_FILES: usize = 100_000;
 
     /// Send what `ask` wants from the archive `tap`, after `rules` made of it what they make of new
     /// logs. Logs with the severity or filter in `logs` were never held back.
@@ -168,23 +206,26 @@ impl StoredSender {
         let now_ns = crate::sources::unix_now_ns();
         let last_ns = u64::try_from(ask.last.as_nanos()).unwrap_or(u64::MAX);
         let from_ns = now_ns.saturating_sub(last_ns);
-        let since = |from_ns: u64| {
+        let wanted = |from_ns: u64, before_ns: u64| {
+            let has_end = before_ns != u64::MAX;
             CompiledFilter::from_req(&ReplayRequest {
                 from_ns: Some(from_ns),
+                to_ns: has_end.then(|| before_ns.saturating_sub(1).max(from_ns)),
                 service: ask.service.clone(),
                 min_severity: ask.min_severity,
                 body_regex: ask.text.clone(),
                 ..ReplayRequest::default()
             })
         };
-        let filter = since(from_ns)?;
+        let filter = wanted(from_ns, u64::MAX)?;
         let (store, prefix) = build_object_store(tap).map_err(|e| e.to_string())?;
 
-        let mut subjects = self.sent.lock().await;
+        let mut subjects = self.subjects.lock().await;
         if subjects.len() >= Self::MAX_SUBJECTS {
             subjects.clear();
         }
-        let sent = subjects.entry(ask.subject()).or_default();
+        let Subject { longest_ns, sent } = subjects.entry(ask.subject()).or_default();
+        *longest_ns = last_ns.max(*longest_ns);
         let mut scan = ReplayReport::default();
         let mut files = list_candidate_objects(&store, &prefix, &filter, &mut scan).await;
         files.retain(|file| {
@@ -192,7 +233,8 @@ impl StoredSender {
             is_recent && file.filename().is_some_and(|name| tap.wrote(name))
         });
         files.sort_by_cached_key(|file| Reverse((written_ns(file.as_ref()), file.clone())));
-        sent.retain(|file, _| files.contains(file));
+        let first_ns = now_ns.saturating_sub(*longest_ns);
+        forget(sent, first_ns, from_ns, Self::MAX_FILES);
 
         let mut sending = Sending {
             router,
@@ -204,15 +246,12 @@ impl StoredSender {
             at: 0,
             report: StoredReport::default(),
         };
-        for file in files {
-            let before = sent.get(&file).copied();
-            // Where an earlier time had to stop, counted in the logs that it wanted.
-            let (done, from_ns) = match before {
-                _ if ask.all => (0, from_ns),
-                Some(Sent::All) => continue,
-                Some(Sent::First { logs, from_ns }) => (logs, from_ns),
-                None => (0, from_ns),
-            };
+        'files: for file in files {
+            let known = sent.get(&file).copied();
+            let mut now = known.filter(|_| !ask.all).unwrap_or(Sent::NOTHING);
+            if now.next(from_ns).is_none() {
+                continue;
+            }
             if sending.report.sent >= ask.limit {
                 sending.report.limit_reached = true;
                 break;
@@ -222,30 +261,51 @@ impl StoredSender {
                 continue;
             };
             sending.arrived = Arrived::read(&raw);
-            let batches = extract_parquet_log_batches(raw, &since(from_ns)?, BATCH, &mut scan);
-            sending.done = done;
-            sending.at = 0;
-            let mut is_all = true;
-            'file: for (logs, _) in batches {
-                for made in rules(&logs) {
-                    if !sending.send(&made).await {
-                        is_all = false;
-                        break 'file;
+            // What an earlier time left, and then what is older than it wanted.
+            while let Some(part) = now.next(from_ns) {
+                let filter = wanted(part.from_ns, part.before_ns)?;
+                let batches = extract_parquet_log_batches(raw.clone(), &filter, BATCH, &mut scan);
+                (sending.done, sending.at) = (part.done, 0);
+                let mut is_all = true;
+                'part: for (logs, _) in batches {
+                    for made in rules(&logs) {
+                        if !sending.send(&made).await {
+                            is_all = false;
+                            break 'part;
+                        }
                     }
                 }
+                if is_all {
+                    (now.all_from_ns, now.part) = (part.from_ns, None);
+                } else {
+                    // (the next time goes on where this one had to stop)
+                    let done = sending.done;
+                    now.part = Some(Part { done, ..part });
+                }
+                if !ask.all || known.is_none_or(|known| now.has(known)) {
+                    sent.insert(file.clone(), now);
+                }
+                if !is_all {
+                    break 'files;
+                }
             }
-            if is_all {
-                sent.insert(file, Sent::All);
-                continue;
-            }
-            // (the next time goes on where this one had to stop)
-            let logs = sending.done;
-            let now = Sent::First { logs, from_ns };
-            sent.insert(file, before.filter(|_| ask.all).unwrap_or(now));
-            break;
         }
         sending.report.unreadable = scan.failures;
         Ok(sending.report)
+    }
+}
+
+/// Forget the files from before `first_ns`, and the oldest when there are more than `most`. Those
+/// since `from_ns` stay, because they are looked at now.
+fn forget(sent: &mut BTreeMap<ObjPath, Sent>, first_ns: u64, from_ns: u64, most: usize) {
+    let written = |file: &ObjPath| written_ns(file.as_ref()).unwrap_or(0);
+    sent.retain(|file, _| written(file) >= first_ns);
+    let too_many = sent.len().saturating_sub(most);
+    if too_many > 0 && most > 0 {
+        let mut times: Vec<u64> = sent.keys().map(written).collect();
+        let (_, first, _) = times.select_nth_unstable(too_many);
+        let first = from_ns.min(*first);
+        sent.retain(|file, _| written(file) >= first);
     }
 }
 
@@ -325,5 +385,27 @@ impl Sending<'_> {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_sent_is_remembered_for_as_long_as_somebody_asks_for_but_not_without_end() {
+        let file = |ms: u64| ObjPath::from(format!("logs/hour={}/logs-{ms}-1.parquet", ms % 3));
+        let all = || (1..=9).map(|ms| (file(ms), Sent::NOTHING)).collect();
+        let left = |first_ms: u64, from_ms: u64, most| {
+            let mut sent: BTreeMap<ObjPath, Sent> = all();
+            forget(&mut sent, first_ms * 1_000_000, from_ms * 1_000_000, most);
+            let left = (1..=9).filter(|ms| sent.contains_key(&file(*ms)));
+            left.collect::<Vec<u64>>()
+        };
+        assert_eq!(left(0, 9, 9).len(), 9);
+        assert_eq!(left(7, 9, 9), [7, 8, 9]);
+        assert_eq!(left(0, 9, 2), [8, 9]);
+        // Those that are asked for now would be sent again.
+        assert_eq!(left(0, 6, 2), [6, 7, 8, 9]);
     }
 }

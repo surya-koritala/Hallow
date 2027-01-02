@@ -316,6 +316,10 @@ impl TraceIngestRouter {
     }
 
     fn try_send(&self, payload: Bytes) -> bool {
+        self.take(payload, Comes::Again)
+    }
+
+    fn take(&self, payload: Bytes, comes: Comes) -> bool {
         // (nothing is masked in vain while there is no room, because senders try again)
         let has_room = self.shards.is_empty()
             || (self.byte_budget.available_permits() >= self.cost(&payload)
@@ -326,10 +330,10 @@ impl TraceIngestRouter {
         let (payload, archived) = self.mask(payload);
         let agents = self.transform_rx.borrow().agents.clone();
         let Some(agents) = agents else {
-            return self.send(payload, archived);
+            return self.send(payload, archived, comes);
         };
         let reduced = agents.reduce(Signal::Traces, &[], payload);
-        let is_sent = self.send(reduced.payload, archived);
+        let is_sent = self.send(reduced.payload, archived, comes);
         if is_sent {
             agents.commit(reduced.rest, &self.metrics.agents);
         }
@@ -342,7 +346,7 @@ impl TraceIngestRouter {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn send(&self, payload: Bytes, archived: Option<ColdWire>) -> bool {
+    fn send(&self, payload: Bytes, archived: Option<ColdWire>, comes: Comes) -> bool {
         let archived_len = archived.as_ref().map_or(0, |wire| wire.bytes.len());
         let n = self.shards.len();
         if n == 0 {
@@ -351,18 +355,22 @@ impl TraceIngestRouter {
             let cold_res = if let Some(ref cold) = self.cold_tap
                 && cold.is_blocking()
             {
-                let Some(res) = cold.try_reserve_traces(archived_len) else {
+                let res = cold.try_reserve_traces(archived_len);
+                if res.is_none() && comes == Comes::Again {
                     return false;
-                };
-                Some(res)
+                }
+                res
             } else {
                 None
             };
-            if !self.exporter.try_enqueue(ExportJob {
+            let job = ExportJob {
                 kind: ExportKind::Traces,
                 payload,
                 item_count: 1,
-            }) {
+            };
+            if comes == Comes::Once {
+                self.exporter.enqueue_once(job);
+            } else if !self.exporter.try_enqueue(job) {
                 drop(cold_res);
                 return false;
             }
@@ -1774,6 +1782,21 @@ struct ServerSourceSink {
     capture: Arc<LiveCaptureHub>,
 }
 
+impl ServerSourceSink {
+    fn dispatch_metrics(&self, payload: Bytes, comes: Comes) -> bool {
+        let outcome = dispatch_metrics_with_cold(
+            payload,
+            comes,
+            self.cold_tap.as_ref(),
+            &self.transform_rx,
+            &self.cardinality,
+            &self.exporter,
+            &self.metrics,
+        );
+        matches!(outcome, DispatchOutcome::Accepted)
+    }
+}
+
 impl SourceSink for ServerSourceSink {
     fn send_logs(&self, otlp_payload: Bytes) -> bool {
         if self.capture.is_active() {
@@ -1794,22 +1817,24 @@ impl SourceSink for ServerSourceSink {
     }
 
     fn send_metrics(&self, otlp_payload: Bytes) -> bool {
-        match dispatch_metrics_with_cold(
-            otlp_payload,
-            self.cold_tap.as_ref(),
-            &self.transform_rx,
-            &self.cardinality,
-            &self.exporter,
-            &self.metrics,
-        ) {
-            DispatchOutcome::Accepted => true,
-            DispatchOutcome::InvalidMetrics | DispatchOutcome::Backpressure(_) => false,
-        }
+        self.dispatch_metrics(otlp_payload, Comes::Again)
     }
+
+    fn send_metrics_once(&self, otlp_payload: Bytes) -> bool {
+        self.dispatch_metrics(otlp_payload, Comes::Once)
+    }
+}
+
+/// Whether somebody sends a batch again that was not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Comes {
+    Again,
+    Once,
 }
 
 fn dispatch_metrics_with_cold(
     payload: Bytes,
+    comes: Comes,
     cold_tap: Option<&ColdTapHandle>,
     transform_rx: &watch::Receiver<Arc<LiveTransformSnapshot>>,
     cardinality: &CardinalityFirewall,
@@ -1875,32 +1900,40 @@ fn dispatch_metrics_with_cold(
     let cold_res = if let (Some(cold), Some(raw)) = (cold_tap, cold_orig.as_ref())
         && cold.is_blocking()
     {
-        let Some(res) = cold.try_reserve_metrics(raw.len()) else {
+        let res = cold.try_reserve_metrics(raw.len());
+        if res.is_none() && comes == Comes::Again {
             metrics
                 .requests_rejected_backpressure
                 .fetch_add(1, Ordering::Relaxed);
             return DispatchOutcome::Backpressure("cold_tap_saturated");
-        };
-        Some(res)
+        }
+        res
     } else {
         None
     };
-    if exporter.try_enqueue(ExportJob {
+    let job = ExportJob {
         kind: ExportKind::Metrics,
         payload: forwarded,
         item_count: 1,
-    }) {
-        if let Some(res) = cold_res {
-            if let Some(raw) = cold_orig {
+    };
+    let is_taken = match comes {
+        Comes::Again => exporter.try_enqueue(job),
+        Comes::Once => exporter.enqueue_once(job),
+    };
+    // (what nobody sends again goes to the archive in any case)
+    let is_archived = (is_taken || comes == Comes::Once)
+        && match (cold_res, cold_tap, cold_orig) {
+            (Some(res), _, Some(raw)) => {
                 res.commit(raw);
+                true
             }
-        } else if let (Some(cold), Some(raw)) = (cold_tap, cold_orig) {
-            let _ = cold.try_enqueue_metrics(raw);
-        }
+            (None, Some(cold), Some(raw)) => cold.try_enqueue_metrics(raw),
+            _ => false,
+        };
+    if is_taken || is_archived {
         metrics.requests_accepted.fetch_add(1, Ordering::Relaxed);
         DispatchOutcome::Accepted
     } else {
-        drop(cold_res);
         metrics
             .requests_rejected_backpressure
             .fetch_add(1, Ordering::Relaxed);
@@ -2162,8 +2195,8 @@ async fn init_peer_mesh(
 ) -> std::io::Result<(Arc<PeerMesh>, Option<PeerMeshTasks>)> {
     if cfg.cluster.enabled {
         let fb_tx = ingest_tx.clone();
-        let (mesh, tasks) = PeerMesh::start(&cfg.cluster, move |bytes| {
-            let _ = fb_tx.try_send(bytes);
+        let (mesh, tasks) = PeerMesh::start(&cfg.cluster, cfg.ingress.tls.enabled, move |bytes| {
+            let _ = fb_tx.take(bytes, Comes::Once);
         })
         .await
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -2468,7 +2501,7 @@ fn send_thinned_metrics(
             Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
             Err(_) => continue,
         };
-        let _ = exporter.try_enqueue(ExportJob {
+        exporter.enqueue_once(ExportJob {
             kind: ExportKind::Metrics,
             payload: forwarded,
             item_count: 1,
@@ -3420,7 +3453,7 @@ async fn run_engine_worker(
             }
             _ = export_flush.tick() => {
                 if let Some((payload, count)) = framer.take_batch() {
-                    let _ = exporter.try_enqueue(ExportJob {
+                    exporter.enqueue_once(ExportJob {
                         kind: ExportKind::Traces,
                         payload,
                         item_count: count,
@@ -3430,7 +3463,7 @@ async fn run_engine_worker(
             }
             _ = red_flush.tick() => {
                 if let Some(payload) = red.flush_otlp(unix_now_ns()) {
-                    let _ = exporter.try_enqueue(ExportJob {
+                    exporter.enqueue_once(ExportJob {
                         kind: ExportKind::Metrics,
                         payload: Bytes::from(payload),
                         item_count: 1,
@@ -3471,14 +3504,14 @@ fn drain_trace_shard(
         emit_kept_span(framer, exporter, &kept);
     });
     if let Some((payload, count)) = framer.take_batch() {
-        let _ = exporter.try_enqueue(ExportJob {
+        exporter.enqueue_once(ExportJob {
             kind: ExportKind::Traces,
             payload,
             item_count: count,
         });
     }
     if let Some(payload) = red.flush_otlp(unix_now_ns()) {
-        let _ = exporter.try_enqueue(ExportJob {
+        exporter.enqueue_once(ExportJob {
             kind: ExportKind::Metrics,
             payload: Bytes::from(payload),
             item_count: 1,
@@ -3497,7 +3530,7 @@ fn emit_kept_span(
     if framer.should_flush()
         && let Some((payload, count)) = framer.take_batch()
     {
-        let _ = exporter.try_enqueue(ExportJob {
+        exporter.enqueue_once(ExportJob {
             kind: ExportKind::Traces,
             payload,
             item_count: count,
@@ -3586,7 +3619,7 @@ impl MaskedPart {
 
 fn send_step_metrics(metrics: Option<Vec<u8>>, exporter: &HotExporterHandle) {
     if let Some(payload) = metrics {
-        let _ = exporter.try_enqueue(ExportJob {
+        exporter.enqueue_once(ExportJob {
             kind: ExportKind::Metrics,
             payload: Bytes::from(payload),
             item_count: 1,
@@ -4601,6 +4634,7 @@ async fn dispatch_otlp_payload(
         }
         ExportKind::Metrics => dispatch_metrics_with_cold(
             payload,
+            Comes::Again,
             ctx.cold_tap.as_ref(),
             &ctx.transform_rx,
             &ctx.cardinality,
@@ -6054,6 +6088,71 @@ mod tests {
         let later = String::from_utf8_lossy(&later.concat()).into_owned();
         assert!(later.contains("cpu") && later.contains("user"), "{later}");
         assert!(!later.contains("alice"), "{later}");
+    }
+
+    #[tokio::test]
+    async fn what_nobody_sends_again_goes_to_everybody_with_room() {
+        let cfg = HallowConfig::default();
+        let (_settings, rx) = watch::channel(LiveTransformSnapshot::build(&cfg, None).unwrap());
+        let cardinality = CardinalityFirewall::new(&cfg.cardinality);
+        let metrics = RuntimeMetrics::default();
+        let (silent, _) = crate::test_server::start_with(|_| (0, String::new())).await;
+        let export = |queue_capacity| {
+            let cfg = crate::config::HotExportConfig {
+                endpoint: silent.clone(),
+                queue_capacity,
+                ..Default::default()
+            };
+            try_spawn_hot_exporter(&cfg).unwrap()
+        };
+        let ((full, one), (free, two)) = (export(1), export(100));
+        let dir = std::env::temp_dir().join(format!("hallow-once-{}", unix_now_ns()));
+        let archive = |name: &str| {
+            let cfg = crate::config::ColdTapConfig {
+                enabled: true,
+                destination: format!("file://{}", dir.join(name).display()),
+                on_backpressure: name.to_owned(),
+                ..Default::default()
+            };
+            crate::cold::spawn_cold_tap(cfg).unwrap()
+        };
+        let ((drops, writer), (blocks, _other)) = (archive("drop"), archive("block"));
+        let mut batch = crate::sources::OtlpMetricBatchEncoder::new("test", b"svc");
+        batch.push_gauge_or_sum(b"cpu", false, 1_000_000_000, 1.0, &[]);
+        let (payload, _) = batch.finish().unwrap();
+        let send = |comes, cold: Option<&ColdTapHandle>, exporter: &HotExporterHandle| {
+            let batch = payload.clone();
+            let done = dispatch_metrics_with_cold(
+                batch,
+                comes,
+                cold,
+                &rx,
+                &cardinality,
+                exporter,
+                &metrics,
+            );
+            matches!(done, DispatchOutcome::Accepted)
+        };
+        while send(Comes::Again, None, &full) {
+            tokio::task::yield_now().await;
+        }
+        assert!(!send(Comes::Once, None, &full));
+        // The archive has room, and who sends it again must not put it there twice.
+        assert!(!send(Comes::Again, Some(&drops), &full));
+        assert!(send(Comes::Once, Some(&drops), &full));
+        // Or only the archive is full.
+        let all = blocks.try_reserve_metrics(usize::MAX).unwrap();
+        assert!(!send(Comes::Again, Some(&blocks), &free));
+        assert!(send(Comes::Once, Some(&blocks), &free));
+        assert!(!send(Comes::Once, Some(&blocks), &full));
+        drop(all);
+        let written = Arc::clone(drops.metrics());
+        drop(drops);
+        writer.await.unwrap();
+        assert_eq!(written.metrics_written.load(Ordering::Relaxed), 1);
+        one.abort();
+        two.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

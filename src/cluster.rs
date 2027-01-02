@@ -309,6 +309,7 @@ impl PeerMesh {
     /// Returns [`TlsError`] if outbound `[cluster.tls]` certificates or CA bundle fail to load.
     pub async fn start(
         cfg: &ClusterConfig,
+        has_tls: bool,
         fallback_local: impl Fn(Bytes) + Send + Sync + 'static,
     ) -> Result<(Arc<Self>, PeerMeshTasks), TlsError> {
         let http_client = ReloadableHttpClient::new(&cfg.tls, false)?;
@@ -346,6 +347,7 @@ impl PeerMesh {
 
         let health_task = spawn_health_and_discovery_loop(
             cfg.clone(),
+            has_tls,
             http_client,
             Arc::clone(&mesh),
             ring_tx,
@@ -589,7 +591,13 @@ fn append_single_span_envelope(
 }
 
 /// Resolve an optional Kubernetes headless Service DNS target into [`PeerConfig`] entries.
-pub async fn discover_dns_peers(host: &str, otlp_port: u16, admin_port: u16) -> Vec<PeerConfig> {
+/// They have the settings of this one, so they take data with TLS when it does.
+pub async fn discover_dns_peers(
+    host: &str,
+    otlp_port: u16,
+    admin_port: u16,
+    has_tls: bool,
+) -> Vec<PeerConfig> {
     let trimmed = host.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -597,6 +605,7 @@ pub async fn discover_dns_peers(host: &str, otlp_port: u16, admin_port: u16) -> 
     let Ok(addrs) = tokio::net::lookup_host((trimmed, otlp_port)).await else {
         return Vec::new();
     };
+    let scheme = if has_tls { "https" } else { "http" };
     let mut peers = Vec::new();
     for addr in addrs {
         let ip = addr.ip();
@@ -607,7 +616,7 @@ pub async fn discover_dns_peers(host: &str, otlp_port: u16, admin_port: u16) -> 
         };
         peers.push(PeerConfig {
             id: ip.to_string(),
-            otlp_endpoint: format!("http://{host_fmt}:{otlp_port}"),
+            otlp_endpoint: format!("{scheme}://{host_fmt}:{otlp_port}"),
             admin_endpoint: format!("http://{host_fmt}:{admin_port}"),
         });
     }
@@ -618,6 +627,7 @@ pub async fn discover_dns_peers(host: &str, otlp_port: u16, admin_port: u16) -> 
 
 fn spawn_health_and_discovery_loop(
     cfg: ClusterConfig,
+    has_tls: bool,
     client_holder: ReloadableHttpClient,
     mesh: Arc<PeerMesh>,
     ring_tx: watch::Sender<Arc<MaglevRing>>,
@@ -642,6 +652,7 @@ fn spawn_health_and_discovery_loop(
                             &cfg.dns_discovery,
                             cfg.dns_otlp_port,
                             cfg.dns_admin_port,
+                            has_tls,
                         )
                         .await;
                         for p in discovered {
@@ -692,6 +703,11 @@ fn spawn_health_and_discovery_loop(
                         .healthy_peers
                         .store(new_ring.peer_count() as u64, Ordering::Relaxed);
                     let _ = ring_tx.send(new_ring);
+                    // Pods that are gone have no address any more.
+                    let is_known = |id: &String| known.iter().any(|peer| peer.id == *id);
+                    fail_counts.retain(|id, _| is_known(id));
+                    mesh.forwarders.write().await.retain(|id, _| is_known(id));
+                    forwarder_tasks.write().await.retain(|task| !task.is_finished());
                 }
             }
         }
@@ -792,9 +808,13 @@ mod tests {
 
     #[tokio::test]
     async fn discover_dns_peers_resolves_localhost_and_handles_empty() {
-        assert!(discover_dns_peers("", 4318, 9090).await.is_empty());
-        let peers = discover_dns_peers("localhost", 4318, 9090).await;
-        assert!(!peers.is_empty());
+        assert!(discover_dns_peers("", 4318, 9090, false).await.is_empty());
+        let peers = discover_dns_peers("localhost", 4318, 9090, true).await;
+        assert!(peers.iter().all(|p| {
+            p.otlp_endpoint.starts_with("https://") && p.admin_endpoint.starts_with("http://")
+        }));
+        let peers = discover_dns_peers("localhost", 4318, 9090, false).await;
+        assert!(!peers.is_empty() && peers[0].otlp_endpoint.starts_with("http://"));
         assert!(
             peers
                 .iter()
@@ -861,7 +881,7 @@ mod tests {
             tls: crate::config::ClientTlsConfig::default(),
         };
 
-        let (mesh, tasks) = PeerMesh::start(&cfg, move |_| {
+        let (mesh, tasks) = PeerMesh::start(&cfg, false, move |_| {
             fb_ref.fetch_add(1, Ordering::Relaxed);
         })
         .await

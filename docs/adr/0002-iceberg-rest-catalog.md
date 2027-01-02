@@ -12,7 +12,7 @@ Hallow's Cold Parquet Tap (`src/cold.rs`) writes raw OTLP spans and logs as Zstd
 - Spans: `s3://<bucket>/<prefix>/traces/year=YYYY/month=MM/day=DD/hour=HH/<node_id>-<ts>-<seq>.parquet`
 - Logs: `s3://<bucket>/<prefix>/logs/year=YYYY/month=MM/day=DD/hour=HH/<node_id>-<ts>-<seq>.parquet`
 
-These files are immediately queryable via **DuckDB**, **AWS Athena**, **Trino**, **ClickHouse**, and **Spark** with zero catalog overhead. During `v0.3.0` development, we evaluated whether to embed `iceberg` + `iceberg-catalog-rest` (`apache/iceberg-rust`) directly inside the `hallow` OTLP proxy binary to auto-commit Parquet files into an Apache Iceberg REST catalog (Apache Polaris, AWS Glue Iceberg REST, Tabular, etc.).
+These files are immediately queryable via **DuckDB**, **AWS Athena**, **Trino** and **ClickHouse** with zero catalog overhead (**Spark** needs `spark.sql.legacy.parquet.nanosAsLong=true`). During `v0.3.0` development, we evaluated whether to embed `iceberg` + `iceberg-catalog-rest` (`apache/iceberg-rust`) directly inside the `hallow` OTLP proxy binary to auto-commit Parquet files into an Apache Iceberg REST catalog (Apache Polaris, AWS Glue Iceberg REST, Tabular, etc.).
 
 ---
 

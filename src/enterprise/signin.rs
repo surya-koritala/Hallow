@@ -7,7 +7,7 @@ use crate::control::{
 };
 use crate::enterprise::accounts::{NewKey, SignInError, UserChange, Who};
 use crate::enterprise::auth::{Action, AuthError, Principal, Role, cookie, session_cookie};
-use crate::enterprise::fleet::{FleetManager, auth_err_resp};
+use crate::enterprise::fleet::{ACCOUNTS_FILE, FleetManager, auth_err_resp};
 use crate::enterprise::oidc::{CALLBACK_PATH, CompanyUser, Pending};
 use crate::enterprise::passkeys::{LoginResponse, RegisterResponse, Rp};
 use crate::enterprise::saml::ANSWER_PATH;
@@ -271,6 +271,12 @@ struct Login {
 
 async fn login_with_link(fleet: &FleetManager, key: &str, conn: Conn, https: bool) -> Answer {
     let accounts = &fleet.auth.accounts;
+    if let Some(ref ha) = fleet.ha
+        && accounts.lacks_link(key, conn.ip)
+        && let Ok(Some(saved)) = ha.load_state(ACCOUNTS_FILE).await
+    {
+        accounts.take_links(&saved);
+    }
     match accounts.use_sign_in_link(key, conn.ip) {
         Ok((name, must_change)) => {
             let Some((mut principal, _)) = accounts.person(&name) else {

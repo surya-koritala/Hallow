@@ -529,12 +529,18 @@ impl History {
         minutes: u32,
         now_ms: u64,
     ) -> Result<Value, String> {
-        let (level, slots) = match minutes {
+        let (mut level, slots) = match minutes {
             0..=120 => (0u8, 1),
             121..=1_440 => (SHARED, 1),
             1_441..=10_080 => (HOURS, 1),
             _ => (HOURS, 4),
         };
+        // (a leader that took over only has the shared level of the time before)
+        let of: Vec<Of<'_>> = groups.iter().map(|group| Of::Group(group)).collect();
+        let since = minute_of(now_ms).saturating_sub(minutes);
+        if level < SHARED && self.starts_later(&of, since)? {
+            level = SHARED;
+        }
         let step = LEVELS[usize::from(level)].0 * slots;
         let to = minute_of(now_ms) / step + 1;
         let from = to.saturating_sub(minutes / step);
@@ -939,6 +945,17 @@ mod tests {
                     .sum::<u64>()
             };
             assert_eq!((sum(&old), sum(&new)), (900, 900), "{minutes}");
+        }
+
+        // The same for what agents did.
+        let (old, new) = (History::open(None).unwrap(), History::open(None).unwrap());
+        old.add(&with(0, 0), &with(40, 1_000), START_MS);
+        old.keep(now).unwrap();
+        new.add_day(&old.day_json(day_of(now)).unwrap()).unwrap();
+        for minutes in [120, 1_440] {
+            let all = new.agents(&["web".to_owned()], "", minutes, now).unwrap();
+            assert_eq!(all["bytes"], 1_000, "{minutes}");
+            assert_eq!(all["uses"].as_array().unwrap().len(), 2, "{minutes}");
         }
     }
 }

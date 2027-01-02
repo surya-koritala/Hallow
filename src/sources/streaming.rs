@@ -1397,6 +1397,11 @@ pub fn decode_s3_object_logs(
             if cols.len() < 14 {
                 continue;
             }
+            // (a `-` is there when nothing was seen, and for the ports of a ping)
+            let number = |col: usize| {
+                let number = cols[col].parse::<u64>();
+                number.map_or_else(|_| "null".to_owned(), |number| number.to_string())
+            };
             let body = format!(
                 "{{\"vpc_flow_version\":\"{}\",\"account_id\":\"{}\",\"interface_id\":\"{}\",\"src_ip\":\"{}\",\"dst_ip\":\"{}\",\"src_port\":{},\"dst_port\":{},\"proto\":{},\"packets\":{},\"bytes\":{},\"action\":\"{}\",\"log_status\":\"{}\"}}",
                 cols[0],
@@ -1404,11 +1409,11 @@ pub fn decode_s3_object_logs(
                 cols[2],
                 cols[3],
                 cols[4],
-                cols[5],
-                cols[6],
-                cols[7],
-                cols[8],
-                cols[9],
+                number(5),
+                number(6),
+                number(7),
+                number(8),
+                number(9),
                 cols[12],
                 cols[13]
             );
@@ -2079,6 +2084,16 @@ mod tests {
             decode_s3_object_logs("vpc.log", vpc_ok, "s", 4096).unwrap()[0].1,
             1
         );
+        // A line without traffic, and one of a ping.
+        let vpc_gaps = b"version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end action log-status\n2 111122223333 eni-1 - - - - - - - 1700000000 1700000060 - NODATA\n2 111122223333 eni-1 10.0.0.1 10.0.0.2 - - 1 4 336 1700000000 1700000060 ACCEPT OK\n";
+        let (batch, count) = decode_s3_object_logs("vpc.log", vpc_gaps, "s", 4096)
+            .unwrap()
+            .remove(0);
+        assert_eq!(count, 2);
+        for log in crate::destinations::extract_otlp_logs(&batch) {
+            let body: serde_json::Value = serde_json::from_str(&log.body).unwrap();
+            assert!(body["src_port"].is_null(), "{body}");
+        }
         assert_eq!(civil_from_days(-1), (1969, 12, 31));
         assert_eq!(percent_encode_form("a+b/c=1"), "a%2Bb%2Fc%3D1");
         assert!(parse_sqs_receive_xml("<Message>unclosed").is_empty());

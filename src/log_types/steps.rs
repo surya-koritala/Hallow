@@ -691,9 +691,9 @@ pub(super) fn run_processors(
             }
             CompiledProcessor::MessageRemapper { sources } => {
                 for src in sources {
-                    if let Some(val) = remove_nested_value(&mut ev.custom, src)
-                        && let Some(s) = value_as_string(&val)
-                    {
+                    let text = get_nested_value(&ev.custom, src).and_then(value_as_string);
+                    if let Some(s) = text {
+                        remove_nested_value(&mut ev.custom, src);
                         ev.message = s;
                         if !is_generic_source_field(src) {
                             track.any_changed = true;
@@ -719,9 +719,9 @@ pub(super) fn run_processors(
             }
             CompiledProcessor::TraceIdRemapper { sources } => {
                 for src in sources {
-                    if let Some(val) = remove_nested_value(&mut ev.custom, src)
-                        && let Some(s) = value_as_string(&val)
-                    {
+                    let id = get_nested_value(&ev.custom, src).and_then(value_as_string);
+                    if let Some(s) = id {
+                        remove_nested_value(&mut ev.custom, src);
                         ev.trace_id = Some(s);
                         track.any_changed = true;
                         track.specific_changes = track.specific_changes.saturating_add(1);
@@ -731,9 +731,9 @@ pub(super) fn run_processors(
             }
             CompiledProcessor::SpanIdRemapper { sources } => {
                 for src in sources {
-                    if let Some(val) = remove_nested_value(&mut ev.custom, src)
-                        && let Some(s) = value_as_string(&val)
-                    {
+                    let id = get_nested_value(&ev.custom, src).and_then(value_as_string);
+                    if let Some(s) = id {
+                        remove_nested_value(&mut ev.custom, src);
                         ev.span_id = Some(s);
                         track.any_changed = true;
                         track.specific_changes = track.specific_changes.saturating_add(1);
@@ -1041,13 +1041,10 @@ pub(super) fn exec_attribute_remapper(
             continue;
         };
 
-        let val = match target_format {
-            Some(fmt) => convert_target_format(raw_val, fmt),
-            None => Some(raw_val),
-        };
-        let Some(final_val) = val else {
-            continue;
-        };
+        // (one that cannot be converted stays as it is)
+        let final_val = target_format
+            .and_then(|fmt| convert_target_format(&raw_val, fmt))
+            .unwrap_or(raw_val);
 
         if target_is_tag {
             if let Some(s) = value_as_string(&final_val) {
@@ -1064,13 +1061,14 @@ pub(super) fn exec_attribute_remapper(
     false
 }
 
-pub(super) fn convert_target_format(val: Value, fmt: &str) -> Option<Value> {
+/// The value as `fmt`, or `None` when it cannot be that.
+pub(super) fn convert_target_format(val: &Value, fmt: &str) -> Option<Value> {
     match fmt.to_ascii_lowercase().as_str() {
-        "string" => match &val {
+        "string" => match val {
             Value::Number(n) if n.is_f64() => n.as_f64().map(format_java_double).map(Value::String),
-            _ => value_as_string(&val).map(Value::String),
+            _ => value_as_string(val).map(Value::String),
         },
-        "integer" | "int" => match &val {
+        "integer" | "int" => match val {
             Value::Number(n) => n
                 .as_i64()
                 .or_else(|| {
@@ -1090,7 +1088,7 @@ pub(super) fn convert_target_format(val: Value, fmt: &str) -> Option<Value> {
             Value::Bool(b) => Some(Value::Number(Number::from(i64::from(*b)))),
             _ => None,
         },
-        "double" | "float" => match &val {
+        "double" | "float" => match val {
             Value::Number(n) => n.as_f64().and_then(Number::from_f64).map(Value::Number),
             Value::String(s) => s
                 .trim()
@@ -1100,7 +1098,7 @@ pub(super) fn convert_target_format(val: Value, fmt: &str) -> Option<Value> {
                 .map(Value::Number),
             _ => None,
         },
-        "boolean" | "bool" => match &val {
+        "boolean" | "bool" => match val {
             Value::Bool(b) => Some(Value::Bool(*b)),
             Value::String(s) => {
                 if s.eq_ignore_ascii_case("true") || s == "1" {
@@ -1113,7 +1111,7 @@ pub(super) fn convert_target_format(val: Value, fmt: &str) -> Option<Value> {
             }
             _ => None,
         },
-        _ => Some(val),
+        _ => None,
     }
 }
 

@@ -984,6 +984,20 @@ pub(super) fn convert_runtime_val(
     }
 }
 
+/// The value as `fmt`. One that cannot be converted stays as it is.
+pub(super) fn convert_or_keep(
+    rv: RuntimeVal,
+    fmt: Option<TargetFormat>,
+    env: EvalEnv<'_>,
+    scratch: &mut PlanScratch,
+) -> RuntimeVal {
+    let Some(fmt) = fmt else { return rv };
+    match convert_runtime_val(rv, fmt, env, scratch) {
+        RuntimeVal::Missing if fmt != TargetFormat::ValueAsString => rv,
+        converted => converted,
+    }
+}
+
 pub(super) fn append_template_val(
     rv: RuntimeVal,
     env: EvalEnv<'_>,

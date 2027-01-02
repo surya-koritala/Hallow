@@ -1132,20 +1132,27 @@ fn migrate_cribl_regex_filter(
     let more = conf.get("regexList").and_then(Val::as_seq);
     let more = more.unwrap_or_default().iter();
     let all = conf.get_str("regex").into_iter();
+    // (a log fits when one of them does)
+    let (mut fits, mut is_known) = (Vec::new(), true);
     for regex in all.chain(more.filter_map(|one| one.get_str("regex"))) {
         let pattern = toml_quote(&strip_js_regex_delimiters(&regex));
-        let not = if is_kept { "" } else { "!" };
-        let expr = format!("{not}({field} ~= {pattern})");
+        let expr = format!("{field} ~= {pattern}");
         if is_condition(&expr) {
-            steps.push(MigratedStep::Filter {
-                expr,
-                drop_on_false: true,
-            });
+            fits.push(expr);
         } else {
+            is_known = false;
             ir.warnings.push(format!(
                 "Cribl pipeline '{pipe_name}': the pattern '{regex}' of regex_filter needs a translation by hand; until then its logs stay"
             ));
         }
+    }
+    // (without one of them, a rule that keeps what fits would drop too much)
+    if !fits.is_empty() && (is_known || !is_kept) {
+        let not = if is_kept { "" } else { "!" };
+        steps.push(MigratedStep::Filter {
+            expr: format!("{not}({})", fits.join(" || ")),
+            drop_on_false: true,
+        });
     }
     ir.mapped_transforms += 1;
 }

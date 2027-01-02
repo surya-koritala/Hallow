@@ -134,6 +134,11 @@ export function edited(entry: TomlTable, before: TomlTable, after: TomlTable): T
     if (key === 'token_env') delete out.token;
     if (key === 'password_env') delete out.password;
   }
+  // The form does not show an old key in `index`, which would count and not the new one.
+  // (with a sign-in of its own, such as a bearer token, the token is for a proxy)
+  const isNew = !entry.token && !entry.token_env && (out.token || out.token_env);
+  const isKey = ['', 'auto', 'none', 'api_key'].includes(String(out.auth_mode ?? ''));
+  if (entry.kind === 'pagerduty' && isNew && isKey) delete out.index;
   return out;
 }
 
@@ -165,7 +170,7 @@ const rulesIn = (settings: TomlTable, key = 'routes') =>
 export const outputsIn = (from: Settings): string[] => [
   ...new Set(
     rulesIn(readToml(from.config_toml)).flatMap(({ output }) =>
-      typeof output === 'string' && !['', 'null', 'default'].includes(output) ? [output] : [],
+      typeof output === 'string' && !['', 'null', 'default', 'next_rule'].includes(output) ? [output] : [],
     ),
   ),
 ];

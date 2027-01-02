@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -59,6 +59,8 @@ pub struct User {
     /// `Base64url`-encoded opaque handle shared by all passkeys of this person.
     passkey_handle: String,
     passkeys: Vec<Passkey>,
+    /// Sign-in links from before this time do not count, for example after a new password.
+    links_after_ns: u64,
 }
 
 /// A key for a machine or a script.
@@ -116,6 +118,8 @@ pub struct SessionInfo {
 struct SignInLink {
     user: String,
     until_ns: u64,
+    #[serde(default)]
+    made_ns: u64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -202,7 +206,7 @@ pub(super) fn random_id() -> Result<String, String> {
 }
 
 /// A new secret with 256 random bits.
-fn new_secret() -> Result<String, String> {
+pub(super) fn new_secret() -> Result<String, String> {
     Ok(base64url_encode(&random_bytes::<32>()?))
 }
 
@@ -329,7 +333,36 @@ impl State {
     }
 
     fn drop_links_of(&mut self, name: &str) {
+        for (hash, link) in self.links.iter().filter(|(_, link)| link.user == name) {
+            self.used.insert(hash.clone(), link.until_ns);
+        }
         self.links.retain(|_, link| link.user != name);
+        // (this leader may not know all of them yet)
+        if let Some(user) = self.users.get_mut(name) {
+            user.links_after_ns = unix_now_ns();
+        }
+    }
+
+    /// Add the links in `saved` accounts that this leader does not know, because somebody made them
+    /// with `hallow leader sign-in-link` while it ran.
+    fn take_links(&mut self, saved: &[u8]) {
+        let Ok(saved) = serde_json::from_slice::<Self>(saved) else {
+            return;
+        };
+        for (hash, link) in saved.links {
+            let Some(user) = self.users.get(&link.user) else {
+                continue;
+            };
+            // (0.31.1 does not say when it made one, and the command line makes them for a day)
+            let made_ns = match link.made_ns {
+                0 => link.until_ns.saturating_sub(DAY_NS),
+                made_ns => made_ns,
+            };
+            let counts = made_ns > user.links_after_ns.max(user.created_ns);
+            if counts && !self.used.contains_key(&hash) {
+                self.links.entry(hash).or_insert(link);
+            }
+        }
     }
 }
 
@@ -381,6 +414,9 @@ impl Accounts {
     /// Change the state and save it. Nothing changes when `f` fails.
     fn change<T>(&self, f: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
         let mut state = self.state.write().map_err(|_| POISONED.to_owned())?;
+        if let Some(saved) = self.path.as_ref().and_then(|path| fs::read(path).ok()) {
+            state.take_links(&saved);
+        }
         let out = f(&mut state)?;
         let now = unix_now_ns();
         state.sessions.retain(|_, s| s.until_ns > now);
@@ -496,10 +532,13 @@ impl Accounts {
             tries.retain(|_, t| t.count > 1 && is_recent(t));
         }
         if tries.len() >= MOST_TRIES {
-            let mut counts: Vec<u32> = tries.values().map(|t| t.count).collect();
-            let (_, middle, _) = counts.select_nth_unstable(MOST_TRIES / 2);
+            // Those with the most guesses stay, and of the same many the newest.
+            let weight = |t: &Tries| (t.count, t.last_ns);
+            let mut weights: Vec<_> = tries.values().map(weight).collect();
+            let half = weights.len() / 2;
+            let (_, middle, _) = weights.select_nth_unstable(half);
             let middle = *middle;
-            tries.retain(|_, t| t.count > middle);
+            tries.retain(|_, t| weight(t) > middle);
         }
         let t = tries.entry(who).or_default();
         t.last_ns = now;
@@ -521,10 +560,14 @@ impl Accounts {
         from: IpAddr,
     ) -> Result<(String, bool), SignInError> {
         let name = clean_name(name).map_err(|_| SignInError::Wrong)?;
-        let who = (name.clone(), from);
+        let who = (name.clone(), network_of(from));
         let wait = self.seconds_to_wait(&who);
         if wait > 0 {
             return Err(SignInError::Wait(wait));
+        }
+        // (that is no guess, and would be a cheap way to push others out of the list of them)
+        if password.len() > MAX_PASSWORD {
+            return Err(SignInError::Wrong);
         }
         let user = self
             .state
@@ -537,11 +580,8 @@ impl Accounts {
         let hash = user
             .as_ref()
             .map_or_else(|| nobody_hash().to_owned(), |u| u.password.clone());
-        let fits = password.len() <= MAX_PASSWORD
-            && self
-                .fits(password.to_owned(), hash)
-                .await
-                .map_err(SignInError::Failed)?;
+        let fits = self.fits(password.to_owned(), hash).await;
+        let fits = fits.map_err(SignInError::Failed)?;
         let ok = user.filter(|u| fits && !u.disabled);
         self.count_try(who, ok.is_some());
         ok.map_or(Err(SignInError::Wrong), |u| Ok((name, u.must_change)))
@@ -579,6 +619,7 @@ impl Accounts {
                 SignInLink {
                     user: name,
                     until_ns: now.saturating_add(hours.saturating_mul(HOUR_NS)),
+                    made_ns: now,
                 },
             );
             Ok(())
@@ -593,7 +634,7 @@ impl Accounts {
     /// # Errors
     /// Returns [`SignInError::Wrong`] if invalid/expired/used, or [`SignInError::Wait`] when limited.
     pub fn use_sign_in_link(&self, key: &str, from: IpAddr) -> Result<(String, bool), SignInError> {
-        let who = (LINK_TRIES_KEY.to_owned(), from);
+        let who = (LINK_TRIES_KEY.to_owned(), network_of(from));
         let wait = self.seconds_to_wait(&who);
         if wait > 0 {
             return Err(SignInError::Wait(wait));
@@ -604,46 +645,39 @@ impl Accounts {
         }
         let hash = sha256_hex(key);
         let now = unix_now_ns();
-        let outcome = {
-            let mut state = self
-                .state
-                .write()
-                .map_err(|_| SignInError::Failed(POISONED.to_owned()))?;
-            let mut link = state.links.remove(&hash);
-            let mut dirty = link.is_some();
-            // Also check accounts.json on disk so `hallow leader sign-in-link` works without a restart.
-            if link.is_none()
-                && let Some(ref path) = self.path
-                && let Ok(raw) = fs::read_to_string(path)
-                && let Ok(mut disk) = serde_json::from_str::<State>(&raw)
-                && let Some(found) = disk.links.remove(&hash)
-            {
-                link = Some(found);
-                dirty = true;
-            }
-            let ok = link.and_then(|item| {
-                if item.until_ns <= now {
-                    return None;
-                }
-                let user = state.users.get(&item.user)?;
-                if user.disabled || !user.company_id.is_empty() {
-                    return None;
-                }
-                Some((item.user, user.must_change))
-            });
-            if dirty {
-                state.sessions.retain(|_, s| s.until_ns > now);
-                state.links.retain(|_, l| l.until_ns > now);
-                state.used.retain(|_, until_ns| *until_ns > now);
-                if let Some(ref path) = self.path {
-                    save(path, &state).map_err(SignInError::Failed)?;
-                }
-                self.times_changed.store(false, Ordering::Relaxed);
-            }
-            ok
+        let unknown = || "unknown link".to_owned();
+        let outcome = self.change(|state| {
+            let link = state.links.remove(&hash).ok_or_else(unknown)?;
+            state.used.insert(hash.clone(), link.until_ns);
+            let user = state.users.get(&link.user);
+            let user = user.filter(|u| !u.disabled && u.company_id.is_empty());
+            let in_time = user.filter(|_| link.until_ns > now);
+            Ok(in_time.map(|user| (link.user.clone(), user.must_change)))
+        });
+        let outcome = match outcome {
+            Err(error) if error != unknown() => return Err(SignInError::Failed(error)),
+            outcome => outcome.ok().flatten(),
         };
         self.count_try(who, outcome.is_some());
         outcome.ok_or(SignInError::Wrong)
+    }
+
+    /// Whether the link with this key has to be looked for where several leaders share accounts.
+    pub fn lacks_link(&self, key: &str, from: IpAddr) -> bool {
+        let who = (LINK_TRIES_KEY.to_owned(), network_of(from));
+        if key.is_empty() || key.len() > 256 || self.seconds_to_wait(&who) > 0 {
+            return false;
+        }
+        let hash = sha256_hex(key);
+        let is_new = |s: &State| !s.links.contains_key(&hash) && !s.used.contains_key(&hash);
+        self.state.read().is_ok_and(|state| is_new(&state))
+    }
+
+    /// Add the links in the `saved` accounts of several leaders that this one does not know.
+    pub fn take_links(&self, saved: &str) {
+        if let Ok(mut state) = self.state.write() {
+            state.take_links(saved.as_bytes());
+        }
     }
 
     /// Start a session. Returns the secret for the cookie.
@@ -994,7 +1028,7 @@ impl Accounts {
         Some(principal)
     }
 
-    /// Change someone's own password and end their other sessions.
+    /// Change someone's own password and end their other sessions and links.
     ///
     /// # Errors
     /// Returns a message if the current password is wrong or the new one does not fit the rules.
@@ -1019,10 +1053,11 @@ impl Accounts {
         }
         let hash = self.hash(new.to_owned()).await?;
         self.change(|s| {
-            s.drop_sessions_of(name);
             let user = s.users.get_mut(name).ok_or("this account is gone")?;
             user.password = hash;
             user.must_change = false;
+            s.drop_sessions_of(name);
+            s.drop_links_of(name);
             Ok(())
         })
     }
@@ -1088,6 +1123,7 @@ impl Accounts {
                 SignInLink {
                     user: name.clone(),
                     until_ns: now.saturating_add(7 * DAY_NS),
+                    made_ns: now,
                 },
             );
             Ok(())
@@ -1191,9 +1227,21 @@ impl Accounts {
         role: Role,
         groups: Vec<String>,
     ) -> Result<String, String> {
-        let name = clean_name(name)?;
+        let mut name = clean_name(name)?;
         let role = person_role(role)?;
         self.change(|s| {
+            // (the name can change, or be missing when the service does not answer)
+            let own = |(_, user): &(&String, &User)| user.company_id == company_id;
+            if let Some((off, _)) = s.users.iter().filter(own).find(|(_, user)| user.disabled) {
+                return Err(format!("the account {off} is turned off"));
+            }
+            let has_name = s
+                .users
+                .get(&name)
+                .is_some_and(|u| u.company_id == company_id);
+            if !has_name && let Some((known, _)) = s.users.iter().find(own) {
+                name.clone_from(known);
+            }
             let user = s.users.entry(name.clone()).or_insert_with(|| User {
                 company_id: company_id.to_owned(),
                 created_ns: unix_now_ns(),
@@ -1290,6 +1338,14 @@ fn person_role(role: Role) -> Result<Role, String> {
     Ok(role)
 }
 
+/// Who has one IPv6 address has 2^64 of them, so those count together.
+fn network_of(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & (!0 << 64))),
+        ip @ IpAddr::V4(_) => ip,
+    }
+}
+
 fn save(path: &Path, state: &State) -> Result<(), String> {
     save_private(path, &serde_json::to_vec(state).map_err(|e| e.to_string())?)
 }
@@ -1317,20 +1373,28 @@ mod tests {
         for _ in 0..FREE_TRIES - 1 {
             accounts.count_try(admin.clone(), false);
         }
-        for n in 0..MOST_TRIES + 10 {
-            accounts.count_try((format!("nobody{n}"), HERE), false);
-        }
+        let most = u32::try_from(MOST_TRIES).unwrap();
+        // Each of them from another address.
+        let guess = |name: &str, n: u32, times: u32| {
+            let from = IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + n));
+            for _ in 0..times {
+                accounts.count_try((format!("{name}{n}"), from), false);
+            }
+        };
+        (0..most + 10).for_each(|n| guess("nobody", n, 1));
         assert!(accounts.tries.lock().unwrap().len() <= MOST_TRIES);
         // Not with two guesses each either, which also take no more memory.
-        for n in 0..MOST_TRIES + 10 {
-            for _ in 0..2 {
-                accounts.count_try((format!("somebody{n}"), HERE), false);
-            }
-        }
+        (0..most + 10).for_each(|n| guess("somebody", n, 2));
         assert!(accounts.tries.lock().unwrap().len() <= MOST_TRIES);
         assert_eq!(accounts.seconds_to_wait(&admin), 0);
         accounts.count_try(admin.clone(), false);
         assert!(accounts.seconds_to_wait(&admin) > 0);
+
+        // All addresses of one IPv6 network count as one.
+        let of = |ip: &str| network_of(ip.parse().unwrap());
+        assert_eq!(of("2001:db8:1:2::1"), of("2001:db8:1:2:3:4:5:6"));
+        assert_ne!(of("2001:db8:1:2::1"), of("2001:db8:1:3::1"));
+        assert_eq!(of("::ffff:192.0.2.1"), of("192.0.2.1"));
     }
 
     #[tokio::test]
@@ -1548,12 +1612,14 @@ mod tests {
             disabled: Some(true),
             ..UserChange::default()
         };
+        // With a new name, or none, it is still the same person.
+        let again = accounts.company_user("2", "https://login|2", Role::Viewer, all());
+        assert_eq!(again.unwrap(), name);
         accounts.change_user(off).await.unwrap();
-        assert!(
-            accounts
-                .company_user("sam@example.com", "https://login|2", Role::Admin, all())
-                .is_err()
-        );
+        for now in ["sam@example.com", "sam.new@example.com", "2"] {
+            let back = accounts.company_user(now, "https://login|2", Role::Admin, all());
+            assert!(back.unwrap_err().contains("turned off"));
+        }
     }
 
     #[test]
@@ -1643,6 +1709,19 @@ mod tests {
         let elsewhere = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
         assert!(accounts.use_sign_in_link(&valid, elsewhere).is_ok());
 
+        // Links that the command line makes while the leader runs are not lost by what it saves.
+        let from_outside = || Accounts::open(Some(path.clone())).unwrap();
+        let first = from_outside().add_sign_in_link("admin", 24).unwrap();
+        accounts.set_open_machines(false).unwrap();
+        let second = from_outside().add_sign_in_link("admin", 24).unwrap();
+        for key in [first, second] {
+            assert!(accounts.use_sign_in_link(&key, elsewhere).is_ok());
+            assert_eq!(
+                accounts.use_sign_in_link(&key, elsewhere),
+                Err(SignInError::Wrong)
+            );
+        }
+
         // Person removed invalidates their invite link immediately.
         let (ana, _, invite) = accounts
             .add_user(new_user("ana@example.com", Role::Viewer, &["*"]))
@@ -1661,7 +1740,7 @@ mod tests {
         assert!(accounts.add_sign_in_link("sam", 24).is_err());
 
         // Link written directly to disk (by CLI) is picked up by a running leader and used once.
-        let cli_view = Accounts::open(Some(path)).unwrap();
+        let cli_view = Accounts::open(Some(path.clone())).unwrap();
         let disk_key = cli_view.add_sign_in_link("admin", 24).unwrap();
         assert_eq!(
             accounts.use_sign_in_link(&disk_key, elsewhere),
@@ -1688,6 +1767,40 @@ mod tests {
                 .await
                 .is_ok()
         );
+
+        // One from before a new password is no way around it, also when nobody here knew of it.
+        let stolen = from_outside().add_sign_in_link("admin", 24).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        accounts.set_admin(Some("another good password")).unwrap();
+        accounts.take_links(&saved);
+        assert_eq!(
+            accounts.use_sign_in_link(&stolen, elsewhere),
+            Err(SignInError::Wrong)
+        );
+        // Neither when the person knew the password before, nor for one of 0.31.1, which does not
+        // say when it was made.
+        let link = accounts.add_sign_in_link("admin", 24).unwrap();
+        let (old, _, invite) = accounts
+            .add_user(new_user("old", Role::Viewer, &[]))
+            .await
+            .unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        let mut saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        for link in saved["links"].as_object_mut().unwrap().values_mut() {
+            link.as_object_mut().unwrap().remove("made_ns").unwrap();
+        }
+        let (now, next) = ("another good password", "the next good password");
+        accounts
+            .change_password("admin", now, next, elsewhere)
+            .await
+            .unwrap();
+        accounts.set_first_password(&old, next).await.unwrap();
+        accounts.take_links(&saved.to_string());
+        let third = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
+        for key in [link, invite] {
+            let used = accounts.use_sign_in_link(&key, third);
+            assert_eq!(used, Err(SignInError::Wrong));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

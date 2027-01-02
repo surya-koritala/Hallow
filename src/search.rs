@@ -3033,7 +3033,8 @@ fn parse_pipe_filter_stage(stage: &str) -> Result<PipeFilterSpec, String> {
             let key_low = key.to_ascii_lowercase();
             if key_low == "severity" && op == CompareOp::Eq && filter.min_severity.is_none() {
                 // (the condition below says the rest, and this leaves out whole files)
-                filter.min_severity = Some(parse_severity_threshold(&val)?);
+                // (another name, such as `notice`, is only in the text)
+                filter.min_severity = parse_severity_threshold(&val).ok();
             }
             match (key_low.as_str(), op) {
                 ("service" | "service_name", CompareOp::Eq) if filter.service.is_none() => {
@@ -18739,6 +18740,8 @@ mod tests {
             ("min_severity=warn", 5),
             ("severity_number=17", 2),
             ("severity_text=err", 1),
+            ("severity=notice", 1),
+            ("severity=WARN*", 2),
             ("severity~^WARN", 2),
         ] {
             for dir in [&together, &apart] {

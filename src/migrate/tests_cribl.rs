@@ -627,8 +627,7 @@ outputs:
             r#"{ type = "auto_timestamp", field = "epoch_ms" }"#,
             r#"{ type = "set", field = "body", value = "" }"#,
             r#"{ type = "drop_fields", fields = ["tmp_*"] }"#,
-            r#"{ type = "filter", expr = "!(msg ~= \"skip1\")", drop_on_false = true }"#,
-            r#"{ type = "filter", expr = "!(msg ~= \"skip2\")", drop_on_false = true }"#,
+            r#"{ type = "filter", expr = "!(msg ~= \"skip1\" || msg ~= \"skip2\")", drop_on_false = true }"#,
             r#"{ type = "regex_extract", source = "payload", pattern = "(?P<k>\\w+)=(?P<v>\\w+)", fields = ["k", "v"] }"#,
             r#"{ type = "rename", from = "old_f", to = "new_f" }"#,
             r#"{ type = "when", expr = "level == \"info\"", steps = [{ type = "sample", rate = 10 }] }"#,
@@ -1235,4 +1234,37 @@ fn a_group_is_moved_without_the_others_and_without_its_packs() {
     ];
     let refused = migrate_files(MigrateSource::Cribl, &two).unwrap_err();
     assert!(refused.contains("the groups a, b"), "{refused}");
+}
+
+#[test]
+fn a_log_is_kept_when_one_of_the_patterns_fits() {
+    let (toml, cfg, _) = check_cribl(
+        r#"
+inputs:
+  hec: {type: splunk_hec, port: 8088}
+outputs:
+  out: {type: webhook, url: "http://out"}
+pipelines:
+  main:
+    conf:
+      functions:
+        - {id: regex_filter, filter: "true", conf: {regex: "/ERROR/", invert: true, regexList: [{regex: "/^warn/im"}]}}
+routes:
+  routes:
+    - {id: all, filter: "true", pipeline: main, output: out}
+"#,
+    );
+    let passes = |body: &str| {
+        let fields = [("hallow.source", "splunk_hec")];
+        !sent(&cfg, &fields, body).is_empty()
+    };
+    for (body, kept) in [
+        ("an ERROR", true),
+        ("Warned", true),
+        ("first line\nWARN second", true),
+        ("fine", false),
+        ("error", false),
+    ] {
+        assert_eq!(passes(body), kept, "{body}\n{toml}");
+    }
 }

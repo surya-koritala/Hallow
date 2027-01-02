@@ -2,6 +2,39 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [Unreleased]
+
+### Security
+- **A damaged MMDB file cannot stop Hallow,** and a list of bad addresses also finds `::ffff:192.0.2.1`, which is the address 192.0.2.1.
+- **Company login (OIDC):** When an earlier rule asks for a claim that the ID token does not have, Hallow now asks the sign-in service for it, and nobody gets more rights when it does not answer. Before, a later rule could give somebody the wrong role. An empty claim is no value for a rule with `*`. A person keeps the account when the name changes there, so one who is turned off does not get a new one.
+- **The limit for guessing passwords** counts all addresses of an IPv6 network as one.
+- **A new password also ends the links to sign in** that were made before, on every leader.
+
+### Fixed
+- **`[hot_export]` sends nothing twice to other destinations:** When its queue was full, they got a batch already, and the sender sent it again. Now nobody gets it then, until there is room for it. Metrics and traces no longer wait for the default endpoint when nothing runs there. What waits on the disk also goes out while new data comes all the time.
+- **The full copy keeps a stored file that cannot be read for a moment,** for example when too many files are open. Before, it was deleted.
+- **Traces:** A span with a very large resource was lost without a word.
+- **PagerDuty from the console works:** Its key was sent at the wrong place. `token` and `token_env` count now, next to `index`.
+- **Log types:** A value that cannot be converted stays in the log. The logs of a container are no longer taken for those of Docker.
+- **Passkeys work on a second leader** that passes requests on to the active one, and its cookies are only sent over TLS.
+- **Links from `hallow leader sign-in-link` are not lost** when the leader runs, also with several leaders. A second leader has the people of one that was alone before at once.
+- **Sending stored logs again with a longer `last`** also sends the older logs of a file that was sent already.
+- **A leader with very many groups becomes the active one,** also when it takes longer than its lease to read them. One that stops gives the lease back at once.
+- **`--reset-admin` with several leaders** waits until the leader is the active one, and says so when it does not become that.
+- **Alerts:** A test for Alertmanager shows up there, and so do alerts that are told only once. The test of a PagerDuty destination with compression works.
+- **Upgrades of a group do not stop** because of a destination that failed before.
+- **Collectors stop when they get the same place again,** and do not ask ten times each time.
+- **VPC Flow Logs:** Lines without traffic and of a ping are valid JSON, with `null` for what is missing.
+- **Fluent Forward:** A field `chunk` of a log is no request for an answer.
+- **Search:** `severity=notice` and `severity=WARN*` look at the text.
+- **Clusters with `dns_discovery`** use TLS when `[ingress.tls]` is on, and forget pods that are gone.
+- **Redis:** `redis://[::1]` works without a port.
+- **Moving to Hallow:** `regex_filter` of Cribl with several patterns keeps what fits one of them, and `/m` and `/s` count. Key options of Fluent Bit such as `Logstash_Prefix_Key` name a field. Shares of Vector and OpenTelemetry that Hallow cannot keep exactly are named.
+- **Console:** Sizes in TB and with a decimal point work, and the preview of rules no longer counts `hallow.source` as a change. Settings take such values too, for example `1.5GiB`.
+- **Console:** A rule that keeps one of 100 same lines no longer takes logs away from rules after it. For that, a rule can have the output `next_rule`. The chart of agents has no peaks at its end and shows the last hour after a change of leaders, savings count only the logs that a destination gets, a Prometheus source can be read more often than every 5 seconds, and a channel says when its token has to be typed again.
+- **Helm:** Prometheus reads each leader once.
+- The docs say which setting Spark needs to read the full copy. Athena, DuckDB and ClickHouse need none.
+
 ## [0.31.1] - 2027-01-01
 > **Action required if people or programs sign in with a token of your own sign-in service (JWT):** A token needs an end (`exp`) now, and its role has to be one that Hallow knows. One without is refused.
 >

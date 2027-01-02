@@ -102,6 +102,13 @@ test('a changed table keeps what the form does not know', () => {
     tls: { ca_path: '/etc/ca.pem' },
   });
   assert.deepEqual(edited(form, form, { name: 'a' }), { name: 'a' });
+  // The first token of PagerDuty takes the place of a key that the form does not show.
+  const pager = { kind: 'pagerduty', index: 'old' };
+  assert.deepEqual(edited(pager, {}, { token: 'new' }), { kind: 'pagerduty', token: 'new' });
+  const proxy = { ...pager, token: 'proxy' };
+  assert.equal(edited(proxy, { token: 'proxy' }, { token: 'new' }).index, 'old');
+  assert.equal(edited(pager, {}, { enabled: false }).index, 'old');
+  assert.equal(edited(pager, {}, { token: 'proxy', auth_mode: 'bearer' }).index, 'old');
   const other = { name: 'a', tls: { proxy_url: 'http://other' } };
   assert.deepEqual(edited({ name: 'a', tls }, form, other).tls, { ...tls, ...other.tls });
   assert.deepEqual(edited({ name: 'a' }, { name: 'a' }, form), form);

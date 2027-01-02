@@ -110,6 +110,7 @@ export default function ChannelsPart(props: {
     set: (v: string) => void,
     example: () => string,
     needed: () => boolean,
+    stays: () => boolean = keeps,
   ) => (
     <div class="field">
       <label for={id}>{label()}</label>
@@ -119,8 +120,8 @@ export default function ChannelsPart(props: {
         autocomplete="off"
         autocapitalize="none"
         spellcheck={false}
-        required={needed() && !keeps()}
-        placeholder={keeps() ? 'Leave empty to keep the one it has' : example()}
+        required={needed() && !stays()}
+        placeholder={stays() ? 'Leave empty to keep the one it has' : example()}
         value={value()}
         onInput={(e) => set(e.currentTarget.value)}
       />
@@ -280,7 +281,16 @@ export default function ChannelsPart(props: {
             </Show>
             <Show when={program().key}>
               {(label) =>
-                secret('ch-key', label, key, setKey, () => '', () => kind() === 'pagerduty')
+                secret(
+                  'ch-key',
+                  label,
+                  key,
+                  setKey,
+                  () => (keeps() ? 'Type it again, because the address is new' : ''),
+                  () => kind() === 'pagerduty',
+                  // (a key that is stored goes only where it went before)
+                  () => keeps() && !url().trim(),
+                )
               }
             </Show>
             <div class="field">

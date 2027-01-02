@@ -854,11 +854,14 @@ grpc_addr = ${q(ep)}
 http_addr = "0.0.0.0:4318"
 `;
     case 'src_prometheus_scrape': {
+      const every = Math.max(200, Math.round(v.pollIntervalMs || 15000));
       const lines = [
         '# Prometheus pull scraper',
         '[sources.prometheus_scrape]',
         'enabled = true',
-        `scrape_interval_ms = ${Math.max(200, Math.round(v.pollIntervalMs || 15000))}`,
+        `scrape_interval_ms = ${every}`,
+        // (a server gets 5 seconds, and never more than there is between two times)
+        ...(every < 5000 ? [`scrape_timeout_ms = ${every}`] : []),
         `kubernetes_sd = ${v.promK8sSd}`,
       ];
       if (proxy) lines.push('', '[sources.prometheus_scrape.tls]', `proxy_url = ${q(proxy)}`);

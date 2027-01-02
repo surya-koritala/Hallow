@@ -3,9 +3,10 @@
 //!
 //! The protocol itself (discovery, PKCE, signatures, nonce) is done by the `openidconnect` crate.
 
-use crate::config::ClientTlsConfig;
+use crate::config::{ClientTlsConfig, LogLevel};
 use crate::control::base64url_decode;
 use crate::enterprise::auth::Role;
+use crate::obslog::log_event;
 use crate::sources::resolve_secret;
 use crate::tls::{HallowHttpClient, build_http_client, full_error};
 use bytes::Bytes;
@@ -150,7 +151,41 @@ fn role_for<'a>(roles: &'a [CompanyRole], claims: &Value) -> Option<&'a CompanyR
         let want = rule.value.trim_start_matches('/');
         values(claims, &rule.claim)
             .iter()
-            .any(|v| want == "*" || v.trim_start_matches('/') == want)
+            .any(|v| !v.is_empty() && (want == "*" || v.trim_start_matches('/') == want))
+    })
+}
+
+/// Whether the claims do not say yet which rule is the first that fits: none does, or one before it
+/// asks for a claim that is not there.
+fn lacks_claims(roles: &[CompanyRole], claims: &Value) -> bool {
+    role_for(roles, claims).is_none() || !open_rules(roles, claims).is_empty()
+}
+
+/// The rules before the one that fits which ask for a claim that is not there.
+fn open_rules<'a>(roles: &'a [CompanyRole], claims: &Value) -> Vec<&'a CompanyRole> {
+    let fits = role_for(roles, claims);
+    let is_fit = |rule: &CompanyRole| fits.is_some_and(|fits| std::ptr::eq(rule, fits));
+    let before = roles.iter().take_while(|rule| !is_fit(rule));
+    before
+        .filter(|rule| values(claims, &rule.claim).iter().all(|v| v.is_empty()))
+        .collect()
+}
+
+/// Whether the claims alone give a role, and none of the rules that are still open gives less. An
+/// e-mail address only counts here when the claims say that it is checked.
+fn is_least(roles: &[CompanyRole], claims: &Value) -> bool {
+    let has_all = |rule: &CompanyRole| {
+        let mut groups = rule.groups.iter().map(|group| group.trim());
+        rule.groups.is_empty() || groups.any(|group| group == "*")
+    };
+    let is_checked = claims.get("email_verified") == Some(&Value::Bool(true));
+    let fits = role_for(roles, claims).filter(|rule| rule.claim != "email" || is_checked);
+    fits.is_some_and(|fits| {
+        open_rules(roles, claims).iter().all(|open| {
+            let in_open = |group: &String| open.groups.contains(group);
+            let has_groups = has_all(open) || (!has_all(fits) && fits.groups.iter().all(in_open));
+            fits.role <= open.role && has_groups
+        })
     })
 }
 
@@ -363,11 +398,17 @@ impl CompanyLogin {
         let subject = checked.subject().as_str().to_owned();
         // The signature is checked, so all claims can be read, also the company's own ones.
         let mut claims = claims_of(&id_token.to_string()).ok_or("the ID token cannot be read")?;
-        if role_for(&self.cfg.roles, &claims).is_none()
+        if lacks_claims(&self.cfg.roles, &claims)
             && let Some(url) = userinfo_url
         {
-            let more = self.userinfo(&url, answer.access_token().secret()).await?;
-            merge_userinfo(&mut claims, more, &subject)?;
+            match self.userinfo(&url, answer.access_token().secret()).await {
+                Ok(more) => merge_userinfo(&mut claims, more, &subject)?,
+                // (an open rule would not give less)
+                Err(error) if is_least(&self.cfg.roles, &claims) => {
+                    log_event(LogLevel::Warn, "userinfo_not_read", &[("error", &error)]);
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.person(&claims, &subject)
     }
@@ -406,12 +447,34 @@ fn merge_userinfo(claims: &mut Value, more: Value, subject: &str) -> Result<(), 
     if more.get("sub").and_then(Value::as_str) != Some(subject) {
         return Err("the company login sent the details of someone else".to_owned());
     }
-    if let (Value::Object(all), Value::Object(more)) = (claims, more) {
-        for (k, v) in more {
-            all.entry(k).or_insert(v);
+    add_claims(claims, more);
+    Ok(())
+}
+
+/// Add what `claims` do not have. Some say only in the details that a list has something in it.
+fn add_claims(claims: &mut Value, more: Value) {
+    match (claims, more) {
+        (Value::Object(all), Value::Object(more)) => {
+            for (name, value) in more {
+                add_claims(all.entry(name).or_insert(Value::Null), value);
+            }
+        }
+        (known, more) => {
+            if says_nothing(known) {
+                *known = more;
+            }
         }
     }
-    Ok(())
+}
+
+fn says_nothing(claim: &Value) -> bool {
+    match claim {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(all) => all.iter().all(says_nothing),
+        Value::Object(all) => all.is_empty(),
+        Value::Bool(_) | Value::Number(_) => false,
+    }
 }
 
 /// Button label for known providers, or the configured name for all others.
@@ -547,6 +610,77 @@ mod tests {
         ] {
             assert!(bad.check(url).is_err());
         }
+    }
+
+    #[test]
+    fn the_first_rule_that_fits_may_need_the_details() {
+        let roles = [
+            rule("groups", "admins", Role::Admin),
+            rule("hd", "example.com", Role::Viewer),
+        ];
+        // The second rule fits, and nobody knows yet whether the first one does.
+        for token in [
+            json!({"sub": "42", "hd": "example.com"}),
+            json!({"sub": "42", "hd": "example.com", "groups": []}),
+            json!({"sub": "42", "hd": "example.com", "groups": ""}),
+            json!({"sub": "42", "hd": "example.com", "groups": [""]}),
+            json!({"sub": "42", "hd": "example.com", "groups": [null]}),
+            json!({"sub": "42", "hd": "example.com", "groups": {}}),
+        ] {
+            assert!(lacks_claims(&roles, &token));
+            let mut claims = token;
+            let details = json!({"sub": "42", "groups": ["admins"]});
+            merge_userinfo(&mut claims, details, "42").unwrap();
+            assert_eq!(role_for(&roles, &claims).unwrap().role, Role::Admin);
+        }
+        let mut nested = json!({"sub": "42", "realm": {"id": 1, "roles": []}});
+        let details = json!({"sub": "42", "realm": {"id": 2, "roles": ["ops"]}});
+        merge_userinfo(&mut nested, details, "42").unwrap();
+        assert_eq!(nested["realm"], json!({"id": 1, "roles": ["ops"]}));
+        let known = json!({"sub": "42", "hd": "example.com", "groups": ["sales"]});
+        assert!(!lacks_claims(&roles, &known));
+        assert!(lacks_claims(
+            &roles,
+            &json!({"sub": "42", "groups": ["sales"]})
+        ));
+
+        // Without the details, only a rule counts that gives no more than those that are open.
+        let claims = json!({"sub": "42", "hd": "example.com"});
+        assert!(is_least(&roles, &claims));
+        let of = |role, groups: &[&str]| CompanyRole {
+            groups: groups.iter().map(|group| (*group).to_owned()).collect(),
+            ..rule("groups", "x", role)
+        };
+        let last = |role, groups: &[&str]| CompanyRole {
+            groups: groups.iter().map(|group| (*group).to_owned()).collect(),
+            ..rule("hd", "example.com", role)
+        };
+        for (open, fits, wanted) in [
+            (of(Role::Viewer, &[]), last(Role::Admin, &[]), false),
+            (of(Role::Viewer, &["a"]), last(Role::Viewer, &[]), false),
+            (of(Role::Viewer, &["a"]), last(Role::Viewer, &["b"]), false),
+            (
+                of(Role::Editor, &["a", "b"]),
+                last(Role::Viewer, &["b"]),
+                true,
+            ),
+            (of(Role::Viewer, &["*"]), last(Role::Viewer, &["b"]), true),
+        ] {
+            assert_eq!(is_least(&[open, fits], &claims), wanted);
+        }
+        assert!(!is_least(&roles, &json!({"sub": "42"})));
+        let by_mail = [
+            rule("groups", "x", Role::Admin),
+            rule("email", "*", Role::Viewer),
+        ];
+        let mut claims = json!({"sub": "42", "email": "a@example.com"});
+        assert!(!is_least(&by_mail, &claims));
+        claims["email_verified"] = json!(true);
+        assert!(is_least(&by_mail, &claims));
+        // An empty claim is no value.
+        let any = [rule("team", "*", Role::Viewer)];
+        assert!(role_for(&any, &json!({"team": ["", null]})).is_none());
+        assert!(role_for(&any, &json!({"team": ["ops"]})).is_some());
     }
 
     #[test]

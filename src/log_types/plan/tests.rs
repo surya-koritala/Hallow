@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use super::super::event::ParsedLogEvent;
+use super::super::steps::exec_attribute_remapper;
 use super::super::{
     CategoryRule, LogShapeCache, LogTypeDef, LogTypeRegistry, LogTypesConfig, ProcessorDef,
 };
@@ -277,6 +279,26 @@ fn run_pair(
     let snap_on = run_on_tape(reg, &mut t_on, svc, body, pre_fields, cache_on, form);
     let snap_off = run_on_tape(reg, &mut t_off, svc, body, pre_fields, cache_off, form);
     assert_snaps_equal(label, &snap_on, &snap_off);
+}
+
+#[test]
+fn what_cannot_be_converted_stays_in_the_log() {
+    let sources = ["code".to_owned()];
+    for (value, wanted) in [
+        (r#""200""#, "200"),
+        (r#""N/A""#, r#""N/A""#),
+        (r#"{"x":1}"#, r#"{"x":1}"#),
+    ] {
+        let mut log = ParsedLogEvent::new("");
+        let value = serde_json::from_str(value).unwrap();
+        log.custom.insert("code".to_owned(), value);
+        let format = Some("integer");
+        assert!(exec_attribute_remapper(
+            &mut log, &sources, false, "status", false, false, true, format
+        ));
+        let left = Value::Object(log.custom).to_string();
+        assert_eq!(left, format!(r#"{{"status":{wanted}}}"#));
+    }
 }
 
 #[test]

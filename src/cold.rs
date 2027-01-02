@@ -4778,7 +4778,7 @@ impl LogArchive {
                 return self.drop_logs(count, "queue_saturated");
             }
         }
-        let (mut job, synced) = self.job(batch, count, permit);
+        let (job, synced) = self.job(batch, count, permit);
         if let Some(synced) = synced {
             synced.wait().await;
         }
@@ -4786,28 +4786,28 @@ impl LogArchive {
             place.send(job);
             return;
         }
-        let is_kept = job.kept.is_some();
-        while let Some(tx) = self.tx.upgrade() {
-            match tx.try_send(job) {
-                Ok(()) => return,
-                Err(mpsc::error::TrySendError::Full(back)) if waits => job = back,
-                Err(_) => break,
-            }
-            drop(tx);
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
         // (what is on disk is stored after the next start)
-        if !is_kept {
+        let is_kept = job.kept.is_some();
+        if !hand_over(self.tx.clone(), job).await && !is_kept {
             self.drop_logs(count, "queue_saturated");
         }
     }
 
-    /// Hand over a batch that cannot wait any longer, or count its logs as dropped.
-    pub(crate) fn send_now(&self, batch: Bytes, count: usize) {
-        let (job, _) = self.job(batch, count, None);
-        let is_kept = job.kept.is_some();
-        let sent = self.tx.upgrade().is_some_and(|tx| tx.try_send(job).is_ok());
-        if !sent && !is_kept {
+    /// Hand over a batch at the end of its path, or count its logs as dropped.
+    pub(crate) async fn send_last(&self, batch: Bytes, count: usize) {
+        // (first to the disk: the path may not have the time to wait)
+        let (job, synced) = self.job(batch, count, None);
+        if let Some(synced) = synced {
+            synced.wait().await;
+        }
+        let queue = self.tx.clone();
+        if job.kept.is_some() {
+            // (otherwise it would only be stored after the next start)
+            tokio::spawn(hand_over(queue, job));
+            return;
+        }
+        let sent = tokio::time::timeout(Duration::from_secs(1), hand_over(queue, job)).await;
+        if sent != Ok(true) {
             self.drop_logs(count, "shutdown");
         }
     }
@@ -5282,6 +5282,8 @@ struct ColdUploadSpool {
     next_id: u64,
     entries: BTreeMap<u64, SpooledUploadMeta>,
     total_bytes: u64,
+    /// Those before this one could not be read just now. They get their turn again after the others.
+    look_from: u64,
 }
 
 impl ColdUploadSpool {
@@ -5374,6 +5376,7 @@ impl ColdUploadSpool {
             next_id: max_id.saturating_add(1),
             entries,
             total_bytes,
+            look_from: 0,
         })
     }
 
@@ -5399,9 +5402,10 @@ impl ColdUploadSpool {
         let pq_path = self.dir.join(format!("cold-{id:016}.parquet"));
         let meta_path = self.dir.join(format!("cold-{id:016}.meta"));
         let meta_body = format!("{key}\n{}\n{row_count}\n{raw_wire_bytes}\n", kind.as_str());
-        // Both have to be safe, because the logs are deleted from the journal after this.
-        let saved = save_private(&pq_path, parquet_bytes)
-            .and_then(|()| save_private(&meta_path, meta_body.as_bytes()))
+        // Both have to be safe, because the logs are deleted from the journal after this. (The next
+        // start removes a place without logs, but nobody would know what logs without a place are)
+        let saved = save_private(&meta_path, meta_body.as_bytes())
+            .and_then(|()| save_private(&pq_path, parquet_bytes))
             .and_then(|()| sync_folder(&self.dir).map_err(|e| e.to_string()));
         if let Err(error) = saved {
             COLD_SPOOL_LOG.emit(
@@ -5428,8 +5432,9 @@ impl ColdUploadSpool {
         Ok(self.total_bytes)
     }
 
-    fn peek_oldest(&self) -> Option<(SpooledUploadMeta, PathBuf)> {
-        let (_, meta) = self.entries.iter().next()?;
+    /// The oldest file that was not looked at in this round.
+    fn oldest(&self) -> Option<(SpooledUploadMeta, PathBuf)> {
+        let (_, meta) = self.entries.range(self.look_from..).next()?;
         let pq_path = self.dir.join(format!("cold-{:016}.parquet", meta.id));
         Some((meta.clone(), pq_path))
     }
@@ -5459,14 +5464,33 @@ async fn drain_spool_once(
 ) {
     for _ in 0..8 {
         let next = {
-            let Ok(sp) = spool_mu.lock() else { return };
-            sp.peek_oldest()
+            let Ok(mut sp) = spool_mu.lock() else { return };
+            let next = sp.oldest();
+            if next.is_none() {
+                sp.look_from = 0;
+            }
+            next
         };
         let Some((meta, pq_path)) = next else {
             return;
         };
-        let raw = match fs::read(&pq_path) {
+        let raw = match tokio::fs::read(&pq_path).await {
             Ok(raw) => raw,
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                // (it may be readable the next time, for example when there were too many open files)
+                metrics.spool_read_errors.fetch_add(1, Ordering::Relaxed);
+                let (path, error) = (pq_path.display().to_string(), err.to_string());
+                COLD_SPOOL_LOG.emit(
+                    LogLevel::Error,
+                    "cold_spool_not_read",
+                    &[("path", &path), ("error", &error)],
+                );
+                // (it does not hold up the others)
+                if let Ok(mut sp) = spool_mu.lock() {
+                    sp.look_from = meta.id.checked_add(1).unwrap_or(0);
+                }
+                continue;
+            }
             Err(err) => {
                 metrics.spool_read_errors.fetch_add(1, Ordering::Relaxed);
                 let path_s = pq_path.display().to_string();
@@ -5524,6 +5548,21 @@ async fn drain_spool_once(
     }
 }
 
+/// Wait for a place in the queue, and return whether there was one before the archive stopped. It
+/// stops when nobody has the queue any more, so this does not keep it while it waits.
+async fn hand_over(queue: mpsc::WeakSender<ColdBatchJob>, mut job: ColdBatchJob) -> bool {
+    while let Some(tx) = queue.upgrade() {
+        match tx.try_send(job) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Full(back)) => job = back,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+        drop(tx);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    false
+}
+
 /// Hand over what the last run left on disk, a little at a time.
 async fn take_up(
     left: Vec<KeptIn>,
@@ -5539,9 +5578,6 @@ async fn take_up(
             let cost = batch.payload.len().clamp(1, max_queue_bytes);
             let cost = u32::try_from(cost).unwrap_or(u32::MAX);
             let room = Arc::clone(&byte_budget).acquire_many_owned(cost).await;
-            let Some(tx) = tx.upgrade() else {
-                return;
-            };
             let job = ColdBatchJob {
                 kind: match batch.kind {
                     ExportKind::Traces => ColdSignalKind::Traces,
@@ -5555,7 +5591,9 @@ async fn take_up(
                 is_left: true,
                 _permit: room.ok(),
             };
-            let _ = tx.send(job).await;
+            if !hand_over(tx.clone(), job).await {
+                return;
+            }
         }
     }
 }
@@ -7011,7 +7049,7 @@ mod tests {
         let dir = fresh_cold_temp_dir("spool-unit");
         let mut sp = ColdUploadSpool::open(dir.clone(), 64 * 1024).unwrap();
         assert!(!sp.is_full());
-        assert!(sp.peek_oldest().is_none());
+        assert!(sp.oldest().is_none());
         let data = vec![b'P'; 40 * 1024];
         let b1 = sp
             .save(
@@ -7049,7 +7087,7 @@ mod tests {
         let mut reopened = ColdUploadSpool::open(dir.clone(), 64 * 1024).unwrap();
         assert!(reopened.is_full());
         assert!(!dir.join("cold-0000000000000099.meta").exists());
-        let (first_meta, first_pq) = reopened.peek_oldest().unwrap();
+        let (first_meta, first_pq) = reopened.oldest().unwrap();
         assert_eq!(first_meta.key, "traces/a.parquet");
         assert!(first_pq.is_file());
         let rem = reopened.remove(first_meta.id);
@@ -8752,8 +8790,18 @@ mod tests {
         let spool_full = Arc::new(AtomicBool::new(true));
         let proof = ArchiveProof::new(Duration::from_secs(1));
 
+        // One that cannot be read now is still there the next time, and does not hold up others.
+        let healthy = spool_dir.join("cold-0000000000000002.parquet");
+        let aside = spool_dir.join("aside");
+        fs::rename(&healthy, &aside).unwrap();
+        fs::create_dir(&healthy).unwrap();
         drain_spool_once(&spool_mu, &store, &metrics, &spool_full, &proof).await;
-        assert_eq!(metrics.spool_read_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.spool_replayed_files.load(Ordering::Relaxed), 1);
+        fs::remove_dir(&healthy).unwrap();
+        fs::rename(&aside, &healthy).unwrap();
+
+        drain_spool_once(&spool_mu, &store, &metrics, &spool_full, &proof).await;
+        assert_eq!(metrics.spool_read_errors.load(Ordering::Relaxed), 2);
         assert_eq!(metrics.dropped_events.load(Ordering::Relaxed), 3);
         assert_eq!(metrics.spool_replayed_files.load(Ordering::Relaxed), 2);
         assert_eq!(metrics.logs_written.load(Ordering::Relaxed), 7);
@@ -8800,10 +8848,10 @@ mod tests {
         assert!(archive.store_now(Duration::from_secs(5)).await);
         assert_eq!(handle.metrics().logs_written.load(Ordering::Relaxed), 1);
 
-        // Shut down worker; send_now after shutdown counts dropped events cleanly.
+        // Shut down worker; send_last after shutdown counts dropped events cleanly.
         drop(handle);
         worker.await.unwrap();
-        archive.send_now(wire.clone(), 2);
+        archive.send_last(wire.clone(), 2).await;
         assert_eq!(archive.metrics.dropped_events.load(Ordering::Relaxed), 2);
 
         // In drop mode with spool_full=true, send drops immediately without waiting.

@@ -7,6 +7,7 @@
 
 use crate::config::{ColdTapConfig, LogLevel};
 use crate::destinations::push_json_str;
+use crate::enterprise::accounts::new_secret;
 use crate::obslog::log_event;
 use crate::sources::{mini_json, unix_now_ns};
 use bytes::Bytes;
@@ -159,6 +160,9 @@ pub struct HaLeaseRecord {
     pub advertise_url: String,
     pub epoch: u64,
     pub expires_unix_ms: u64,
+    /// What a standby leader shows when it passes a request on. All leaders keep the same one.
+    /// (empty before 0.31.2)
+    pub key: String,
 }
 
 impl HaLeaseRecord {
@@ -171,9 +175,11 @@ impl HaLeaseRecord {
         push_json_str(&mut out, &self.advertise_url);
         let _ = write!(
             out,
-            ",\"epoch\":{},\"expires_unix_ms\":{}}}",
+            ",\"epoch\":{},\"expires_unix_ms\":{},\"key\":",
             self.epoch, self.expires_unix_ms
         );
+        push_json_str(&mut out, &self.key);
+        out.push('}');
         out
     }
 
@@ -187,12 +193,14 @@ impl HaLeaseRecord {
             advertise_url: String::new(),
             epoch: 0,
             expires_unix_ms: 0,
+            key: String::new(),
         };
         let ok = mini_json::for_each_object_field(raw, |k, v| match k {
             "leader_id" => rec.leader_id = mini_json::value_as_string(v),
             "advertise_url" => rec.advertise_url = mini_json::value_as_string(v),
             "epoch" => rec.epoch = parse_u64_slice(v),
             "expires_unix_ms" => rec.expires_unix_ms = parse_u64_slice(v),
+            "key" => rec.key = mini_json::value_as_string(v),
             _ => {}
         });
         if !ok || rec.leader_id.trim().is_empty() || rec.epoch == 0 {
@@ -270,6 +278,7 @@ struct HaRuntimeState {
     role: HaRole,
     leader_id: String,
     leader_url: String,
+    leader_key: String,
     epoch: u64,
     lease_expires_ms: u64,
     held_version: Option<UpdateVersion>,
@@ -282,6 +291,7 @@ impl Default for HaRuntimeState {
             role: HaRole::Standby,
             leader_id: String::new(),
             leader_url: String::new(),
+            leader_key: String::new(),
             epoch: 0,
             lease_expires_ms: 0,
             held_version: None,
@@ -312,6 +322,8 @@ pub struct HaCoordinator {
     started: Instant,
     state: RwLock<HaRuntimeState>,
     lease_op_lock: AsyncMutex<()>,
+    /// Whether this replica stops, so it does not take over any more.
+    stopping: watch::Sender<bool>,
 }
 
 impl HaCoordinator {
@@ -356,6 +368,7 @@ impl HaCoordinator {
             started: Instant::now(),
             state: RwLock::new(HaRuntimeState::default()),
             lease_op_lock: AsyncMutex::new(()),
+            stopping: watch::Sender::new(false),
         }
     }
 
@@ -373,9 +386,22 @@ impl HaCoordinator {
 
     /// The lease was asked for at `asked_ms`. A quarter of its time is left for clocks that differ.
     fn rely_on_lease(&self, asked_ms: u64) {
-        let sure = self.lease_ttl_ms - self.lease_ttl_ms / 4;
         self.sure_until_ms
-            .store(asked_ms.saturating_add(sure), Ordering::Release);
+            .store(self.sure_until(asked_ms), Ordering::Release);
+    }
+
+    fn sure_until(&self, asked_ms: u64) -> u64 {
+        asked_ms.saturating_add(self.lease_ttl_ms - self.lease_ttl_ms / 4)
+    }
+
+    fn lease(&self, epoch: u64, expires_unix_ms: u64) -> HaLeaseRecord {
+        HaLeaseRecord {
+            leader_id: self.node_id.clone(),
+            advertise_url: self.advertise_url.clone(),
+            epoch,
+            expires_unix_ms,
+            key: self.leader_key(),
+        }
     }
 
     fn check_active(&self) -> Result<(), String> {
@@ -440,6 +466,13 @@ impl HaCoordinator {
         Some(url.to_owned())
     }
 
+    /// The key in the lease, which only the leaders know. It shows that one of them passed a request
+    /// on.
+    pub fn leader_key(&self) -> String {
+        let state = self.state.read();
+        state.map_or_else(|_| String::new(), |state| state.leader_key.clone())
+    }
+
     /// Spawn the background lease election & renewal task.
     ///
     /// Invokes `on_promote` whenever this replica transitions from Standby to Active
@@ -465,9 +498,20 @@ impl HaCoordinator {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    biased;
                     _ = shutdown_rx.changed() => break,
                     _ = tick.tick() => {
-                        let _ = self.step_election_with_hook(&on_promote).await;
+                        let mut step = std::pin::pin!(self.step_election_with_hook(&on_promote));
+                        tokio::select! {
+                            biased;
+                            _ = shutdown_rx.changed() => {
+                                // (it gives the lease back when it is just taking over)
+                                self.stopping.send_replace(true);
+                                let _ = tokio::time::timeout(Duration::from_secs(5), step).await;
+                                break;
+                            }
+                            _ = &mut step => {}
+                        }
                     }
                 }
             }
@@ -502,6 +546,31 @@ impl HaCoordinator {
         self.try_acquire_lease(on_promote).await
     }
 
+    /// Wait for the end of the first election, but not longer than `most`.
+    pub async fn first_election(&self, most: Duration) {
+        let is_over = async {
+            while !self.state.read().is_ok_and(|state| state.stepped) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(self.lease_op_lock.lock().await);
+        };
+        let _ = tokio::time::timeout(most, is_over).await;
+    }
+
+    /// Wait until this replica is the active one, or until a lease from before would have ended.
+    pub async fn until_active(&self) {
+        let is_active = async {
+            while !self.is_active() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let most = Duration::from_millis(self.lease_ttl_ms * 2);
+        if tokio::time::timeout(most, is_active).await.is_err() {
+            // (one that takes over just now may need longer to read everything)
+            drop(self.lease_op_lock.lock().await);
+        }
+    }
+
     /// Gracefully release the Active lease by setting `expires_unix_ms = 0` via atomic CAS
     /// so a Standby replica promotes on its next tick without waiting out the full TTL.
     pub async fn release_lease(&self) {
@@ -524,18 +593,8 @@ impl HaCoordinator {
         self.demote_to_standby();
 
         if let Some(ver) = held_version {
-            let expected = HaLeaseRecord {
-                leader_id: self.node_id.clone(),
-                advertise_url: self.advertise_url.clone(),
-                epoch: cur_epoch,
-                expires_unix_ms: cur_expires_ms,
-            };
-            let released = HaLeaseRecord {
-                leader_id: self.node_id.clone(),
-                advertise_url: self.advertise_url.clone(),
-                epoch: cur_epoch,
-                expires_unix_ms: 0,
-            };
+            let expected = self.lease(cur_epoch, cur_expires_ms);
+            let released = self.lease(cur_epoch, 0);
             let _ = self.cas_update_lease(&ver, &expected, &released).await;
         }
     }
@@ -567,21 +626,11 @@ impl HaCoordinator {
             return;
         }
 
-        let expected = HaLeaseRecord {
-            leader_id: self.node_id.clone(),
-            advertise_url: self.advertise_url.clone(),
-            epoch: cur_epoch,
-            expires_unix_ms: cur_expires_ms,
-        };
+        let expected = self.lease(cur_epoch, cur_expires_ms);
         let new_expires_ms = now_ms
             .saturating_add(self.lease_ttl_ms)
             .max(cur_expires_ms.saturating_add(1));
-        let renewed = HaLeaseRecord {
-            leader_id: self.node_id.clone(),
-            advertise_url: self.advertise_url.clone(),
-            epoch: cur_epoch,
-            expires_unix_ms: new_expires_ms,
-        };
+        let renewed = self.lease(cur_epoch, new_expires_ms);
 
         if let Ok(put_res) = self.cas_update_lease(&ver, &expected, &renewed).await {
             self.rely_on_lease(asked_ms);
@@ -608,10 +657,8 @@ impl HaCoordinator {
         match self.store.get(&self.lease_path).await {
             Err(StoreError::NotFound { .. }) => {
                 let rec = HaLeaseRecord {
-                    leader_id: self.node_id.clone(),
-                    advertise_url: self.advertise_url.clone(),
-                    epoch: 1,
-                    expires_unix_ms: now_ms.saturating_add(self.lease_ttl_ms),
+                    key: new_secret().unwrap_or_default(),
+                    ..self.lease(1, now_ms.saturating_add(self.lease_ttl_ms))
                 };
                 let payload = PutPayload::from(Bytes::from(rec.to_json()));
                 match self
@@ -645,12 +692,11 @@ impl HaCoordinator {
                 if old.expires_unix_ms > now_ms {
                     return false;
                 }
-                let new_rec = HaLeaseRecord {
-                    leader_id: self.node_id.clone(),
-                    advertise_url: self.advertise_url.clone(),
-                    epoch: old.epoch.saturating_add(1),
-                    expires_unix_ms: now_ms.saturating_add(self.lease_ttl_ms),
-                };
+                let expires_ms = now_ms.saturating_add(self.lease_ttl_ms);
+                let mut new_rec = self.lease(old.epoch.saturating_add(1), expires_ms);
+                if new_rec.key.is_empty() {
+                    new_rec.key = new_secret().unwrap_or_default();
+                }
                 match self.cas_update_lease(&meta_ver, &old, &new_rec).await {
                     Ok(put_res) => {
                         self.promote_after_win(asked_ms, new_rec, put_res, on_promote)
@@ -669,8 +715,8 @@ impl HaCoordinator {
 
     async fn promote_after_win<F, Fut>(
         &self,
-        asked_ms: u64,
-        rec: HaLeaseRecord,
+        mut asked_ms: u64,
+        mut rec: HaLeaseRecord,
         put_res: PutResult,
         on_promote: F,
     ) -> bool
@@ -678,13 +724,57 @@ impl HaCoordinator {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(), String>>,
     {
-        let held_version = UpdateVersion {
-            e_tag: put_res.e_tag,
-            version: put_res.version,
+        let version_of = |put: PutResult| UpdateVersion {
+            e_tag: put.e_tag,
+            version: put.version,
         };
+        let mut held_version = version_of(put_res);
         // Reload remote groups/bundles BEFORE exposing `is_active() == true`! Without them, this
         // replica would save what it has over what the others know.
-        if let Err(error) = on_promote().await {
+        let mut taking_over = std::pin::pin!(on_promote());
+        let mut stopping = self.stopping.subscribe();
+        let (mut is_ready, mut is_last) = (false, false);
+        let done = loop {
+            if !is_ready {
+                tokio::select! {
+                    biased;
+                    _ = stopping.wait_for(|stops| *stops) => {}
+                    done = &mut taking_over => match done {
+                        Ok(()) => is_ready = true,
+                        Err(error) => break Err(error),
+                    },
+                    () = tokio::time::sleep(Duration::from_millis(self.renew_interval_ms)) => {}
+                }
+            }
+            if *self.stopping.borrow() {
+                break Err("this leader stops".to_owned());
+            }
+            if is_ready {
+                // It has to last until the next renewal. One that was renewed just now is as good
+                // as it gets.
+                let left_ms = self.sure_until(asked_ms).saturating_sub(self.running_ms());
+                if left_ms > self.renew_interval_ms || (is_last && left_ms > 0) {
+                    break Ok(());
+                }
+                if is_last {
+                    break Err("the shared storage is too slow".to_owned());
+                }
+                is_last = true;
+            }
+            // (with many groups, that takes longer than the lease)
+            let (now_ms, now_asked_ms) = (unix_now_ms(), self.running_ms());
+            let longer = HaLeaseRecord {
+                expires_unix_ms: now_ms
+                    .saturating_add(self.lease_ttl_ms)
+                    .max(rec.expires_unix_ms.saturating_add(1)),
+                ..rec.clone()
+            };
+            match self.cas_update_lease(&held_version, &rec, &longer).await {
+                Ok(put) => (held_version, rec, asked_ms) = (version_of(put), longer, now_asked_ms),
+                Err(error) => break Err(format!("the lease was lost: {error}")),
+            }
+        };
+        if let Err(error) = done {
             log_event(LogLevel::Warn, "cannot_take_over", &[("error", &error)]);
             let released = HaLeaseRecord {
                 expires_unix_ms: 0,
@@ -698,6 +788,7 @@ impl HaCoordinator {
             g.role = HaRole::Active;
             g.leader_id = rec.leader_id;
             g.leader_url = rec.advertise_url;
+            g.leader_key = rec.key;
             g.epoch = rec.epoch;
             g.lease_expires_ms = rec.expires_unix_ms;
             g.held_version = Some(held_version);
@@ -721,6 +812,7 @@ impl HaCoordinator {
         if let Ok(mut g) = self.state.write() {
             g.leader_id.clone_from(&rec.leader_id);
             g.leader_url.clone_from(&rec.advertise_url);
+            g.leader_key.clone_from(&rec.key);
             g.epoch = rec.epoch;
             g.lease_expires_ms = rec.expires_unix_ms;
         }
@@ -1238,6 +1330,7 @@ mod tests {
             advertise_url: "http://leader-0:9095".to_owned(),
             epoch: 3,
             expires_unix_ms: 1_700_000_004_000,
+            key: "k\"1".to_owned(),
         };
         let raw = rec.to_json();
         let parsed = HaLeaseRecord::from_json(raw.as_bytes()).unwrap();
@@ -1258,6 +1351,8 @@ mod tests {
             enabled: true,
             store_uri: format!("file://{}", dir.display()),
             node_id: "one".to_owned(),
+            lease_ttl_ms: 1_000,
+            renew_interval_ms: 200,
             ..Default::default()
         })
         .unwrap();
@@ -1266,8 +1361,22 @@ mod tests {
         assert!(!ha.is_active());
         assert!(ha.save_state("people.json", "1".to_owned()).await.is_err());
 
-        // It gave the lease back, so the next one need not wait for its end.
-        assert!(ha.step_election().await);
+        // It gave the lease back, so the next one need not wait for its end. And it keeps the lease
+        // when it takes longer to read everything.
+        let slowly = || async {
+            tokio::time::sleep(Duration::from_millis(1_600)).await;
+            Ok(())
+        };
+        assert!(ha.step_election_with_hook(slowly).await);
+        assert!(ha.is_active());
+        // Also when that blocks it, so that it cannot renew the lease in between.
+        ha.release_lease().await;
+        let blocked = || async {
+            std::thread::sleep(Duration::from_millis(800));
+            Ok(())
+        };
+        assert!(ha.step_election_with_hook(blocked).await);
+        assert!(ha.is_active());
         ha.save_state("people.json", "2".to_owned()).await.unwrap();
         ha.save_state("log/1.jsonl", "3".to_owned()).await.unwrap();
         for name in ["people.json", "log"] {
@@ -1284,6 +1393,55 @@ mod tests {
         }
         kept.sort_unstable();
         assert_eq!(kept, ["log/1.jsonl", "people.json"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_leader_can_stop_while_it_takes_over() {
+        let dir = temp_ha_dir("stop-early");
+        let ha = |name: &str| {
+            let cfg = LeaderHaConfig {
+                enabled: true,
+                store_uri: format!("file://{}", dir.display()),
+                node_id: name.to_owned(),
+                lease_ttl_ms: 60_000,
+                renew_interval_ms: 30_000,
+                ..Default::default()
+            };
+            Arc::new(HaCoordinator::new(&cfg).unwrap())
+        };
+        let (stop, stopped) = watch::channel(false);
+        let first = ha("first");
+        let never = || std::future::pending::<Result<(), String>>();
+        let task = Arc::clone(&first).spawn_loop(stopped, never);
+        first.first_election(Duration::from_millis(300)).await;
+        assert!(!first.is_active());
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        // The next one need not wait for the end of the lease.
+        let second = ha("second");
+        assert!(second.step_election().await);
+        let key = second.leader_key();
+        second.release_lease().await;
+        // Also when it has everything just as it stops.
+        let (stop, stopped) = watch::channel(false);
+        let third = ha("third");
+        let task = Arc::clone(&third).spawn_loop(stopped, move || {
+            stop.send_replace(true);
+            async {
+                tokio::task::yield_now().await;
+                Ok(())
+            }
+        });
+        task.await.unwrap();
+        assert!(!third.is_active());
+        // All of them know the same key, also after a restart.
+        let fourth = ha("fourth");
+        assert!(fourth.step_election().await);
+        assert!(!key.is_empty() && fourth.leader_key() == key);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1515,6 +1673,7 @@ mod tests {
             advertise_url: "http://other:9095".to_owned(),
             epoch: 1,
             expires_unix_ms: 1,
+            key: String::new(),
         };
         ha.store
             .put(

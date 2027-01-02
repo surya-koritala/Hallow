@@ -1232,6 +1232,24 @@ impl MigratedConfig {
     }
 }
 
+/// Keep a part of the logs, from 0 to 1. Hallow keeps one of so many.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn keep_share(share: f64, key_field: String, what: &str, ir: &mut MigratedConfig) -> MigratedStep {
+    if share <= 0.0 {
+        return MigratedStep::DropEvent;
+    }
+    let rate = (1.0 / share).round().max(1.0) as u32;
+    let kept = 1.0 / f64::from(rate);
+    if (kept - share).abs() > share * 0.05 {
+        ir.warnings.push(format!(
+            "{what} keeps {:.0}% of the logs; Hallow keeps one of so many, so it keeps {:.0}%",
+            share * 100.0,
+            kept * 100.0
+        ));
+    }
+    MigratedStep::Sample { rate, key_field }
+}
+
 fn render_optional_source_step(out: &mut String, kind: &str, source: &str) {
     if source.is_empty() {
         let _ = write!(out, "{{ type = \"{kind}\" }}");

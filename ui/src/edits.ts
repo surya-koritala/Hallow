@@ -67,6 +67,19 @@ export function valueEdit(section: string, puts: Put[], text: string): Edit {
 /** "2 changes" */
 export const countText = (n: number): string => `${n} ${n === 1 ? 'change' : 'changes'}`;
 
+interface Unit {
+  unit: string;
+  size: number;
+}
+
+/** An amount in whole numbers: "1536MiB" for 1.5 GiB. Older machines read nothing else, and no TiB. */
+export function wholeAmount(amount: number, units: Unit[]): string {
+  const known = units.filter((u) => u.unit !== 'TiB');
+  const counted = known.map((u) => ({ ...u, count: Number((amount / u.size).toFixed(6)) }));
+  const best = counted.findLast((u) => u.count >= 1 && Number.isInteger(u.count));
+  return best ? `${best.count}${best.unit}` : `${Math.max(1, Math.round(counted[0].count))}${known[0].unit}`;
+}
+
 /** A time such as "10m" or "1h30m", in seconds. Nothing when it is not one. */
 export function secondsOf(text: string): number | undefined {
   const size: Record<string, number> = { ms: 0.001, s: 1, m: 60, h: 3600, d: 86400 };
