@@ -662,7 +662,10 @@ impl Replay {
                     *reading = Some(now);
                     return Some(job);
                 }
-                wal.ack_segment(now.segment).ok()?;
+                if wal.ack_segment(now.segment).is_err() {
+                    now.stop(wal);
+                    return None;
+                }
             }
             let (segment, mut jobs) = wal.read_oldest_segment().ok()??;
             let done = wal.progress_of(segment).min(jobs.len());

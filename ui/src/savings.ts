@@ -25,8 +25,8 @@ export interface Kind {
   logs: number;
   /** Bytes for each destination */
   to: Record<string, number>;
-  /** Logs for each destination. Machines before 0.31.2 do not say it. */
-  to_logs?: Record<string, number>;
+  /** Logs for each destination */
+  to_logs: Record<string, number>;
 }
 
 export interface GroupSavings {
@@ -99,7 +99,7 @@ export function ideasOf(groups: GroupSavings[]): Idea[] {
   const ideas = groups.flatMap((group) =>
     group.kinds.map((kind) => {
       const parts = group.destinations.filter((d) => kind.to[d.name] > 0);
-      const logs = (d: Got) => kind.to_logs?.[d.name] ?? Math.min(kind.logs, d.logs);
+      const logs = (d: Got) => kind.to_logs[d.name] ?? 0;
       const money = parts.reduce((n, d) => n + cost(d.price, logs(d), kind.to[d.name]), 0);
       const bytes = parts.reduce((n, d) => n + kind.to[d.name], 0);
       return { group, kind, money: money * partOff(kind), bytes: bytes * partOff(kind) };
@@ -146,7 +146,7 @@ export function withRule(text: string, kind: Kind): string {
   m.pipelinesEnabled = true;
   m.pipelines.push({ id: newId(), name, steps: [step] });
   // What is kept goes where the rules after it say, as before.
-  const output = thins ? 'next' : 'dropped';
+  const output = thins ? 'next_rule' : 'dropped';
   const then = thins ? 'changed' : 'stop';
   m.routes.unshift({ id: newId(), name, filter: kind.filter, pipeline: name, output, then });
   return writeToml(text, writeModel(m));

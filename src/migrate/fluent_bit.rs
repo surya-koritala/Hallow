@@ -955,13 +955,13 @@ fn len_of_name(text: &str) -> usize {
     len
 }
 
-/// The name of an index or a folder with its dates and fields, such as
-/// `$kubernetes['namespace_name']-%Y.%m.%d`.
 /// The value of the field `key`, which options such as `Logstash_Prefix_Key` name with or without `$`.
 fn value_in(key: &str) -> String {
-    format!("${}", key.trim_start_matches('$'))
+    ["{{", &plain_name(key.trim_start_matches('$')), "}}"].concat()
 }
 
+/// The name of an index or a folder with its dates and fields, such as
+/// `$kubernetes['namespace_name']-%Y.%m.%d`.
 fn filled(theirs: &str, names: &Names) -> String {
     let mut text = String::new();
     let mut rest = theirs;

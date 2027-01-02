@@ -779,7 +779,7 @@ fn deliver_metric_batch(
     metrics: &Arc<SourceMetrics>,
     counter: &std::sync::atomic::AtomicU64,
 ) {
-    if sink.send_metrics(payload) {
+    if sink.send_metrics_once(payload) {
         counter.fetch_add(n as u64, Ordering::Relaxed);
     } else {
         metrics.record_backpressure_drop("statsd_udp", n as u64, "udp_backpressure");
@@ -1657,10 +1657,12 @@ pub fn read_fluent_message(
     let mut out = FluentMessage::default();
     let mut compressed_gzip = false;
     // They come after all logs in one value, or after one log with its time.
-    let is_packed = matches!(
+    let is_value = matches!(
         parts[1].first(),
         Some(0xA0..=0xBF | 0xC4..=0xC6 | 0xD9..=0xDB)
     );
+    // (a time can be a text as well)
+    let is_packed = is_value && len <= 3;
     let has_all = is_packed || msgpack_array(parts[1]).is_some();
     let options = parts[if has_all { 2 } else { 3 }];
     if !options.is_empty()
@@ -3011,6 +3013,10 @@ mod tests {
         message.extend([short_text("chunk"), short_text("c1")].concat());
         let read = read_fluent_message(&message, "d", 1024).unwrap();
         assert_eq!(read.ack.as_deref(), Some("c1"));
+        // A time can be a text.
+        message.splice(5..10, short_text("1700000000"));
+        let read = read_fluent_message(&message, "d", 1024).unwrap();
+        assert_eq!((read.ack.as_deref(), read.logs.unwrap().1), (Some("c1"), 1));
     }
 
     /// An IPFIX packet with sets, each with its number.

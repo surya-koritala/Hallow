@@ -1896,6 +1896,12 @@ enum CompiledOp {
     },
 }
 
+/// A route took the log. Its output is not known when it left that to others.
+#[derive(Debug, Clone, Copy)]
+struct Taken {
+    output_idx: Option<usize>,
+}
+
 /// Where a route sends what it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Goes {
@@ -1903,7 +1909,7 @@ enum Goes {
     Out,
     /// Nowhere, because its output is `null`.
     Nowhere,
-    /// Its output is `next`: it changes the log, and the routes after it say where that goes, as if
+    /// Its output is `next_rule`: it changes the log, and the routes after it say where that goes, as if
     /// this one was not there.
     Next,
 }
@@ -2286,7 +2292,7 @@ impl PipelineEngine {
                 });
             };
             let filter = ExprParser::parse(&r.filter, &mut engine.regexes)?;
-            let passes = r.output.trim() == "next" && !r.final_route && !r.copy;
+            let passes = r.output.trim() == "next_rule" && !r.final_route && !r.copy;
             let out_name = if passes || r.output.trim().is_empty() {
                 "default".to_owned()
             } else {
@@ -2818,11 +2824,11 @@ impl PipelineEngine {
         let is_typed = self.find_log_type(tape, event_idx, state, now_ms);
         let start = Place::start_of(event_idx);
         let tape_len = tape.bytes().len();
-        let mut output_idx = self.run_routes(tape, start, state, pii, lookups, now_ms);
+        let mut taken = self.run_routes(tape, start, state, pii, lookups, now_ms);
         if !state.unwound.is_empty() {
             let max_len = tape_len + MAX_UNWOUND_BYTES;
             let first = self.run_unwound(tape, event_idx, max_len, state, pii, lookups, now_ms);
-            output_idx = output_idx.or(first);
+            taken = taken.or(first);
         }
         let is_dropped = |idx: usize| tape.event(idx).is_some_and(|event| event.dropped);
         let dropped = is_dropped(event_idx)
@@ -2834,16 +2840,16 @@ impl PipelineEngine {
 
         if dropped {
             state.tally.dropped += 1;
-        } else if output_idx.is_some() {
+        } else if taken.is_some() {
             state.tally.transformed += 1;
         } else if is_typed {
             mask_event(tape, event_idx, state, pii);
         }
         ExecutionOutcome {
             dropped,
-            matched_any_route: output_idx.is_some(),
-            changed: output_idx.is_some() || is_typed,
-            output_idx,
+            matched_any_route: taken.is_some(),
+            changed: taken.is_some() || is_typed,
+            output_idx: taken.and_then(|taken| taken.output_idx),
         }
     }
 
@@ -2894,7 +2900,7 @@ impl PipelineEngine {
         pii: Option<&PiiFirewall>,
         lookups: Option<&LookupRegistry>,
         now_ms: u64,
-    ) -> Option<usize> {
+    ) -> Option<Taken> {
         let out_len = |tape: &EventTape, idx: usize| match tape.event(idx) {
             Some(event) if !event.dropped => tape.text_len(idx),
             _ => 0,
@@ -2968,7 +2974,8 @@ impl PipelineEngine {
         }
     }
 
-    /// Runs the routes that match an event, from `at` on, and gives the output of the last one.
+    /// Runs the routes that match an event, from `at` on, and gives the output of the last one, if
+    /// there is a route at all. One with the output `next_rule` has none.
     fn run_routes(
         &self,
         tape: &mut EventTape,
@@ -2977,10 +2984,8 @@ impl PipelineEngine {
         pii: Option<&PiiFirewall>,
         lookups: Option<&LookupRegistry>,
         now_ms: u64,
-    ) -> Option<usize> {
-        let (mut output_idx, mut was_copied) = (None, false);
-        // The usual output, when a route took the log and passed it on.
-        let mut passed = None;
+    ) -> Option<Taken> {
+        let (mut output_idx, mut was_copied, mut was_passed) = (None, false, false);
         let mut is_wanted = tape.event(at.event_idx).is_some_and(|e| e.outputs != 0);
         for (route_idx, route) in self.routes.iter().enumerate().skip(at.route_idx) {
             // An event made by `unwind` is already past the filter, and so is a copy.
@@ -2998,7 +3003,7 @@ impl PipelineEngine {
                 continue;
             }
             if route.goes == Goes::Next {
-                passed = Some(route.output_idx);
+                was_passed = true;
             } else {
                 output_idx = Some(route.output_idx);
             }
@@ -3024,13 +3029,13 @@ impl PipelineEngine {
         {
             event.dropped = true;
         }
-        output_idx = output_idx.or(passed);
+        let taken = (was_passed || output_idx.is_some()).then_some(Taken { output_idx });
         // No step masked it. An event that no route took is masked by the caller.
         let event = tape.event(at.event_idx);
-        if output_idx.is_some() && event.is_some_and(|event| !event.dropped && !event.masked) {
+        if taken.is_some() && event.is_some_and(|event| !event.dropped && !event.masked) {
             mask_event(tape, at.event_idx, state, pii);
         }
-        output_idx
+        taken
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -5803,10 +5808,10 @@ mod tests {
     }
 
     #[test]
-    fn the_output_next_leaves_it_to_the_rules_after_it() {
+    fn the_output_next_rule_leaves_it_to_the_rules_after_it() {
         let engine = |routes: &str| {
             let text = format!(
-                "enabled = true\nroutes = [{{ name = 'n', filter = 'true', pipeline = 'mark', output = 'next', final_route = false }}, {routes}]\n\
+                "enabled = true\nroutes = [{{ name = 'n', filter = 'true', pipeline = 'mark', output = 'next_rule', final_route = false }}, {routes}]\n\
                  pipelines = [{{ name = 'mark', steps = [{{ type = 'set', field = 'body', value = 'marked' }}] }}, {{ name = 'same', steps = [] }}]"
             );
             PipelineEngine::compile(&toml::from_str(&text).unwrap()).unwrap()

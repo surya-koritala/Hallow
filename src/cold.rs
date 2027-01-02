@@ -4802,23 +4802,33 @@ impl LogArchive {
         }
     }
 
-    /// Hand over a batch at the end of its path, or count its logs as dropped. What is on the disk
-    /// is stored after the next start.
+    /// Hand over a batch at the end of its path, or count its logs as dropped.
     pub(crate) async fn send_last(&self, batch: Bytes, count: usize) {
-        const LONGEST: Duration = Duration::from_secs(1);
-        let mut place = None;
-        if let Some(queue) = self.tx.upgrade() {
-            let waited = tokio::time::timeout(LONGEST, queue.reserve_owned()).await;
-            place = waited.ok().and_then(Result::ok);
-        }
+        // (first to the disk: the path may not have the time to wait)
         let (job, synced) = self.job(batch, count, None);
         if let Some(synced) = synced {
             synced.wait().await;
         }
-        if let Some(place) = place {
-            place.send(job);
-        } else if job.kept.is_none() {
-            self.drop_logs(count, "shutdown");
+        let is_kept = job.kept.is_some();
+        let sent = self.tx.upgrade().map(|queue| queue.try_send(job));
+        match sent {
+            Some(Ok(())) => {}
+            // Otherwise it would only be stored after the next start.
+            Some(Err(mpsc::error::TrySendError::Full(mut job))) if is_kept => {
+                let queue = self.tx.clone();
+                tokio::spawn(async move {
+                    while let Some(queue) = queue.upgrade() {
+                        match queue.try_send(job) {
+                            Err(mpsc::error::TrySendError::Full(back)) => job = back,
+                            _ => return,
+                        }
+                        drop(queue);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+            }
+            _ if is_kept => {}
+            _ => self.drop_logs(count, "shutdown"),
         }
     }
 
@@ -5469,8 +5479,8 @@ async fn drain_spool_once(
     spool_full: &Arc<AtomicBool>,
     proof: &ArchiveProof,
 ) {
-    let mut from = 0;
-    for _ in 0..8 {
+    let (mut from, mut sent) = (0, 0);
+    while sent < 8 {
         let next = {
             let Ok(sp) = spool_mu.lock() else { return };
             sp.oldest_from(from)
@@ -5522,6 +5532,7 @@ async fn drain_spool_once(
                 continue;
             }
         };
+        sent += 1;
         let obj_path = ObjPath::from(meta.key.clone());
         if store
             .put(&obj_path, PutPayload::from_bytes(Bytes::from(raw)))

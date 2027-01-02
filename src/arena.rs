@@ -419,6 +419,9 @@ struct Stored<'a> {
     bytes: &'a [u8],
 }
 
+/// How long the resource and the scope are, before them.
+const INLINE_HEAD: usize = 16;
+
 /// Put a resource and a scope before a span.
 fn write_inline(span: &SpanView<'_>, out: &mut Vec<u8>) {
     out.clear();
@@ -432,7 +435,7 @@ fn write_inline(span: &SpanView<'_>, out: &mut Vec<u8>) {
 
 /// The resource, the scope and the span that [`write_inline`] wrote.
 fn read_inline(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
-    let (lengths, rest) = bytes.split_at_checked(16)?;
+    let (lengths, rest) = bytes.split_at_checked(INLINE_HEAD)?;
     let length = |at: usize| usize::try_from(read_u64_le(&lengths[at..at + 8])).ok();
     let (resource, rest) = rest.split_at_checked(length(0)?)?;
     let (scope, span) = rest.split_at_checked(length(8)?)?;
@@ -1012,6 +1015,13 @@ impl TraceArena {
             .intern(span.raw_resource, span.raw_scope, tails);
         #[allow(clippy::cast_possible_truncation)]
         let trace_hash32 = trace_hash as u32;
+        // (so is one whose resource has to be stored with it and is too large for that)
+        let inline_len = INLINE_HEAD + span.raw_resource.len() + span.raw_scope.len();
+        if env_id == ENV_INLINE && inline_len + span.raw_span.len() > self.max_single_span_bytes {
+            let is = (span_is_error, span_is_slow);
+            self.decide_giant(span, is, trace_hash, now_ns, on_emit);
+            return;
+        }
         let mut inline = std::mem::take(&mut self.inline);
         let bytes = if env_id == ENV_INLINE {
             write_inline(span, &mut inline);
@@ -1019,13 +1029,6 @@ impl TraceArena {
         } else {
             span.raw_span
         };
-        // (so is one whose resource has to be stored with it and is too large for that)
-        if bytes.len() > self.max_single_span_bytes {
-            self.inline = inline;
-            let is = (span_is_error, span_is_slow);
-            self.decide_giant(span, is, trace_hash, now_ns, on_emit);
-            return;
-        }
         let stored = Stored { env_id, bytes };
 
         if let Some(slot_idx) = self.find_slot_hashed(span.trace_id, trace_hash) {

@@ -312,6 +312,8 @@ pub struct HaCoordinator {
     started: Instant,
     state: RwLock<HaRuntimeState>,
     lease_op_lock: AsyncMutex<()>,
+    /// This replica stops, so it does not take over any more.
+    is_stopping: AtomicBool,
 }
 
 impl HaCoordinator {
@@ -356,6 +358,7 @@ impl HaCoordinator {
             started: Instant::now(),
             state: RwLock::new(HaRuntimeState::default()),
             lease_op_lock: AsyncMutex::new(()),
+            is_stopping: AtomicBool::new(false),
         }
     }
 
@@ -467,7 +470,16 @@ impl HaCoordinator {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     _ = tick.tick() => {
-                        let _ = self.step_election_with_hook(&on_promote).await;
+                        let mut step = std::pin::pin!(self.step_election_with_hook(&on_promote));
+                        tokio::select! {
+                            _ = &mut step => {}
+                            _ = shutdown_rx.changed() => {
+                                // (it gives the lease back when it is just taking over)
+                                self.is_stopping.store(true, Ordering::Release);
+                                let _ = tokio::time::timeout(Duration::from_secs(5), step).await;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -697,12 +709,27 @@ impl HaCoordinator {
         // Reload remote groups/bundles BEFORE exposing `is_active() == true`! Without them, this
         // replica would save what it has over what the others know.
         let mut taking_over = std::pin::pin!(on_promote());
+        let (mut is_ready, mut is_last) = (false, false);
         let done = loop {
-            let renew = tokio::time::sleep(Duration::from_millis(self.renew_interval_ms));
-            tokio::select! {
-                done = &mut taking_over => break done,
-                () = renew => {}
+            if !is_ready {
+                let renew = tokio::time::sleep(Duration::from_millis(self.renew_interval_ms));
+                tokio::select! {
+                    done = &mut taking_over => match done {
+                        Ok(()) => is_ready = true,
+                        Err(error) => break Err(error),
+                    },
+                    () = renew => {}
+                }
             }
+            // With less than half of the lease left it would soon not rely on it any more.
+            let is_fresh = self.running_ms() < asked_ms.saturating_add(self.lease_ttl_ms / 2);
+            if is_ready && (is_fresh || is_last) {
+                break Ok(());
+            }
+            if self.is_stopping.load(Ordering::Acquire) {
+                break Err("this leader stops".to_owned());
+            }
+            is_last = is_ready;
             // (with many groups, that takes longer than the lease)
             let (now_ms, now_asked_ms) = (unix_now_ms(), self.running_ms());
             let longer = HaLeaseRecord {
@@ -1308,6 +1335,14 @@ mod tests {
         };
         assert!(ha.step_election_with_hook(slowly).await);
         assert!(ha.is_active());
+        // Also when that blocks it, so that it cannot renew the lease in between.
+        ha.release_lease().await;
+        let blocked = || async {
+            std::thread::sleep(Duration::from_millis(800));
+            Ok(())
+        };
+        assert!(ha.step_election_with_hook(blocked).await);
+        assert!(ha.is_active());
         ha.save_state("people.json", "2".to_owned()).await.unwrap();
         ha.save_state("log/1.jsonl", "3".to_owned()).await.unwrap();
         for name in ["people.json", "log"] {
@@ -1324,6 +1359,36 @@ mod tests {
         }
         kept.sort_unstable();
         assert_eq!(kept, ["log/1.jsonl", "people.json"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_leader_can_stop_while_it_takes_over() {
+        let dir = temp_ha_dir("stop-early");
+        let ha = |name: &str| {
+            let cfg = LeaderHaConfig {
+                enabled: true,
+                store_uri: format!("file://{}", dir.display()),
+                node_id: name.to_owned(),
+                lease_ttl_ms: 60_000,
+                renew_interval_ms: 200,
+                ..Default::default()
+            };
+            Arc::new(HaCoordinator::new(&cfg).unwrap())
+        };
+        let (stop, stopped) = watch::channel(false);
+        let first = ha("first");
+        let never = || std::future::pending::<Result<(), String>>();
+        let task = Arc::clone(&first).spawn_loop(stopped, never);
+        first.first_election(Duration::from_millis(300)).await;
+        assert!(!first.is_active());
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        // The next one need not wait for the end of the lease.
+        assert!(ha("second").step_election().await);
         let _ = fs::remove_dir_all(&dir);
     }
 

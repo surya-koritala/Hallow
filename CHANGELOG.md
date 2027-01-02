@@ -7,7 +7,7 @@ All notable changes to **Hallow** are documented in this file.
 ### Security
 - **A damaged MMDB file cannot stop Hallow,** and a list of bad addresses also finds `::ffff:192.0.2.1`, which is the address 192.0.2.1.
 - **Company login (OIDC):** When an earlier rule asks for a claim that the ID token does not have, Hallow now asks the sign-in service for it. Before, a later rule could give somebody the wrong role.
-- **The limit for guessing passwords** counts all addresses of an IPv6 network as one.
+- **The limit for guessing passwords** counts all addresses of an IPv6 network as one. Who tries 100 names from one network has to wait with every name.
 
 ### Fixed
 - **`[hot_export]` sends nothing twice to other destinations:** When its queue was full, they got a batch already, and the sender sent it again. What waits on the disk also goes out while new data comes all the time.
@@ -29,7 +29,7 @@ All notable changes to **Hallow** are documented in this file.
 - **Redis:** `redis://[::1]` works without a port.
 - **Moving to Hallow:** `regex_filter` of Cribl with several patterns keeps what fits one of them, and `/m` and `/s` count. Key options of Fluent Bit such as `Logstash_Prefix_Key` name a field. Shares of Vector and OpenTelemetry that Hallow cannot keep exactly are named.
 - **Console:** Sizes in TB and with a decimal point work, and the preview of rules no longer counts `hallow.source` as a change. Settings take such values too, for example `1.5GiB`.
-- **Console:** A rule that keeps one of 100 same lines no longer takes logs away from rules after it. For that, a rule can have the output `next`. The chart of agents has no peaks at its end and shows the last hour after a change of leaders, savings count only the logs that a destination gets, a Prometheus source can be read more often than every 5 seconds, and a channel says when its token has to be typed again.
+- **Console:** A rule that keeps one of 100 same lines no longer takes logs away from rules after it. For that, a rule can have the output `next_rule`. The chart of agents has no peaks at its end and shows the last hour after a change of leaders, savings count only the logs that a destination gets, a Prometheus source can be read more often than every 5 seconds, and a channel says when its token has to be typed again.
 - **Helm:** Prometheus reads each leader once.
 - The docs say which setting Spark needs to read the full copy. Athena, DuckDB and ClickHouse need none.
 

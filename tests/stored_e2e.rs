@@ -314,6 +314,12 @@ async fn the_logs_that_were_held_back_come_when_asked() {
     }
     let expected: Vec<String> = (0..6).map(|n| format!("late order {n}")).collect();
     assert_eq!(texts(&got), expected);
+    // A file that was sent is still known after somebody asked for a shorter time.
+    for (query, count) in [("last=1h", 6), ("last=1ms", 0), ("last=1h", 0)] {
+        let (_, done) = ask(&format!("?destination=tool&text=late+orde&{query}")).await;
+        assert_eq!(done["sent"], count, "{query}: {done}");
+        tool.take(count).await;
+    }
     // Who asks for a longer time later gets the older ones too, and none twice.
     let mut got = Vec::new();
     for query in ["last=45s", "last=1h", "last=1h"] {

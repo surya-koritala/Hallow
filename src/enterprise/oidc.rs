@@ -4,8 +4,10 @@
 //! The protocol itself (discovery, PKCE, signatures, nonce) is done by the `openidconnect` crate.
 
 use crate::config::ClientTlsConfig;
+use crate::config::LogLevel;
 use crate::control::base64url_decode;
 use crate::enterprise::auth::Role;
+use crate::obslog::log_event;
 use crate::sources::resolve_secret;
 use crate::tls::{HallowHttpClient, build_http_client, full_error};
 use bytes::Bytes;
@@ -161,7 +163,7 @@ fn lacks_claims(roles: &[CompanyRole], claims: &Value) -> bool {
         return true;
     };
     let mut before = roles.iter().take_while(|rule| !std::ptr::eq(*rule, fits));
-    before.any(|rule| values(claims, &rule.claim).is_empty())
+    before.any(|rule| values(claims, &rule.claim).iter().all(|v| v.is_empty()))
 }
 
 /// The person with the role that the rules give, or a message when no rule fits.
@@ -376,8 +378,14 @@ impl CompanyLogin {
         if lacks_claims(&self.cfg.roles, &claims)
             && let Some(url) = userinfo_url
         {
-            let more = self.userinfo(&url, answer.access_token().secret()).await?;
-            merge_userinfo(&mut claims, more, &subject)?;
+            match self.userinfo(&url, answer.access_token().secret()).await {
+                Ok(more) => merge_userinfo(&mut claims, more, &subject)?,
+                // (the ID token alone gives a role, as before)
+                Err(error) if role_for(&self.cfg.roles, &claims).is_some() => {
+                    log_event(LogLevel::Warn, "userinfo_not_read", &[("error", &error)]);
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.person(&claims, &subject)
     }
@@ -416,20 +424,27 @@ fn merge_userinfo(claims: &mut Value, more: Value, subject: &str) -> Result<(), 
     if more.get("sub").and_then(Value::as_str) != Some(subject) {
         return Err("the company login sent the details of someone else".to_owned());
     }
-    if let (Value::Object(all), Value::Object(more)) = (claims, more) {
-        for (name, value) in more {
-            // (some say only there that a list has something in it)
-            let is_empty = all.get(&name).is_none_or(|known| {
-                known.is_null()
-                    || known.as_str() == Some("")
-                    || known.as_array().is_some_and(Vec::is_empty)
-            });
+    add_claims(claims, more);
+    Ok(())
+}
+
+/// Add what `claims` do not have. Some say only in the details that a list has something in it.
+fn add_claims(claims: &mut Value, more: Value) {
+    match (claims, more) {
+        (Value::Object(all), Value::Object(more)) => {
+            for (name, value) in more {
+                add_claims(all.entry(name).or_insert(Value::Null), value);
+            }
+        }
+        (known, more) => {
+            let is_empty = known.is_null()
+                || known.as_str() == Some("")
+                || known.as_array().is_some_and(Vec::is_empty);
             if is_empty {
-                all.insert(name, value);
+                *known = more;
             }
         }
     }
-    Ok(())
 }
 
 /// Button label for known providers, or the configured name for all others.
@@ -577,6 +592,7 @@ mod tests {
         for token in [
             json!({"sub": "42", "hd": "example.com"}),
             json!({"sub": "42", "hd": "example.com", "groups": []}),
+            json!({"sub": "42", "hd": "example.com", "groups": ""}),
         ] {
             assert!(lacks_claims(&roles, &token));
             let mut claims = token;
@@ -584,6 +600,10 @@ mod tests {
             merge_userinfo(&mut claims, details, "42").unwrap();
             assert_eq!(role_for(&roles, &claims).unwrap().role, Role::Admin);
         }
+        let mut nested = json!({"sub": "42", "realm": {"id": 1, "roles": []}});
+        let details = json!({"sub": "42", "realm": {"id": 2, "roles": ["ops"]}});
+        merge_userinfo(&mut nested, details, "42").unwrap();
+        assert_eq!(nested["realm"], json!({"id": 1, "roles": ["ops"]}));
         let known = json!({"sub": "42", "hd": "example.com", "groups": ["sales"]});
         assert!(!lacks_claims(&roles, &known));
         assert!(lacks_claims(

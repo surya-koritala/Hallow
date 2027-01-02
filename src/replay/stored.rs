@@ -130,8 +130,15 @@ pub(crate) struct RuledLogs {
 /// again gets what is new since then and nothing twice.
 #[derive(Debug, Default)]
 pub struct StoredSender {
-    /// What was sent of the files for each subject.
-    sent: tokio::sync::Mutex<BTreeMap<String, BTreeMap<ObjPath, Sent>>>,
+    subjects: tokio::sync::Mutex<BTreeMap<String, Subject>>,
+}
+
+/// What was sent for requests that want the same logs.
+#[derive(Debug, Default)]
+struct Subject {
+    /// The longest time that somebody asked for. Files of it are remembered.
+    longest_ns: u64,
+    sent: BTreeMap<ObjPath, Sent>,
 }
 
 /// What was sent of a file.
@@ -212,11 +219,12 @@ impl StoredSender {
         let filter = wanted(from_ns, u64::MAX)?;
         let (store, prefix) = build_object_store(tap).map_err(|e| e.to_string())?;
 
-        let mut subjects = self.sent.lock().await;
+        let mut subjects = self.subjects.lock().await;
         if subjects.len() >= Self::MAX_SUBJECTS {
             subjects.clear();
         }
-        let sent = subjects.entry(ask.subject()).or_default();
+        let Subject { longest_ns, sent } = subjects.entry(ask.subject()).or_default();
+        *longest_ns = last_ns.max(*longest_ns);
         let mut scan = ReplayReport::default();
         let mut files = list_candidate_objects(&store, &prefix, &filter, &mut scan).await;
         files.retain(|file| {
@@ -224,7 +232,8 @@ impl StoredSender {
             is_recent && file.filename().is_some_and(|name| tap.wrote(name))
         });
         files.sort_by_cached_key(|file| Reverse((written_ns(file.as_ref()), file.clone())));
-        sent.retain(|file, _| files.contains(file));
+        let first_ns = now_ns.saturating_sub(*longest_ns);
+        sent.retain(|file, _| written_ns(file.as_ref()).is_some_and(|written| written >= first_ns));
 
         let mut sending = Sending {
             router,

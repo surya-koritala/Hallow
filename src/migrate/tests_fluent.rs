@@ -1288,7 +1288,7 @@ fn a_key_option_names_a_field() {
     Name                 splunk
     Match                live
     Host                 splunk.internal
-    Event_Index_Key      target_idx
+    Event_Index_Key      target-idx
     Event_Sourcetype_Key $log_type
     Event_Source         fixed
 ";
@@ -1297,7 +1297,7 @@ fn a_key_option_names_a_field() {
         &report.toml,
         &[
             "${app_name}-${time:%Y.%m.%d}",
-            "index = \"${target_idx}\"",
+            "index = \"${target-idx}\"",
             "sourcetype = \"${log_type}\"",
             "source = \"fixed\"",
         ],

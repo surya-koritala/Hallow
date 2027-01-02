@@ -2626,6 +2626,8 @@ fn match_cidr(ip_str: &str, cidr_str: &str) -> bool {
     let Ok(prefix) = prefix_str.parse::<u32>() else {
         return false;
     };
+    // (`::ffff:192.0.2.9` is the address 192.0.2.9)
+    let ip = if net.is_ipv4() { ip.to_canonical() } else { ip };
     match (ip, net) {
         (IpAddr::V4(ip4), IpAddr::V4(net4)) if prefix <= 32 => {
             if prefix == 0 {

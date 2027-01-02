@@ -551,7 +551,7 @@ impl MmdbReader {
 
     /// Look up an `IpAddr` (IPv4 or IPv6) with **zero heap allocations**.
     pub fn lookup(&self, ip: IpAddr) -> Option<GeoIpRecord<'_>> {
-        match ip {
+        match ip.to_canonical() {
             IpAddr::V4(v4) => {
                 let start = if self.ip_version == 6 {
                     self.ipv4_start_node

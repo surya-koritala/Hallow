@@ -737,9 +737,7 @@ pub fn encode_http_destination_batch_from_items(
             if logs.is_empty() {
                 return None;
             }
-            // (the console and the other destinations call such a key a token)
-            let key = resolve_secret(&cfg.token_env, &cfg.token)
-                .filter(|_| cfg.kind == DestinationKind::Pagerduty);
+            let key = resolve_secret(&cfg.token_env, &cfg.token).filter(|_| token_is_in_body(cfg));
             let key = key.as_deref().unwrap_or(&cfg.index);
             let raw = encode_cloud_or_alert_json(cfg.kind, &logs, key);
             let raw_encoded_bytes = raw.len();
@@ -3099,14 +3097,20 @@ fn own_key_header(cfg: &DestinationConfig) -> Option<(HeaderName, &'static str)>
     }
 }
 
+/// The console and the other destinations call the key of `PagerDuty` a token. Who has it in `index`
+/// can have a token for a proxy next to it.
+fn token_is_in_body(cfg: &DestinationConfig) -> bool {
+    let has_index = !matches!(cfg.index.trim(), "" | "hallow-logs");
+    cfg.kind == DestinationKind::Pagerduty && !has_index
+}
+
 fn apply_dest_auth(
     mut rb: http::request::Builder,
     cfg: &DestinationConfig,
     token: Option<&str>,
     password: Option<&str>,
 ) -> http::request::Builder {
-    // (the key of PagerDuty is in the message)
-    let token = token.filter(|_| cfg.kind != DestinationKind::Pagerduty);
+    let token = token.filter(|_| !token_is_in_body(cfg));
     let trimmed = cfg.auth_mode.trim();
     let owned_mode;
     let mode = if trimmed.eq_ignore_ascii_case("auto") || trimmed.is_empty() {
@@ -3251,10 +3255,15 @@ mod tests {
         assert!(!one["text"].as_str().unwrap().contains('\n'));
 
         // The key may be a token, as the console saves it.
-        for (token, wanted) in [("", "in-index"), ("in-token", "in-token")] {
+        let usual = DestinationConfig::default().index;
+        for (index, token, wanted) in [
+            ("in-index", "", "in-index"),
+            (&*usual, "in-token", "in-token"),
+            ("in-index", "for-a-proxy", "in-index"),
+        ] {
             let cfg = DestinationConfig {
                 kind: DestinationKind::Pagerduty,
-                index: "in-index".to_owned(),
+                index: index.to_owned(),
                 token: token.to_owned(),
                 compression: "none".to_owned(),
                 ..DestinationConfig::default()

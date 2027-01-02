@@ -779,11 +779,15 @@ impl GroupSavings {
                     ..kind.clone()
                 });
                 sum.logs += a_day(kind.logs);
-                for (name, logs) in &kind.to_logs {
-                    *sum.to_logs.entry(name.clone()).or_default() += a_day(*logs);
-                }
                 for (name, bytes) in &kind.to {
                     *sum.to.entry(name.clone()).or_default() += a_day(*bytes);
+                    // (0.31.1 does not say how many logs these are)
+                    let logs = kind.to_logs.get(name).copied().unwrap_or_else(|| {
+                        let mut all = report.destinations.iter();
+                        let got = all.find(|got| got.name == *name);
+                        got.map_or(kind.logs, |got| got.logs.min(kind.logs))
+                    });
+                    *sum.to_logs.entry(name.clone()).or_default() += a_day(logs);
                 }
             }
         }

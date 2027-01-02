@@ -416,6 +416,8 @@ pub struct FleetManager {
     ran_without_sign_in: bool,
     /// The other leaders have the people of this one.
     has_shared_people: AtomicBool,
+    /// The admin gets a new password as soon as this leader is the active one.
+    resets_admin: AtomicBool,
     ha_node_id: String,
     ui_enabled: bool,
     /// Which folders of stored logs the leader itself can read.
@@ -537,6 +539,7 @@ impl FleetManager {
             needs_admin: !cfg.auth.lets_people_in(),
             ran_without_sign_in,
             has_shared_people: AtomicBool::new(false),
+            resets_admin: AtomicBool::new(cfg.reset_admin),
             ha_node_id,
             ui_enabled: cfg.ui_enabled,
             storage_access: Mutex::default(),
@@ -623,11 +626,11 @@ impl FleetManager {
     ///
     /// # Errors
     /// Returns a message if the account cannot be saved.
-    pub async fn first_start(&self, reset_admin: bool) -> Result<Option<String>, String> {
+    pub async fn first_start(&self) -> Result<Option<String>, String> {
         let accounts = &self.auth.accounts;
         let first = self.needs_admin && !accounts.has_people();
         let active = self.ha.as_ref().is_none_or(|ha| ha.is_active());
-        if !active || !(first || reset_admin) {
+        if !active || !(first || self.resets_admin.load(Ordering::Acquire)) {
             return Ok(None);
         }
         // For people who keep the password in a secret store.
@@ -646,6 +649,7 @@ impl FleetManager {
             accounts.set_open_machines(true)?;
         }
         self.share_accounts().await?;
+        self.resets_admin.store(false, Ordering::Release);
         let base = &self.console_url;
         let link_line =
             format!("Open {base}/#/start/{link_key} to begin. It works once, for 24 hours.");
@@ -672,7 +676,7 @@ impl FleetManager {
         if self.ha.as_ref().is_some_and(|ha| !ha.is_active()) {
             return;
         }
-        match self.first_start(false).await {
+        match self.first_start().await {
             Ok(Some(text)) => eprintln!("{text}"),
             Ok(None) => {}
             Err(e) => eprintln!("cannot make the first admin: {e}"),
@@ -2313,7 +2317,7 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
     } else {
         None
     };
-    let first_admin = fleet.first_start(cfg.reset_admin).await?;
+    let first_admin = fleet.first_start().await?;
 
     let alert_fleet = Arc::clone(&fleet);
     let jwks_enabled = !cfg.auth.jwt.jwks_url.trim().is_empty();
@@ -2552,6 +2556,16 @@ fn from_browser(headers: &http::HeaderMap) -> bool {
     headers.contains_key(CONSOLE_HEADER) || cookie_names_start_with(headers, "hallow_")
 }
 
+/// The one host that a request is for.
+fn asked_host<B>(req: &Request<B>) -> Option<&str> {
+    let mut hosts = req.headers().get_all(HOST).iter();
+    match (hosts.next(), hosts.next()) {
+        (Some(host), None) => host.to_str().ok(),
+        (None, _) => req.uri().authority().map(http::uri::Authority::as_str),
+        _ => None,
+    }
+}
+
 /// A standby leader passes what the console asks on to the active one, so people see the same
 /// whichever leader they reach.
 async fn pass_to_active(
@@ -2561,6 +2575,7 @@ async fn pass_to_active(
     conn: Conn,
 ) -> Response<ControlBody> {
     let failed = |msg: &str| json_resp(StatusCode::BAD_GATEWAY, json_error(msg));
+    let host = asked_host(&req).map(str::to_owned);
     let (head, body) = req.into_parts();
     let Ok(body) = read_body_bounded(body, MAX_API_BODY_BYTES).await else {
         return json_resp(
@@ -2577,10 +2592,7 @@ async fn pass_to_active(
         .uri(format!("{}{path}", leader_url.trim_end_matches('/')))
         .header(PASSED_ON, "1");
     // The active leader has to know the address in the browser, for passkeys and cookies.
-    let host = head.headers.get(HOST).cloned().or_else(|| {
-        let authority = head.uri.authority()?;
-        HeaderValue::from_str(authority.as_str()).ok()
-    });
+    let host = host.and_then(|host| HeaderValue::from_str(&host).ok());
     let by_tls = conn.tls.then(|| HeaderValue::from_static("https"));
     let scheme = by_tls.or_else(|| head.headers.get(FORWARDED_PROTO).cloned());
     for (name, value) in [(FORWARDED_HOST, host), (FORWARDED_PROTO, scheme)] {
@@ -2652,9 +2664,14 @@ async fn answer_leader_req(
     peer_cert_der: Option<&[u8]>,
     conn: Conn,
 ) -> Response<ControlBody> {
-    if req.headers().contains_key(PASSED_ON)
-        && let Some(host) = req.headers_mut().remove(FORWARDED_HOST)
-    {
+    // (a standby leader asks this one at its own address, and everybody else at the public one)
+    let by_leader = req.headers().contains_key(PASSED_ON)
+        && fleet.ha.as_ref().is_some_and(|ha| {
+            let own = ha.advertise_url().parse::<http::Uri>().ok();
+            let own = own.as_ref().and_then(http::Uri::authority);
+            own.is_some_and(|own| Some(own.as_str()) == asked_host(&req))
+        });
+    if by_leader && let Some(host) = req.headers_mut().remove(FORWARDED_HOST) {
         req.headers_mut().insert(HOST, host);
     }
     let method = req.method().clone();

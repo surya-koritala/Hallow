@@ -1398,7 +1398,10 @@ pub fn decode_s3_object_logs(
                 continue;
             }
             // (a `-` is there when nothing was seen, and for the ports of a ping)
-            let number = |col: usize| cols[col].parse::<u64>().map_or("null", |_| cols[col]);
+            let number = |col: usize| {
+                let number = cols[col].parse::<u64>();
+                number.map_or_else(|_| "null".to_owned(), |number| number.to_string())
+            };
             let body = format!(
                 "{{\"vpc_flow_version\":\"{}\",\"account_id\":\"{}\",\"interface_id\":\"{}\",\"src_ip\":\"{}\",\"dst_ip\":\"{}\",\"src_port\":{},\"dst_port\":{},\"proto\":{},\"packets\":{},\"bytes\":{},\"action\":\"{}\",\"log_status\":\"{}\"}}",
                 cols[0],

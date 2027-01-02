@@ -31,6 +31,8 @@ const DAY_NS: u64 = 86_400 * SECOND_NS;
 const MIN_PASSWORD: usize = 12;
 const MAX_PASSWORD: usize = 1_024;
 const FREE_TRIES: u32 = 5;
+/// The same for all names together that one network tries.
+const FREE_TRIES_OF_A_NETWORK: u32 = 100;
 const MOST_TRIES: usize = 10_000;
 const REMEMBER_TRIES_NS: u64 = 15 * 60 * SECOND_NS;
 const MAX_WAIT_SECS: u64 = 60;
@@ -59,6 +61,8 @@ pub struct User {
     /// `Base64url`-encoded opaque handle shared by all passkeys of this person.
     passkey_handle: String,
     passkeys: Vec<Passkey>,
+    /// Sign-in links from before this time do not count, for example after a new password.
+    links_after_ns: u64,
 }
 
 /// A key for a machine or a script.
@@ -116,6 +120,8 @@ pub struct SessionInfo {
 struct SignInLink {
     user: String,
     until_ns: u64,
+    #[serde(default)]
+    made_ns: u64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -329,13 +335,11 @@ impl State {
     }
 
     fn drop_links_of(&mut self, name: &str) {
-        let used = &mut self.used;
-        self.links.retain(|hash, link| {
-            if link.user == name {
-                used.insert(hash.clone(), link.until_ns);
-            }
-            link.user != name
-        });
+        self.links.retain(|_, link| link.user != name);
+        // (this leader may not know all of them yet)
+        if let Some(user) = self.users.get_mut(name) {
+            user.links_after_ns = unix_now_ns();
+        }
     }
 
     /// Add the links in `saved` accounts that this leader does not know, because somebody made them
@@ -345,7 +349,16 @@ impl State {
             return;
         };
         for (hash, link) in saved.links {
-            if !self.used.contains_key(&hash) {
+            let Some(user) = self.users.get(&link.user) else {
+                continue;
+            };
+            // (0.31.1 does not say when it made one, and the command line makes them for a day)
+            let made_ns = match link.made_ns {
+                0 => link.until_ns.saturating_sub(DAY_NS),
+                made_ns => made_ns,
+            };
+            let counts = made_ns > user.links_after_ns.max(user.created_ns);
+            if counts && !self.used.contains_key(&hash) {
                 self.links.entry(hash).or_insert(link);
             }
         }
@@ -497,9 +510,13 @@ impl Accounts {
 
     fn seconds_to_wait(&self, who: &(String, IpAddr)) -> u64 {
         let now = unix_now_ns();
-        self.tries.lock().map_or(0, |t| {
-            t.get(who)
-                .map_or(0, |t| t.until_ns.saturating_sub(now).div_ceil(SECOND_NS))
+        let all_of_it = (String::new(), who.1);
+        self.tries.lock().map_or(0, |tries| {
+            let wait_of = |who| {
+                let until_ns = tries.get(who).map_or(0, |t| t.until_ns);
+                until_ns.saturating_sub(now).div_ceil(SECOND_NS)
+            };
+            wait_of(who).max(wait_of(&all_of_it))
         })
     }
 
@@ -507,30 +524,36 @@ impl Accounts {
         let Ok(mut tries) = self.tries.lock() else {
             return;
         };
+        let all_of_it = (String::new(), who.1);
         if ok {
             tries.remove(&who);
+            tries.remove(&all_of_it);
             return;
         }
         let now = unix_now_ns();
-        if tries.len() >= MOST_TRIES {
+        // (two come now)
+        if tries.len() + 2 > MOST_TRIES {
             // Many names with one guess each do not make room for more guesses of one name.
             let is_recent = |t: &Tries| now.saturating_sub(t.last_ns) < REMEMBER_TRIES_NS;
             tries.retain(|_, t| t.count > 1 && is_recent(t));
         }
-        if tries.len() >= MOST_TRIES {
+        if tries.len() + 2 > MOST_TRIES {
             // Those with the most guesses stay, and of the same many the newest.
             let weight = |t: &Tries| (t.count, t.last_ns);
             let mut weights: Vec<_> = tries.values().map(weight).collect();
-            let (_, middle, _) = weights.select_nth_unstable(MOST_TRIES / 2);
+            let half = weights.len() / 2;
+            let (_, middle, _) = weights.select_nth_unstable(half);
             let middle = *middle;
             tries.retain(|_, t| weight(t) > middle);
         }
-        let t = tries.entry(who).or_default();
-        t.last_ns = now;
-        t.count = t.count.saturating_add(1);
-        if t.count >= FREE_TRIES {
-            let secs = 1u64 << (t.count - FREE_TRIES).min(6);
-            t.until_ns = now + secs.min(MAX_WAIT_SECS) * SECOND_NS;
+        for (who, free) in [(who, FREE_TRIES), (all_of_it, FREE_TRIES_OF_A_NETWORK)] {
+            let t = tries.entry(who).or_default();
+            t.last_ns = now;
+            t.count = t.count.saturating_add(1);
+            if t.count >= free {
+                let secs = 1u64 << (t.count - free).min(6);
+                t.until_ns = now + secs.min(MAX_WAIT_SECS) * SECOND_NS;
+            }
         }
     }
 
@@ -603,6 +626,7 @@ impl Accounts {
                 SignInLink {
                     user: name,
                     until_ns: now.saturating_add(hours.saturating_mul(HOUR_NS)),
+                    made_ns: now,
                 },
             );
             Ok(())
@@ -648,13 +672,12 @@ impl Accounts {
     /// Whether the link with this key has to be looked for where several leaders share accounts.
     pub fn lacks_link(&self, key: &str, from: IpAddr) -> bool {
         let who = (LINK_TRIES_KEY.to_owned(), network_of(from));
-        let may_try = self.seconds_to_wait(&who) == 0;
+        if key.is_empty() || key.len() > 256 || self.seconds_to_wait(&who) > 0 {
+            return false;
+        }
         let hash = sha256_hex(key);
-        may_try
-            && self
-                .state
-                .read()
-                .is_ok_and(|s| !s.links.contains_key(&hash))
+        let is_new = |s: &State| !s.links.contains_key(&hash) && !s.used.contains_key(&hash);
+        self.state.read().is_ok_and(|state| is_new(&state))
     }
 
     /// Add the links in the `saved` accounts of several leaders that this one does not know.
@@ -1106,6 +1129,7 @@ impl Accounts {
                 SignInLink {
                     user: name.clone(),
                     until_ns: now.saturating_add(7 * DAY_NS),
+                    made_ns: now,
                 },
             );
             Ok(())
@@ -1343,27 +1367,34 @@ mod tests {
         for _ in 0..FREE_TRIES - 1 {
             accounts.count_try(admin.clone(), false);
         }
-        for n in 0..MOST_TRIES + 10 {
-            accounts.count_try((format!("nobody{n}"), HERE), false);
-        }
+        let most = u32::try_from(MOST_TRIES).unwrap();
+        // Each of them from another address.
+        let guess = |name: &str, n: u32, times: u32| {
+            let from = IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + n));
+            for _ in 0..times {
+                accounts.count_try((format!("{name}{n}"), from), false);
+            }
+        };
+        (0..most + 10).for_each(|n| guess("nobody", n, 1));
         assert!(accounts.tries.lock().unwrap().len() <= MOST_TRIES);
         // Not with two guesses each either, which also take no more memory.
-        for n in 0..MOST_TRIES + 10 {
-            for _ in 0..2 {
-                accounts.count_try((format!("somebody{n}"), HERE), false);
-            }
-        }
+        (0..most + 10).for_each(|n| guess("somebody", n, 2));
         assert!(accounts.tries.lock().unwrap().len() <= MOST_TRIES);
         assert_eq!(accounts.seconds_to_wait(&admin), 0);
         accounts.count_try(admin.clone(), false);
         assert!(accounts.seconds_to_wait(&admin) > 0);
-        // Somebody with as many guesses each does not free it at once either.
-        for n in 0..MOST_TRIES / 4 {
-            for _ in 0..FREE_TRIES {
-                accounts.count_try((format!("another{n}"), HERE), false);
-            }
+
+        // Who tries many names waits with every name, and nobody else does.
+        let other = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let fresh = |from| accounts.seconds_to_wait(&("fresh".to_owned(), from));
+        for n in 0..FREE_TRIES_OF_A_NETWORK + 2 {
+            assert!(n >= FREE_TRIES_OF_A_NETWORK || fresh(other) == 0);
+            accounts.count_try((format!("name{n}"), other), false);
         }
-        assert!(accounts.tries.lock().unwrap().contains_key(&admin));
+        assert!(fresh(other) > 0);
+        assert_eq!(fresh(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))), 0);
+        accounts.count_try(("ann".to_owned(), other), true);
+        assert_eq!(fresh(other), 0);
 
         // All addresses of one IPv6 network count as one.
         let of = |ip: &str| network_of(ip.parse().unwrap());
@@ -1713,7 +1744,7 @@ mod tests {
         assert!(accounts.add_sign_in_link("sam", 24).is_err());
 
         // Link written directly to disk (by CLI) is picked up by a running leader and used once.
-        let cli_view = Accounts::open(Some(path)).unwrap();
+        let cli_view = Accounts::open(Some(path.clone())).unwrap();
         let disk_key = cli_view.add_sign_in_link("admin", 24).unwrap();
         assert_eq!(
             accounts.use_sign_in_link(&disk_key, elsewhere),
@@ -1739,6 +1770,16 @@ mod tests {
                 .check_password("admin", "brand new admin password", elsewhere)
                 .await
                 .is_ok()
+        );
+
+        // One from before a new password is no way around it, also when nobody here knew of it.
+        let stolen = from_outside().add_sign_in_link("admin", 24).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        accounts.set_admin(Some("another good password")).unwrap();
+        accounts.take_links(&saved);
+        assert_eq!(
+            accounts.use_sign_in_link(&stolen, elsewhere),
+            Err(SignInError::Wrong)
         );
         let _ = fs::remove_dir_all(&dir);
     }
