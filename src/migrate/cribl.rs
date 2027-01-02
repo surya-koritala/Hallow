@@ -5,7 +5,7 @@ use super::cribl_js::{
     is_simple_field_ident, parse_cribl_regex, strip_js_regex_delimiters,
 };
 use super::cribl_out::{migrate_cribl_output, output_steps};
-use super::flows::{LogOrigin, Only, takes_metrics};
+use super::flows::{Graph, LogOrigin, Only, takes_metrics};
 use super::tree::{Opts, Val};
 use super::vrl::Names;
 use super::{
@@ -280,7 +280,11 @@ fn read_inputs<'a>(root: &'a Val, ir: &mut MigratedConfig) -> Vec<Input<'a>> {
             let kind = cfg.get_str("type").unwrap_or_else(|| id.clone());
             let kind = kind.to_ascii_lowercase();
             let opts = Opts::new(cfg);
-            if let Some(origin) = migrate_cribl_input(&id, &kind, &opts, ir) {
+            let read =
+                |ir: &mut MigratedConfig, _: &mut Graph| migrate_cribl_input(&id, &kind, &opts, ir);
+            let (origin, place) = ir.with_own_place(&id, read, &mut Graph::default());
+            if let Some(mut origin) = origin {
+                origin.place = place;
                 tell_unread("input", &id, &opts, ir);
                 ir.mapped_sources += 1;
                 inputs.push(Input {
@@ -725,7 +729,7 @@ fn source_of(
                 start_offset: start_offset.to_owned(),
                 more: Vec::new(),
             };
-            ir.add_kafka(id, new);
+            ir.add_kafka(new);
             "kafka"
         }
         "s3" | "sqs" => {
@@ -1746,7 +1750,7 @@ fn first_rules(inputs: &mut [Input<'_>], all: &[(String, &Val)], ir: &mut Migrat
         let input = &inputs[first];
         let (same, others) = left.iter().partition(|at| {
             let other = &inputs[**at];
-            other.origin.source == input.origin.source && other.steps == input.steps
+            other.origin.is_with(&input.origin) && other.steps == input.steps
         });
         left = others;
         let name = input.id.replace(':', "_");
@@ -1772,10 +1776,9 @@ fn condition_of(inputs: &[Input<'_>], meant: &[usize]) -> String {
     let mut each = BTreeSet::new();
     for at in meant {
         let origin = &inputs[*at].origin;
-        let source = format!("hallow.source == {}", toml_quote(origin.source));
+        let source = origin.source_condition(inputs.iter().map(|input| &input.origin));
         let mut same = inputs.iter().enumerate();
-        let is_all =
-            same.all(|(i, other)| other.origin.source != origin.source || meant.contains(&i));
+        let is_all = same.all(|(i, other)| !other.origin.is_with(origin) || meant.contains(&i));
         let only = origin.condition();
         each.insert(if is_all || only.is_empty() {
             source
@@ -2079,7 +2082,7 @@ fn by_source(
             .flat_map(|at| others.iter().map(move |o| (at, o)))
         {
             let (input, other) = (&inputs[*at], &inputs[*other]);
-            if input.origin.source == other.origin.source && input.origin.only == Only::Nothing {
+            if input.origin.is_with(&other.origin) && input.origin.only == Only::Nothing {
                 ir.warn_once(&format!(
                     "Cribl asks for the input '{value}'; Hallow does not tell its logs from those of '{}'",
                     other.id

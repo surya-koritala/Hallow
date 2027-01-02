@@ -127,9 +127,7 @@ service:
         dest(&cfg, "prometheus_remote_write").kind,
         DestinationKind::PromRemoteWrite
     );
-    assert!(warnings.iter().any(|w| w.contains(
-        "OTel receiver 'loki': Hallow takes all of this on 0.0.0.0:8088, so nothing listens on 0.0.0.0:3500"
-    )));
+    assert_eq!(cfg.sources.more["loki"].http.addr, "0.0.0.0:3500");
     assert!(
         warnings
             .iter()

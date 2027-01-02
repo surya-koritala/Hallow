@@ -128,7 +128,9 @@ outputs:
             r#"region = "us-west-2""#,
             r#"udp_addr = "0.0.0.0:8126""#,
             r#"addr = "0.0.0.0:8089""#,
-            r#"topics = ["t1", "t2"]"#,
+            r#"topics = ["t1"]"#,
+            "[sources.more.msk_in.kafka]",
+            r#"topics = ["t2"]"#,
             r#"consumer_group = "grp1""#,
             r#"start_offset = "latest""#,
             "scrape_interval_ms = 15000",
@@ -141,7 +143,8 @@ outputs:
         ],
     );
     assert!(cfg.sources.http.enabled);
-    assert_eq!(cfg.sources.kafka.topics, ["t1", "t2"]);
+    assert_eq!(cfg.sources.kafka.topics, ["t1"]);
+    assert_eq!(cfg.sources.more["msk_in"].kafka.consumer_group, "grp2");
     assert_eq!(cfg.sources.kafka.start_offset, "latest");
     assert!(cfg.sources.prometheus_scrape.enabled);
     assert_warns(
@@ -149,7 +152,6 @@ outputs:
         &[
             "the field 'bad_meta' ('C.Unknown(x)') needs a translation by hand",
             "runs the pipeline 'missing_pre_pipe', which is not there",
-            "its topics are read with the group 'grp1' too, not 'grp2'",
             "no destination takes the metrics of the Cribl input 'statsd_ext:statsd_ext_in' yet, so they go nowhere",
             "no destination takes the traces of the Cribl input 'otlp:otlp_in' yet, so they go nowhere",
         ],
@@ -1267,4 +1269,26 @@ routes:
     ] {
         assert_eq!(passes(body), kept, "{body}\n{toml}");
     }
+}
+
+#[test]
+fn two_inputs_of_one_kind_keep_their_ports_and_routes() {
+    let (toml, cfg, _) = check_cribl(
+        r#"
+inputs:
+  office: {type: syslog, udpPort: 5140}
+  dmz: {type: syslog, udpPort: 5141}
+routes:
+  - {id: one, filter: "__inputId=='syslog:office'", pipeline: passthru, output: a}
+  - {id: two, filter: "__inputId=='syslog:dmz'", pipeline: passthru, output: b}
+outputs:
+  a: {type: webhook, url: "http://127.0.0.1:1/a"}
+  b: {type: webhook, url: "http://127.0.0.1:1/b"}
+"#,
+    );
+    assert_eq!(cfg.sources.more["dmz"].syslog.udp_addr, "0.0.0.0:5141");
+    let first = [("hallow.source", "syslog")];
+    let more = [("hallow.source", "syslog"), ("hallow.source_name", "dmz")];
+    assert_eq!(names(&sent(&cfg, &first, "x")), ["a"], "{toml}");
+    assert_eq!(names(&sent(&cfg, &more, "x")), ["b"], "{toml}");
 }

@@ -5,10 +5,9 @@ use super::looks::{of_vector, template};
 use super::tree::{Opts, Val};
 use super::vrl::{Condition, Names, steps_of};
 use super::{
-    MigratedConfig, MigratedDest, MigratedFluent, MigratedHttp, MigratedKafka, MigratedNats,
-    MigratedPromScrape, MigratedS3Sqs, MigratedStatsd, MigratedStep, MigratedSyslog,
-    extract_env_var, files_rule, keep_share, normalize_compression, strip_scheme, toml_quote,
-    toml_str_array,
+    MigratedConfig, MigratedDest, MigratedFluent, MigratedKafka, MigratedNats, MigratedPromScrape,
+    MigratedS3Sqs, MigratedStatsd, MigratedStep, MigratedSyslog, extract_env_var, files_rule,
+    keep_share, normalize_compression, strip_scheme, toml_quote, toml_str_array,
 };
 use crate::sources::tail::glob_matches;
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,7 +62,13 @@ pub(super) fn migrate(root: &Val, ir: &mut MigratedConfig) -> Result<(), String>
     let mut names: BTreeMap<String, Names> = BTreeMap::new();
     for (id, val) in sources {
         let opts = Opts::new(val);
-        if let Some(is_json) = source(id, &opts, &mut graph, ir) {
+        let before = graph.ids();
+        let read = |ir: &mut MigratedConfig, graph: &mut Graph| source(id, &opts, graph, ir);
+        let (is_json, name) = ir.with_own_place(id, read, &mut graph);
+        if let Some(name) = name {
+            graph.set_place(&before, &name);
+        }
+        if let Some(is_json) = is_json {
             let mut known = of_vector(&opts.text("type").unwrap_or_default());
             if is_json {
                 known.read_text(false);
@@ -222,17 +227,10 @@ fn source(id: &str, opts: &Opts<'_>, graph: &mut Graph, ir: &mut MigratedConfig)
             } else {
                 &mut slot.udp_addr
             };
-            let taken = !place.is_empty() && *place != addr;
-            if place.is_empty() {
-                place.clone_from(&addr);
-            }
+            // (another address has a place of its own)
+            place.clone_from(&addr);
             if slot.default_service.is_empty() {
                 "syslog".clone_into(&mut slot.default_service);
-            }
-            if taken {
-                ir.warnings.push(format!(
-                    "vector source '{id}': Hallow listens for syslog on one UDP and one TCP address, so {addr} is missing"
-                ));
             }
             if kind == "socket" {
                 ir.warnings.push(format!(
@@ -265,7 +263,7 @@ fn source(id: &str, opts: &Opts<'_>, graph: &mut Graph, ir: &mut MigratedConfig)
         | "datadog_logs"
         | "prometheus_remote_write" => {
             let addr = address("0.0.0.0:8088");
-            http_intake(id, &addr, ir);
+            ir.http.get_or_insert_default().addr = addr;
             match kind.as_str() {
                 "splunk_hec" => {
                     let tokens = opts.list("valid_tokens");
@@ -464,19 +462,6 @@ fn source(id: &str, opts: &Opts<'_>, graph: &mut Graph, ir: &mut MigratedConfig)
     Some(is_json)
 }
 
-/// One address takes what is sent over HTTP.
-fn http_intake(id: &str, addr: &str, ir: &mut MigratedConfig) {
-    let slot = ir.http.get_or_insert_with(MigratedHttp::default);
-    if slot.addr.is_empty() {
-        addr.clone_into(&mut slot.addr);
-    } else if slot.addr != addr {
-        let known = slot.addr.clone();
-        ir.warnings.push(format!(
-            "vector source '{id}': Hallow takes all of this on {known}, so nothing listens on {addr}"
-        ));
-    }
-}
-
 fn kafka_source(id: &str, opts: &Opts<'_>, ir: &mut MigratedConfig) -> Vec<Origin> {
     let brokers = opts.list("bootstrap_servers");
     let topics = opts.list("topics");
@@ -513,19 +498,16 @@ fn kafka_source(id: &str, opts: &Opts<'_>, ir: &mut MigratedConfig) -> Vec<Origi
         }
     }
     let _ = opts.is_on("sasl.enabled");
-    ir.add_kafka(
-        id,
-        MigratedKafka {
-            enabled: !brokers.is_empty() && !topics.is_empty(),
-            brokers,
-            topics: topics.clone(),
-            consumer_group: opts
-                .text("group_id")
-                .unwrap_or_else(|| "hallow-consumer".to_owned()),
-            start_offset: start.to_owned(),
-            more,
-        },
-    );
+    ir.add_kafka(MigratedKafka {
+        enabled: !brokers.is_empty() && !topics.is_empty(),
+        brokers,
+        topics: topics.clone(),
+        consumer_group: opts
+            .text("group_id")
+            .unwrap_or_else(|| "hallow-consumer".to_owned()),
+        start_offset: start.to_owned(),
+        more,
+    });
     let only = if topics.is_empty() {
         Only::Nothing
     } else {
@@ -546,15 +528,7 @@ fn nats_source(id: &str, opts: &Opts<'_>, ir: &mut MigratedConfig) -> Vec<Origin
         ));
     }
     let slot = ir.nats.get_or_insert_with(MigratedNats::default);
-    if slot.addr.is_empty() {
-        slot.addr = addr;
-    } else if slot.addr != addr {
-        let known = slot.addr.clone();
-        ir.warnings.push(format!(
-            "vector source '{id}': Hallow reads from one NATS server ({known}), so {addr} is missing"
-        ));
-        return Vec::new();
-    }
+    slot.addr = addr;
     for subject in &subjects {
         if !slot.subjects.contains(subject) {
             slot.subjects.push(subject.clone());

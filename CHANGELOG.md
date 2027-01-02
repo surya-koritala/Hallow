@@ -6,6 +6,11 @@ All notable changes to **Hallow** are documented in this file.
 
 ### Added
 - **Several sources of one kind,** for example two syslog ports or two Kafka clusters. Each one more gets a name, such as `[sources.more.dmz.syslog]`, and starts, changes and stops by itself. Two that would share a port or a position file are refused with a clear message. Update the machines before the leader gives them such settings, because older ones refuse them.
+- **Rules for one of these sources:** Its logs have the field `hallow.source_name`, for example `dmz`, for conditions of rules and routes. Its numbers on `/metrics` have the label `name`.
+- **Moving to Hallow keeps all sources.** When Cribl, Vector, Fluent Bit or the OpenTelemetry Collector had several of one kind, each one keeps its own address, and its logs go where they went before. Until now, only the first one was taken over.
+
+### Fixed
+- **Company login (OIDC):** When the sign-in service does not say whether an email address is checked, Hallow asks it again. When that fails, the login works as it did in 0.31.1, unless a rule is open to everybody.
 
 ## [0.31.2] - 2027-01-02
 

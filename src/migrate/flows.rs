@@ -31,6 +31,8 @@ pub(super) struct LogOrigin {
     pub(super) only: Only,
     /// Hallow reads more than its logs, so `only` counts always.
     pub(super) is_part: bool,
+    /// What `hallow.source_name` says, when it is not the first of its kind.
+    pub(super) place: Option<String>,
 }
 
 /// What tells the logs of a source from others with the same `hallow.source`.
@@ -50,12 +52,30 @@ impl LogOrigin {
             source,
             only,
             is_part: false,
+            place: None,
+        }
+    }
+
+    /// Whether both come from one source of Hallow.
+    pub(super) fn is_with(&self, other: &Self) -> bool {
+        self.source == other.source && self.place == other.place
+    }
+
+    /// The condition for the logs of its source of Hallow, where `all` are there.
+    pub(super) fn source_condition<'a>(&self, mut all: impl Iterator<Item = &'a Self>) -> String {
+        let kind = format!("hallow.source == {}", toml_quote(self.source));
+        match &self.place {
+            Some(name) => format!("{kind} && hallow.source_name == {}", toml_quote(name)),
+            None if all.any(|other| other.source == self.source && other.place.is_some()) => {
+                format!("{kind} && is_null(hallow.source_name)")
+            }
+            None => kind,
         }
     }
 
     /// Whether Hallow sees no difference between the logs of these two.
     fn looks_like(&self, other: &Self) -> bool {
-        self.source == other.source
+        self.is_with(other)
             && (self.only == other.only
                 || self.only == Only::Nothing
                 || other.only == Only::Nothing)
@@ -63,7 +83,7 @@ impl LogOrigin {
 
     /// Whether one log can belong to both.
     fn overlaps(&self, other: &Self) -> bool {
-        if self.source != other.source {
+        if !self.is_with(other) {
             return false;
         }
         match (&self.only, &other.only) {
@@ -124,6 +144,24 @@ struct Node {
 }
 
 impl Graph {
+    /// The names of all nodes.
+    pub(super) fn ids(&self) -> BTreeSet<String> {
+        self.nodes.keys().cloned().collect()
+    }
+
+    /// The logs of all nodes that were not there `before` come from the source with this name.
+    pub(super) fn set_place(&mut self, before: &BTreeSet<String>, name: &str) {
+        let new = self
+            .nodes
+            .iter_mut()
+            .filter(|(id, _)| !before.contains(*id));
+        for origin in new.flat_map(|(_, node)| &mut node.origins) {
+            if let Origin::Logs(logs) = origin {
+                logs.place = Some(name.to_owned());
+            }
+        }
+    }
+
     pub(super) fn source(&mut self, id: &str, origins: Vec<Origin>) {
         self.nodes.entry(id.to_owned()).or_default().origins = origins;
     }
@@ -411,16 +449,16 @@ impl Flows {
         if of.len() == self.origins.len() && !of.iter().any(is_part) {
             return "true".to_owned();
         }
-        let mut by_source: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut by_source: BTreeMap<_, Vec<usize>> = BTreeMap::new();
         for &idx in of {
-            by_source
-                .entry(self.origins[idx].source)
-                .or_default()
-                .push(idx);
+            let origin = &self.origins[idx];
+            let place = (origin.source, origin.place.as_deref());
+            by_source.entry(place).or_default().push(idx);
         }
-        let conditions = by_source.into_iter().map(|(source, mine)| {
-            let all = self.origins.iter().filter(|origin| origin.source == source);
-            let is_source = format!("hallow.source == {}", toml_quote(source));
+        let conditions = by_source.into_values().map(|mine| {
+            let origin = &self.origins[mine[0]];
+            let all = self.origins.iter().filter(|other| other.is_with(origin));
+            let is_source = origin.source_condition(self.origins.iter());
             if all.count() == mine.len() && !mine.iter().any(is_part) {
                 return is_source;
             }
@@ -477,7 +515,8 @@ impl Flows {
         let asks_fields = groups.iter().any(|group| {
             let condition = self
                 .condition(&group.origins)
-                .replace("hallow.source ==", "");
+                .replace("hallow.source ==", "")
+                .replace("hallow.source_name ==", "");
             condition.contains("==") || condition.contains("~=")
         });
         let loses_fields = |id: &String| {
