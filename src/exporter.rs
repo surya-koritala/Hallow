@@ -331,39 +331,47 @@ impl HotExporterHandle {
     /// and that signal's queue is full, increments `dropped_queue_full` and returns `false`
     /// without stalling ingress or affecting the other two telemetry signals.
     pub fn try_enqueue(&self, job: ExportJob) -> bool {
-        if self.destinations_would_reject_wal_full(job.kind, &job.payload, 0) {
+        // The destinations get it only when there is a place for it here too. Who hears that there
+        // is none sends all of it again.
+        let place = if self.destinations_would_reject_wal_full(job.kind, &job.payload, 0) {
+            None
+        } else if self.hot_enabled {
+            self.place_for(&job).map(Some)
+        } else {
+            Some(None)
+        };
+        let Some(place) = place else {
             self.metrics
                 .dropped_queue_full
                 .fetch_add(1, Ordering::Relaxed);
             return false;
-        }
+        };
         self.dispatch_to_destinations(&job);
-        if !self.hot_enabled {
-            return true;
+        if let Some((place, permit)) = place {
+            place.send(QueuedExport { job, permit });
         }
+        true
+    }
+
+    /// A place in the queue of `[hot_export]`, if there is one now.
+    fn place_for(
+        &self,
+        job: &ExportJob,
+    ) -> Option<(mpsc::Permit<'_, QueuedExport>, Option<OwnedSemaphorePermit>)> {
         let (tx, permit) = match job.kind {
             ExportKind::Traces => (&self.traces_tx, None),
             ExportKind::Metrics => (&self.metrics_tx, None),
             ExportKind::Logs | ExportKind::EncodedLogs => {
-                let cost = u32::try_from(job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET))
-                    .unwrap_or(u32::MAX);
-                let Ok(p) = Arc::clone(&self.log_byte_budget).try_acquire_many_owned(cost) else {
-                    self.metrics
-                        .dropped_queue_full
-                        .fetch_add(1, Ordering::Relaxed);
-                    return false;
-                };
-                (&self.logs_tx, Some(p))
+                let cost = job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET);
+                let cost = u32::try_from(cost).unwrap_or(u32::MAX);
+                let budget = Arc::clone(&self.log_byte_budget);
+                (
+                    &self.logs_tx,
+                    Some(budget.try_acquire_many_owned(cost).ok()?),
+                )
             }
         };
-        if tx.try_send(QueuedExport { job, permit }).is_ok() {
-            true
-        } else {
-            self.metrics
-                .dropped_queue_full
-                .fetch_add(1, Ordering::Relaxed);
-            false
-        }
+        Some((tx.try_reserve().ok()?, permit))
     }
 
     async fn dispatch_to_destinations_backpressured(&self, job: &ExportJob, outputs: &[Arc<str>]) {
@@ -620,49 +628,41 @@ fn record_sent(metrics: &ExporterMetrics, job: &ExportJob) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn replay_pending_wal(
-    wal: &mut DiskWal,
-    client: &HallowHttpClient,
-    base_url: &str,
-    protocol: ExportProtocol,
-    headers: &[(HeaderName, HeaderValue)],
-    req_timeout: Duration,
-    max_retries: u32,
-    metrics: &ExporterMetrics,
-    jitter_state: &mut u64,
-) {
-    for _ in 0..8usize {
-        let Ok(Some((seg_id, jobs))) = wal.read_oldest_segment() else {
-            break;
-        };
-        for (idx, job) in jobs.iter().enumerate().skip(wal.progress_of(seg_id)) {
-            let outcome = send_with_retries(
-                client,
-                base_url,
-                protocol,
-                headers,
-                req_timeout,
-                max_retries.min(1),
-                job,
-                metrics,
-                jitter_state,
-            )
-            .await;
-            match outcome {
-                SendOutcome::Ok => record_sent(metrics, job),
-                // It would hold up all others for good.
-                SendOutcome::PermanentFail => record_refused(metrics, job, base_url),
-                SendOutcome::RetryableFail | SendOutcome::NoAnswer => {
-                    // (without it, some are sent twice after a restart)
-                    let _ = wal.checkpoint_segment_progress(seg_id, idx);
-                    return;
+/// The batches of the disk queue that are sent again, one after the other.
+struct Replay {
+    segment: u64,
+    /// Those after the one that is on its way.
+    left: std::vec::IntoIter<ExportJob>,
+    /// How many of the segment have arrived.
+    done: usize,
+}
+
+impl Replay {
+    /// The next batch of the disk queue. What was sent to its end is deleted there.
+    fn next(reading: &mut Option<Self>, wal: &mut DiskWal) -> Option<ExportJob> {
+        loop {
+            if let Some(mut now) = reading.take() {
+                if let Some(job) = now.left.next() {
+                    *reading = Some(now);
+                    return Some(job);
                 }
+                wal.ack_segment(now.segment).ok()?;
             }
+            let (segment, mut jobs) = wal.read_oldest_segment().ok()??;
+            let done = wal.progress_of(segment).min(jobs.len());
+            jobs.drain(..done);
+            *reading = Some(Self {
+                segment,
+                left: jobs.into_iter(),
+                done,
+            });
         }
-        if wal.ack_segment(seg_id).is_err() {
-            return;
-        }
+    }
+
+    /// Leave the rest for later.
+    fn stop(self, wal: &mut DiskWal) {
+        // (without it, some are sent twice after a restart)
+        let _ = wal.checkpoint_segment_progress(self.segment, self.done);
     }
 }
 
@@ -740,7 +740,9 @@ fn spawn_signal_worker(
 
         let base_url: Arc<str> = Arc::from(target.endpoint.trim_end_matches('/'));
         let req_timeout = target.timeout.as_duration();
-        let mut replay_jitter = jitter_state;
+        // What is on the disk goes next to the new batches, which may never pause.
+        let mut replay: JoinSet<(QueuedExport, SendOutcome, u32)> = JoinSet::new();
+        let mut reading: Option<Replay> = None;
         let mut replay_tick = tokio::time::interval(replay_interval);
         replay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // With each batch, how often it was to be tried again.
@@ -779,7 +781,7 @@ fn spawn_signal_worker(
         };
 
         loop {
-            if rx_closed && in_flight.is_empty() {
+            if rx_closed && in_flight.is_empty() && replay.is_empty() {
                 break;
             }
             tokio::select! {
@@ -824,21 +826,34 @@ fn spawn_signal_worker(
                         in_flight.spawn(send(queued, 0));
                     }
                 }
-                _ = replay_tick.tick(), if !rx_closed && in_flight.is_empty() && wal.as_ref().is_some_and(DiskWal::has_pending) => {
-                    if let Some(ref mut w) = wal {
-                        let client = client_holder.load();
-                        replay_pending_wal(
-                            w,
-                            &client,
-                            &base_url,
-                            target.protocol,
-                            &parsed_headers,
-                            req_timeout,
-                            target.max_retries,
-                            &task_metrics,
-                            &mut replay_jitter,
-                        )
-                        .await;
+                _ = replay_tick.tick(), if !rx_closed && replay.is_empty() && wal.as_ref().is_some_and(DiskWal::has_pending) => {
+                    if let Some(job) = wal.as_mut().and_then(|wal| Replay::next(&mut reading, wal)) {
+                        replay.spawn(send(QueuedExport { job, permit: None }, target.max_retries.min(1)));
+                    }
+                }
+                Some(joined) = replay.join_next(), if !replay.is_empty() => {
+                    let (Some(wal), Some(mut now)) = (wal.as_mut(), reading.take()) else {
+                        continue;
+                    };
+                    match joined {
+                        Ok((arrived, SendOutcome::Ok, _)) => record_sent(&task_metrics, &arrived.job),
+                        // It would hold up all others for good.
+                        Ok((refused, SendOutcome::PermanentFail, _)) => {
+                            record_refused(&task_metrics, &refused.job, &base_url);
+                        }
+                        _ => {
+                            now.stop(wal);
+                            continue;
+                        }
+                    }
+                    now.done += 1;
+                    if rx_closed {
+                        now.stop(wal);
+                        continue;
+                    }
+                    reading = Some(now);
+                    if let Some(job) = Replay::next(&mut reading, wal) {
+                        replay.spawn(send(QueuedExport { job, permit: None }, target.max_retries.min(1)));
                     }
                 }
             }
@@ -1029,8 +1044,6 @@ fn backoff_delay(attempt: u32, rng: &mut u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ClientTlsConfig;
-
     #[tokio::test]
     async fn a_refused_batch_does_not_hold_up_the_disk_queue() {
         let dir = std::env::temp_dir().join(format!("hallow-hot-wal-{}", std::process::id()));
@@ -1047,38 +1060,70 @@ mod tests {
             };
             wal.append(&job).unwrap();
         }
-        let answer = |status: u16| (status, String::new());
-        let script = [400, 200, 503, 503, 200].map(answer).to_vec();
-        let (url, requests) = crate::test_server::start(script).await;
-        let client = crate::tls::build_http_client(&ClientTlsConfig::default(), false).unwrap();
-        for _ in 0..2 {
-            let wait = Duration::from_secs(5);
-            let http = ExportProtocol::Http;
-            replay_pending_wal(
-                &mut wal,
-                &client,
-                &url,
-                http,
-                &[],
-                wait,
-                1,
-                &metrics,
-                &mut 7,
-            )
-            .await;
+        let tries = AtomicU64::new(0);
+        let (url, requests) = crate::test_server::start_with(move |body| {
+            let status = match body {
+                // A batch that came just now is on its way all the time.
+                "new" => 0,
+                "refused" => 400,
+                "later" if tries.fetch_add(1, Ordering::Relaxed) < 2 => 503,
+                _ => 200,
+            };
+            (status, String::new())
+        })
+        .await;
+        let cfg = HotExportConfig {
+            endpoint: url,
+            protocol: ExportProtocol::Http,
+            timeout: crate::config::HumanDuration::from_duration(Duration::from_secs(3)),
+            max_retries: 1,
+            ..Default::default()
+        };
+        let (queue, jobs) = mpsc::channel(4);
+        let new = ExportJob {
+            kind: ExportKind::Traces,
+            payload: Bytes::from_static(b"new"),
+            item_count: 1,
+        };
+        let new = QueuedExport {
+            job: new,
+            permit: None,
+        };
+        assert!(queue.send(new).await.is_ok());
+        let worker = spawn_signal_worker(
+            cfg.resolve_signal(None),
+            None,
+            ReloadableHttpClient::new(&cfg.tls, false).unwrap(),
+            jobs,
+            Some(wal),
+            Duration::from_millis(50),
+            Arc::clone(&metrics),
+            7,
+        );
+        let replayed = || metrics.wal.replayed_batches.load(Ordering::Relaxed);
+        for _ in 0..500 {
+            if replayed() == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let seen: Vec<String> = requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, b)| b.clone())
-            .collect();
+        assert_eq!(replayed(), 4);
+        drop(queue);
+        worker.await.unwrap();
+        let seen = requests.lock().unwrap();
+        let seen = seen.iter().map(|(_, body)| body.as_str());
         // (the third is tried twice before it waits, and nothing is sent again after that)
-        assert_eq!(seen, ["refused", "sent", "later", "later", "later", "last"]);
-        assert!(!wal.has_pending());
+        assert_eq!(
+            seen.filter(|body| *body != "new").collect::<Vec<_>>(),
+            ["refused", "sent", "later", "later", "later", "last"]
+        );
         assert_eq!(metrics.failed_batches.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.trace_batches_sent.load(Ordering::Relaxed), 3);
-        assert_eq!(metrics.wal.replayed_batches.load(Ordering::Relaxed), 4);
+        // The new one had no answer, so it is on the disk now.
+        let mut wal = DiskWal::open(dir.clone(), mib, mib, Arc::default()).unwrap();
+        let (_, left) = wal.read_oldest_segment().unwrap().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].payload, "new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

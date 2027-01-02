@@ -1,6 +1,6 @@
 import { For, Show, createSignal, createUniqueId, type JSX, type ParentProps } from 'solid-js';
 import { Portal } from 'solid-js/web';
-import { secondsOf } from '../edits';
+import { secondsOf, wholeAmount } from '../edits';
 
 const [bar, setBar] = createSignal<HTMLElement>();
 /** The place in the bar at the top where a page puts its buttons */
@@ -199,7 +199,8 @@ function UnitSetting(
       if (number) number.value = String(now().number);
       return;
     }
-    props.onChange(`${typed}${unit}`);
+    const size = props.units.find((u) => u.unit === unit)?.size ?? 1;
+    props.onChange(wholeAmount(typed * size, props.units));
   };
   return (
     <Setting title={props.title} text={props.text} for={id}>
@@ -250,8 +251,8 @@ const SIZES = [
   { unit: 'TiB', name: 'TB', size: 1024 ** 4 },
 ];
 const BYTES: Record<string, number> = {
-  b: 1, k: 1024, kb: 1000, kib: 1024, m: 1024 ** 2, mb: 1e6, mib: 1024 ** 2,
-  g: 1024 ** 3, gb: 1e9, gib: 1024 ** 3, t: 1024 ** 4, tb: 1e12, tib: 1024 ** 4,
+  b: 1, k: 1024, kb: 1024, kib: 1024, m: 1024 ** 2, mb: 1024 ** 2, mib: 1024 ** 2,
+  g: 1024 ** 3, gb: 1024 ** 3, gib: 1024 ** 3, t: 1024 ** 4, tb: 1024 ** 4, tib: 1024 ** 4,
 };
 
 /** A size, written as in the settings file: "2GiB" */

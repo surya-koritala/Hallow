@@ -13,6 +13,7 @@
 use bytes::Bytes;
 use hallow::config::ClientTlsConfig;
 use hallow::control::{base64url_decode, base64url_encode, percent_decode};
+use hallow::enterprise::accounts::Accounts;
 use hallow::enterprise::auth::{AuthConfig, Role, TokenRule};
 use hallow::enterprise::fleet::{LeaderConfig, RunningLeader, start_leader};
 use hallow::enterprise::ha::LeaderHaConfig;
@@ -566,6 +567,43 @@ async fn two_leaders_share_people_and_sessions_through_a_failover() {
     let answer = other.sign_in("admin", NEW_PASSWORD).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
 
+    // The active leader knows the address in the browser, which passkeys are for.
+    let cookies = other.cookies.iter().map(|(k, v)| format!("{k}={v}"));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "http://{}/api/v1/auth/passkeys/register/start",
+            standby.addr
+        ))
+        .header("x-hallow-console", "1")
+        .header("host", "hallow.example.com")
+        .header("x-forwarded-proto", "https")
+        .header(COOKIE, cookies.collect::<Vec<_>>().join("; "))
+        .body(Full::new(Bytes::new()));
+    let answer = other.http.request(request.unwrap()).await.unwrap();
+    let raw = answer.into_body().collect().await.unwrap().to_bytes();
+    let options: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        options["rp"]["id"],
+        json!("hallow.example.com"),
+        "{options}"
+    );
+
+    // A link from the command line goes through the shared storage, and works once.
+    let shared = dir.join("shared/state/accounts.json");
+    let outside = dir.join("outside.json");
+    std::fs::copy(&shared, &outside).unwrap();
+    let accounts = Accounts::open(Some(outside.clone())).unwrap();
+    let link = accounts.add_sign_in_link("admin", 24).unwrap();
+    std::fs::copy(&outside, &shared).unwrap();
+    for wanted in [StatusCode::OK, StatusCode::UNAUTHORIZED] {
+        let login = json!({"link": link});
+        let answer = Caller::new(standby.addr)
+            .post("/api/v1/auth/login", login)
+            .await;
+        assert_eq!(answer.status, wanted, "{}", answer.body);
+    }
+
     // The active leader stops. The standby takes over with the same people and sessions.
     active.shutdown().await;
     let mut status = StatusCode::OK;
@@ -581,6 +619,53 @@ async fn two_leaders_share_people_and_sessions_through_a_failover() {
     let seen = admin.get("/api/v1/groups").await.body.to_string();
     assert!(seen.contains("web") && seen.contains("after"), "{seen}");
     standby.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_people_of_a_leader_that_was_alone_are_there_for_the_second() {
+    let dir = temp_dir("joined");
+    std::fs::create_dir_all(dir.join("shared")).unwrap();
+    let member = |name: &str| LeaderConfig {
+        ha: LeaderHaConfig {
+            enabled: true,
+            store_uri: format!("file://{}", dir.join("shared").display()),
+            node_id: name.to_owned(),
+            lease_ttl_ms: 1_500,
+            renew_interval_ms: 300,
+            ..LeaderHaConfig::default()
+        },
+        ..config(&dir.join(name))
+    };
+    let alone = LeaderConfig {
+        ha: LeaderHaConfig::default(),
+        ..member("first")
+    };
+    let leader = start_leader(alone).await.unwrap();
+    admin_of(&leader).await;
+    leader.shutdown().await;
+
+    let first = start_leader(member("first")).await.unwrap();
+    let second = start_leader(member("second")).await.unwrap();
+    let shared = dir.join("shared/state/accounts.json");
+    for _ in 0..100 {
+        if shared.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    first.shutdown().await;
+    let mut admin = Caller::new(second.addr);
+    let mut status = StatusCode::OK;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        status = admin.sign_in("admin", NEW_PASSWORD).await.status;
+        if status == StatusCode::OK {
+            break;
+        }
+    }
+    assert_eq!(status, StatusCode::OK);
+    second.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 

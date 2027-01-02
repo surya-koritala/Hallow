@@ -1000,6 +1000,10 @@ impl LogTypeRegistry {
 
     /// The type that the name of a file or of one of its folders says, like `/var/log/nginx/a.log`.
     fn type_of_file(&self, path: &str) -> Option<usize> {
+        // (Docker keeps the logs of all containers there, so the folder says nothing about them)
+        let path = path
+            .split_once("/docker/containers/")
+            .map_or(path, |(_, of_container)| of_container);
         let mut parts = path.rsplit('/');
         let file = parts.next()?;
         let words = file.split_once('.').map_or(file, |(name, _)| name);
@@ -2582,6 +2586,19 @@ mod tests {
         }
         reg.flush_counts(&mut cache);
         last
+    }
+
+    #[test]
+    fn the_folder_of_docker_says_nothing_about_a_log() {
+        let reg = sure(&[]);
+        let type_of = |path: &str| {
+            let number = reg.type_of_file(path)?;
+            Some(reg.types[number].id.as_str())
+        };
+        assert_eq!(type_of("/var/log/nginx/access.log"), Some("nginx"));
+        let container = "/var/lib/docker/containers/0c1d/0c1d-json.log";
+        assert_eq!(type_of(container), None);
+        assert_eq!(type_of("/var/log/docker.log"), Some("docker"));
     }
 
     #[test]

@@ -848,8 +848,11 @@ impl TraceArena {
         let latency_threshold_ns =
             u64::try_from(sampling_cfg.latency_threshold.as_duration().as_nanos())
                 .unwrap_or(u64::MAX);
+        let slab_bytes = layout.healthy_slab_bytes.min(layout.priority_slab_bytes);
         let max_single_span_bytes =
             usize::try_from(arena_cfg.max_single_span_bytes.as_u64()).unwrap_or(256 * 1024);
+        let max_single_span_bytes =
+            max_single_span_bytes.min(slab_bytes.saturating_sub(RECORD_HEADER_LEN + 8));
 
         let max_active_traces = (layout.trace_table_slots * 3) / 4; // 75% max Robin Hood load
 
@@ -964,10 +967,8 @@ impl TraceArena {
 
         // A giant span does not fit in the slabs, so its trace is decided now.
         if span.raw_span.len() > self.max_single_span_bytes {
-            self.stats.oversized_spans += 1;
-            if span_is_error || span_is_slow || self.keeps_rest(span, trace_hash, now_ns) {
-                self.emit_with_trace(span, span_is_error, span_is_slow, false, now_ns, on_emit);
-            }
+            let is = (span_is_error, span_is_slow);
+            self.decide_giant(span, is, trace_hash, now_ns, on_emit);
             return;
         }
 
@@ -1017,6 +1018,13 @@ impl TraceArena {
         } else {
             span.raw_span
         };
+        // (so is one whose resource has to be stored with it and is too large for that)
+        if bytes.len() > self.max_single_span_bytes {
+            self.inline = inline;
+            let is = (span_is_error, span_is_slow);
+            self.decide_giant(span, is, trace_hash, now_ns, on_emit);
+            return;
+        }
         let stored = Stored { env_id, bytes };
 
         if let Some(slot_idx) = self.find_slot_hashed(span.trace_id, trace_hash) {
@@ -1043,6 +1051,23 @@ impl TraceArena {
             );
         }
         self.inline = inline;
+    }
+
+    /// Keep or leave out the trace of a span that does not fit in the slabs.
+    fn decide_giant<F>(
+        &mut self,
+        span: &SpanView<'_>,
+        (is_error, is_slow): (bool, bool),
+        trace_hash: u64,
+        now_ns: u64,
+        on_emit: &mut F,
+    ) where
+        F: FnMut(KeptSpan<'_>),
+    {
+        self.stats.oversized_spans += 1;
+        if is_error || is_slow || self.keeps_rest(span, trace_hash, now_ns) {
+            self.emit_with_trace(span, is_error, is_slow, false, now_ns, on_emit);
+        }
     }
 
     /// Expire traces whose `decision_wait` has elapsed at monotonic time `now_ns`.
@@ -1305,7 +1330,11 @@ impl TraceArena {
         // Re-locate slot after potential eviction/flush (Robin Hood backward shift may move indices).
         let Some(cur_idx) = self.find_slot(trace_id) else {
             if in_priority {
-                self.emit_direct_span(span, self.span_is_error(span), false, on_emit);
+                let duration_ns = span
+                    .end_time_unix_nano
+                    .saturating_sub(span.start_time_unix_nano);
+                let is_slow = duration_ns >= self.latency_threshold_ns;
+                self.emit_direct_span(span, self.span_is_error(span), is_slow, on_emit);
             }
             return;
         };
@@ -2073,6 +2102,13 @@ mod tests {
         );
         assert_eq!(arena.stats().oversized_spans, 2);
         assert_eq!(emitted, 2);
+        // So is a small one whose resource takes more than there is for resources.
+        let huge = vec![b'r'; 16 * 1024 * 1024];
+        let mut span = make_span(tid(53), [1; 8], 1, 2, STATUS_ERROR, None, b"small");
+        span.raw_resource = &huge;
+        arena.ingest_span(&span, 10, &mut |_| emitted += 1);
+        assert_eq!(arena.stats().oversized_spans, 3);
+        assert_eq!(emitted, 3);
         emitted = 1;
 
         // Exceeding max_spans_per_trace (2) truncates span #3 cleanly.

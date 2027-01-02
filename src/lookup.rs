@@ -590,7 +590,8 @@ impl MmdbReader {
         if node <= self.node_count {
             return None;
         }
-        let offset = (node - self.node_count) as usize - MMDB_DATA_SEPARATOR_LEN;
+        let offset = (node - self.node_count) as usize;
+        let offset = offset.checked_sub(MMDB_DATA_SEPARATOR_LEN)?;
         let abs = self.data_start.checked_add(offset)?;
         if abs >= self.data.len() {
             return None;
@@ -902,85 +903,65 @@ fn decode_mmdb_ctrl(buf: &[u8], pos: &mut usize) -> Result<(u8, usize), LookupEr
     Ok((kind, size))
 }
 
+/// The kind and the bytes of a text or a number at `pos`, or of the one that it points to.
+fn decode_mmdb_scalar<'a>(
+    buf: &'a [u8],
+    data_start: usize,
+    pos: &mut usize,
+) -> Result<(u8, &'a [u8]), LookupError> {
+    let (mut kind, mut size) = decode_mmdb_ctrl(buf, pos)?;
+    let mut at = *pos;
+    let is_pointer = kind == 1;
+    if is_pointer {
+        // (what a pointer points to is never one, so a damaged file cannot go in circles)
+        at = data_start.saturating_add(size);
+        (kind, size) = decode_mmdb_ctrl(buf, &mut at)?;
+    }
+    if !matches!(kind, 2 | 3 | 5 | 6 | 9 | 15) {
+        let message = format!("expected a text or a number, got type {kind}");
+        return Err(LookupError::InvalidMmdb(message));
+    }
+    let bytes = at.checked_add(size).and_then(|end| buf.get(at..end));
+    let bytes = bytes.ok_or_else(|| LookupError::InvalidMmdb("truncated value".to_owned()))?;
+    if !is_pointer {
+        *pos = at + size;
+    }
+    Ok((kind, bytes))
+}
+
 fn decode_mmdb_utf8<'a>(
     buf: &'a [u8],
     data_start: usize,
     pos: &mut usize,
 ) -> Result<&'a [u8], LookupError> {
-    let (kind, size) = decode_mmdb_ctrl(buf, pos)?;
-    if kind == 1 {
-        let mut target = data_start.saturating_add(size);
-        let (pk, psize) = decode_mmdb_ctrl(buf, &mut target)?;
-        if pk != 2 {
-            return Err(LookupError::InvalidMmdb(format!("expected utf8, got {pk}")));
-        }
-        return buf
-            .get(target..target + psize)
-            .ok_or_else(|| LookupError::InvalidMmdb("truncated utf8 string".to_owned()));
-    }
-    if kind != 2 {
-        return Err(LookupError::InvalidMmdb(format!(
+    match decode_mmdb_scalar(buf, data_start, pos)? {
+        (2, text) => Ok(text),
+        (kind, _) => Err(LookupError::InvalidMmdb(format!(
             "expected utf8, got {kind}"
-        )));
+        ))),
     }
-    let slice = buf
-        .get(*pos..*pos + size)
-        .ok_or_else(|| LookupError::InvalidMmdb("truncated utf8 string".to_owned()))?;
-    *pos += size;
-    Ok(slice)
 }
 
 fn decode_mmdb_uint(buf: &[u8], data_start: usize, pos: &mut usize) -> Result<u64, LookupError> {
-    let (kind, size) = decode_mmdb_ctrl(buf, pos)?;
-    if kind == 1 {
-        let mut target = data_start.saturating_add(size);
-        return decode_mmdb_uint(buf, data_start, &mut target);
+    match decode_mmdb_scalar(buf, data_start, pos)? {
+        (5 | 6 | 9, bytes) if bytes.len() <= 8 => {
+            Ok(bytes.iter().fold(0, |v, b| (v << 8) | u64::from(*b)))
+        }
+        (kind, bytes) => Err(LookupError::InvalidMmdb(format!(
+            "expected uint, got type {kind} size {}",
+            bytes.len()
+        ))),
     }
-    if !matches!(kind, 5 | 6 | 9) || size > 8 {
-        return Err(LookupError::InvalidMmdb(format!(
-            "expected uint, got type {kind} size {size}"
-        )));
-    }
-    let slice = buf
-        .get(*pos..*pos + size)
-        .ok_or_else(|| LookupError::InvalidMmdb("truncated uint".to_owned()))?;
-    *pos += size;
-    let mut v = 0u64;
-    for &b in slice {
-        v = (v << 8) | u64::from(b);
-    }
-    Ok(v)
 }
 
 fn decode_mmdb_f64(buf: &[u8], data_start: usize, pos: &mut usize) -> Result<f64, LookupError> {
-    let (kind, size) = decode_mmdb_ctrl(buf, pos)?;
-    if kind == 1 {
-        let mut target = data_start.saturating_add(size);
-        return decode_mmdb_f64(buf, data_start, &mut target);
-    }
-    if kind == 3 && size == 8 {
-        let s = buf
-            .get(*pos..*pos + 8)
-            .ok_or_else(|| LookupError::InvalidMmdb("truncated double".to_owned()))?;
-        *pos += 8;
-        let arr: [u8; 8] = s
-            .try_into()
-            .map_err(|_| LookupError::InvalidMmdb("f64".to_owned()))?;
-        return Ok(f64::from_be_bytes(arr));
-    }
-    if kind == 15 && size == 4 {
-        let s = buf
-            .get(*pos..*pos + 4)
-            .ok_or_else(|| LookupError::InvalidMmdb("truncated float".to_owned()))?;
-        *pos += 4;
-        let arr: [u8; 4] = s
-            .try_into()
-            .map_err(|_| LookupError::InvalidMmdb("f32".to_owned()))?;
-        return Ok(f64::from(f32::from_be_bytes(arr)));
-    }
-    Err(LookupError::InvalidMmdb(format!(
-        "expected float/double, got {kind}"
-    )))
+    let (kind, bytes) = decode_mmdb_scalar(buf, data_start, pos)?;
+    let number = match kind {
+        3 => bytes.try_into().ok().map(f64::from_be_bytes),
+        15 => bytes.try_into().ok().map(f32::from_be_bytes).map(f64::from),
+        _ => None,
+    };
+    number.ok_or_else(|| LookupError::InvalidMmdb(format!("expected float/double, got {kind}")))
 }
 
 fn skip_mmdb_value(buf: &[u8], pos: &mut usize, depth: usize) -> Result<(), LookupError> {
@@ -1175,7 +1156,8 @@ impl IocTable {
 
     /// Longest-prefix IPv4/IPv6 CIDR match with **zero heap allocations**.
     pub fn match_ip(&self, ip: IpAddr) -> Option<IocMatch<'_>> {
-        match ip {
+        // (`::ffff:192.0.2.1` is the address 192.0.2.1)
+        match ip.to_canonical() {
             IpAddr::V4(v4) => {
                 if self.v4_cidrs.is_empty() {
                     return None;
@@ -1842,8 +1824,10 @@ fn parse_v4_cidr(s: &str) -> Option<(u32, u8)> {
         }
         Some((u32::from(ip) & v4_mask(pfx), pfx))
     } else {
-        let ip: Ipv4Addr = s.parse().ok()?;
-        Some((u32::from(ip), 32))
+        match s.parse::<IpAddr>().ok()?.to_canonical() {
+            IpAddr::V4(ip) => Some((u32::from(ip), 32)),
+            IpAddr::V6(_) => None,
+        }
     }
 }
 
@@ -2334,6 +2318,13 @@ mod tests {
             b"0.0.0.0/0,low,any\n2001:db8::1,high,single6\n::/0,low,any6\n192.0.2.9,high,single4\n10.0.0.1/33,bad,bad\n2001:db8::1/129,bad,bad\nDup.Example.com,low,d1\ndup.example.com,high,d2\n",
         );
         assert_eq!(
+            edge_ioc
+                .match_indicator(b"::ffff:192.0.2.9")
+                .unwrap()
+                .category,
+            edge_ioc.match_indicator(b"192.0.2.9").unwrap().category
+        );
+        assert_eq!(
             edge_ioc.match_indicator(b"192.0.2.9").unwrap().category,
             b"single4"
         );
@@ -2454,6 +2445,12 @@ mod tests {
         assert_eq!(sp, sbuf.len());
         assert!(skip_mmdb_value(&sbuf, &mut 0, MMDB_MAX_DEPTH + 1).is_err());
         assert!(skip_mmdb_value(&[0x45, 0x00], &mut 0, 0).is_err());
+        // Two pointers to each other, and one to itself.
+        for circle in [&[0x20, 0x02, 0x20, 0x00][..], &[0x20, 0x00]] {
+            assert!(decode_mmdb_uint(circle, 0, &mut 0).is_err());
+            assert!(decode_mmdb_f64(circle, 0, &mut 0).is_err());
+            assert!(decode_mmdb_utf8(circle, 0, &mut 0).is_err());
+        }
         assert!(decode_mmdb_utf8(&[0xC4, 0, 0, 0, 1], 0, &mut 0).is_err());
         assert!(decode_mmdb_uint(&[0x41, b'a'], 0, &mut 0).is_err());
         assert!(decode_mmdb_f64(&[0x41, b'a'], 0, &mut 0).is_err());

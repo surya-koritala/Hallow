@@ -737,7 +737,11 @@ pub fn encode_http_destination_batch_from_items(
             if logs.is_empty() {
                 return None;
             }
-            let raw = encode_cloud_or_alert_json(cfg.kind, &logs, &cfg.index);
+            // (the console and the other destinations call such a key a token)
+            let key = resolve_secret(&cfg.token_env, &cfg.token)
+                .filter(|_| cfg.kind == DestinationKind::Pagerduty);
+            let key = key.as_deref().unwrap_or(&cfg.index);
+            let raw = encode_cloud_or_alert_json(cfg.kind, &logs, key);
             let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(cfg.effective_compression(), Bytes::from(raw));
             Some(EncodedHttpBatch {
@@ -3101,6 +3105,8 @@ fn apply_dest_auth(
     token: Option<&str>,
     password: Option<&str>,
 ) -> http::request::Builder {
+    // (the key of PagerDuty is in the message)
+    let token = token.filter(|_| cfg.kind != DestinationKind::Pagerduty);
     let trimmed = cfg.auth_mode.trim();
     let owned_mode;
     let mode = if trimmed.eq_ignore_ascii_case("auto") || trimmed.is_empty() {
@@ -3243,6 +3249,21 @@ mod tests {
         assert!(text.ends_with("\nand 40 more"));
         let one = encode(DestinationKind::Slack, &logs[..1]);
         assert!(!one["text"].as_str().unwrap().contains('\n'));
+
+        // The key may be a token, as the console saves it.
+        for (token, wanted) in [("", "in-index"), ("in-token", "in-token")] {
+            let cfg = DestinationConfig {
+                kind: DestinationKind::Pagerduty,
+                index: "in-index".to_owned(),
+                token: token.to_owned(),
+                compression: "none".to_owned(),
+                ..DestinationConfig::default()
+            };
+            let batch =
+                encode_http_destination_batch(&cfg, DestSignal::Logs, &three_logs()).unwrap();
+            let sent: serde_json::Value = serde_json::from_slice(&batch.body).unwrap();
+            assert_eq!(sent["routing_key"], wanted);
+        }
 
         let pager = encode(DestinationKind::Pagerduty, &logs);
         let payload = &pager["payload"];

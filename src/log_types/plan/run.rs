@@ -15,7 +15,7 @@ use super::symbols::{
 use super::values::{
     CachedField, CachedScalar, EvalEnv, PlanScratch, RuntimeVal, StrLoc, TagOut, ValKey,
     ValueCaches, append_template_val, body_subrange, builtin_kind_for, compute_output_skip_bits,
-    convert_runtime_val, eq_key_in_buf, fmt_json_float, is_plain_json_bytes, parse_date_fast,
+    convert_or_keep, eq_key_in_buf, fmt_json_float, is_plain_json_bytes, parse_date_fast,
     plain_flags, resolve_env_bytes, resolve_str_loc, runtime_val_to_str_loc, slice_u32,
     status_from_code, status_to_otlp_severity, with_runtime_bytes, with_runtime_str,
 };
@@ -346,10 +346,7 @@ pub(super) fn eval_branch_phase1(
                 sets_specific,
             } => {
                 let rv = eval_sym_val(*src, env, scratch);
-                let out = match fmt {
-                    Some(f) => convert_runtime_val(rv, *f, env, scratch),
-                    None => rv,
-                };
+                let out = convert_or_keep(rv, *fmt, env, scratch);
                 if matches!(out, RuntimeVal::Missing) {
                     eval_prev(*prev, env, scratch)
                 } else {
@@ -648,10 +645,7 @@ pub(super) fn eval_branch_phase1(
                 sets_specific,
             } => {
                 let raw = eval_sym_val(*src, env, scratch);
-                let val = match fmt {
-                    Some(f) => convert_runtime_val(raw, *f, env, scratch),
-                    None => raw,
-                };
+                let val = convert_or_keep(raw, *fmt, env, scratch);
                 if !matches!(val, RuntimeVal::Missing) {
                     if let Some(lower_val) =
                         with_runtime_str(val, env, scratch, str::to_ascii_lowercase)

@@ -1215,9 +1215,7 @@ fn take_first_scalar_source(
 ) -> Result<Option<(SymVal, bool)>, ()> {
     for src in sources {
         match sym_lookup(&sym.tree, src)? {
-            None | Some(SymNode::Object { .. } | SymNode::Leaf { is_array: true, .. }) => {
-                let _ = sym_remove(&mut sym.tree, src);
-            }
+            None | Some(SymNode::Object { .. } | SymNode::Leaf { is_array: true, .. }) => {}
             Some(SymNode::DynamicObj(_) | SymNode::MaybeLeaf(_)) => return Err(()),
             Some(SymNode::Leaf {
                 is_array: false, ..
@@ -1724,18 +1722,12 @@ fn sym_attribute_remapper(
         return if sym.has_tag_ops { Err(()) } else { Ok(()) };
     }
 
+    // (a value that cannot be converted stays as it is)
     let fmt = target_format.and_then(TargetFormat::parse);
-    let cast_can_fail = matches!(
-        fmt,
-        Some(TargetFormat::Integer | TargetFormat::Float | TargetFormat::Boolean)
-    );
     let any_non_generic = sources.iter().any(|s| !is_generic_source_field(s));
 
     for (src_pos, src) in sources.iter().enumerate() {
         if src == "message" {
-            if cast_can_fail && has_later_source(sym, sources, src_pos) {
-                return Err(());
-            }
             let val = ensure_str_sym(sym, sym.message, sym.message_is_str)?;
             return finish_remapper_scalar(
                 sym,
@@ -1756,9 +1748,6 @@ fn sym_attribute_remapper(
                 else {
                     return Err(());
                 };
-                if cast_can_fail && has_later_source(sym, sources, src_pos) {
-                    return Err(());
-                }
                 if !(preserve_source || src == target) {
                     let _ = sym_remove(&mut sym.tree, src);
                 }
@@ -1830,9 +1819,6 @@ fn sym_attribute_remapper(
                 } else {
                     sym_remove(&mut sym.tree, src).unwrap_or(existing)
                 };
-                if fmt.is_some() {
-                    continue;
-                }
                 if !target_is_tag {
                     sym_set(&mut sym.tree, target, moved)?;
                 }
@@ -1843,9 +1829,6 @@ fn sym_attribute_remapper(
                 val,
                 is_array: false,
             } => {
-                if cast_can_fail && has_later_source(sym, sources, src_pos) {
-                    return Err(());
-                }
                 if !keep {
                     let _ = sym_remove(&mut sym.tree, src);
                 }
@@ -1886,12 +1869,7 @@ fn finish_remapper_scalar(
         sym.has_tag_ops = true;
         return Ok(());
     }
-    let always_succeeds = !src_may_be_missing
-        && matches!(
-            fmt,
-            None | Some(TargetFormat::String | TargetFormat::ValueAsString)
-        );
-    if always_succeeds {
+    if !src_may_be_missing {
         let out_val = if let Some(f) = fmt {
             let op_idx = sym.push_op(PlanOp::Remap {
                 src: val,

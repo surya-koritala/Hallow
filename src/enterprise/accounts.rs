@@ -329,7 +329,26 @@ impl State {
     }
 
     fn drop_links_of(&mut self, name: &str) {
-        self.links.retain(|_, link| link.user != name);
+        let used = &mut self.used;
+        self.links.retain(|hash, link| {
+            if link.user == name {
+                used.insert(hash.clone(), link.until_ns);
+            }
+            link.user != name
+        });
+    }
+
+    /// Add the links in `saved` accounts that this leader does not know, because somebody made them
+    /// with `hallow leader sign-in-link` while it ran.
+    fn take_links(&mut self, saved: &[u8]) {
+        let Ok(saved) = serde_json::from_slice::<Self>(saved) else {
+            return;
+        };
+        for (hash, link) in saved.links {
+            if !self.used.contains_key(&hash) {
+                self.links.entry(hash).or_insert(link);
+            }
+        }
     }
 }
 
@@ -381,6 +400,9 @@ impl Accounts {
     /// Change the state and save it. Nothing changes when `f` fails.
     fn change<T>(&self, f: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
         let mut state = self.state.write().map_err(|_| POISONED.to_owned())?;
+        if let Some(saved) = self.path.as_ref().and_then(|path| fs::read(path).ok()) {
+            state.take_links(&saved);
+        }
         let out = f(&mut state)?;
         let now = unix_now_ns();
         state.sessions.retain(|_, s| s.until_ns > now);
@@ -604,46 +626,39 @@ impl Accounts {
         }
         let hash = sha256_hex(key);
         let now = unix_now_ns();
-        let outcome = {
-            let mut state = self
-                .state
-                .write()
-                .map_err(|_| SignInError::Failed(POISONED.to_owned()))?;
-            let mut link = state.links.remove(&hash);
-            let mut dirty = link.is_some();
-            // Also check accounts.json on disk so `hallow leader sign-in-link` works without a restart.
-            if link.is_none()
-                && let Some(ref path) = self.path
-                && let Ok(raw) = fs::read_to_string(path)
-                && let Ok(mut disk) = serde_json::from_str::<State>(&raw)
-                && let Some(found) = disk.links.remove(&hash)
-            {
-                link = Some(found);
-                dirty = true;
-            }
-            let ok = link.and_then(|item| {
-                if item.until_ns <= now {
-                    return None;
-                }
-                let user = state.users.get(&item.user)?;
-                if user.disabled || !user.company_id.is_empty() {
-                    return None;
-                }
-                Some((item.user, user.must_change))
-            });
-            if dirty {
-                state.sessions.retain(|_, s| s.until_ns > now);
-                state.links.retain(|_, l| l.until_ns > now);
-                state.used.retain(|_, until_ns| *until_ns > now);
-                if let Some(ref path) = self.path {
-                    save(path, &state).map_err(SignInError::Failed)?;
-                }
-                self.times_changed.store(false, Ordering::Relaxed);
-            }
-            ok
+        let unknown = || "unknown link".to_owned();
+        let outcome = self.change(|state| {
+            let link = state.links.remove(&hash).ok_or_else(unknown)?;
+            state.used.insert(hash.clone(), link.until_ns);
+            let user = state.users.get(&link.user);
+            let user = user.filter(|u| !u.disabled && u.company_id.is_empty());
+            let in_time = user.filter(|_| link.until_ns > now);
+            Ok(in_time.map(|user| (link.user.clone(), user.must_change)))
+        });
+        let outcome = match outcome {
+            Err(error) if error != unknown() => return Err(SignInError::Failed(error)),
+            outcome => outcome.ok().flatten(),
         };
         self.count_try(who, outcome.is_some());
         outcome.ok_or(SignInError::Wrong)
+    }
+
+    /// Whether the link with this key has to be looked for where several leaders share accounts.
+    pub fn lacks_link(&self, key: &str, from: IpAddr) -> bool {
+        let may_try = self.seconds_to_wait(&(LINK_TRIES_KEY.to_owned(), from)) == 0;
+        let hash = sha256_hex(key);
+        may_try
+            && self
+                .state
+                .read()
+                .is_ok_and(|s| !s.links.contains_key(&hash))
+    }
+
+    /// Add the links in the `saved` accounts of several leaders that this one does not know.
+    pub fn take_links(&self, saved: &str) {
+        if let Ok(mut state) = self.state.write() {
+            state.take_links(saved.as_bytes());
+        }
     }
 
     /// Start a session. Returns the secret for the cookie.
@@ -1642,6 +1657,19 @@ mod tests {
         ));
         let elsewhere = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
         assert!(accounts.use_sign_in_link(&valid, elsewhere).is_ok());
+
+        // Links that the command line makes while the leader runs are not lost by what it saves.
+        let from_outside = || Accounts::open(Some(path.clone())).unwrap();
+        let first = from_outside().add_sign_in_link("admin", 24).unwrap();
+        accounts.set_open_machines(false).unwrap();
+        let second = from_outside().add_sign_in_link("admin", 24).unwrap();
+        for key in [first, second] {
+            assert!(accounts.use_sign_in_link(&key, elsewhere).is_ok());
+            assert_eq!(
+                accounts.use_sign_in_link(&key, elsewhere),
+                Err(SignInError::Wrong)
+            );
+        }
 
         // Person removed invalidates their invite link immediately.
         let (ana, _, invite) = accounts

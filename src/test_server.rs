@@ -9,18 +9,33 @@ use tokio::net::{TcpListener, TcpStream};
 pub(crate) async fn start(
     script: Vec<(u16, String)>,
 ) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+    let mut script = script.into_iter();
+    let mut last = script.next().unwrap();
+    start_with(move |_| {
+        let next = script.next().unwrap_or_else(|| last.clone());
+        std::mem::replace(&mut last, next)
+    })
+    .await
+}
+
+/// The same with an answer for each body. With the status 0 there is none, and the line stays open.
+pub(crate) async fn start_with(
+    mut answer_to: impl FnMut(&str) -> (u16, String) + Send + 'static,
+) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let requests = Arc::clone(&seen);
     tokio::spawn(async move {
+        let mut waiting = Vec::new();
         while let Ok((mut stream, _)) = listener.accept().await {
             let (head, body) = read_request(&mut stream).await;
-            let (status, answer) = {
-                let mut requests = requests.lock().unwrap();
-                requests.push((head, body));
-                script[(requests.len() - 1).min(script.len() - 1)].clone()
-            };
+            let (status, answer) = answer_to(&body);
+            requests.lock().unwrap().push((head, body));
+            if status == 0 {
+                waiting.push(stream);
+                continue;
+            }
             let length = answer.len();
             let answer = format!(
                 "HTTP/1.1 {status} X\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{answer}"

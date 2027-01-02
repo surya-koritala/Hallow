@@ -384,7 +384,11 @@ impl PreviewEngine {
         let mut sum_total_ns = 0u64;
 
         for (index, ev) in req.events.iter().enumerate() {
-            let before_bytes = estimate_event_bytes(&ev.service, &ev.body, &ev.fields);
+            // (where a log is from is only for the rules, and no destination gets that)
+            let fields = ev.fields.iter().cloned();
+            let (from, before_fields): (Vec<_>, Vec<_>) =
+                fields.partition(|(name, _)| name.as_bytes() == SOURCE_FIELD);
+            let before_bytes = estimate_event_bytes(&ev.service, &ev.body, &before_fields);
             bytes_in_total = bytes_in_total.saturating_add(before_bytes);
 
             let mut all_load_ns = Vec::with_capacity(iterations);
@@ -415,11 +419,10 @@ impl PreviewEngine {
                     ev.service.as_bytes(),
                     ev.body.as_bytes(),
                 );
-                for (fk, fv) in &ev.fields {
-                    if fk.as_bytes() == SOURCE_FIELD {
-                        tape.set_source(ev_idx, fv.as_bytes());
-                        continue;
-                    }
+                for (_, source) in &from {
+                    tape.set_source(ev_idx, source.as_bytes());
+                }
+                for (fk, fv) in &before_fields {
                     let r = tape.push_bytes(fv.as_bytes());
                     tape.set_field(ev_idx, fk.as_bytes(), FieldValue::Str(r));
                 }
@@ -512,7 +515,7 @@ impl PreviewEngine {
                 after_severity: final_after_severity,
                 before_body: ev.body.clone(),
                 after_body: final_after_body,
-                before_fields: ev.fields.clone(),
+                before_fields,
                 after_fields: final_after_fields,
                 pii_redactions: final_redactions,
                 tape_load_ns: load_ns,
@@ -703,6 +706,36 @@ steps = [
         let json = report.to_json();
         assert!(json.contains("\"events_dropped\":1"));
         assert!(json.contains("\"estimated_annual_savings_usd\":"));
+    }
+
+    #[test]
+    fn where_a_log_is_from_is_no_field_of_it() {
+        let field = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let event = PreviewInputEvent {
+            body: "paid".to_owned(),
+            fields: vec![field("hallow.source", "files"), field("env", "prod")],
+            ..PreviewInputEvent::default()
+        };
+        let same = r#"
+[pipelines]
+enabled = true
+routes = [{ name = "files", filter = 'hallow.source == "files"', pipeline = "same" }]
+pipelines = [{ name = "same", steps = [{ type = "drop_fields", fields = ["other"] }] }]
+"#;
+        let request = PreviewRequest {
+            config_toml: same.to_owned(),
+            group: None,
+            events: vec![event],
+            use_captured: false,
+            cost_per_gb_usd: 2.5,
+            daily_gb: 1.0,
+            iterations: 1,
+        };
+        let report = PreviewEngine::run(&request).unwrap();
+        let log = &report.diffs[0];
+        assert!(log.matched_any_route);
+        assert_eq!(log.before_fields, log.after_fields);
+        assert_eq!(log.before_bytes, log.after_bytes);
     }
 
     /// Without logs of its own, a request takes the next ones that come in.

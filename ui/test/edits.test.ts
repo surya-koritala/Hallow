@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applied, secondsOf, valueAt, valueEdit, withEdit, withValue } from '../src/edits.ts';
+import {
+  applied,
+  secondsOf,
+  valueAt,
+  valueEdit,
+  wholeAmount,
+  withEdit,
+  withValue,
+} from '../src/edits.ts';
 import { readToml } from '../src/toml.ts';
 
 const FILE = `# Our settings
@@ -65,4 +73,20 @@ test('times are read as in the settings file', () => {
   assert.equal(secondsOf('500ms'), 0.5);
   assert.equal(secondsOf('soon'), undefined);
   assert.equal(secondsOf(''), undefined);
+});
+
+test('an amount is written in whole numbers', () => {
+  const sizes = ['KiB', 'MiB', 'GiB', 'TiB'].map((unit, i) => ({ unit, size: 1024 ** (i + 1) }));
+  assert.equal(wholeAmount(1.5 * 1024 ** 3, sizes), '1536MiB');
+  assert.equal(wholeAmount(1024 ** 4, sizes), '1024GiB');
+  assert.equal(wholeAmount(2 * 1024 ** 3, sizes), '2GiB');
+  assert.equal(wholeAmount(100, sizes), '1KiB');
+  const times = [
+    { unit: 'ms', size: 0.001 },
+    { unit: 's', size: 1 },
+    { unit: 'm', size: 60 },
+  ];
+  assert.equal(wholeAmount(0.1, times), '100ms');
+  assert.equal(wholeAmount(90, times), '90s');
+  assert.equal(wholeAmount(120, times), '2m');
 });

@@ -49,7 +49,7 @@ use crate::sources::collectors::parse_collector_dry_run_request;
 use crate::sources::{mini_json, resolve_secret, unix_now_ns};
 use crate::tls::{HallowHttpClient, build_http_client, build_server_acceptor};
 use bytes::Bytes;
-use http::header::{CONTENT_TYPE, HeaderValue, LOCATION, WWW_AUTHENTICATE};
+use http::header::{CONTENT_TYPE, HOST, HeaderValue, LOCATION, WWW_AUTHENTICATE};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -62,6 +62,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -413,6 +414,8 @@ pub struct FleetManager {
     needs_admin: bool,
     /// This leader ran before, without any sign-in.
     ran_without_sign_in: bool,
+    /// The other leaders have the people of this one.
+    has_shared_people: AtomicBool,
     ha_node_id: String,
     ui_enabled: bool,
     /// Which folders of stored logs the leader itself can read.
@@ -533,6 +536,7 @@ impl FleetManager {
             session_hours: cfg.auth.session_hours.clamp(1, 24 * 30),
             needs_admin: !cfg.auth.lets_people_in(),
             ran_without_sign_in,
+            has_shared_people: AtomicBool::new(false),
             ha_node_id,
             ui_enabled: cfg.ui_enabled,
             storage_access: Mutex::default(),
@@ -547,8 +551,13 @@ impl FleetManager {
         let Some(ref ha) = self.ha else {
             return Ok(());
         };
+        if let Some(saved) = ha.load_state(ACCOUNTS_FILE).await? {
+            self.auth.accounts.take_links(&saved);
+        }
         ha.save_state(ACCOUNTS_FILE, self.auth.accounts.to_json()?)
-            .await
+            .await?;
+        self.has_shared_people.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Save what was recorded, searches and alerts for the other leaders.
@@ -668,9 +677,13 @@ impl FleetManager {
             Ok(None) => {}
             Err(e) => eprintln!("cannot make the first admin: {e}"),
         }
+        // (one that ran alone before has people that the others do not know)
+        let is_new = self.auth.accounts.has_people()
+            && self.ha.is_some()
+            && !self.has_shared_people.load(Ordering::Acquire);
         match self.auth.accounts.save_times() {
-            Ok(false) => {}
-            Ok(true) => {
+            Ok(false) if !is_new => {}
+            Ok(_) => {
                 if let Err(e) = self.share_accounts().await {
                     eprintln!("cannot share the accounts: {e}");
                 }
@@ -932,15 +945,8 @@ impl FleetManager {
         let Some(ref ha) = self.ha else {
             return Ok(0);
         };
-        match ha.load_state(ACCOUNTS_FILE).await? {
-            Some(accounts) => {
-                keep_damaged(ha, ACCOUNTS_FILE, self.auth.accounts.replace(&accounts)).await?;
-            }
-            // This leader ran alone before: from now on its people are for all leaders.
-            None if self.auth.accounts.has_people() && ha.is_active() => {
-                self.share_accounts().await?;
-            }
-            None => {}
+        if let Some(accounts) = ha.load_state(ACCOUNTS_FILE).await? {
+            keep_damaged(ha, ACCOUNTS_FILE, self.auth.accounts.replace(&accounts)).await?;
         }
         self.health_from_ha().await?;
         self.records_from_ha(ha).await?;
@@ -2557,6 +2563,7 @@ async fn pass_to_active(
     fleet: &FleetManager,
     leader_url: &str,
     req: Request<Incoming>,
+    conn: Conn,
 ) -> Response<ControlBody> {
     let failed = |msg: &str| json_resp(StatusCode::BAD_GATEWAY, json_error(msg));
     let (head, body) = req.into_parts();
@@ -2574,8 +2581,21 @@ async fn pass_to_active(
         .method(head.method)
         .uri(format!("{}{path}", leader_url.trim_end_matches('/')))
         .header(PASSED_ON, "1");
+    // The active leader has to know the address in the browser, for passkeys and cookies.
+    let host = head.headers.get(HOST).cloned().or_else(|| {
+        let authority = head.uri.authority()?;
+        HeaderValue::from_str(authority.as_str()).ok()
+    });
+    let by_tls = conn.tls.then(|| HeaderValue::from_static("https"));
+    let scheme = by_tls.or_else(|| head.headers.get(FORWARDED_PROTO).cloned());
+    for (name, value) in [(FORWARDED_HOST, host), (FORWARDED_PROTO, scheme)] {
+        if let Some(value) = value {
+            builder = builder.header(name, value);
+        }
+    }
     for (name, value) in &head.headers {
-        if !HOP_HEADERS.contains(&name.as_str()) {
+        let name = name.as_str();
+        if !HOP_HEADERS.contains(&name) && ![FORWARDED_HOST, FORWARDED_PROTO].contains(&name) {
             builder = builder.header(name, value);
         }
     }
@@ -2618,6 +2638,8 @@ fn api_for_assistant(
 
 /// Marks a request that a standby leader passed on, so it never goes in circles.
 const PASSED_ON: &str = "x-hallow-passed-on";
+const FORWARDED_HOST: &str = "x-forwarded-host";
+const FORWARDED_PROTO: &str = "x-forwarded-proto";
 /// Headers that belong to one connection and are not passed on.
 const HOP_HEADERS: &[&str] = &[
     "connection",
@@ -2630,11 +2652,16 @@ const HOP_HEADERS: &[&str] = &[
 
 #[allow(clippy::too_many_lines)]
 async fn answer_leader_req(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     fleet: Arc<FleetManager>,
     peer_cert_der: Option<&[u8]>,
     conn: Conn,
 ) -> Response<ControlBody> {
+    if req.headers().contains_key(PASSED_ON)
+        && let Some(host) = req.headers_mut().remove(FORWARDED_HOST)
+    {
+        req.headers_mut().insert(HOST, host);
+    }
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let query_str = req.uri().query().map(str::to_owned);
@@ -2660,7 +2687,7 @@ async fn answer_leader_req(
         && let Some(url) = ha.active_leader_url()
         && url != ha.advertise_url()
     {
-        return pass_to_active(&fleet, &url, req).await;
+        return pass_to_active(&fleet, &url, req, conn).await;
     }
 
     // Active-Standby HA write-fencing: redirect mutating requests to the Active leader (307)

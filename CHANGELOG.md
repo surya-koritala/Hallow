@@ -2,6 +2,22 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [Unreleased]
+
+### Security
+- **A damaged MMDB file cannot stop Hallow,** and a list of bad addresses also finds `::ffff:192.0.2.1`, which is the address 192.0.2.1.
+
+### Fixed
+- **`[hot_export]` sends nothing twice to other destinations:** When its queue was full, they got a batch already, and the sender sent it again. What waits on the disk also goes out while new data comes all the time.
+- **The full copy keeps a stored file that cannot be read for a moment,** for example when too many files are open. Before, it was deleted.
+- **Traces:** A span with a very large resource was lost without a word.
+- **PagerDuty from the console works:** Its key was sent at the wrong place. `token` and `token_env` count now, next to `index`.
+- **Log types:** A value that cannot be converted stays in the log. The logs of a container are no longer taken for those of Docker.
+- **Passkeys work on a second leader** that passes requests on to the active one, and its cookies are only sent over TLS.
+- **Links from `hallow leader sign-in-link` are not lost** when the leader runs, also with several leaders. A second leader has the people of one that was alone before at once.
+- **Console:** Sizes in TB and with a comma work, and the preview of rules no longer counts `hallow.source` as a change. Settings take such values too, for example `1.5GiB`.
+- The docs say which setting Spark needs to read the full copy. Athena, DuckDB and ClickHouse need none.
+
 ## [0.31.1] - 2027-01-01
 > **Action required if people or programs sign in with a token of your own sign-in service (JWT):** A token needs an end (`exp`) now, and its role has to be one that Hallow knows. One without is refused.
 >

@@ -133,6 +133,26 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// The number at the start of `text`, and its unit.
+fn split_number(text: &str) -> (&str, &str) {
+    let is_number = |c: char| c.is_ascii_digit() || c == '.';
+    text.split_at(text.find(|c| !is_number(c)).unwrap_or(text.len()))
+}
+
+/// A number such as `3` or `1.5` times the size of its unit.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn times(number: &str, unit: u64) -> Option<u64> {
+    if let Ok(whole) = number.parse::<u64>() {
+        return whole.checked_mul(unit);
+    }
+    let product = (number.parse::<f64>().ok()? * unit as f64).round();
+    (product < u64::MAX as f64).then_some(product as u64)
+}
+
 /// Human-friendly byte count (accepts integer bytes or strings like `"512MiB"`, `"64KiB"`, `"2GiB"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ByteSize(u64);
@@ -148,7 +168,7 @@ impl ByteSize {
         self.0
     }
 
-    /// Parse human-readable byte strings (`B`, `KiB`, `MiB`, `GiB`, `KB`, `MB`, `GB`).
+    /// Parse human-readable byte strings such as `512MiB` or `1.5GB`, with units up to `TiB`.
     ///
     /// # Errors
     /// Returns an error string if the input is empty, has an unknown unit, or overflows `u64`.
@@ -157,25 +177,21 @@ impl ByteSize {
         if s.is_empty() {
             return Err("byte size cannot be empty".to_owned());
         }
-        let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-        let (num_part, unit_part) = s.split_at(split);
+        let (num_part, unit_part) = split_number(s);
         if num_part.is_empty() {
             return Err(format!("invalid byte size '{raw}': missing numeric prefix"));
         }
-        let value: u64 = num_part
-            .parse()
-            .map_err(|_| format!("invalid byte size '{raw}': numeric overflow"))?;
         let mult = match unit_part.trim() {
             "" | "B" | "b" => 1,
             "KiB" | "KB" | "kib" | "kb" | "K" | "k" => KIB,
             "MiB" | "MB" | "mib" | "mb" | "M" | "m" => MIB,
             "GiB" | "GB" | "gib" | "gb" | "G" | "g" => GIB,
+            "TiB" | "TB" | "tib" | "tb" | "T" | "t" => 1024 * GIB,
             other => return Err(format!("invalid byte size unit '{other}' in '{raw}'")),
         };
-        value
-            .checked_mul(mult)
+        times(num_part, mult)
             .map(Self)
-            .ok_or_else(|| format!("byte size '{raw}' overflows u64"))
+            .ok_or_else(|| format!("byte size '{raw}' is not a number or too large"))
     }
 }
 
@@ -222,7 +238,7 @@ impl HumanDuration {
         self.0
     }
 
-    /// Parse human-readable duration strings (`ms`, `s`, `m`, `h`, `d`).
+    /// Parse human-readable duration strings such as `500ms` or `1.5h` (`ms`, `s`, `m`, `h`, `d`).
     ///
     /// # Errors
     /// Returns an error string if the input is empty, has an unknown unit, or overflows `u64`.
@@ -231,39 +247,25 @@ impl HumanDuration {
         if s.is_empty() {
             return Err("duration cannot be empty".to_owned());
         }
-        let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-        let (num_part, unit_part) = s.split_at(split);
+        let (num_part, unit_part) = split_number(s);
         if num_part.is_empty() {
             return Err(format!("invalid duration '{raw}': missing numeric prefix"));
         }
-        let value: u64 = num_part
-            .parse()
-            .map_err(|_| format!("invalid duration '{raw}': numeric overflow"))?;
-        let duration = match unit_part.trim() {
-            "ms" => Duration::from_millis(value),
-            "s" => Duration::from_secs(value),
-            "m" => Duration::from_secs(
-                value
-                    .checked_mul(60)
-                    .ok_or_else(|| format!("duration '{raw}' overflows u64"))?,
-            ),
-            "h" => Duration::from_secs(
-                value
-                    .checked_mul(3600)
-                    .ok_or_else(|| format!("duration '{raw}' overflows u64"))?,
-            ),
-            "d" => Duration::from_secs(
-                value
-                    .checked_mul(86_400)
-                    .ok_or_else(|| format!("duration '{raw}' overflows u64"))?,
-            ),
+        let unit_ms = match unit_part.trim() {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            "d" => 86_400_000,
             other => {
                 return Err(format!(
                     "invalid duration unit '{other}' in '{raw}' (expected ms, s, m, h, or d)"
                 ));
             }
         };
-        Ok(Self(duration))
+        times(num_part, unit_ms)
+            .map(|ms| Self(Duration::from_millis(ms)))
+            .ok_or_else(|| format!("duration '{raw}' is not a number or too long"))
     }
 }
 
@@ -2483,7 +2485,11 @@ mod tests {
         assert!(ByteSize::parse("").is_err());
         assert!(ByteSize::parse("MiB").is_err());
         assert!(ByteSize::parse("999999999999999999999999999").is_err());
-        assert!(ByteSize::parse("16TiB").is_err());
+        assert_eq!(ByteSize::parse("16TiB").unwrap().as_u64(), 16_384 * GIB);
+        assert_eq!(ByteSize::parse("1.5GiB").unwrap().as_u64(), 1_536 * MIB);
+        for bad in ["1.2.3MiB", ".", "16XiB", "-1KiB", "20000000TiB"] {
+            assert!(ByteSize::parse(bad).is_err(), "{bad}");
+        }
         assert!(ByteSize::parse("18446744073709551615GiB").is_err());
     }
 
@@ -2518,6 +2524,11 @@ mod tests {
             Duration::from_hours(1)
         );
 
+        assert_eq!(
+            HumanDuration::parse("1.5h").unwrap().as_duration(),
+            Duration::from_mins(90)
+        );
+        assert!(HumanDuration::parse("1.5.s").is_err());
         assert!(HumanDuration::parse("").is_err());
         assert!(HumanDuration::parse("s").is_err());
         assert_eq!(

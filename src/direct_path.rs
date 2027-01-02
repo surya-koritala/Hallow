@@ -1431,7 +1431,8 @@ impl DirectLogState {
         if let Some(exporter) = self.exporter_for(&batch) {
             exporter.count_dropped();
         } else if let Some(archive) = self.archive_for(&batch) {
-            archive.send_now(batch.batch.body, batch.batch.event_count);
+            let batch = batch.batch;
+            archive.send_last(batch.body, batch.event_count).await;
         } else if self.is_normal_path(batch.dest_idx) {
             self.destinations
                 .persist_logs(batch.dest_idx, batch.batch.body, batch.batch_uid)

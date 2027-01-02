@@ -4802,12 +4802,22 @@ impl LogArchive {
         }
     }
 
-    /// Hand over a batch that cannot wait any longer, or count its logs as dropped.
-    pub(crate) fn send_now(&self, batch: Bytes, count: usize) {
-        let (job, _) = self.job(batch, count, None);
-        let is_kept = job.kept.is_some();
-        let sent = self.tx.upgrade().is_some_and(|tx| tx.try_send(job).is_ok());
-        if !sent && !is_kept {
+    /// Hand over a batch at the end of its path, or count its logs as dropped. What is on the disk
+    /// is stored after the next start.
+    pub(crate) async fn send_last(&self, batch: Bytes, count: usize) {
+        const LONGEST: Duration = Duration::from_secs(1);
+        let mut place = None;
+        if let Some(queue) = self.tx.upgrade() {
+            let waited = tokio::time::timeout(LONGEST, queue.reserve_owned()).await;
+            place = waited.ok().and_then(Result::ok);
+        }
+        let (job, synced) = self.job(batch, count, None);
+        if let Some(synced) = synced {
+            synced.wait().await;
+        }
+        if let Some(place) = place {
+            place.send(job);
+        } else if job.kept.is_none() {
             self.drop_logs(count, "shutdown");
         }
     }
@@ -5399,9 +5409,10 @@ impl ColdUploadSpool {
         let pq_path = self.dir.join(format!("cold-{id:016}.parquet"));
         let meta_path = self.dir.join(format!("cold-{id:016}.meta"));
         let meta_body = format!("{key}\n{}\n{row_count}\n{raw_wire_bytes}\n", kind.as_str());
-        // Both have to be safe, because the logs are deleted from the journal after this.
-        let saved = save_private(&pq_path, parquet_bytes)
-            .and_then(|()| save_private(&meta_path, meta_body.as_bytes()))
+        // Both have to be safe, because the logs are deleted from the journal after this. (The next
+        // start removes a place without logs, but nobody would know what logs without a place are)
+        let saved = save_private(&meta_path, meta_body.as_bytes())
+            .and_then(|()| save_private(&pq_path, parquet_bytes))
             .and_then(|()| sync_folder(&self.dir).map_err(|e| e.to_string()));
         if let Err(error) = saved {
             COLD_SPOOL_LOG.emit(
@@ -5428,8 +5439,9 @@ impl ColdUploadSpool {
         Ok(self.total_bytes)
     }
 
-    fn peek_oldest(&self) -> Option<(SpooledUploadMeta, PathBuf)> {
-        let (_, meta) = self.entries.iter().next()?;
+    /// The oldest file with this number or a higher one.
+    fn oldest_from(&self, id: u64) -> Option<(SpooledUploadMeta, PathBuf)> {
+        let (_, meta) = self.entries.range(id..).next()?;
         let pq_path = self.dir.join(format!("cold-{:016}.parquet", meta.id));
         Some((meta.clone(), pq_path))
     }
@@ -5457,16 +5469,29 @@ async fn drain_spool_once(
     spool_full: &Arc<AtomicBool>,
     proof: &ArchiveProof,
 ) {
+    let mut from = 0;
     for _ in 0..8 {
         let next = {
             let Ok(sp) = spool_mu.lock() else { return };
-            sp.peek_oldest()
+            sp.oldest_from(from)
         };
         let Some((meta, pq_path)) = next else {
             return;
         };
         let raw = match fs::read(&pq_path) {
             Ok(raw) => raw,
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                // (it may be readable the next time, for example when there were too many open files)
+                metrics.spool_read_errors.fetch_add(1, Ordering::Relaxed);
+                let (path, error) = (pq_path.display().to_string(), err.to_string());
+                COLD_SPOOL_LOG.emit(
+                    LogLevel::Error,
+                    "cold_spool_not_read",
+                    &[("path", &path), ("error", &error)],
+                );
+                from = meta.id + 1;
+                continue;
+            }
             Err(err) => {
                 metrics.spool_read_errors.fetch_add(1, Ordering::Relaxed);
                 let path_s = pq_path.display().to_string();
@@ -7011,7 +7036,7 @@ mod tests {
         let dir = fresh_cold_temp_dir("spool-unit");
         let mut sp = ColdUploadSpool::open(dir.clone(), 64 * 1024).unwrap();
         assert!(!sp.is_full());
-        assert!(sp.peek_oldest().is_none());
+        assert!(sp.oldest_from(0).is_none());
         let data = vec![b'P'; 40 * 1024];
         let b1 = sp
             .save(
@@ -7049,7 +7074,7 @@ mod tests {
         let mut reopened = ColdUploadSpool::open(dir.clone(), 64 * 1024).unwrap();
         assert!(reopened.is_full());
         assert!(!dir.join("cold-0000000000000099.meta").exists());
-        let (first_meta, first_pq) = reopened.peek_oldest().unwrap();
+        let (first_meta, first_pq) = reopened.oldest_from(0).unwrap();
         assert_eq!(first_meta.key, "traces/a.parquet");
         assert!(first_pq.is_file());
         let rem = reopened.remove(first_meta.id);
@@ -8752,8 +8777,18 @@ mod tests {
         let spool_full = Arc::new(AtomicBool::new(true));
         let proof = ArchiveProof::new(Duration::from_secs(1));
 
+        // One that cannot be read now is still there the next time, and does not hold up others.
+        let healthy = spool_dir.join("cold-0000000000000002.parquet");
+        let aside = spool_dir.join("aside");
+        fs::rename(&healthy, &aside).unwrap();
+        fs::create_dir(&healthy).unwrap();
         drain_spool_once(&spool_mu, &store, &metrics, &spool_full, &proof).await;
-        assert_eq!(metrics.spool_read_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.spool_replayed_files.load(Ordering::Relaxed), 1);
+        fs::remove_dir(&healthy).unwrap();
+        fs::rename(&aside, &healthy).unwrap();
+
+        drain_spool_once(&spool_mu, &store, &metrics, &spool_full, &proof).await;
+        assert_eq!(metrics.spool_read_errors.load(Ordering::Relaxed), 2);
         assert_eq!(metrics.dropped_events.load(Ordering::Relaxed), 3);
         assert_eq!(metrics.spool_replayed_files.load(Ordering::Relaxed), 2);
         assert_eq!(metrics.logs_written.load(Ordering::Relaxed), 7);
@@ -8800,10 +8835,10 @@ mod tests {
         assert!(archive.store_now(Duration::from_secs(5)).await);
         assert_eq!(handle.metrics().logs_written.load(Ordering::Relaxed), 1);
 
-        // Shut down worker; send_now after shutdown counts dropped events cleanly.
+        // Shut down worker; send_last after shutdown counts dropped events cleanly.
         drop(handle);
         worker.await.unwrap();
-        archive.send_now(wire.clone(), 2);
+        archive.send_last(wire.clone(), 2).await;
         assert_eq!(archive.metrics.dropped_events.load(Ordering::Relaxed), 2);
 
         // In drop mode with spool_full=true, send drops immediately without waiting.
