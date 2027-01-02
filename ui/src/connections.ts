@@ -165,7 +165,7 @@ const rulesIn = (settings: TomlTable, key = 'routes') =>
 export const outputsIn = (from: Settings): string[] => [
   ...new Set(
     rulesIn(readToml(from.config_toml)).flatMap(({ output }) =>
-      typeof output === 'string' && !['', 'null', 'default'].includes(output) ? [output] : [],
+      typeof output === 'string' && !['', 'null', 'default', 'next'].includes(output) ? [output] : [],
     ),
   ),
 ];

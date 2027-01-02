@@ -97,6 +97,8 @@ export default function AgentsView(props: {
     return chart.input.map((input, i) => {
       const ts = chart.from_ms + i * chart.step_ms;
       const minutes = Math.min(chart.step_ms, chart.to_ms - ts) / 60_000;
+      // The last stretch has only begun, and a few seconds say nothing about a minute.
+      if (minutes < 1) return { ts, inRate: null, outRate: null };
       if (showCost()) {
         const usd = chart.cost_usd[i];
         return { ts, inRate: null, outRate: usd === null ? null : (usd / minutes) * 60 };

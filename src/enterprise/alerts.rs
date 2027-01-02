@@ -390,7 +390,12 @@ impl Channel {
                 let ends = if fixed {
                     alert.ended_ms
                 } else {
-                    alert.told_ms.saturating_add(repeat_ms.saturating_mul(2))
+                    let lasts_ms = match repeat_ms {
+                        // (nobody repeats it, and it ends when it is fixed)
+                        0 => 30 * 86_400_000,
+                        repeat_ms => repeat_ms.saturating_mul(2),
+                    };
+                    alert.told_ms.saturating_add(lasts_ms)
                 };
                 json!([{
                     "labels": {
@@ -765,7 +770,7 @@ impl Alerts {
             told_ms: now_ms,
             ..Alert::default()
         };
-        let (url, body) = channel.message(&example, &self.link, 0);
+        let (url, body) = channel.message(&example, &self.link, 60_000);
         let mut result = channel.send(&self.client, &url, &body).await;
         // So that nobody gets woken up by it.
         if result.is_ok() && matches!(channel.kind, ChannelKind::PagerDuty) {
@@ -1078,6 +1083,13 @@ mod tests {
         assert_eq!(url, "https://example.com/x/api/v2/alerts");
         assert_eq!(manager[0]["startsAt"], "2026-12-29T00:00:00.000Z");
         assert_eq!(manager[0]["endsAt"], "2026-12-29T02:00:00.000Z");
+        // Nobody repeats this one, so it does not end by itself soon.
+        let channel = Channel {
+            kind: ChannelKind::Alertmanager,
+            ..Channel::default()
+        };
+        let (_, once) = channel.message(&alert, "", 0);
+        assert_eq!(once[0]["endsAt"], "2027-01-28T00:00:00.000Z");
         assert_eq!(
             message(ChannelKind::PagerDuty, &alert).1["event_action"],
             "trigger"

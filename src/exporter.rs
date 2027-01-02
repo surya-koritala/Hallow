@@ -353,6 +353,22 @@ impl HotExporterHandle {
         true
     }
 
+    /// The same for a batch that nobody sends again. The destinations get it in any case, and only
+    /// `[hot_export]` goes without it when its queue is full.
+    pub fn enqueue_or_drop(&self, job: ExportJob) {
+        self.dispatch_to_destinations(&job);
+        if !self.hot_enabled {
+            return;
+        }
+        if let Some((place, permit)) = self.place_for(&job) {
+            place.send(QueuedExport { job, permit });
+        } else {
+            self.metrics
+                .dropped_queue_full
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// A place in the queue of `[hot_export]`, if there is one now.
     fn place_for(
         &self,
@@ -1346,6 +1362,63 @@ mod tests {
         let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
         assert_eq!(count(&metrics.log_records_sent), 101);
         assert_eq!(count(&metrics.failed_batches), 1000);
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_of_hot_export_takes_nothing_from_the_destinations() {
+        let (silent, _) = crate::test_server::start_with(|_| (0, String::new())).await;
+        let (good, seen) = crate::test_server::start(vec![(200, String::new())]).await;
+        let cfg = HotExportConfig {
+            endpoint: silent,
+            protocol: ExportProtocol::Http,
+            queue_capacity: 1,
+            ..Default::default()
+        };
+        let (handle, task) = try_spawn_hot_exporter(&cfg).unwrap();
+        let out = crate::destinations::DestinationConfig {
+            name: "out".to_owned(),
+            kind: crate::destinations::DestinationKind::OtlpHttp,
+            endpoint: good,
+            ..Default::default()
+        };
+        let destinations = crate::destinations::DestinationsConfig {
+            enabled: true,
+            destinations: vec![out],
+            routes: Vec::new(),
+        };
+        let router = Arc::new(DestinationRouter::spawn(&destinations).unwrap());
+        let handle = handle.with_destinations(Arc::clone(&router));
+        let mut metrics = crate::sources::OtlpMetricBatchEncoder::new("test", b"shop");
+        metrics.push_gauge_or_sum(b"cpu", false, 1, 1.0, &[]);
+        let (payload, _) = metrics.finish().unwrap();
+        let job = || ExportJob {
+            kind: ExportKind::Metrics,
+            payload: payload.clone(),
+            item_count: 1,
+        };
+        let arrived = || seen.lock().unwrap().len();
+        // Who hears that it is full sends it again, so the others get it only then.
+        let mut taken = 0;
+        while handle.try_enqueue(job()) {
+            tokio::task::yield_now().await;
+            taken += 1;
+            assert!(taken < 10_000);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = arrived();
+        assert!(before > 0 && !handle.try_enqueue(job()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(arrived(), before);
+        // Nobody sends this one again.
+        handle.enqueue_or_drop(job());
+        for _ in 0..200 {
+            if arrived() > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(arrived(), before + 1);
+        task.abort();
     }
 
     #[tokio::test]

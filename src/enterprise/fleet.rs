@@ -2302,19 +2302,14 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
 
     let ha_task = if let Some(ref ha) = fleet.ha {
         let _ = tokio::time::timeout(Duration::from_secs(3), fleet.reload_from_ha()).await;
-        let init_fleet = Arc::clone(&fleet);
-        let _ = tokio::time::timeout(
-            Duration::from_secs(3),
-            ha.step_election_with_hook(move || async move {
-                init_fleet.reload_from_ha().await.map(|_| ())
-            }),
-        )
-        .await;
         let promote_fleet = Arc::clone(&fleet);
-        Some(Arc::clone(ha).spawn_loop(shutdown_rx.clone(), move || {
+        let task = Arc::clone(ha).spawn_loop(shutdown_rx.clone(), move || {
             let f = Arc::clone(&promote_fleet);
             async move { f.reload_from_ha().await.map(|_| ()) }
-        }))
+        });
+        // (one that takes longer goes on behind this)
+        ha.first_election(Duration::from_secs(3)).await;
+        Some(task)
     } else {
         None
     };

@@ -551,7 +551,9 @@ impl RedisPlace {
         if !db.bytes().all(|b| b.is_ascii_digit()) {
             return Err(format!("'{db}' is no number of a database"));
         }
-        let port = if addr.contains(':') { "" } else { ":6379" };
+        // (`[::1]` is an address without a port)
+        let has_port = addr.contains(':') && !addr.ends_with(']');
+        let port = if has_port { "" } else { ":6379" };
         Ok(Self {
             addr: format!("{addr}{port}"),
             db: db.to_owned(),
@@ -840,6 +842,12 @@ mod tests {
             Ok(("h:7000".to_owned(), String::new(), true))
         );
         assert_eq!(of("h"), Ok(("h:6379".to_owned(), String::new(), false)));
+        let here = "[::1]:6379".to_owned();
+        assert_eq!(
+            of("redis://[::1]/0"),
+            Ok((here.clone(), "0".to_owned(), false))
+        );
+        assert_eq!(of("[::1]:6379"), Ok((here, String::new(), false)));
         for wrong in ["redis://u:p@h", "redis://h/x", "http://h"] {
             assert!(of(wrong).is_err(), "{wrong}");
         }

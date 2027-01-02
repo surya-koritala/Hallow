@@ -1269,3 +1269,37 @@ pipeline:
     assert_eq!(es.endpoint, "http://search:9201");
     assert!(es.index.starts_with("p-search-"), "{}", es.index);
 }
+
+#[test]
+fn a_key_option_names_a_field() {
+    let text = "
+[INPUT]
+    Name forward
+    Tag  live
+
+[OUTPUT]
+    Name                es
+    Match               live
+    Host                es.internal
+    Logstash_Format     On
+    Logstash_Prefix_Key app_name
+
+[OUTPUT]
+    Name                 splunk
+    Match                live
+    Host                 splunk.internal
+    Event_Index_Key      target_idx
+    Event_Sourcetype_Key $log_type
+    Event_Source         fixed
+";
+    let report = migrate_config(MigrateSource::FluentBit, text).unwrap();
+    assert_has(
+        &report.toml,
+        &[
+            "${app_name}-${time:%Y.%m.%d}",
+            "index = \"${target_idx}\"",
+            "sourcetype = \"${log_type}\"",
+            "source = \"fixed\"",
+        ],
+    );
+}

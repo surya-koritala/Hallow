@@ -957,6 +957,11 @@ fn len_of_name(text: &str) -> usize {
 
 /// The name of an index or a folder with its dates and fields, such as
 /// `$kubernetes['namespace_name']-%Y.%m.%d`.
+/// The value of the field `key`, which options such as `Logstash_Prefix_Key` name with or without `$`.
+fn value_in(key: &str) -> String {
+    format!("${}", key.trim_start_matches('$'))
+}
+
 fn filled(theirs: &str, names: &Names) -> String {
     let mut text = String::new();
     let mut rest = theirs;
@@ -1748,7 +1753,11 @@ fn output(
             let between = opts.text("logstash_prefix_separator");
             let between = between.unwrap_or_else(|| "-".to_owned());
             // (a field can say the start of the name)
-            let prefix = opts.text_of(&["logstash_prefix_key", "logstash_prefix"]);
+            let (field, prefix) = (
+                opts.text("logstash_prefix_key").map(|key| value_in(&key)),
+                opts.text("logstash_prefix"),
+            );
+            let prefix = field.or(prefix);
             let prefix = prefix.unwrap_or_else(|| "logstash".to_owned());
             let index = if opts.is_on("logstash_format") {
                 format!("{prefix}{between}{form}")
@@ -1771,7 +1780,9 @@ fn output(
             dest.endpoint = url("8088");
             // (without one, the token says it)
             for key in ["index", "source", "sourcetype"] {
-                let value = opts.text_of(&[&format!("event_{key}_key"), &format!("event_{key}")]);
+                let field = opts.text(&format!("event_{key}_key"));
+                let fixed = opts.text(&format!("event_{key}"));
+                let value = field.map(|key| value_in(&key)).or(fixed);
                 let value = filled(&value.unwrap_or_default(), names);
                 dest.more.push((key, toml_quote(&value)));
             }

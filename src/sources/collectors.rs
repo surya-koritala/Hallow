@@ -1014,6 +1014,7 @@ async fn run_single_poll_cycle(
         }
 
         // Determine next page cursor / URL
+        let last_cursor = saved_cursor.clone();
         match preset.pagination_mode.as_str() {
             "none" => break,
             "link_header" => {
@@ -1059,6 +1060,10 @@ async fn run_single_poll_cycle(
                     break;
                 }
             }
+        }
+        // (some name the same place again until there is something new)
+        if *saved_cursor == last_cursor {
+            break;
         }
     }
 }
@@ -1144,6 +1149,39 @@ mod tests {
         }
         fn send_metrics(&self, _otlp_payload: Bytes) -> bool {
             true
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_place_again_ends_a_look() {
+        let answer = r#"{"items":[],"next":"c1"}"#.to_owned();
+        let (url, requests) = crate::test_server::start(vec![(200, answer)]).await;
+        let cfg = RestCollectorConfig {
+            url,
+            items_field: "items".to_owned(),
+            next_cursor_field: "next".to_owned(),
+            pagination_mode: "json_cursor".to_owned(),
+            ..RestCollectorConfig::default()
+        };
+        let tls = crate::config::ClientTlsConfig::default();
+        let client = crate::tls::build_http_client(&tls, false).unwrap();
+        let sink: Arc<dyn SourceSink> = Arc::new(CaptureSink::default());
+        let (metrics, mut cursor) = (Arc::default(), None);
+        let (_stop, mut stopped) = watch::channel(false);
+        // The second request hears the same as the first, and a later look needs only one.
+        for asked in [2, 3] {
+            run_single_poll_cycle(
+                &client,
+                &cfg,
+                &resolve_preset(&cfg),
+                &mut None,
+                &mut cursor,
+                &sink,
+                &metrics,
+                &mut stopped,
+            )
+            .await;
+            assert_eq!(requests.lock().unwrap().len(), asked);
         }
     }
 

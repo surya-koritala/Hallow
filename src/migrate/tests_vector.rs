@@ -680,3 +680,20 @@ uri = "http://x"
     );
     assert_eq!(to(&[("level", "x"), ("app", "a,b"), ("doc", "{oh")]), "");
 }
+
+#[test]
+fn a_share_of_the_logs_is_one_of_so_many() {
+    let moved_with = |ratio: &str| {
+        moved(&format!(
+            "{SOURCE}[transforms.part]\ntype = \"sample\"\ninputs = [\"in\"]\nratio = {ratio}\n\
+             [sinks.out]\ntype = \"http\"\ninputs = [\"part\"]\nuri = \"http://out\"\nencoding.codec = \"json\"\n"
+        ))
+    };
+    let (toml, warnings) = moved_with("0.25");
+    has_all(&toml, &["rate = 4"]);
+    assert!(!warnings.contains("% of the logs"), "{warnings}");
+    let (_, warnings) = moved_with("0.75");
+    has_all(&warnings, &["keeps 75% of the logs", "so it keeps 100%"]);
+    let (toml, _) = moved_with("0.0");
+    has_all(&toml, &["drop_event"]);
+}

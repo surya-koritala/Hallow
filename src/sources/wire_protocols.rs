@@ -1656,8 +1656,15 @@ pub fn read_fluent_message(
 
     let mut out = FluentMessage::default();
     let mut compressed_gzip = false;
-    if len >= 3
-        && let Some(MsgPackVal::Map(opts)) = value_of(parts[len - 1])
+    // They come after all logs in one value, or after one log with its time.
+    let is_packed = matches!(
+        parts[1].first(),
+        Some(0xA0..=0xBF | 0xC4..=0xC6 | 0xD9..=0xDB)
+    );
+    let has_all = is_packed || msgpack_array(parts[1]).is_some();
+    let options = parts[if has_all { 2 } else { 3 }];
+    if !options.is_empty()
+        && let Some(MsgPackVal::Map(opts)) = value_of(options)
     {
         for (k, v) in &opts {
             match (k.as_str(), v.as_str()) {
@@ -2986,6 +2993,24 @@ mod tests {
         // Nobody knows where this one ends.
         let broken = [log("one"), vec![0xC1], log("two")];
         assert_eq!(texts(&fluent_message(&broken, true)), ("one".to_owned(), 1));
+    }
+
+    #[test]
+    fn a_field_of_a_fluent_log_is_no_option() {
+        // ["app", 1700000000, {"chunk": "part-1"}], without options and with them
+        let mut message = vec![0x93, 0xA3];
+        message.extend(b"app");
+        message.push(0xCE);
+        message.extend(1_700_000_000u32.to_be_bytes());
+        message.push(0x81);
+        message.extend([short_text("chunk"), short_text("part-1")].concat());
+        let read = read_fluent_message(&message, "d", 1024).unwrap();
+        assert_eq!((read.ack, read.logs.unwrap().1), (None, 1));
+        message[0] = 0x94;
+        message.push(0x81);
+        message.extend([short_text("chunk"), short_text("c1")].concat());
+        let read = read_fluent_message(&message, "d", 1024).unwrap();
+        assert_eq!(read.ack.as_deref(), Some("c1"));
     }
 
     /// An IPFIX packet with sets, each with its number.

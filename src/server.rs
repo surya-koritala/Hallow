@@ -2162,7 +2162,7 @@ async fn init_peer_mesh(
 ) -> std::io::Result<(Arc<PeerMesh>, Option<PeerMeshTasks>)> {
     if cfg.cluster.enabled {
         let fb_tx = ingest_tx.clone();
-        let (mesh, tasks) = PeerMesh::start(&cfg.cluster, move |bytes| {
+        let (mesh, tasks) = PeerMesh::start(&cfg.cluster, cfg.ingress.tls.enabled, move |bytes| {
             let _ = fb_tx.try_send(bytes);
         })
         .await
@@ -2468,7 +2468,7 @@ fn send_thinned_metrics(
             Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
             Err(_) => continue,
         };
-        let _ = exporter.try_enqueue(ExportJob {
+        exporter.enqueue_or_drop(ExportJob {
             kind: ExportKind::Metrics,
             payload: forwarded,
             item_count: 1,
@@ -3420,7 +3420,7 @@ async fn run_engine_worker(
             }
             _ = export_flush.tick() => {
                 if let Some((payload, count)) = framer.take_batch() {
-                    let _ = exporter.try_enqueue(ExportJob {
+                    exporter.enqueue_or_drop(ExportJob {
                         kind: ExportKind::Traces,
                         payload,
                         item_count: count,
@@ -3430,7 +3430,7 @@ async fn run_engine_worker(
             }
             _ = red_flush.tick() => {
                 if let Some(payload) = red.flush_otlp(unix_now_ns()) {
-                    let _ = exporter.try_enqueue(ExportJob {
+                    exporter.enqueue_or_drop(ExportJob {
                         kind: ExportKind::Metrics,
                         payload: Bytes::from(payload),
                         item_count: 1,
@@ -3471,14 +3471,14 @@ fn drain_trace_shard(
         emit_kept_span(framer, exporter, &kept);
     });
     if let Some((payload, count)) = framer.take_batch() {
-        let _ = exporter.try_enqueue(ExportJob {
+        exporter.enqueue_or_drop(ExportJob {
             kind: ExportKind::Traces,
             payload,
             item_count: count,
         });
     }
     if let Some(payload) = red.flush_otlp(unix_now_ns()) {
-        let _ = exporter.try_enqueue(ExportJob {
+        exporter.enqueue_or_drop(ExportJob {
             kind: ExportKind::Metrics,
             payload: Bytes::from(payload),
             item_count: 1,
@@ -3497,7 +3497,7 @@ fn emit_kept_span(
     if framer.should_flush()
         && let Some((payload, count)) = framer.take_batch()
     {
-        let _ = exporter.try_enqueue(ExportJob {
+        exporter.enqueue_or_drop(ExportJob {
             kind: ExportKind::Traces,
             payload,
             item_count: count,
@@ -3586,7 +3586,7 @@ impl MaskedPart {
 
 fn send_step_metrics(metrics: Option<Vec<u8>>, exporter: &HotExporterHandle) {
     if let Some(payload) = metrics {
-        let _ = exporter.try_enqueue(ExportJob {
+        exporter.enqueue_or_drop(ExportJob {
             kind: ExportKind::Metrics,
             payload: Bytes::from(payload),
             item_count: 1,

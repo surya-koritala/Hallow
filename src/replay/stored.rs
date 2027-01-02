@@ -136,13 +136,43 @@ pub struct StoredSender {
 
 /// What was sent of a file.
 #[derive(Debug, Clone, Copy)]
-enum Sent {
-    All,
-    /// So many of the logs since this time.
-    First {
-        logs: usize,
-        from_ns: u64,
-    },
+struct Sent {
+    /// All logs since this time.
+    all_from_ns: u64,
+    /// The older ones, where an earlier time had to stop.
+    part: Option<Part>,
+}
+
+/// Some of the logs of a file, from one time to another.
+#[derive(Debug, Clone, Copy)]
+struct Part {
+    from_ns: u64,
+    before_ns: u64,
+    /// How many of them are done.
+    done: usize,
+}
+
+impl Sent {
+    const NOTHING: Self = Self {
+        all_from_ns: u64::MAX,
+        part: None,
+    };
+
+    /// What to send next to somebody who wants the logs since `from_ns`.
+    fn next(self, from_ns: u64) -> Option<Part> {
+        let older = (from_ns < self.all_from_ns).then_some(Part {
+            from_ns,
+            before_ns: self.all_from_ns,
+            done: 0,
+        });
+        self.part.or(older)
+    }
+
+    /// Whether everything in `other` is in this too.
+    fn has(self, other: Self) -> bool {
+        let others = other.part.map_or(other.all_from_ns, |part| part.from_ns);
+        self.part.is_none() && self.all_from_ns <= others
+    }
 }
 
 impl StoredSender {
@@ -168,16 +198,18 @@ impl StoredSender {
         let now_ns = crate::sources::unix_now_ns();
         let last_ns = u64::try_from(ask.last.as_nanos()).unwrap_or(u64::MAX);
         let from_ns = now_ns.saturating_sub(last_ns);
-        let since = |from_ns: u64| {
+        let wanted = |from_ns: u64, before_ns: u64| {
+            let has_end = before_ns != u64::MAX;
             CompiledFilter::from_req(&ReplayRequest {
                 from_ns: Some(from_ns),
+                to_ns: has_end.then(|| before_ns.saturating_sub(1).max(from_ns)),
                 service: ask.service.clone(),
                 min_severity: ask.min_severity,
                 body_regex: ask.text.clone(),
                 ..ReplayRequest::default()
             })
         };
-        let filter = since(from_ns)?;
+        let filter = wanted(from_ns, u64::MAX)?;
         let (store, prefix) = build_object_store(tap).map_err(|e| e.to_string())?;
 
         let mut subjects = self.sent.lock().await;
@@ -204,15 +236,12 @@ impl StoredSender {
             at: 0,
             report: StoredReport::default(),
         };
-        for file in files {
-            let before = sent.get(&file).copied();
-            // Where an earlier time had to stop, counted in the logs that it wanted.
-            let (done, from_ns) = match before {
-                _ if ask.all => (0, from_ns),
-                Some(Sent::All) => continue,
-                Some(Sent::First { logs, from_ns }) => (logs, from_ns),
-                None => (0, from_ns),
-            };
+        'files: for file in files {
+            let known = sent.get(&file).copied();
+            let mut now = known.filter(|_| !ask.all).unwrap_or(Sent::NOTHING);
+            if now.next(from_ns).is_none() {
+                continue;
+            }
             if sending.report.sent >= ask.limit {
                 sending.report.limit_reached = true;
                 break;
@@ -222,27 +251,34 @@ impl StoredSender {
                 continue;
             };
             sending.arrived = Arrived::read(&raw);
-            let batches = extract_parquet_log_batches(raw, &since(from_ns)?, BATCH, &mut scan);
-            sending.done = done;
-            sending.at = 0;
-            let mut is_all = true;
-            'file: for (logs, _) in batches {
-                for made in rules(&logs) {
-                    if !sending.send(&made).await {
-                        is_all = false;
-                        break 'file;
+            // What an earlier time left, and then what is older than it wanted.
+            while let Some(part) = now.next(from_ns) {
+                let filter = wanted(part.from_ns, part.before_ns)?;
+                let batches = extract_parquet_log_batches(raw.clone(), &filter, BATCH, &mut scan);
+                (sending.done, sending.at) = (part.done, 0);
+                let mut is_all = true;
+                'part: for (logs, _) in batches {
+                    for made in rules(&logs) {
+                        if !sending.send(&made).await {
+                            is_all = false;
+                            break 'part;
+                        }
                     }
                 }
+                if is_all {
+                    (now.all_from_ns, now.part) = (part.from_ns, None);
+                } else {
+                    // (the next time goes on where this one had to stop)
+                    let done = sending.done;
+                    now.part = Some(Part { done, ..part });
+                }
+                if !ask.all || known.is_none_or(|known| now.has(known)) {
+                    sent.insert(file.clone(), now);
+                }
+                if !is_all {
+                    break 'files;
+                }
             }
-            if is_all {
-                sent.insert(file, Sent::All);
-                continue;
-            }
-            // (the next time goes on where this one had to stop)
-            let logs = sending.done;
-            let now = Sent::First { logs, from_ns };
-            sent.insert(file, before.filter(|_| ask.all).unwrap_or(now));
-            break;
         }
         sending.report.unreadable = scan.failures;
         Ok(sending.report)

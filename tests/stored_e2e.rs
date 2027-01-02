@@ -314,6 +314,17 @@ async fn the_logs_that_were_held_back_come_when_asked() {
     }
     let expected: Vec<String> = (0..6).map(|n| format!("late order {n}")).collect();
     assert_eq!(texts(&got), expected);
+    // Who asks for a longer time later gets the older ones too, and none twice.
+    let mut got = Vec::new();
+    for query in ["last=45s", "last=1h", "last=1h"] {
+        let (_, done) = ask(&format!(
+            "?destination=tool&text=late+order+%5B0-9%5D&{query}"
+        ))
+        .await;
+        let count = done["sent"].as_u64().unwrap();
+        got.extend(tool.take(usize::try_from(count).unwrap()).await);
+    }
+    assert_eq!(texts(&got), expected);
 
     for (query, what) in [
         ("", "destination"),

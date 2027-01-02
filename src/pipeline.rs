@@ -1896,13 +1896,24 @@ enum CompiledOp {
     },
 }
 
+/// Where a route sends what it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Goes {
+    /// To its output.
+    Out,
+    /// Nowhere, because its output is `null`.
+    Nowhere,
+    /// Its output is `next`: it changes the log, and the routes after it say where that goes, as if
+    /// this one was not there.
+    Next,
+}
+
 #[derive(Debug, Clone)]
 struct CompiledRoute {
     filter: Expr,
     pipeline_idx: usize,
     output_idx: usize,
-    /// Its output is `null`.
-    drops: bool,
+    goes: Goes,
     final_route: bool,
     copy: bool,
 }
@@ -2275,7 +2286,8 @@ impl PipelineEngine {
                 });
             };
             let filter = ExprParser::parse(&r.filter, &mut engine.regexes)?;
-            let out_name = if r.output.trim().is_empty() {
+            let passes = r.output.trim() == "next" && !r.final_route && !r.copy;
+            let out_name = if passes || r.output.trim().is_empty() {
                 "default".to_owned()
             } else {
                 r.output.clone()
@@ -2292,7 +2304,11 @@ impl PipelineEngine {
                 filter,
                 pipeline_idx,
                 output_idx,
-                drops: r.output.trim() == "null",
+                goes: match r.output.trim() {
+                    "null" => Goes::Nowhere,
+                    _ if passes => Goes::Next,
+                    _ => Goes::Out,
+                },
                 final_route: r.final_route,
                 copy: r.copy,
             });
@@ -2963,6 +2979,8 @@ impl PipelineEngine {
         now_ms: u64,
     ) -> Option<usize> {
         let (mut output_idx, mut was_copied) = (None, false);
+        // The usual output, when a route took the log and passed it on.
+        let mut passed = None;
         let mut is_wanted = tape.event(at.event_idx).is_some_and(|e| e.outputs != 0);
         for (route_idx, route) in self.routes.iter().enumerate().skip(at.route_idx) {
             // An event made by `unwind` is already past the filter, and so is a copy.
@@ -2979,8 +2997,12 @@ impl PipelineEngine {
                 copy_for_route(tape, at, state);
                 continue;
             }
-            output_idx = Some(route.output_idx);
-            if !route.drops
+            if route.goes == Goes::Next {
+                passed = Some(route.output_idx);
+            } else {
+                output_idx = Some(route.output_idx);
+            }
+            if route.goes == Goes::Out
                 && let Some(event) = tape.event_mut(at.event_idx)
             {
                 event.outputs |= output_bit(route.output_idx);
@@ -3002,6 +3024,7 @@ impl PipelineEngine {
         {
             event.dropped = true;
         }
+        output_idx = output_idx.or(passed);
         // No step masked it. An event that no route took is masked by the caller.
         let event = tape.event(at.event_idx);
         if output_idx.is_some() && event.is_some_and(|event| !event.dropped && !event.masked) {
@@ -5777,6 +5800,38 @@ mod tests {
         assert!(!is_dropped(9, "paid"));
         assert!(!is_dropped(9, "audit"));
         assert!(is_dropped(9, "key"));
+    }
+
+    #[test]
+    fn the_output_next_leaves_it_to_the_rules_after_it() {
+        let engine = |routes: &str| {
+            let text = format!(
+                "enabled = true\nroutes = [{{ name = 'n', filter = 'true', pipeline = 'mark', output = 'next', final_route = false }}, {routes}]\n\
+                 pipelines = [{{ name = 'mark', steps = [{{ type = 'set', field = 'body', value = 'marked' }}] }}, {{ name = 'same', steps = [] }}]"
+            );
+            PipelineEngine::compile(&toml::from_str(&text).unwrap()).unwrap()
+        };
+        let after = |routes: &str| {
+            let engine = engine(routes);
+            let mut state = PipelineVmState::new(&engine, None);
+            let mut tape = EventTape::default();
+            let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", b"text");
+            let outcome = engine.execute_event(&mut tape, ev, &mut state, None, None, 100);
+            let event = tape.event(ev).unwrap();
+            let names: Vec<&str> = engine.outputs_in(event.outputs).collect();
+            let body = String::from_utf8_lossy(tape.slice(event.body)).into_owned();
+            (outcome.dropped, outcome.changed, names.join(" "), body)
+        };
+        let route = |filter: &str, output: &str| {
+            format!("{{ name = 'x', filter = '{filter}', pipeline = 'same', output = '{output}' }}")
+        };
+        let marked = "marked".to_owned();
+        let to = |name: &str| (false, true, name.to_owned(), marked.clone());
+        assert_eq!(after(&route("true", "siem")), to("siem"));
+        assert_eq!(after(&route("true", "default")), to("default"));
+        // As without the rule: nobody else takes it, or the next one drops it.
+        assert_eq!(after(&route("false", "siem")), to(""));
+        assert!(after(&route("true", "null")).0);
     }
 
     #[test]

@@ -51,6 +51,9 @@ spec:
   selector:
     matchLabels:
       {{- include "hallow.leaderSelectorLabels" . | nindent 6 }}
+    matchExpressions:
+      - key: hallow.io/headless
+        operator: DoesNotExist
   namespaceSelector:
     matchNames:
       - {{ .Release.Namespace }}

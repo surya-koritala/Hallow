@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -518,10 +518,12 @@ impl Accounts {
             tries.retain(|_, t| t.count > 1 && is_recent(t));
         }
         if tries.len() >= MOST_TRIES {
-            let mut counts: Vec<u32> = tries.values().map(|t| t.count).collect();
-            let (_, middle, _) = counts.select_nth_unstable(MOST_TRIES / 2);
+            // Those with the most guesses stay, and of the same many the newest.
+            let weight = |t: &Tries| (t.count, t.last_ns);
+            let mut weights: Vec<_> = tries.values().map(weight).collect();
+            let (_, middle, _) = weights.select_nth_unstable(MOST_TRIES / 2);
             let middle = *middle;
-            tries.retain(|_, t| t.count > middle);
+            tries.retain(|_, t| weight(t) > middle);
         }
         let t = tries.entry(who).or_default();
         t.last_ns = now;
@@ -543,7 +545,7 @@ impl Accounts {
         from: IpAddr,
     ) -> Result<(String, bool), SignInError> {
         let name = clean_name(name).map_err(|_| SignInError::Wrong)?;
-        let who = (name.clone(), from);
+        let who = (name.clone(), network_of(from));
         let wait = self.seconds_to_wait(&who);
         if wait > 0 {
             return Err(SignInError::Wait(wait));
@@ -615,7 +617,7 @@ impl Accounts {
     /// # Errors
     /// Returns [`SignInError::Wrong`] if invalid/expired/used, or [`SignInError::Wait`] when limited.
     pub fn use_sign_in_link(&self, key: &str, from: IpAddr) -> Result<(String, bool), SignInError> {
-        let who = (LINK_TRIES_KEY.to_owned(), from);
+        let who = (LINK_TRIES_KEY.to_owned(), network_of(from));
         let wait = self.seconds_to_wait(&who);
         if wait > 0 {
             return Err(SignInError::Wait(wait));
@@ -645,7 +647,8 @@ impl Accounts {
 
     /// Whether the link with this key has to be looked for where several leaders share accounts.
     pub fn lacks_link(&self, key: &str, from: IpAddr) -> bool {
-        let may_try = self.seconds_to_wait(&(LINK_TRIES_KEY.to_owned(), from)) == 0;
+        let who = (LINK_TRIES_KEY.to_owned(), network_of(from));
+        let may_try = self.seconds_to_wait(&who) == 0;
         let hash = sha256_hex(key);
         may_try
             && self
@@ -1305,6 +1308,14 @@ fn person_role(role: Role) -> Result<Role, String> {
     Ok(role)
 }
 
+/// Who has one IPv6 address has 2^64 of them, so those count together.
+fn network_of(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & (!0 << 64))),
+        ip @ IpAddr::V4(_) => ip,
+    }
+}
+
 fn save(path: &Path, state: &State) -> Result<(), String> {
     save_private(path, &serde_json::to_vec(state).map_err(|e| e.to_string())?)
 }
@@ -1346,6 +1357,19 @@ mod tests {
         assert_eq!(accounts.seconds_to_wait(&admin), 0);
         accounts.count_try(admin.clone(), false);
         assert!(accounts.seconds_to_wait(&admin) > 0);
+        // Somebody with as many guesses each does not free it at once either.
+        for n in 0..MOST_TRIES / 4 {
+            for _ in 0..FREE_TRIES {
+                accounts.count_try((format!("another{n}"), HERE), false);
+            }
+        }
+        assert!(accounts.tries.lock().unwrap().contains_key(&admin));
+
+        // All addresses of one IPv6 network count as one.
+        let of = |ip: &str| network_of(ip.parse().unwrap());
+        assert_eq!(of("2001:db8:1:2::1"), of("2001:db8:1:2:3:4:5:6"));
+        assert_ne!(of("2001:db8:1:2::1"), of("2001:db8:1:3::1"));
+        assert_eq!(of("::ffff:192.0.2.1"), of("192.0.2.1"));
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1816,19 +1816,18 @@ fn v6_mask(pfx: u8) -> u128 {
 }
 
 fn parse_v4_cidr(s: &str) -> Option<(u32, u8)> {
-    if let Some((ip_part, pfx_part)) = s.split_once('/') {
-        let ip: Ipv4Addr = ip_part.parse().ok()?;
-        let pfx: u8 = pfx_part.parse().ok()?;
-        if pfx > 32 {
-            return None;
-        }
-        Some((u32::from(ip) & v4_mask(pfx), pfx))
-    } else {
-        match s.parse::<IpAddr>().ok()?.to_canonical() {
-            IpAddr::V4(ip) => Some((u32::from(ip), 32)),
-            IpAddr::V6(_) => None,
-        }
-    }
+    let (ip, pfx) = match s.split_once('/') {
+        Some((ip, pfx)) => (ip, Some(pfx.parse::<u8>().ok()?)),
+        None => (s, None),
+    };
+    let ip = ip.parse::<IpAddr>().ok()?;
+    let IpAddr::V4(v4) = ip.to_canonical() else {
+        return None;
+    };
+    // (`::ffff:192.0.2.0/120` is the same as 192.0.2.0/24)
+    let most = if ip.is_ipv6() { 128 } else { 32u8 };
+    let pfx = 32u8.checked_sub(most.checked_sub(pfx.unwrap_or(most))?)?;
+    Some((u32::from(v4) & v4_mask(pfx), pfx))
 }
 
 fn parse_v6_cidr(s: &str) -> Option<(u128, u8)> {
@@ -2332,6 +2331,18 @@ mod tests {
             edge_ioc.match_indicator(b"8.8.8.8").unwrap().category,
             b"any"
         );
+        // A list can also write IPv4 addresses as IPv6.
+        let mapped = IocTable::from_feed_bytes(
+            b"::ffff:192.0.2.0/120,high,net\n::ffff:198.51.100.7/128,high,one\n",
+        );
+        for (ip, wanted) in [
+            (&b"192.0.2.9"[..], Some(&b"net"[..])),
+            (b"::ffff:192.0.2.9", Some(b"net")),
+            (b"198.51.100.7", Some(b"one")),
+            (b"198.51.100.8", None),
+        ] {
+            assert_eq!(mapped.match_indicator(ip).map(|hit| hit.category), wanted);
+        }
         assert_eq!(
             edge_ioc.match_indicator(b"2001:db8::1").unwrap().category,
             b"single6"

@@ -24,6 +24,8 @@ kind: Service
 metadata:
   name: {{ include "hallow.leaderFullname" . }}-headless
   labels:
+    # The ServiceMonitor leaves this one out, so that nothing is counted twice.
+    hallow.io/headless: "true"
     {{- include "hallow.leaderLabels" . | nindent 4 }}
 spec:
   clusterIP: None

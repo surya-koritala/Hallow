@@ -848,11 +848,12 @@ impl TraceArena {
         let latency_threshold_ns =
             u64::try_from(sampling_cfg.latency_threshold.as_duration().as_nanos())
                 .unwrap_or(u64::MAX);
+        // (one of half a slab fits wherever the last one ended)
         let slab_bytes = layout.healthy_slab_bytes.min(layout.priority_slab_bytes);
+        let fits = (slab_bytes / 2).saturating_sub(RECORD_HEADER_LEN + 8);
         let max_single_span_bytes =
             usize::try_from(arena_cfg.max_single_span_bytes.as_u64()).unwrap_or(256 * 1024);
-        let max_single_span_bytes =
-            max_single_span_bytes.min(slab_bytes.saturating_sub(RECORD_HEADER_LEN + 8));
+        let max_single_span_bytes = max_single_span_bytes.min(fits);
 
         let max_active_traces = (layout.trace_table_slots * 3) / 4; // 75% max Robin Hood load
 

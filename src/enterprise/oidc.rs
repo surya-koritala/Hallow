@@ -154,6 +154,16 @@ fn role_for<'a>(roles: &'a [CompanyRole], claims: &Value) -> Option<&'a CompanyR
     })
 }
 
+/// Whether the claims do not say yet which rule is the first that fits: none does, or one before it
+/// asks for a claim that is not there.
+fn lacks_claims(roles: &[CompanyRole], claims: &Value) -> bool {
+    let Some(fits) = role_for(roles, claims) else {
+        return true;
+    };
+    let mut before = roles.iter().take_while(|rule| !std::ptr::eq(*rule, fits));
+    before.any(|rule| values(claims, &rule.claim).is_empty())
+}
+
 /// The person with the role that the rules give, or a message when no rule fits.
 pub(super) fn allow(
     roles: &[CompanyRole],
@@ -363,7 +373,7 @@ impl CompanyLogin {
         let subject = checked.subject().as_str().to_owned();
         // The signature is checked, so all claims can be read, also the company's own ones.
         let mut claims = claims_of(&id_token.to_string()).ok_or("the ID token cannot be read")?;
-        if role_for(&self.cfg.roles, &claims).is_none()
+        if lacks_claims(&self.cfg.roles, &claims)
             && let Some(url) = userinfo_url
         {
             let more = self.userinfo(&url, answer.access_token().secret()).await?;
@@ -407,8 +417,16 @@ fn merge_userinfo(claims: &mut Value, more: Value, subject: &str) -> Result<(), 
         return Err("the company login sent the details of someone else".to_owned());
     }
     if let (Value::Object(all), Value::Object(more)) = (claims, more) {
-        for (k, v) in more {
-            all.entry(k).or_insert(v);
+        for (name, value) in more {
+            // (some say only there that a list has something in it)
+            let is_empty = all.get(&name).is_none_or(|known| {
+                known.is_null()
+                    || known.as_str() == Some("")
+                    || known.as_array().is_some_and(Vec::is_empty)
+            });
+            if is_empty {
+                all.insert(name, value);
+            }
         }
     }
     Ok(())
@@ -547,6 +565,31 @@ mod tests {
         ] {
             assert!(bad.check(url).is_err());
         }
+    }
+
+    #[test]
+    fn the_first_rule_that_fits_may_need_the_details() {
+        let roles = [
+            rule("groups", "admins", Role::Admin),
+            rule("hd", "example.com", Role::Viewer),
+        ];
+        // The second rule fits, and nobody knows yet whether the first one does.
+        for token in [
+            json!({"sub": "42", "hd": "example.com"}),
+            json!({"sub": "42", "hd": "example.com", "groups": []}),
+        ] {
+            assert!(lacks_claims(&roles, &token));
+            let mut claims = token;
+            let details = json!({"sub": "42", "groups": ["admins"]});
+            merge_userinfo(&mut claims, details, "42").unwrap();
+            assert_eq!(role_for(&roles, &claims).unwrap().role, Role::Admin);
+        }
+        let known = json!({"sub": "42", "hd": "example.com", "groups": ["sales"]});
+        assert!(!lacks_claims(&roles, &known));
+        assert!(lacks_claims(
+            &roles,
+            &json!({"sub": "42", "groups": ["sales"]})
+        ));
     }
 
     #[test]

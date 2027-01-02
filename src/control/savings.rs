@@ -117,8 +117,9 @@ pub struct Kind {
     /// For a rule that takes these logs, and no others.
     pub filter: String,
     pub logs: u64,
-    /// What they add to each destination.
+    /// What they add to each destination, in bytes and in logs.
     pub to: BTreeMap<String, u64>,
+    pub to_logs: BTreeMap<String, u64>,
 }
 
 /// Counts since the start.
@@ -182,8 +183,8 @@ struct SeenKind {
     example: String,
     seen: u32,
     logs: f64,
-    /// Bytes for each destination.
-    got: Vec<f64>,
+    /// What each destination gets of them.
+    got: Vec<Size>,
 }
 
 /// What logs with the same text have in common.
@@ -494,7 +495,7 @@ impl Learned {
         self.got.iter_mut().for_each(|size| size.fade(fade));
         for kind in self.kinds.values_mut() {
             kind.logs *= fade;
-            kind.got.iter_mut().for_each(|bytes| *bytes *= fade);
+            kind.got.iter_mut().for_each(|size| size.fade(fade));
         }
 
         // Each of these logs stands for as many.
@@ -583,21 +584,32 @@ impl Learned {
         let mut kinds: Vec<Kind> = Vec::new();
         for (filter, seen) in self.kinds.iter().filter(|(_, kind)| kind.seen >= MIN_SEEN) {
             let shares = seen.got.iter().zip(&self.got).enumerate();
-            let shares: Vec<(usize, f64)> = shares
+            let shares: Vec<(usize, Size)> = shares
                 .filter(|(_, (_, all))| all.bytes > 0.0)
-                .map(|(at, (bytes, all))| (at, bytes / all.bytes))
+                .map(|(at, (of_kind, all))| {
+                    let share = Size {
+                        logs: of_kind.logs / all.logs,
+                        bytes: of_kind.bytes / all.bytes,
+                    };
+                    (at, share)
+                })
                 .collect();
-            if shares.iter().any(|(_, share)| *share >= MIN_SHARE) {
-                let to = shares
-                    .iter()
-                    .map(|&(at, share)| (places[at].name.clone(), whole(share * got[at].bytes)));
+            if shares.iter().any(|(_, share)| share.bytes >= MIN_SHARE) {
+                let part = |of: fn(&Size) -> f64| {
+                    let parts = shares.iter();
+                    let parts = parts.map(|(at, share)| {
+                        (places[*at].name.clone(), whole(of(share) * of(&got[*at])))
+                    });
+                    parts.filter(|(_, n)| *n > 0).collect::<BTreeMap<_, _>>()
+                };
                 kinds.push(Kind {
                     what: seen.what.to_owned(),
                     service: seen.service.clone(),
                     example: seen.example.clone(),
                     filter: filter.clone(),
                     logs: whole(seen.logs / self.all.logs * all.logs),
-                    to: to.filter(|(_, bytes)| *bytes > 0).collect(),
+                    to: part(|size| size.bytes),
+                    to_logs: part(|size| size.logs),
                 });
             }
         }
@@ -657,7 +669,7 @@ fn note_kind(
         example: String::new(),
         seen: 0,
         logs: 0.0,
-        got: vec![0.0; got.len()],
+        got: vec![Size::default(); got.len()],
     });
     if seen.example.is_empty() {
         let end = log.body.floor_char_boundary(MAX_EXAMPLE);
@@ -666,7 +678,7 @@ fn note_kind(
     seen.seen = seen.seen.saturating_add(1);
     seen.logs += each;
     for (sum, size) in seen.got.iter_mut().zip(got) {
-        *sum += each * size.bytes;
+        sum.add(each * size.logs, each * size.bytes);
     }
 }
 
@@ -763,9 +775,13 @@ impl GroupSavings {
                 let sum = kinds.entry(kind.filter.clone()).or_insert_with(|| Kind {
                     logs: 0,
                     to: BTreeMap::new(),
+                    to_logs: BTreeMap::new(),
                     ..kind.clone()
                 });
                 sum.logs += a_day(kind.logs);
+                for (name, logs) in &kind.to_logs {
+                    *sum.to_logs.entry(name.clone()).or_default() += a_day(*logs);
+                }
                 for (name, bytes) in &kind.to {
                     *sum.to.entry(name.clone()).or_default() += a_day(*bytes);
                 }
@@ -1038,6 +1054,7 @@ price_per_million = 0.5
             ("debug", "shop")
         );
         assert_eq!((debug.logs, debug.to["splunk"]), (50_000, 5_000_000));
+        assert_eq!(debug.to_logs["splunk"], 50_000);
 
         // Another price changes nothing else, and another rule starts it all again.
         let priced = || {

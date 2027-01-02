@@ -502,6 +502,17 @@ impl HaCoordinator {
         self.try_acquire_lease(on_promote).await
     }
 
+    /// Wait for the end of the first election, but not longer than `most`.
+    pub async fn first_election(&self, most: Duration) {
+        let is_over = async {
+            while !self.state.read().is_ok_and(|state| state.stepped) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(self.lease_op_lock.lock().await);
+        };
+        let _ = tokio::time::timeout(most, is_over).await;
+    }
+
     /// Gracefully release the Active lease by setting `expires_unix_ms = 0` via atomic CAS
     /// so a Standby replica promotes on its next tick without waiting out the full TTL.
     pub async fn release_lease(&self) {
@@ -669,8 +680,8 @@ impl HaCoordinator {
 
     async fn promote_after_win<F, Fut>(
         &self,
-        asked_ms: u64,
-        rec: HaLeaseRecord,
+        mut asked_ms: u64,
+        mut rec: HaLeaseRecord,
         put_res: PutResult,
         on_promote: F,
     ) -> bool
@@ -678,13 +689,34 @@ impl HaCoordinator {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(), String>>,
     {
-        let held_version = UpdateVersion {
-            e_tag: put_res.e_tag,
-            version: put_res.version,
+        let version_of = |put: PutResult| UpdateVersion {
+            e_tag: put.e_tag,
+            version: put.version,
         };
+        let mut held_version = version_of(put_res);
         // Reload remote groups/bundles BEFORE exposing `is_active() == true`! Without them, this
         // replica would save what it has over what the others know.
-        if let Err(error) = on_promote().await {
+        let mut taking_over = std::pin::pin!(on_promote());
+        let done = loop {
+            let renew = tokio::time::sleep(Duration::from_millis(self.renew_interval_ms));
+            tokio::select! {
+                done = &mut taking_over => break done,
+                () = renew => {}
+            }
+            // (with many groups, that takes longer than the lease)
+            let (now_ms, now_asked_ms) = (unix_now_ms(), self.running_ms());
+            let longer = HaLeaseRecord {
+                expires_unix_ms: now_ms
+                    .saturating_add(self.lease_ttl_ms)
+                    .max(rec.expires_unix_ms.saturating_add(1)),
+                ..rec.clone()
+            };
+            match self.cas_update_lease(&held_version, &rec, &longer).await {
+                Ok(put) => (held_version, rec, asked_ms) = (version_of(put), longer, now_asked_ms),
+                Err(error) => break Err(format!("the lease was lost: {error}")),
+            }
+        };
+        if let Err(error) = done {
             log_event(LogLevel::Warn, "cannot_take_over", &[("error", &error)]);
             let released = HaLeaseRecord {
                 expires_unix_ms: 0,
@@ -1258,6 +1290,8 @@ mod tests {
             enabled: true,
             store_uri: format!("file://{}", dir.display()),
             node_id: "one".to_owned(),
+            lease_ttl_ms: 1_000,
+            renew_interval_ms: 200,
             ..Default::default()
         })
         .unwrap();
@@ -1266,8 +1300,14 @@ mod tests {
         assert!(!ha.is_active());
         assert!(ha.save_state("people.json", "1".to_owned()).await.is_err());
 
-        // It gave the lease back, so the next one need not wait for its end.
-        assert!(ha.step_election().await);
+        // It gave the lease back, so the next one need not wait for its end. And it keeps the lease
+        // when it takes longer to read everything.
+        let slowly = || async {
+            tokio::time::sleep(Duration::from_millis(1_600)).await;
+            Ok(())
+        };
+        assert!(ha.step_election_with_hook(slowly).await);
+        assert!(ha.is_active());
         ha.save_state("people.json", "2".to_owned()).await.unwrap();
         ha.save_state("log/1.jsonl", "3".to_owned()).await.unwrap();
         for name in ["people.json", "log"] {

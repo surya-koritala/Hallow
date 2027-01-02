@@ -7,7 +7,8 @@ use super::vrl::{Condition, Names, steps_of};
 use super::{
     MigratedConfig, MigratedDest, MigratedFluent, MigratedHttp, MigratedKafka, MigratedNats,
     MigratedPromScrape, MigratedS3Sqs, MigratedStatsd, MigratedStep, MigratedSyslog,
-    extract_env_var, files_rule, normalize_compression, strip_scheme, toml_quote, toml_str_array,
+    extract_env_var, files_rule, keep_share, normalize_compression, strip_scheme, toml_quote,
+    toml_str_array,
 };
 use crate::sources::tail::glob_matches;
 use std::collections::{BTreeMap, BTreeSet};
@@ -662,14 +663,18 @@ fn transform(
             let ratio = opts
                 .text("ratio")
                 .and_then(|ratio| ratio.parse::<f64>().ok());
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let from_ratio = ratio.filter(|r| *r > 0.0).map(|r| (1.0 / r).round() as u32);
             let key = opts
                 .text("key_field")
                 .map(|key| names.of(key.trim_start_matches('.')));
-            steps.push(MigratedStep::Sample {
-                rate: rate.or(from_ratio).unwrap_or(10).max(1),
-                key_field: key.unwrap_or_default(),
+            let key_field = key.unwrap_or_default();
+            steps.push(match (rate, ratio) {
+                (None, Some(ratio)) => {
+                    keep_share(ratio, key_field, &format!("vector transform '{id}'"), ir)
+                }
+                (rate, _) => MigratedStep::Sample {
+                    rate: rate.unwrap_or(10).max(1),
+                    key_field,
+                },
             });
         }
         "dedupe" => {

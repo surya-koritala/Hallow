@@ -73,6 +73,11 @@ test('ideas come with what they are worth, the most first', () => {
     ],
   );
   assert.deepEqual(ideasOf([web(0, [kind('debug', 1)])])[0].money, 0);
+
+  // Paid by the log: only for those that go there.
+  const group = web(0, [{ ...kind('debug', 1, 2e6), to_logs: { splunk: 1e6 } }]);
+  group.destinations[0].price.per_million = 2;
+  assert.equal(ideasOf([group])[0].money, 30 * 2);
 });
 
 const RULES = `# My rules
@@ -109,6 +114,7 @@ test('a rule comes before all others, and nothing else changes', () => {
   assert.equal(again.routes[0].name, 'drop-debug-check-out-2');
   const thin = readToml(withRule('', kind('same_line', 1))).pipelines as unknown as typeof rules;
   assert.equal(thin.routes[0].final_route, false);
+  assert.equal(thin.routes[0].output, 'next');
   assert.deepEqual({ ...thin.pipelines[0].steps[0] }, { type: 'sample', rate: 100 });
   assert.equal(readToml(withRule('', debug)).pipelines !== undefined, true);
 

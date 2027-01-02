@@ -686,10 +686,12 @@ pub(super) fn strip_js_regex_delimiters(raw: &str) -> String {
             .bytes()
             .all(|b| matches!(b, b'g' | b'i' | b'm' | b's' | b'u' | b'y'))
         {
-            if flags.contains('i') && !body.starts_with("(?i)") {
-                return format!("(?i){body}");
+            let flags: String = "ims".chars().filter(|f| flags.contains(*f)).collect();
+            let flags = format!("(?{flags})");
+            if flags == "(?)" || body.starts_with(&flags) {
+                return body.to_owned();
             }
-            return body.to_owned();
+            return format!("{flags}{body}");
         }
     }
     t.to_owned()

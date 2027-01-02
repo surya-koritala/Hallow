@@ -403,14 +403,11 @@ impl FleetManager {
         if let Ok(fleet) = self.inner.read() {
             for record in fleet.workers.values().filter(|w| w.hb.group == group) {
                 let hb = &record.hb;
-                match Stand::of(record, now) {
-                    Stand::Waiting => {
-                        platforms.insert(hb.upgrade.platform.clone());
-                    }
-                    Stand::Done if hb.destinations.iter().any(|dest| dest.failing_ms > 0) => {
-                        failed_before.insert(hb.worker_id.clone());
-                    }
-                    _ => {}
+                if Stand::of(record, now) == Stand::Waiting {
+                    platforms.insert(hb.upgrade.platform.clone());
+                }
+                if hb.destinations.iter().any(|dest| dest.failing_ms > 0) {
+                    failed_before.insert(hb.worker_id.clone());
                 }
             }
         }
@@ -725,6 +722,30 @@ mod tests {
         // Someone looked at it and goes on.
         fleet.start_upgrade("web", &someone()).await.unwrap();
         assert!(told(&fleet, "web-2"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_was_broken_before_does_not_stop_it() {
+        let (dir, fleet) = leader("broken-before");
+        let broken = |id: &str, version: &str| {
+            let mut report = report(id, version);
+            report.destinations[0].failing_ms = 9_000;
+            report
+        };
+        fleet.record_heartbeat(broken("web-1", "0.0.1"));
+        fleet.record_heartbeat(report("web-2", "0.0.1"));
+        let files = dir.join("releases").join(format!("v{VERSION}"));
+        std::fs::create_dir_all(&files).unwrap();
+        for name in ["hallow-linux-amd64.tar.gz", SIGNATURE_FILE] {
+            std::fs::write(files.join(name), name).unwrap();
+        }
+        fleet.start_upgrade("web", &someone()).await.unwrap();
+        let first = broken("web-1", "0.0.1");
+        assert!(!fleet.record_heartbeat(first).upgrade_to.is_empty());
+        fleet.record_heartbeat(broken("web-1", VERSION));
+        assert!(!told(&fleet, "web-2"));
+        assert_eq!(state(&fleet)["state"], "running");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
