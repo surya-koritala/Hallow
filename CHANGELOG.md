@@ -6,7 +6,7 @@ All notable changes to **Hallow** are documented in this file.
 
 ### Security
 - **A damaged MMDB file cannot stop Hallow,** and a list of bad addresses also finds `::ffff:192.0.2.1`, which is the address 192.0.2.1.
-- **Company login (OIDC):** When an earlier rule asks for a claim that the ID token does not have, Hallow now asks the sign-in service for it, and nobody gets more rights when it does not answer. Before, a later rule could give somebody the wrong role. An empty claim is no value for a rule with `*`.
+- **Company login (OIDC):** When an earlier rule asks for a claim that the ID token does not have, Hallow now asks the sign-in service for it, and nobody gets more rights when it does not answer. Before, a later rule could give somebody the wrong role. An empty claim is no value for a rule with `*`. A person keeps the account when the name changes there, so one who is turned off does not get a new one.
 - **The limit for guessing passwords** counts all addresses of an IPv6 network as one.
 - **A new password also ends the links to sign in** that were made before, on every leader.
 

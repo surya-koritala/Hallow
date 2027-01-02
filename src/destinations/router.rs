@@ -1307,70 +1307,59 @@ impl DestWorkerHandle {
         self.try_enqueue_payload(signal, BatchPayload::Otlp(payload.clone()), batch_uid)
     }
 
-    /// [`Self::try_enqueue`] for a batch that nobody else gets instead. It counts as dropped when the
-    /// disk queue is full. (all other losses are counted there)
-    fn enqueue_or_drop(&self, signal: DestSignal, payload: &Bytes) {
-        let is_full = self.rt.would_reject_wal_full(signal, payload.len(), 0);
-        if !self.try_enqueue(signal, payload) && is_full {
-            let drops = &self.rt.metrics.backpressure_drops;
-            drops.fetch_add(1, Ordering::Relaxed);
-            let events = count_otlp_batch_events(signal, payload);
-            record_dropped_events(&self.rt, signal, events, "disk_queue_full");
-        }
-    }
-
     fn try_enqueue_payload(
         &self,
         signal: DestSignal,
         payload: BatchPayload,
         batch_uid: u64,
     ) -> bool {
+        let refused = self.offer(signal, payload, batch_uid);
+        if let Some((payload, reason)) = &refused {
+            self.count_refused(signal, payload, reason);
+        }
+        refused.is_none()
+    }
+
+    fn count_refused(&self, signal: DestSignal, payload: &BatchPayload, reason: &str) {
+        let drops = &self.rt.metrics.backpressure_drops;
+        drops.fetch_add(1, Ordering::Relaxed);
+        record_dropped_batch(&self.rt, signal, payload, reason);
+    }
+
+    /// Take a batch if there is room for it in the queue or on the disk. Otherwise it comes back with
+    /// the reason, and is not counted.
+    fn offer(
+        &self,
+        signal: DestSignal,
+        payload: BatchPayload,
+        batch_uid: u64,
+    ) -> Option<(BatchPayload, &'static str)> {
+        const DISK_FULL: &str = "disk_queue_full";
         if !self.rt.cfg.accepts_signal(signal) {
-            return true;
+            return None;
         }
         if self.rt.cfg.wal_mode.trim().eq_ignore_ascii_case("always") {
             match self.rt.spill_to_wal(signal, &payload, batch_uid) {
-                SpillOutcome::Spilled(_) => return true,
-                SpillOutcome::DiskFull => return false,
+                SpillOutcome::Spilled(_) => return None,
+                SpillOutcome::DiskFull => return Some((payload, DISK_FULL)),
                 SpillOutcome::Unavailable => {}
             }
         }
         let cost = self.cost(&payload);
-        let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
-            match self.rt.spill_to_wal(signal, &payload, batch_uid) {
-                SpillOutcome::Spilled(_) => return true,
-                SpillOutcome::DiskFull => return false,
-                SpillOutcome::Unavailable => {}
+        let (payload, reason) = match Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) {
+            Ok(permit) => {
+                let job = DestJob::single(signal, payload, batch_uid, permit);
+                // (a job of `single` always has one item)
+                let back = self.tx.try_send(job).err()?.into_inner();
+                let item = back.items.into_iter().next()?;
+                (item.payload, "queue_capacity_exhausted")
             }
-            self.rt
-                .metrics
-                .backpressure_drops
-                .fetch_add(1, Ordering::Relaxed);
-            record_dropped_batch(&self.rt, signal, &payload, "queue_byte_budget_exhausted");
-            return false;
+            Err(_) => (payload, "queue_byte_budget_exhausted"),
         };
-        let job = DestJob::single(signal, payload, batch_uid, permit);
-        match self.tx.try_send(job) {
-            Ok(()) => true,
-            Err(
-                mpsc::error::TrySendError::Full(rejected)
-                | mpsc::error::TrySendError::Closed(rejected),
-            ) => {
-                let Some(item) = rejected.items.into_iter().next() else {
-                    return false;
-                };
-                match self.rt.spill_to_wal(signal, &item.payload, batch_uid) {
-                    SpillOutcome::Spilled(_) => return true,
-                    SpillOutcome::DiskFull => return false,
-                    SpillOutcome::Unavailable => {}
-                }
-                self.rt
-                    .metrics
-                    .backpressure_drops
-                    .fetch_add(1, Ordering::Relaxed);
-                record_dropped_batch(&self.rt, signal, &item.payload, "queue_capacity_exhausted");
-                false
-            }
+        match self.rt.spill_to_wal(signal, &payload, batch_uid) {
+            SpillOutcome::Spilled(_) => None,
+            SpillOutcome::DiskFull => Some((payload, DISK_FULL)),
+            SpillOutcome::Unavailable => Some((payload, reason)),
         }
     }
 
@@ -1517,6 +1506,8 @@ pub(crate) enum Gets {
 pub struct Dispatched {
     /// Some destination takes it.
     pub is_taken: bool,
+    /// Some destination has it, in its queue or on its disk.
+    pub is_kept: bool,
     /// So many of its logs are for destinations that only get new ones, and went to none.
     pub held_back: u64,
 }
@@ -2085,7 +2076,7 @@ impl DestinationRouter {
             // Default fan-out to every enabled destination accepting `signal`.
             for w in &self.workers {
                 if w.rt.cfg.accepts_signal(signal) {
-                    w.enqueue_or_drop(signal, payload);
+                    done.is_kept |= w.try_enqueue(signal, payload);
                     done.is_taken = true;
                 }
             }
@@ -2110,7 +2101,7 @@ impl DestinationRouter {
                 RoutePoolMode::Fanout => {
                     for &idx in &route.targets {
                         if sent.insert(idx) {
-                            self.workers[idx].enqueue_or_drop(signal, payload);
+                            done.is_kept |= self.workers[idx].try_enqueue(signal, payload);
                         }
                     }
                 }
@@ -2118,20 +2109,32 @@ impl DestinationRouter {
                     if let Some(idx) = self.weighted_target(route, signal)
                         && sent.insert(idx)
                     {
-                        self.workers[idx].enqueue_or_drop(signal, payload);
+                        done.is_kept |= self.workers[idx].try_enqueue(signal, payload);
                     }
                 }
                 RoutePoolMode::Failover => {
+                    // (it is only lost when none of them has room)
+                    let mut refused = None;
                     for idx in self.failover_order(route, signal) {
-                        if sent.contains(&idx) || self.workers[idx].try_enqueue(signal, payload) {
+                        let worker = &self.workers[idx];
+                        let is_known = sent.contains(&idx);
+                        refused = if is_known {
+                            None
+                        } else {
+                            let batch = BatchPayload::Otlp(payload.clone());
+                            let back = worker.offer(signal, batch, next_batch_uid());
+                            back.map(|back| (worker, back))
+                        };
+                        if refused.is_none() {
+                            done.is_kept |= !is_known;
                             sent.insert(idx);
                             break;
                         }
-                        self.workers[idx]
-                            .rt
-                            .metrics
-                            .failovers
-                            .fetch_add(1, Ordering::Relaxed);
+                        let failovers = &worker.rt.metrics.failovers;
+                        failovers.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some((worker, (batch, reason))) = refused {
+                        worker.count_refused(signal, &batch, reason);
                     }
                 }
             }
@@ -6628,6 +6631,66 @@ mod tests {
         server.abort();
         // The first batch had one more try at the shutdown.
         assert_eq!(first.dropped_events.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn what_finds_all_disk_queues_full_is_counted_once() {
+        let now = crate::sources::unix_now_ns();
+        let dir = std::env::temp_dir().join(format!("hallow-all-full-{now}"));
+        let dest = |name: &str| DestinationConfig {
+            name: name.to_owned(),
+            kind: DestinationKind::Webhook,
+            endpoint: "http://127.0.0.1:1/down".to_owned(),
+            wal_mode: "always".to_owned(),
+            wal_dir: dir.join(name).display().to_string(),
+            wal_max_bytes: crate::destinations::ByteSize::bytes(64 * 1024),
+            wal_segment_bytes: crate::destinations::ByteSize::bytes(16 * 1024),
+            on_backpressure: "block".to_owned(),
+            circuit_breaker_failures: 1_000_000,
+            ..Default::default()
+        };
+        let mut enc = OtlpLogBatchEncoder::new("svc");
+        // (the same letters again and again would take no room on the disk)
+        let mut seed = 7u64;
+        let mut letter = || {
+            seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            b'!' + u8::try_from((seed >> 33) % 90).unwrap()
+        };
+        for _ in 0..5 {
+            let text: Vec<u8> = (0..2_800).map(|_| letter()).collect();
+            enc.push_record(b"svc", 1, 9, b"INFO", &text, &[]);
+        }
+        let (batch, _) = enc.finish().unwrap();
+        for pool_mode in ["failover", "fanout"] {
+            let names = ["first", "second"].map(|name| format!("{name}-{pool_mode}"));
+            let router = DestinationRouter::spawn(&DestinationsConfig {
+                enabled: true,
+                destinations: names.iter().map(|name| dest(name)).collect(),
+                routes: vec![DestinationRouteConfig {
+                    name: "pool".to_owned(),
+                    match_signal: "logs".to_owned(),
+                    targets: names.to_vec(),
+                    pool_mode: pool_mode.to_owned(),
+                    ..Default::default()
+                }],
+            })
+            .unwrap();
+            let mut lost = 0;
+            for _ in 0..20 {
+                let done = router.dispatch_outputs(DestSignal::Logs, "svc", &[], &batch);
+                assert!(done.is_taken);
+                lost += if done.is_kept { 0 } else { 5 };
+            }
+            let dropped = names.each_ref().map(|name| {
+                let metrics = router.dest_metrics(name).unwrap();
+                metrics.dropped_events.load(Ordering::Relaxed)
+            });
+            assert!(lost > 0);
+            let first = if pool_mode == "failover" { 0 } else { lost };
+            assert_eq!(dropped, [first, lost], "{pool_mode}");
+            drop(router);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

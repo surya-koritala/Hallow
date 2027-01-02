@@ -1227,9 +1227,21 @@ impl Accounts {
         role: Role,
         groups: Vec<String>,
     ) -> Result<String, String> {
-        let name = clean_name(name)?;
+        let mut name = clean_name(name)?;
         let role = person_role(role)?;
         self.change(|s| {
+            // (the name can change, or be missing when the service does not answer)
+            let own = |(_, user): &(&String, &User)| user.company_id == company_id;
+            if let Some((off, _)) = s.users.iter().filter(own).find(|(_, user)| user.disabled) {
+                return Err(format!("the account {off} is turned off"));
+            }
+            let has_name = s
+                .users
+                .get(&name)
+                .is_some_and(|u| u.company_id == company_id);
+            if !has_name && let Some((known, _)) = s.users.iter().find(own) {
+                name.clone_from(known);
+            }
             let user = s.users.entry(name.clone()).or_insert_with(|| User {
                 company_id: company_id.to_owned(),
                 created_ns: unix_now_ns(),
@@ -1600,12 +1612,14 @@ mod tests {
             disabled: Some(true),
             ..UserChange::default()
         };
+        // With a new name, or none, it is still the same person.
+        let again = accounts.company_user("2", "https://login|2", Role::Viewer, all());
+        assert_eq!(again.unwrap(), name);
         accounts.change_user(off).await.unwrap();
-        assert!(
-            accounts
-                .company_user("sam@example.com", "https://login|2", Role::Admin, all())
-                .is_err()
-        );
+        for now in ["sam@example.com", "sam.new@example.com", "2"] {
+            let back = accounts.company_user(now, "https://login|2", Role::Admin, all());
+            assert!(back.unwrap_err().contains("turned off"));
+        }
     }
 
     #[test]

@@ -355,10 +355,11 @@ impl TraceIngestRouter {
             let cold_res = if let Some(ref cold) = self.cold_tap
                 && cold.is_blocking()
             {
-                let Some(res) = cold.try_reserve_traces(archived_len) else {
+                let res = cold.try_reserve_traces(archived_len);
+                if res.is_none() && comes == Comes::Again {
                     return false;
-                };
-                Some(res)
+                }
+                res
             } else {
                 None
             };
@@ -1899,13 +1900,14 @@ fn dispatch_metrics_with_cold(
     let cold_res = if let (Some(cold), Some(raw)) = (cold_tap, cold_orig.as_ref())
         && cold.is_blocking()
     {
-        let Some(res) = cold.try_reserve_metrics(raw.len()) else {
+        let res = cold.try_reserve_metrics(raw.len());
+        if res.is_none() && comes == Comes::Again {
             metrics
                 .requests_rejected_backpressure
                 .fetch_add(1, Ordering::Relaxed);
             return DispatchOutcome::Backpressure("cold_tap_saturated");
-        };
-        Some(res)
+        }
+        res
     } else {
         None
     };
@@ -1916,20 +1918,22 @@ fn dispatch_metrics_with_cold(
     };
     let is_taken = match comes {
         Comes::Again => exporter.try_enqueue(job),
-        Comes::Once => exporter.enqueue_once(job) || cold_res.is_some(),
+        Comes::Once => exporter.enqueue_once(job),
     };
-    if is_taken {
-        if let Some(res) = cold_res {
-            if let Some(raw) = cold_orig {
+    // (what nobody sends again goes to the archive in any case)
+    let is_archived = (is_taken || comes == Comes::Once)
+        && match (cold_res, cold_tap, cold_orig) {
+            (Some(res), _, Some(raw)) => {
                 res.commit(raw);
+                true
             }
-        } else if let (Some(cold), Some(raw)) = (cold_tap, cold_orig) {
-            let _ = cold.try_enqueue_metrics(raw);
-        }
+            (None, Some(cold), Some(raw)) => cold.try_enqueue_metrics(raw),
+            _ => false,
+        };
+    if is_taken || is_archived {
         metrics.requests_accepted.fetch_add(1, Ordering::Relaxed);
         DispatchOutcome::Accepted
     } else {
-        drop(cold_res);
         metrics
             .requests_rejected_backpressure
             .fetch_add(1, Ordering::Relaxed);
@@ -6084,6 +6088,71 @@ mod tests {
         let later = String::from_utf8_lossy(&later.concat()).into_owned();
         assert!(later.contains("cpu") && later.contains("user"), "{later}");
         assert!(!later.contains("alice"), "{later}");
+    }
+
+    #[tokio::test]
+    async fn what_nobody_sends_again_goes_to_everybody_with_room() {
+        let cfg = HallowConfig::default();
+        let (_settings, rx) = watch::channel(LiveTransformSnapshot::build(&cfg, None).unwrap());
+        let cardinality = CardinalityFirewall::new(&cfg.cardinality);
+        let metrics = RuntimeMetrics::default();
+        let (silent, _) = crate::test_server::start_with(|_| (0, String::new())).await;
+        let export = |queue_capacity| {
+            let cfg = crate::config::HotExportConfig {
+                endpoint: silent.clone(),
+                queue_capacity,
+                ..Default::default()
+            };
+            try_spawn_hot_exporter(&cfg).unwrap()
+        };
+        let ((full, one), (free, two)) = (export(1), export(100));
+        let dir = std::env::temp_dir().join(format!("hallow-once-{}", unix_now_ns()));
+        let archive = |name: &str| {
+            let cfg = crate::config::ColdTapConfig {
+                enabled: true,
+                destination: format!("file://{}", dir.join(name).display()),
+                on_backpressure: name.to_owned(),
+                ..Default::default()
+            };
+            crate::cold::spawn_cold_tap(cfg).unwrap()
+        };
+        let ((drops, writer), (blocks, _other)) = (archive("drop"), archive("block"));
+        let mut batch = crate::sources::OtlpMetricBatchEncoder::new("test", b"svc");
+        batch.push_gauge_or_sum(b"cpu", false, 1_000_000_000, 1.0, &[]);
+        let (payload, _) = batch.finish().unwrap();
+        let send = |comes, cold: Option<&ColdTapHandle>, exporter: &HotExporterHandle| {
+            let batch = payload.clone();
+            let done = dispatch_metrics_with_cold(
+                batch,
+                comes,
+                cold,
+                &rx,
+                &cardinality,
+                exporter,
+                &metrics,
+            );
+            matches!(done, DispatchOutcome::Accepted)
+        };
+        while send(Comes::Again, None, &full) {
+            tokio::task::yield_now().await;
+        }
+        assert!(!send(Comes::Once, None, &full));
+        // The archive has room, and who sends it again must not put it there twice.
+        assert!(!send(Comes::Again, Some(&drops), &full));
+        assert!(send(Comes::Once, Some(&drops), &full));
+        // Or only the archive is full.
+        let all = blocks.try_reserve_metrics(usize::MAX).unwrap();
+        assert!(!send(Comes::Again, Some(&blocks), &free));
+        assert!(send(Comes::Once, Some(&blocks), &free));
+        assert!(!send(Comes::Once, Some(&blocks), &full));
+        drop(all);
+        let written = Arc::clone(drops.metrics());
+        drop(drops);
+        writer.await.unwrap();
+        assert_eq!(written.metrics_written.load(Ordering::Relaxed), 1);
+        one.abort();
+        two.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -108,6 +108,7 @@ test('a changed table keeps what the form does not know', () => {
   const proxy = { ...pager, token: 'proxy' };
   assert.equal(edited(proxy, { token: 'proxy' }, { token: 'new' }).index, 'old');
   assert.equal(edited(pager, {}, { enabled: false }).index, 'old');
+  assert.equal(edited(pager, {}, { token: 'proxy', auth_mode: 'bearer' }).index, 'old');
   const other = { name: 'a', tls: { proxy_url: 'http://other' } };
   assert.deepEqual(edited({ name: 'a', tls }, form, other).tls, { ...tls, ...other.tls });
   assert.deepEqual(edited({ name: 'a' }, { name: 'a' }, form), form);

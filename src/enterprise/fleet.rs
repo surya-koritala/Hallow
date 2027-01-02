@@ -2485,12 +2485,6 @@ pub async fn run_leader_until_signal<W: std::io::Write>(
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     #[cfg(unix)]
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
-    #[cfg(unix)]
-    let leader = tokio::select! {
-        leader = start_leader(cfg) => leader?,
-        () = wait_for(&mut sigterm) => return Ok(()),
-    };
-    #[cfg(not(unix))]
     let leader = start_leader(cfg).await?;
     let _ = writeln!(
         stdout,

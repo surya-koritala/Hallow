@@ -5282,6 +5282,8 @@ struct ColdUploadSpool {
     next_id: u64,
     entries: BTreeMap<u64, SpooledUploadMeta>,
     total_bytes: u64,
+    /// Those before this one could not be read just now. They get their turn again after the others.
+    look_from: u64,
 }
 
 impl ColdUploadSpool {
@@ -5374,6 +5376,7 @@ impl ColdUploadSpool {
             next_id: max_id.saturating_add(1),
             entries,
             total_bytes,
+            look_from: 0,
         })
     }
 
@@ -5429,9 +5432,9 @@ impl ColdUploadSpool {
         Ok(self.total_bytes)
     }
 
-    /// The oldest file with this number or a higher one.
-    fn oldest_from(&self, id: u64) -> Option<(SpooledUploadMeta, PathBuf)> {
-        let (_, meta) = self.entries.range(id..).next()?;
+    /// The oldest file that was not looked at in this round.
+    fn oldest(&self) -> Option<(SpooledUploadMeta, PathBuf)> {
+        let (_, meta) = self.entries.range(self.look_from..).next()?;
         let pq_path = self.dir.join(format!("cold-{:016}.parquet", meta.id));
         Some((meta.clone(), pq_path))
     }
@@ -5459,11 +5462,14 @@ async fn drain_spool_once(
     spool_full: &Arc<AtomicBool>,
     proof: &ArchiveProof,
 ) {
-    let (mut from, mut sent) = (0, 0);
-    while sent < 8 {
+    for _ in 0..8 {
         let next = {
-            let Ok(sp) = spool_mu.lock() else { return };
-            sp.oldest_from(from)
+            let Ok(mut sp) = spool_mu.lock() else { return };
+            let next = sp.oldest();
+            if next.is_none() {
+                sp.look_from = 0;
+            }
+            next
         };
         let Some((meta, pq_path)) = next else {
             return;
@@ -5480,10 +5486,9 @@ async fn drain_spool_once(
                     &[("path", &path), ("error", &error)],
                 );
                 // (it does not hold up the others)
-                let Some(next) = meta.id.checked_add(1) else {
-                    return;
-                };
-                from = next;
+                if let Ok(mut sp) = spool_mu.lock() {
+                    sp.look_from = meta.id.checked_add(1).unwrap_or(0);
+                }
                 continue;
             }
             Err(err) => {
@@ -5516,7 +5521,6 @@ async fn drain_spool_once(
                 continue;
             }
         };
-        sent += 1;
         let obj_path = ObjPath::from(meta.key.clone());
         if store
             .put(&obj_path, PutPayload::from_bytes(Bytes::from(raw)))
@@ -7045,7 +7049,7 @@ mod tests {
         let dir = fresh_cold_temp_dir("spool-unit");
         let mut sp = ColdUploadSpool::open(dir.clone(), 64 * 1024).unwrap();
         assert!(!sp.is_full());
-        assert!(sp.oldest_from(0).is_none());
+        assert!(sp.oldest().is_none());
         let data = vec![b'P'; 40 * 1024];
         let b1 = sp
             .save(
@@ -7083,7 +7087,7 @@ mod tests {
         let mut reopened = ColdUploadSpool::open(dir.clone(), 64 * 1024).unwrap();
         assert!(reopened.is_full());
         assert!(!dir.join("cold-0000000000000099.meta").exists());
-        let (first_meta, first_pq) = reopened.oldest_from(0).unwrap();
+        let (first_meta, first_pq) = reopened.oldest().unwrap();
         assert_eq!(first_meta.key, "traces/a.parquet");
         assert!(first_pq.is_file());
         let rem = reopened.remove(first_meta.id);

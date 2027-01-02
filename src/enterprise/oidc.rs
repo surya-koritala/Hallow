@@ -171,13 +171,16 @@ fn open_rules<'a>(roles: &'a [CompanyRole], claims: &Value) -> Vec<&'a CompanyRo
         .collect()
 }
 
-/// Whether the claims alone give a role, and none of the rules that are still open gives less.
+/// Whether the claims alone give a role, and none of the rules that are still open gives less. An
+/// e-mail address only counts here when the claims say that it is checked.
 fn is_least(roles: &[CompanyRole], claims: &Value) -> bool {
     let has_all = |rule: &CompanyRole| {
         let mut groups = rule.groups.iter().map(|group| group.trim());
         rule.groups.is_empty() || groups.any(|group| group == "*")
     };
-    role_for(roles, claims).is_some_and(|fits| {
+    let is_checked = claims.get("email_verified") == Some(&Value::Bool(true));
+    let fits = role_for(roles, claims).filter(|rule| rule.claim != "email" || is_checked);
+    fits.is_some_and(|fits| {
         open_rules(roles, claims).iter().all(|open| {
             let in_open = |group: &String| open.groups.contains(group);
             let has_groups = has_all(open) || (!has_all(fits) && fits.groups.iter().all(in_open));
@@ -666,6 +669,14 @@ mod tests {
             assert_eq!(is_least(&[open, fits], &claims), wanted);
         }
         assert!(!is_least(&roles, &json!({"sub": "42"})));
+        let by_mail = [
+            rule("groups", "x", Role::Admin),
+            rule("email", "*", Role::Viewer),
+        ];
+        let mut claims = json!({"sub": "42", "email": "a@example.com"});
+        assert!(!is_least(&by_mail, &claims));
+        claims["email_verified"] = json!(true);
+        assert!(is_least(&by_mail, &claims));
         // An empty claim is no value.
         let any = [rule("team", "*", Role::Viewer)];
         assert!(role_for(&any, &json!({"team": ["", null]})).is_none());

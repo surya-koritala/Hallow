@@ -40,8 +40,9 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 /// Whether something answers at the endpoint. This is for the default endpoint only, which is on even
 /// if nothing runs there: what also goes to destinations does not wait for it until something has
 /// answered once.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Reach {
+    signal: DestSignal,
     state: AtomicU8,
     destinations: OnceLock<watch::Receiver<Arc<DestinationRouter>>>,
 }
@@ -51,28 +52,36 @@ impl Reach {
     const NOBODY: u8 = 1;
     const ANSWERED: u8 = 2;
 
+    fn new(signal: DestSignal) -> Arc<Self> {
+        Arc::new(Self {
+            signal,
+            state: AtomicU8::new(Self::UNKNOWN),
+            destinations: OnceLock::new(),
+        })
+    }
+
     fn is_nobody(&self) -> bool {
         self.state.load(Ordering::Relaxed) == Self::NOBODY
     }
 
-    /// Whether what has this signal should go on without the exporter.
-    fn is_given_up(&self, signal: DestSignal) -> bool {
-        self.is_nobody() && self.has_others(signal)
+    /// Whether this signal should go on without the exporter.
+    fn is_given_up(&self) -> bool {
+        self.is_nobody() && self.has_others()
     }
 
-    fn has_others(&self, signal: DestSignal) -> bool {
+    fn has_others(&self) -> bool {
         self.destinations.get().is_some_and(|rx| {
             let router = rx.borrow();
             let takes_it = |at| {
                 let cfg = router.dest_config(at);
-                cfg.is_some_and(|cfg| cfg.accepts_signal(signal))
+                cfg.is_some_and(|cfg| cfg.accepts_signal(self.signal))
             };
             router.is_enabled() && (0..router.dest_count()).any(takes_it)
         })
     }
 
     /// Remember how sending a batch ended.
-    fn note(&self, outcome: SendOutcome, signal: DestSignal, endpoint: &str) {
+    fn note(&self, outcome: SendOutcome, endpoint: &str) {
         if outcome != SendOutcome::NoAnswer {
             self.state.store(Self::ANSWERED, Ordering::Relaxed);
             return;
@@ -82,15 +91,16 @@ impl Reach {
             .state
             .compare_exchange(Self::UNKNOWN, Self::NOBODY, relaxed, relaxed)
             .is_ok();
-        if is_first && self.has_others(signal) {
+        if is_first && self.has_others() {
             log_event(
                 LogLevel::Warn,
                 "hot_export_no_answer",
                 &[
+                    ("signal", self.signal.as_str()),
                     ("endpoint", &without_secrets(endpoint)),
                     (
                         "message",
-                        "nothing answers at the default [hot_export] endpoint, so it gets nothing until something does; the destinations get all of it. Set enabled = false under [hot_export] if you do not use it",
+                        "nothing answers at the default [hot_export] endpoint, so it gets nothing of this signal until something does; the destinations get all of it. Set enabled = false under [hot_export] if you do not use it",
                     ),
                 ],
             );
@@ -193,7 +203,8 @@ pub struct HotExporterHandle {
     traces_client: ReloadableHttpClient,
     metrics_client: ReloadableHttpClient,
     logs_client: ReloadableHttpClient,
-    reach: Option<Arc<Reach>>,
+    /// For traces, metrics and logs.
+    reaches: Option<[Arc<Reach>; 3]>,
     metrics: Arc<ExporterMetrics>,
     destinations: Option<watch::Receiver<Arc<DestinationRouter>>>,
 }
@@ -263,7 +274,7 @@ impl HotExporterHandle {
         self.hot_enabled.then(|| LogExporter {
             queue: self.logs_tx.downgrade(),
             byte_budget: Arc::clone(&self.log_byte_budget),
-            reach: self.reach.clone(),
+            reach: self.reach(DestSignal::Logs).cloned(),
             metrics: Arc::clone(&self.metrics),
         })
     }
@@ -285,7 +296,7 @@ impl HotExporterHandle {
         mut self,
         rx: watch::Receiver<Arc<DestinationRouter>>,
     ) -> Self {
-        if let Some(reach) = &self.reach {
+        for reach in self.reaches.iter().flatten() {
             let _ = reach.destinations.set(rx.clone());
         }
         self.destinations = Some(rx);
@@ -314,22 +325,24 @@ impl HotExporterHandle {
         router.would_reject_batch(kind.signal(), payload, in_flight_ingress_bytes)
     }
 
-    /// Hand a batch to the destinations. `true` when at least one of them wants a part of it.
-    fn dispatch_to_destinations(&self, job: &ExportJob) -> bool {
-        let mut is_wanted = false;
+    /// Hand a batch to the destinations. Returns whether one of them wants a part of it, and whether
+    /// one has a part of it now.
+    fn dispatch_to_destinations(&self, job: &ExportJob) -> (bool, bool) {
+        let (mut is_wanted, mut is_kept) = (false, false);
         if let Some(ref rx) = self.destinations {
             let router = rx.borrow();
             if router.is_enabled() {
                 for (service, part) in router.parts(&job.payload) {
-                    if router.dispatch(job.kind.signal(), service, &part) {
-                        is_wanted = true;
-                    } else {
+                    let done = router.dispatch_outputs(job.kind.signal(), service, &[], &part);
+                    if !done.is_taken {
                         self.count_unrouted(job.kind.signal(), &part);
                     }
+                    is_wanted |= done.is_taken;
+                    is_kept |= done.is_kept;
                 }
             }
         }
-        is_wanted
+        (is_wanted, is_kept)
     }
 
     /// Hand over a batch of somebody who sends all of it again when it is not taken. So nobody gets
@@ -355,15 +368,15 @@ impl HotExporterHandle {
     }
 
     /// Hand over a batch that nobody sends again, so everybody with room for it gets it. Returns
-    /// `false` when only `[hot_export]` wants it and has no room.
+    /// `false` when somebody wants it and nobody has room.
     pub fn enqueue_once(&self, job: ExportJob) -> bool {
-        let is_wanted = self.dispatch_to_destinations(&job);
+        let (is_wanted, is_kept) = self.dispatch_to_destinations(&job);
         if !self.hot_enabled {
-            return true;
+            return is_kept || !is_wanted;
         }
         let Some((place, permit)) = self.place_for(&job) else {
             self.count_queue_full();
-            return is_wanted;
+            return is_kept;
         };
         place.send(QueuedExport { job, permit });
         true
@@ -411,7 +424,7 @@ impl HotExporterHandle {
                 if !done.is_taken {
                     self.count_unrouted(signal, &part);
                 }
-                if done.held_back > 0 && !self.sends_all() {
+                if done.held_back > 0 && !self.sends_all(signal) {
                     let count = done.held_back;
                     self.metrics.held_back.fetch_add(count, Ordering::Relaxed);
                 }
@@ -420,14 +433,19 @@ impl HotExporterHandle {
     }
 
     /// Whether `[hot_export]` sends it too.
-    fn sends_all(&self) -> bool {
-        let is_nobody = self.reach.as_ref().is_some_and(|reach| reach.is_nobody());
+    fn sends_all(&self, signal: DestSignal) -> bool {
+        let is_nobody = self.reach(signal).is_some_and(|reach| reach.is_nobody());
         self.hot_enabled && !is_nobody
+    }
+
+    fn reach(&self, signal: DestSignal) -> Option<&Arc<Reach>> {
+        let mut all = self.reaches.iter().flatten();
+        all.find(|reach| reach.signal == signal)
     }
 
     /// Count what no destination takes, unless `[hot_export]` sends it.
     fn count_unrouted(&self, signal: DestSignal, batch: &[u8]) {
-        if signal != DestSignal::Metrics && !self.sends_all() {
+        if signal != DestSignal::Metrics && !self.sends_all(signal) {
             let count = count_otlp_batch_events(signal, batch);
             self.metrics.unrouted.fetch_add(count, Ordering::Relaxed);
         }
@@ -574,11 +592,13 @@ pub fn try_spawn_hot_exporter(
     let (traces_wal, metrics_wal, logs_wal) = open_signal_wals(&cfg.wal, &metrics.wal)?;
     let replay_interval = cfg.wal.replay_interval.as_duration();
 
-    let reach = (*cfg == HotExportConfig::default()).then(Arc::<Reach>::default);
+    let signals = [DestSignal::Traces, DestSignal::Metrics, DestSignal::Logs];
+    let reaches = (*cfg == HotExportConfig::default()).then(|| signals.map(Reach::new));
+    let reach_of = |at: usize| reaches.as_ref().map(|all| Arc::clone(&all[at]));
 
     let t_task = spawn_signal_worker(
         traces_cfg,
-        (DestSignal::Traces, reach.clone()),
+        reach_of(0),
         traces_client.clone(),
         traces_rx,
         traces_wal,
@@ -588,7 +608,7 @@ pub fn try_spawn_hot_exporter(
     );
     let m_task = spawn_signal_worker(
         metrics_cfg,
-        (DestSignal::Metrics, reach.clone()),
+        reach_of(1),
         metrics_client.clone(),
         metrics_rx,
         metrics_wal,
@@ -598,7 +618,7 @@ pub fn try_spawn_hot_exporter(
     );
     let l_task = spawn_signal_worker(
         logs_cfg,
-        (DestSignal::Logs, reach.clone()),
+        reach_of(2),
         logs_client.clone(),
         logs_rx,
         logs_wal,
@@ -621,7 +641,7 @@ pub fn try_spawn_hot_exporter(
             traces_client,
             metrics_client,
             logs_client,
-            reach,
+            reaches,
             metrics,
             destinations: None,
         },
@@ -741,7 +761,7 @@ fn handle_export_outcome(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn spawn_signal_worker(
     target: ResolvedSignalExport,
-    (signal, reach): (DestSignal, Option<Arc<Reach>>),
+    reach: Option<Arc<Reach>>,
     client_holder: ReloadableHttpClient,
     mut rx: mpsc::Receiver<QueuedExport>,
     mut wal: Option<DiskWal>,
@@ -772,11 +792,7 @@ fn spawn_signal_worker(
         // With each batch, how often it was to be tried again.
         let mut in_flight: JoinSet<(QueuedExport, SendOutcome, u32)> = JoinSet::new();
         let mut rx_closed = false;
-        let is_given_up = || {
-            reach
-                .as_ref()
-                .is_some_and(|reach| reach.is_given_up(signal))
-        };
+        let is_given_up = || reach.as_ref().is_some_and(|reach| reach.is_given_up());
         // The batch that is tried again and again while nothing answers.
         let mut probe: Option<QueuedExport> = None;
         let mut probe_tick = tokio::time::interval(PROBE_INTERVAL);
@@ -827,7 +843,7 @@ fn spawn_signal_worker(
                 Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
                     if let Ok((mut queued, outcome, max_retries)) = joined {
                         if let Some(reach) = &reach {
-                            reach.note(outcome, signal, &base_url);
+                            reach.note(outcome, &base_url);
                         }
                         if probe.is_none() && !rx_closed && is_given_up() {
                             // It may wait forever, and a large batch needs the whole budget.
@@ -1120,7 +1136,7 @@ mod tests {
         assert!(queue.send(new).await.is_ok());
         let worker = spawn_signal_worker(
             cfg.resolve_signal(None),
-            (DestSignal::Traces, None),
+            None,
             ReloadableHttpClient::new(&cfg.tls, false).unwrap(),
             jobs,
             Some(wal),
@@ -1242,11 +1258,10 @@ mod tests {
     /// The default endpoint is on also when nothing runs there. It made all logs wait.
     #[tokio::test]
     async fn logs_do_not_wait_for_a_default_endpoint_that_never_answered() {
-        let reach = Reach::default();
+        let reach = Reach::new(DestSignal::Logs);
         assert!(!reach.is_nobody());
-        let logs = DestSignal::Logs;
-        reach.note(SendOutcome::NoAnswer, logs, "http://127.0.0.1:1");
-        assert!(reach.is_nobody() && !reach.is_given_up(logs));
+        reach.note(SendOutcome::NoAnswer, "http://127.0.0.1:1");
+        assert!(reach.is_nobody() && !reach.is_given_up());
 
         let destinations = |enabled| {
             let out = crate::destinations::DestinationConfig {
@@ -1265,14 +1280,12 @@ mod tests {
         // (destinations can come later, from the console)
         let (router, rx) = watch::channel(destinations(false));
         reach.destinations.set(rx).unwrap();
-        assert!(!reach.is_given_up(logs));
+        assert!(!reach.is_given_up());
         router.send(destinations(true)).unwrap();
-        for signal in [logs, DestSignal::Metrics, DestSignal::Traces] {
-            assert!(reach.is_given_up(signal));
-        }
-        reach.note(SendOutcome::RetryableFail, logs, "http://127.0.0.1:1");
+        assert!(reach.is_given_up());
+        reach.note(SendOutcome::RetryableFail, "http://127.0.0.1:1");
         assert!(!reach.is_nobody());
-        reach.note(SendOutcome::NoAnswer, logs, "http://127.0.0.1:1");
+        reach.note(SendOutcome::NoAnswer, "http://127.0.0.1:1");
         assert!(!reach.is_nobody(), "it has answered before");
 
         // Another endpoint, or any other setting, is one that somebody wants.
@@ -1282,7 +1295,11 @@ mod tests {
                 ..Default::default()
             };
             let (handle, task) = try_spawn_hot_exporter(&cfg).unwrap();
-            assert_eq!(handle.reach.is_some(), is_default);
+            assert_eq!(handle.reaches.is_some(), is_default);
+            // Each signal finds out for itself, so that one of them always tries.
+            for signal in [DestSignal::Logs, DestSignal::Metrics, DestSignal::Traces] {
+                assert_eq!(handle.reach(signal).is_some(), is_default);
+            }
             drop(handle);
             task.await.unwrap();
         }
@@ -1313,13 +1330,13 @@ mod tests {
             ..Default::default()
         };
         let router = Arc::new(DestinationRouter::spawn(&destinations).unwrap());
-        let reach = Arc::new(Reach::default());
+        let reach = Reach::new(DestSignal::Logs);
         reach.destinations.set(watch::channel(router).1).unwrap();
         let metrics = Arc::new(ExporterMetrics::default());
         let (queue, jobs) = mpsc::channel(4);
         let worker = spawn_signal_worker(
             cfg.resolve_signal(None),
-            (DestSignal::Logs, Some(Arc::clone(&reach))),
+            Some(Arc::clone(&reach)),
             ReloadableHttpClient::new(&cfg.tls, false).unwrap(),
             jobs,
             None,
