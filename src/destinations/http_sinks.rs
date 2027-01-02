@@ -3097,11 +3097,15 @@ fn own_key_header(cfg: &DestinationConfig) -> Option<(HeaderName, &'static str)>
     }
 }
 
-/// The console and the other destinations call the key of `PagerDuty` a token. Who has it in `index`
-/// can have a token for a proxy next to it.
+/// The console and the other destinations call the key of `PagerDuty` a token. With an `auth_mode`
+/// of its own, such as `bearer`, the token is for a proxy and the key is in `index`.
 fn token_is_in_body(cfg: &DestinationConfig) -> bool {
     let has_index = !matches!(cfg.index.trim(), "" | "hallow-logs");
-    cfg.kind == DestinationKind::Pagerduty && !has_index
+    cfg.kind == DestinationKind::Pagerduty
+        && match cfg.auth_mode.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "none" => !has_index,
+            mode => mode == "api_key",
+        }
 }
 
 fn apply_dest_auth(
@@ -3256,15 +3260,25 @@ mod tests {
 
         // The key may be a token, as the console saves it.
         let usual = DestinationConfig::default().index;
-        for (index, token, wanted) in [
-            ("in-index", "", "in-index"),
-            (&*usual, "in-token", "in-token"),
-            ("in-index", "for-a-proxy", "in-index"),
+        for (index, auth_mode, token, wanted, header) in [
+            ("in-index", "auto", "", "in-index", None),
+            (&*usual, "auto", "in-token", "in-token", None),
+            // (the console does not show `index`, so a new token has to count)
+            ("in-index", "api_key", "in-token", "in-token", None),
+            (
+                "in-index",
+                "bearer",
+                "proxy",
+                "in-index",
+                Some("Bearer proxy"),
+            ),
+            (&*usual, "bearer", "proxy", &*usual, Some("Bearer proxy")),
         ] {
             let cfg = DestinationConfig {
                 kind: DestinationKind::Pagerduty,
                 index: index.to_owned(),
                 token: token.to_owned(),
+                auth_mode: auth_mode.to_owned(),
                 compression: "none".to_owned(),
                 ..DestinationConfig::default()
             };
@@ -3272,6 +3286,13 @@ mod tests {
                 encode_http_destination_batch(&cfg, DestSignal::Logs, &three_logs()).unwrap();
             let sent: serde_json::Value = serde_json::from_slice(&batch.body).unwrap();
             assert_eq!(sent["routing_key"], wanted);
+            let req = apply_dest_auth(Request::builder(), &cfg, Some(token), None);
+            let req = req.body(()).unwrap();
+            let has = req
+                .headers()
+                .get(AUTHORIZATION)
+                .map(http::HeaderValue::as_bytes);
+            assert_eq!(has, header.map(str::as_bytes));
         }
 
         let pager = encode(DestinationKind::Pagerduty, &logs);

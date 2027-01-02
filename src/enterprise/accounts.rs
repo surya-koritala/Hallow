@@ -31,8 +31,6 @@ const DAY_NS: u64 = 86_400 * SECOND_NS;
 const MIN_PASSWORD: usize = 12;
 const MAX_PASSWORD: usize = 1_024;
 const FREE_TRIES: u32 = 5;
-/// The same for all names together that one network tries.
-const FREE_TRIES_OF_A_NETWORK: u32 = 100;
 const MOST_TRIES: usize = 10_000;
 const REMEMBER_TRIES_NS: u64 = 15 * 60 * SECOND_NS;
 const MAX_WAIT_SECS: u64 = 60;
@@ -208,7 +206,7 @@ pub(super) fn random_id() -> Result<String, String> {
 }
 
 /// A new secret with 256 random bits.
-fn new_secret() -> Result<String, String> {
+pub(super) fn new_secret() -> Result<String, String> {
     Ok(base64url_encode(&random_bytes::<32>()?))
 }
 
@@ -335,6 +333,9 @@ impl State {
     }
 
     fn drop_links_of(&mut self, name: &str) {
+        for (hash, link) in self.links.iter().filter(|(_, link)| link.user == name) {
+            self.used.insert(hash.clone(), link.until_ns);
+        }
         self.links.retain(|_, link| link.user != name);
         // (this leader may not know all of them yet)
         if let Some(user) = self.users.get_mut(name) {
@@ -510,13 +511,9 @@ impl Accounts {
 
     fn seconds_to_wait(&self, who: &(String, IpAddr)) -> u64 {
         let now = unix_now_ns();
-        let all_of_it = (String::new(), who.1);
-        self.tries.lock().map_or(0, |tries| {
-            let wait_of = |who| {
-                let until_ns = tries.get(who).map_or(0, |t| t.until_ns);
-                until_ns.saturating_sub(now).div_ceil(SECOND_NS)
-            };
-            wait_of(who).max(wait_of(&all_of_it))
+        self.tries.lock().map_or(0, |t| {
+            t.get(who)
+                .map_or(0, |t| t.until_ns.saturating_sub(now).div_ceil(SECOND_NS))
         })
     }
 
@@ -524,20 +521,17 @@ impl Accounts {
         let Ok(mut tries) = self.tries.lock() else {
             return;
         };
-        let all_of_it = (String::new(), who.1);
         if ok {
             tries.remove(&who);
-            tries.remove(&all_of_it);
             return;
         }
         let now = unix_now_ns();
-        // (two come now)
-        if tries.len() + 2 > MOST_TRIES {
+        if tries.len() >= MOST_TRIES {
             // Many names with one guess each do not make room for more guesses of one name.
             let is_recent = |t: &Tries| now.saturating_sub(t.last_ns) < REMEMBER_TRIES_NS;
             tries.retain(|_, t| t.count > 1 && is_recent(t));
         }
-        if tries.len() + 2 > MOST_TRIES {
+        if tries.len() >= MOST_TRIES {
             // Those with the most guesses stay, and of the same many the newest.
             let weight = |t: &Tries| (t.count, t.last_ns);
             let mut weights: Vec<_> = tries.values().map(weight).collect();
@@ -546,14 +540,12 @@ impl Accounts {
             let middle = *middle;
             tries.retain(|_, t| weight(t) > middle);
         }
-        for (who, free) in [(who, FREE_TRIES), (all_of_it, FREE_TRIES_OF_A_NETWORK)] {
-            let t = tries.entry(who).or_default();
-            t.last_ns = now;
-            t.count = t.count.saturating_add(1);
-            if t.count >= free {
-                let secs = 1u64 << (t.count - free).min(6);
-                t.until_ns = now + secs.min(MAX_WAIT_SECS) * SECOND_NS;
-            }
+        let t = tries.entry(who).or_default();
+        t.last_ns = now;
+        t.count = t.count.saturating_add(1);
+        if t.count >= FREE_TRIES {
+            let secs = 1u64 << (t.count - FREE_TRIES).min(6);
+            t.until_ns = now + secs.min(MAX_WAIT_SECS) * SECOND_NS;
         }
     }
 
@@ -1035,7 +1027,7 @@ impl Accounts {
         Some(principal)
     }
 
-    /// Change someone's own password and end their other sessions.
+    /// Change someone's own password and end their other sessions and links.
     ///
     /// # Errors
     /// Returns a message if the current password is wrong or the new one does not fit the rules.
@@ -1060,10 +1052,11 @@ impl Accounts {
         }
         let hash = self.hash(new.to_owned()).await?;
         self.change(|s| {
-            s.drop_sessions_of(name);
             let user = s.users.get_mut(name).ok_or("this account is gone")?;
             user.password = hash;
             user.must_change = false;
+            s.drop_sessions_of(name);
+            s.drop_links_of(name);
             Ok(())
         })
     }
@@ -1383,18 +1376,6 @@ mod tests {
         assert_eq!(accounts.seconds_to_wait(&admin), 0);
         accounts.count_try(admin.clone(), false);
         assert!(accounts.seconds_to_wait(&admin) > 0);
-
-        // Who tries many names waits with every name, and nobody else does.
-        let other = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        let fresh = |from| accounts.seconds_to_wait(&("fresh".to_owned(), from));
-        for n in 0..FREE_TRIES_OF_A_NETWORK + 2 {
-            assert!(n >= FREE_TRIES_OF_A_NETWORK || fresh(other) == 0);
-            accounts.count_try((format!("name{n}"), other), false);
-        }
-        assert!(fresh(other) > 0);
-        assert_eq!(fresh(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))), 0);
-        accounts.count_try(("ann".to_owned(), other), true);
-        assert_eq!(fresh(other), 0);
 
         // All addresses of one IPv6 network count as one.
         let of = |ip: &str| network_of(ip.parse().unwrap());
@@ -1781,6 +1762,30 @@ mod tests {
             accounts.use_sign_in_link(&stolen, elsewhere),
             Err(SignInError::Wrong)
         );
+        // Neither when the person knew the password before, nor for one of 0.31.1, which does not
+        // say when it was made.
+        let link = accounts.add_sign_in_link("admin", 24).unwrap();
+        let (old, _, invite) = accounts
+            .add_user(new_user("old", Role::Viewer, &[]))
+            .await
+            .unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        let mut saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        for link in saved["links"].as_object_mut().unwrap().values_mut() {
+            link.as_object_mut().unwrap().remove("made_ns").unwrap();
+        }
+        let (now, next) = ("another good password", "the next good password");
+        accounts
+            .change_password("admin", now, next, elsewhere)
+            .await
+            .unwrap();
+        accounts.set_first_password(&old, next).await.unwrap();
+        accounts.take_links(&saved.to_string());
+        let third = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
+        for key in [link, invite] {
+            let used = accounts.use_sign_in_link(&key, third);
+            assert_eq!(used, Err(SignInError::Wrong));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

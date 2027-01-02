@@ -4,10 +4,8 @@
 //! The protocol itself (discovery, PKCE, signatures, nonce) is done by the `openidconnect` crate.
 
 use crate::config::ClientTlsConfig;
-use crate::config::LogLevel;
 use crate::control::base64url_decode;
 use crate::enterprise::auth::Role;
-use crate::obslog::log_event;
 use crate::sources::resolve_secret;
 use crate::tls::{HallowHttpClient, build_http_client, full_error};
 use bytes::Bytes;
@@ -378,14 +376,9 @@ impl CompanyLogin {
         if lacks_claims(&self.cfg.roles, &claims)
             && let Some(url) = userinfo_url
         {
-            match self.userinfo(&url, answer.access_token().secret()).await {
-                Ok(more) => merge_userinfo(&mut claims, more, &subject)?,
-                // (the ID token alone gives a role, as before)
-                Err(error) if role_for(&self.cfg.roles, &claims).is_some() => {
-                    log_event(LogLevel::Warn, "userinfo_not_read", &[("error", &error)]);
-                }
-                Err(error) => return Err(error),
-            }
+            // (a later rule could give the wrong role, so nobody gets in without it)
+            let more = self.userinfo(&url, answer.access_token().secret()).await?;
+            merge_userinfo(&mut claims, more, &subject)?;
         }
         self.person(&claims, &subject)
     }
@@ -437,13 +430,20 @@ fn add_claims(claims: &mut Value, more: Value) {
             }
         }
         (known, more) => {
-            let is_empty = known.is_null()
-                || known.as_str() == Some("")
-                || known.as_array().is_some_and(Vec::is_empty);
-            if is_empty {
+            if says_nothing(known) {
                 *known = more;
             }
         }
+    }
+}
+
+fn says_nothing(claim: &Value) -> bool {
+    match claim {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(all) => all.iter().all(says_nothing),
+        Value::Object(all) => all.is_empty(),
+        Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
@@ -593,6 +593,9 @@ mod tests {
             json!({"sub": "42", "hd": "example.com"}),
             json!({"sub": "42", "hd": "example.com", "groups": []}),
             json!({"sub": "42", "hd": "example.com", "groups": ""}),
+            json!({"sub": "42", "hd": "example.com", "groups": [""]}),
+            json!({"sub": "42", "hd": "example.com", "groups": [null]}),
+            json!({"sub": "42", "hd": "example.com", "groups": {}}),
         ] {
             assert!(lacks_claims(&roles, &token));
             let mut claims = token;

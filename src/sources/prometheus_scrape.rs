@@ -1212,7 +1212,7 @@ pub async fn scrape_target_once(
     if let Some((payload, count)) =
         encode_scraped_metrics_to_otlp(&kept, service, job, &instance, &extra)
     {
-        if sink.send_metrics_once(payload) {
+        if sink.send_metrics(payload) {
             metrics.scrapes_ok.fetch_add(1, Ordering::Relaxed);
             metrics
                 .samples_scraped

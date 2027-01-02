@@ -1902,6 +1902,15 @@ struct Taken {
     output_idx: Option<usize>,
 }
 
+impl Taken {
+    /// What routes took of two logs that were one. The first output counts.
+    fn either(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        let output = |taken: Option<Self>| taken.and_then(|taken| taken.output_idx);
+        let output_idx = output(one).or(output(other));
+        one.or(other).map(|_| Self { output_idx })
+    }
+}
+
 /// Where a route sends what it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Goes {
@@ -2828,7 +2837,7 @@ impl PipelineEngine {
         if !state.unwound.is_empty() {
             let max_len = tape_len + MAX_UNWOUND_BYTES;
             let first = self.run_unwound(tape, event_idx, max_len, state, pii, lookups, now_ms);
-            taken = taken.or(first);
+            taken = Taken::either(taken, first);
         }
         let is_dropped = |idx: usize| tape.event(idx).is_some_and(|event| event.dropped);
         let dropped = is_dropped(event_idx)
@@ -2906,13 +2915,13 @@ impl PipelineEngine {
             _ => 0,
         };
         let mut len = out_len(tape, event_idx);
-        let (mut too_many, mut output_idx) = (0, None);
+        let (mut too_many, mut taken) = (0, None);
         let mut next = 0;
         while let Some(&place) = state.unwound.get(next) {
             next += 1;
             if len + tape.bytes().len() <= max_len {
-                let output = self.run_routes(tape, place, state, pii, lookups, now_ms);
-                output_idx = output_idx.or(output);
+                let by = self.run_routes(tape, place, state, pii, lookups, now_ms);
+                taken = Taken::either(taken, by);
                 len += out_len(tape, place.event_idx);
             } else if let Some(event) = tape.event_mut(place.event_idx) {
                 event.dropped = true;
@@ -2930,7 +2939,7 @@ impl PipelineEngine {
                 ],
             );
         }
-        output_idx
+        taken
     }
 
     /// Puts the sessions of `correlate` that end without a last log on the tape, each as a log of its
@@ -5837,6 +5846,15 @@ mod tests {
         // As without the rule: nobody else takes it, or the next one drops it.
         assert_eq!(after(&route("false", "siem")), to(""));
         assert!(after(&route("true", "null")).0);
+        // A test of the rules names the output of a copy too.
+        let engine = engine(
+            "{ name = 'c', filter = 'true', pipeline = 'same', output = 'archive', copy = true }",
+        );
+        let mut state = PipelineVmState::new(&engine, None);
+        let mut tape = EventTape::default();
+        let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", b"text");
+        let outcome = engine.execute_event(&mut tape, ev, &mut state, None, None, 100);
+        assert!(outcome.output_idx.is_some());
     }
 
     #[test]

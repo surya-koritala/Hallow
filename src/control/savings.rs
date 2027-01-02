@@ -597,10 +597,11 @@ impl Learned {
             if shares.iter().any(|(_, share)| share.bytes >= MIN_SHARE) {
                 let part = |of: fn(&Size) -> f64| {
                     let parts = shares.iter();
+                    let parts = parts.filter(|(at, share)| whole(share.bytes * got[*at].bytes) > 0);
                     let parts = parts.map(|(at, share)| {
                         (places[*at].name.clone(), whole(of(share) * of(&got[*at])))
                     });
-                    parts.filter(|(_, n)| *n > 0).collect::<BTreeMap<_, _>>()
+                    parts.collect::<BTreeMap<_, _>>()
                 };
                 kinds.push(Kind {
                     what: seen.what.to_owned(),

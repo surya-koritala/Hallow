@@ -4810,25 +4810,21 @@ impl LogArchive {
             synced.wait().await;
         }
         let is_kept = job.kept.is_some();
-        let sent = self.tx.upgrade().map(|queue| queue.try_send(job));
+        let sent = self
+            .tx
+            .upgrade()
+            .map(|queue| async move { queue.send(job).await.is_ok() });
         match sent {
-            Some(Ok(())) => {}
-            // Otherwise it would only be stored after the next start.
-            Some(Err(mpsc::error::TrySendError::Full(mut job))) if is_kept => {
-                let queue = self.tx.clone();
-                tokio::spawn(async move {
-                    while let Some(queue) = queue.upgrade() {
-                        match queue.try_send(job) {
-                            Err(mpsc::error::TrySendError::Full(back)) => job = back,
-                            _ => return,
-                        }
-                        drop(queue);
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                });
+            // (the archive does not stop before it has it)
+            Some(sent) if is_kept => drop(tokio::spawn(sent)),
+            Some(sent) => {
+                let sent = tokio::time::timeout(Duration::from_secs(1), sent).await;
+                if sent != Ok(true) {
+                    self.drop_logs(count, "shutdown");
+                }
             }
-            _ if is_kept => {}
-            _ => self.drop_logs(count, "shutdown"),
+            None if is_kept => {}
+            None => self.drop_logs(count, "shutdown"),
         }
     }
 
@@ -5480,7 +5476,11 @@ async fn drain_spool_once(
     proof: &ArchiveProof,
 ) {
     let (mut from, mut sent) = (0, 0);
-    while sent < 8 {
+    // (those that cannot be read do not hold up the others)
+    for _ in 0..256 {
+        if sent == 8 {
+            return;
+        }
         let next = {
             let Ok(sp) = spool_mu.lock() else { return };
             sp.oldest_from(from)
@@ -5488,7 +5488,7 @@ async fn drain_spool_once(
         let Some((meta, pq_path)) = next else {
             return;
         };
-        let raw = match fs::read(&pq_path) {
+        let raw = match tokio::fs::read(&pq_path).await {
             Ok(raw) => raw,
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                 // (it may be readable the next time, for example when there were too many open files)
@@ -5499,7 +5499,7 @@ async fn drain_spool_once(
                     "cold_spool_not_read",
                     &[("path", &path), ("error", &error)],
                 );
-                from = meta.id + 1;
+                from = meta.id.saturating_add(1);
                 continue;
             }
             Err(err) => {

@@ -6,11 +6,12 @@ All notable changes to **Hallow** are documented in this file.
 
 ### Security
 - **A damaged MMDB file cannot stop Hallow,** and a list of bad addresses also finds `::ffff:192.0.2.1`, which is the address 192.0.2.1.
-- **Company login (OIDC):** When an earlier rule asks for a claim that the ID token does not have, Hallow now asks the sign-in service for it. Before, a later rule could give somebody the wrong role.
-- **The limit for guessing passwords** counts all addresses of an IPv6 network as one. Who tries 100 names from one network has to wait with every name.
+- **Company login (OIDC):** When an earlier rule asks for a claim that the ID token does not have, Hallow now asks the sign-in service for it, and without an answer nobody gets in. Before, a later rule could give somebody the wrong role.
+- **The limit for guessing passwords** counts all addresses of an IPv6 network as one.
+- **A new password also ends the links to sign in** that were made before, on every leader.
 
 ### Fixed
-- **`[hot_export]` sends nothing twice to other destinations:** When its queue was full, they got a batch already, and the sender sent it again. What waits on the disk also goes out while new data comes all the time.
+- **`[hot_export]` sends nothing twice to other destinations:** When its queue was full, they got a batch already, and the sender sent it again. Now a batch that a destination has is taken, and `[hot_export]` counts it as dropped. What waits on the disk also goes out while new data comes all the time.
 - **The full copy keeps a stored file that cannot be read for a moment,** for example when too many files are open. Before, it was deleted.
 - **Traces:** A span with a very large resource was lost without a word.
 - **PagerDuty from the console works:** Its key was sent at the wrong place. `token` and `token_env` count now, next to `index`.
@@ -18,7 +19,8 @@ All notable changes to **Hallow** are documented in this file.
 - **Passkeys work on a second leader** that passes requests on to the active one, and its cookies are only sent over TLS.
 - **Links from `hallow leader sign-in-link` are not lost** when the leader runs, also with several leaders. A second leader has the people of one that was alone before at once.
 - **Sending stored logs again with a longer `last`** also sends the older logs of a file that was sent already.
-- **A leader with very many groups becomes the active one,** also when it takes longer than its lease to read them.
+- **A leader with very many groups becomes the active one,** also when it takes longer than its lease to read them. One that stops gives the lease back at once.
+- **`--reset-admin` with several leaders** waits until the leader is the active one, and says so when it does not become that.
 - **Alerts:** A test for Alertmanager shows up there, and so do alerts that are told only once. The test of a PagerDuty destination with compression works.
 - **Upgrades of a group do not stop** because of a destination that failed before.
 - **Collectors stop when they get the same place again,** and do not ask ten times each time.

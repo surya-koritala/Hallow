@@ -25,8 +25,8 @@ export interface Kind {
   logs: number;
   /** Bytes for each destination */
   to: Record<string, number>;
-  /** Logs for each destination */
-  to_logs: Record<string, number>;
+  /** Logs for each destination. A leader before 0.31.2 does not say it. */
+  to_logs?: Record<string, number>;
 }
 
 export interface GroupSavings {
@@ -99,7 +99,7 @@ export function ideasOf(groups: GroupSavings[]): Idea[] {
   const ideas = groups.flatMap((group) =>
     group.kinds.map((kind) => {
       const parts = group.destinations.filter((d) => kind.to[d.name] > 0);
-      const logs = (d: Got) => kind.to_logs[d.name] ?? 0;
+      const logs = (d: Got) => kind.to_logs?.[d.name] ?? Math.min(kind.logs, d.logs);
       const money = parts.reduce((n, d) => n + cost(d.price, logs(d), kind.to[d.name]), 0);
       const bytes = parts.reduce((n, d) => n + kind.to[d.name], 0);
       return { group, kind, money: money * partOff(kind), bytes: bytes * partOff(kind) };

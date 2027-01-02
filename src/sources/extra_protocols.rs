@@ -1363,7 +1363,7 @@ fn flush_graphite_bytes(
         );
     }
     if let Some((wire, count)) = batch {
-        if sink.send_metrics_once(wire) {
+        if sink.send_metrics(wire) {
             metrics
                 .influx_graphite_samples
                 .fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);

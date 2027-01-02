@@ -556,6 +556,16 @@ async fn two_leaders_share_people_and_sessions_through_a_failover() {
         "only the active leader makes the first admin"
     );
 
+    // Only the active one can give the admin a new password.
+    let asked = LeaderConfig {
+        reset_admin: true,
+        ..member("c")
+    };
+    let asked = start_leader(asked).await.unwrap();
+    let text = asked.first_admin.as_deref().unwrap();
+    assert!(text.contains("did not become the active"), "{text}");
+    asked.shutdown().await;
+
     // Everything goes through the standby, as behind a load balancer.
     let mut admin = admin_of(&active).await;
     admin.base = format!("http://{}", standby.addr);
@@ -805,6 +815,9 @@ async fn login_answer(
         "/userinfo" => {
             assert_eq!(auth.unwrap(), "Bearer at");
             let claims = who.lock().unwrap();
+            if claims["only_userinfo"] == json!("down") {
+                resp = resp.status(StatusCode::SERVICE_UNAVAILABLE);
+            }
             json!({"sub": claims["sub"], "groups": claims["only_userinfo"]})
         }
         other => panic!("not expected: {other}"),
@@ -1003,6 +1016,7 @@ async fn stored_logs_are_read_only_by_the_teams_that_own_them() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
 async fn company_login_gives_roles_and_refuses_everyone_else() {
     let server = LoginServer::start().await;
     let mut cfg = LeaderConfig {
@@ -1023,6 +1037,10 @@ async fn company_login_gives_roles_and_refuses_everyone_else() {
         roles: vec![
             rule("platform", Role::Admin),
             rule("everyone", Role::Viewer),
+            CompanyRole {
+                claim: "hd".to_owned(),
+                ..rule("example.com", Role::Viewer)
+            },
         ],
         allow_http: true,
         ..OidcConfig::default()
@@ -1061,6 +1079,11 @@ async fn company_login_gives_roles_and_refuses_everyone_else() {
         (
             json!({"sub": "4", "preferred_username": "sam", "groups": ["platform"]}),
             "belongs to another account",
+        ),
+        // (the groups could give another role than the rule after them)
+        (
+            json!({"sub": "5", "preferred_username": "kim", "hd": "example.com", "only_userinfo": "down"}),
+            "details",
         ),
         (
             json!({"sub": "1", "groups": ["platform"], "exp": 1000}),

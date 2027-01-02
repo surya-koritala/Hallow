@@ -184,6 +184,7 @@ impl Sent {
 
 impl StoredSender {
     const MAX_SUBJECTS: usize = 256;
+    const MAX_FILES: usize = 100_000;
 
     /// Send what `ask` wants from the archive `tap`, after `rules` made of it what they make of new
     /// logs. Logs with the severity or filter in `logs` were never held back.
@@ -233,7 +234,7 @@ impl StoredSender {
         });
         files.sort_by_cached_key(|file| Reverse((written_ns(file.as_ref()), file.clone())));
         let first_ns = now_ns.saturating_sub(*longest_ns);
-        sent.retain(|file, _| written_ns(file.as_ref()).is_some_and(|written| written >= first_ns));
+        forget(sent, first_ns, Self::MAX_FILES);
 
         let mut sending = Sending {
             router,
@@ -291,6 +292,18 @@ impl StoredSender {
         }
         sending.report.unreadable = scan.failures;
         Ok(sending.report)
+    }
+}
+
+/// Forget the files from before `first_ns`, and the oldest when there are more than `most`.
+fn forget(sent: &mut BTreeMap<ObjPath, Sent>, first_ns: u64, most: usize) {
+    let written = |file: &ObjPath| written_ns(file.as_ref()).unwrap_or(0);
+    sent.retain(|file, _| written(file) >= first_ns);
+    if let Some(too_many) = sent.len().checked_sub(most + 1) {
+        let mut times: Vec<u64> = sent.keys().map(written).collect();
+        let (_, last, _) = times.select_nth_unstable(too_many);
+        let last = *last;
+        sent.retain(|file, _| written(file) > last);
     }
 }
 
@@ -370,5 +383,23 @@ impl Sending<'_> {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_sent_is_remembered_for_as_long_as_somebody_asks_for_but_not_without_end() {
+        let file = |ms: u64| ObjPath::from(format!("logs/hour={}/logs-{ms}-1.parquet", ms % 3));
+        let all = || (1..=9).map(|ms| (file(ms), Sent::NOTHING)).collect();
+        let left = |first_ms: u64, most| {
+            let mut sent: BTreeMap<ObjPath, Sent> = all();
+            forget(&mut sent, first_ms * 1_000_000, most);
+            (1..=9).filter(|ms| sent.contains_key(&file(*ms))).collect()
+        };
+        let none: [Vec<u64>; 3] = [left(0, 9), left(7, 9), left(0, 2)];
+        assert_eq!(none, [(1..=9).collect(), vec![7, 8, 9], vec![8, 9]]);
     }
 }

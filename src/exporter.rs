@@ -314,80 +314,61 @@ impl HotExporterHandle {
         router.would_reject_batch(kind.signal(), payload, in_flight_ingress_bytes)
     }
 
-    fn dispatch_to_destinations(&self, job: &ExportJob) {
+    /// Hand a batch to the destinations. `true` when at least one of them wants a part of it.
+    fn dispatch_to_destinations(&self, job: &ExportJob) -> bool {
+        let mut is_taken = false;
         if let Some(ref rx) = self.destinations {
             let router = rx.borrow();
             if router.is_enabled() {
                 for (service, part) in router.parts(&job.payload) {
-                    if !router.dispatch(job.kind.signal(), service, &part) {
+                    if router.dispatch(job.kind.signal(), service, &part) {
+                        is_taken = true;
+                    } else {
                         self.count_unrouted(job.kind.signal(), &part);
                     }
                 }
             }
         }
+        is_taken
     }
 
     /// Non-blocking enqueue into the signal's isolated outbound channel; if downstream is stalled
     /// and that signal's queue is full, increments `dropped_queue_full` and returns `false`
     /// without stalling ingress or affecting the other two telemetry signals.
+    ///
+    /// Who hears `false` may send all of it again. What a destination has is taken for that reason,
+    /// also when `[hot_export]` has no room for it.
     pub fn try_enqueue(&self, job: ExportJob) -> bool {
-        // The destinations get it only when there is a place for it here too. Who hears that there
-        // is none sends all of it again.
-        let place = if self.destinations_would_reject_wal_full(job.kind, &job.payload, 0) {
-            None
-        } else if self.hot_enabled {
-            self.place_for(&job).map(Some)
-        } else {
-            Some(None)
+        let count_dropped = || {
+            let dropped = &self.metrics.dropped_queue_full;
+            dropped.fetch_add(1, Ordering::Relaxed);
         };
-        let Some(place) = place else {
-            self.metrics
-                .dropped_queue_full
-                .fetch_add(1, Ordering::Relaxed);
+        if self.destinations_would_reject_wal_full(job.kind, &job.payload, 0) {
+            count_dropped();
             return false;
-        };
-        self.dispatch_to_destinations(&job);
-        if let Some((place, permit)) = place {
-            place.send(QueuedExport { job, permit });
         }
-        true
-    }
-
-    /// The same for a batch that nobody sends again. The destinations get it in any case, and only
-    /// `[hot_export]` goes without it when its queue is full.
-    pub fn enqueue_or_drop(&self, job: ExportJob) {
-        self.dispatch_to_destinations(&job);
+        let is_taken = self.dispatch_to_destinations(&job);
         if !self.hot_enabled {
-            return;
+            return true;
         }
-        if let Some((place, permit)) = self.place_for(&job) {
-            place.send(QueuedExport { job, permit });
-        } else {
-            self.metrics
-                .dropped_queue_full
-                .fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// A place in the queue of `[hot_export]`, if there is one now.
-    fn place_for(
-        &self,
-        job: &ExportJob,
-    ) -> Option<(mpsc::Permit<'_, QueuedExport>, Option<OwnedSemaphorePermit>)> {
         let (tx, permit) = match job.kind {
             ExportKind::Traces => (&self.traces_tx, None),
             ExportKind::Metrics => (&self.metrics_tx, None),
             ExportKind::Logs | ExportKind::EncodedLogs => {
-                let cost = job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET);
-                let cost = u32::try_from(cost).unwrap_or(u32::MAX);
-                let budget = Arc::clone(&self.log_byte_budget);
-                (
-                    &self.logs_tx,
-                    Some(budget.try_acquire_many_owned(cost).ok()?),
-                )
+                let cost = u32::try_from(job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET))
+                    .unwrap_or(u32::MAX);
+                let Ok(p) = Arc::clone(&self.log_byte_budget).try_acquire_many_owned(cost) else {
+                    count_dropped();
+                    return is_taken;
+                };
+                (&self.logs_tx, Some(p))
             }
         };
-        Some((tx.try_reserve().ok()?, permit))
+        if tx.try_send(QueuedExport { job, permit }).is_ok() {
+            return true;
+        }
+        count_dropped();
+        is_taken
     }
 
     async fn dispatch_to_destinations_backpressured(&self, job: &ExportJob, outputs: &[Arc<str>]) {
@@ -1382,6 +1363,7 @@ mod tests {
             name: "out".to_owned(),
             kind: crate::destinations::DestinationKind::OtlpHttp,
             endpoint: good,
+            compression: "none".to_owned(),
             ..Default::default()
         };
         let destinations = crate::destinations::DestinationsConfig {
@@ -1399,28 +1381,36 @@ mod tests {
             payload: payload.clone(),
             item_count: 1,
         };
-        let arrived = || seen.lock().unwrap().len();
-        // Who hears that it is full sends it again, so the others get it only then.
-        let mut taken = 0;
-        while handle.try_enqueue(job()) {
+        // (some go together)
+        let arrived = || {
+            let seen = seen.lock().unwrap();
+            let bodies = seen.iter().map(|(_, body)| body.matches("cpu").count());
+            bodies.sum::<usize>()
+        };
+        let dropped = || handle.metrics.dropped_queue_full.load(Ordering::Relaxed);
+        let mut sent = 0;
+        while dropped() < 3 {
+            assert!(handle.try_enqueue(job()));
             tokio::task::yield_now().await;
-            taken += 1;
-            assert!(taken < 10_000);
+            sent += 1;
+            assert!(sent < 10_000);
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let before = arrived();
-        assert!(before > 0 && !handle.try_enqueue(job()));
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(arrived(), before);
-        // Nobody sends this one again.
-        handle.enqueue_or_drop(job());
-        for _ in 0..200 {
-            if arrived() > before {
+        for _ in 0..500 {
+            if arrived() == sent {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(arrived(), before + 1);
+        assert_eq!(arrived(), sent);
+        // Without a destination that has it, the sender keeps it.
+        let (alone, other) = try_spawn_hot_exporter(&cfg).unwrap();
+        let mut taken = 0;
+        while alone.try_enqueue(job()) {
+            tokio::task::yield_now().await;
+            taken += 1;
+            assert!(taken < 10_000);
+        }
+        other.abort();
         task.abort();
     }
 

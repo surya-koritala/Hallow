@@ -779,7 +779,7 @@ fn deliver_metric_batch(
     metrics: &Arc<SourceMetrics>,
     counter: &std::sync::atomic::AtomicU64,
 ) {
-    if sink.send_metrics_once(payload) {
+    if sink.send_metrics(payload) {
         counter.fetch_add(n as u64, Ordering::Relaxed);
     } else {
         metrics.record_backpressure_drop("statsd_udp", n as u64, "udp_backpressure");
@@ -1656,14 +1656,18 @@ pub fn read_fluent_message(
 
     let mut out = FluentMessage::default();
     let mut compressed_gzip = false;
-    // They come after all logs in one value, or after one log with its time.
-    let is_value = matches!(
-        parts[1].first(),
-        Some(0xA0..=0xBF | 0xC4..=0xC6 | 0xD9..=0xDB)
-    );
-    // (a time can be a text as well)
-    let is_packed = is_value && len <= 3;
-    let has_all = is_packed || msgpack_array(parts[1]).is_some();
+    // All logs in one value. A time can be a text as well, and then it begins with a digit.
+    let packed = match parts[1].first() {
+        Some(0xA0..=0xBF | 0xC4..=0xC6 | 0xD9..=0xDB) if len <= 3 => match value_of(parts[1])? {
+            MsgPackVal::Str(text) => Some(text.into_bytes()),
+            MsgPackVal::Bin(bytes) => Some(bytes),
+            _ => None,
+        },
+        _ => None,
+    };
+    let packed = packed.filter(|all| !all.first().is_some_and(u8::is_ascii_digit));
+    // The options come after all logs, or after one log with its time.
+    let has_all = packed.is_some() || msgpack_array(parts[1]).is_some();
     let options = parts[if has_all { 2 } else { 3 }];
     if !options.is_empty()
         && let Some(MsgPackVal::Map(opts)) = value_of(options)
@@ -1699,24 +1703,17 @@ pub fn read_fluent_message(
     };
     if let Some((_, entries)) = msgpack_array(parts[1]) {
         out.bad = read_fluent_entries(entries, &mut push);
+    } else if let Some(packed) = packed {
+        let packed = if compressed_gzip {
+            decompress_http_body("gzip", &packed, max_decompressed).ok()?
+        } else {
+            packed
+        };
+        out.bad = read_fluent_entries(&packed, &mut push);
+    } else if len >= 3 {
+        push(&value_of(parts[1])?, &value_of(parts[2])?);
     } else {
-        match value_of(parts[1])? {
-            packed @ (MsgPackVal::Bin(_) | MsgPackVal::Str(_)) if len <= 3 => {
-                let packed = match packed {
-                    MsgPackVal::Str(text) => text.into_bytes(),
-                    MsgPackVal::Bin(bytes) => bytes,
-                    _ => Vec::new(),
-                };
-                let packed = if compressed_gzip {
-                    decompress_http_body("gzip", &packed, max_decompressed).ok()?
-                } else {
-                    packed
-                };
-                out.bad = read_fluent_entries(&packed, &mut push);
-            }
-            time if len >= 3 => push(&time, &value_of(parts[2])?),
-            _ => return None,
-        }
+        return None;
     }
     out.logs = enc.finish();
     Some(out)
@@ -3017,6 +3014,9 @@ mod tests {
         message.splice(5..10, short_text("1700000000"));
         let read = read_fluent_message(&message, "d", 1024).unwrap();
         assert_eq!((read.ack.as_deref(), read.logs.unwrap().1), (Some("c1"), 1));
+        message[0] = 0x93;
+        let read = read_fluent_message(&message, "d", 1024).unwrap();
+        assert_eq!((read.ack, read.logs.unwrap().1, read.bad), (None, 1, 0));
     }
 
     /// An IPFIX packet with sets, each with its number.
