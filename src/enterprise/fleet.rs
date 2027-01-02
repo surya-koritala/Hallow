@@ -2485,6 +2485,12 @@ pub async fn run_leader_until_signal<W: std::io::Write>(
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     #[cfg(unix)]
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    #[cfg(unix)]
+    let leader = tokio::select! {
+        leader = start_leader(cfg) => leader?,
+        () = wait_for(&mut sigterm) => return Ok(()),
+    };
+    #[cfg(not(unix))]
     let leader = start_leader(cfg).await?;
     let _ = writeln!(
         stdout,
@@ -2592,7 +2598,7 @@ async fn pass_to_active(
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str);
     // (one before 0.31.2 has no key, and only looks whether this is there)
-    let key = fleet.ha.as_ref().map(|ha| ha.active_leader_key());
+    let key = fleet.ha.as_ref().map(|ha| ha.leader_key());
     let key = key.filter(|key| !key.is_empty());
     let key = key.unwrap_or_else(|| "1".to_owned());
     let mut builder = Request::builder()
@@ -2651,8 +2657,8 @@ fn api_for_assistant(
     })
 }
 
-/// Marks a request that a standby leader passed on, so it never goes in circles. It has the key of
-/// the active leader, which shows that no one else sent it.
+/// Marks a request that a standby leader passed on, so it never goes in circles. It has the key of the
+/// leaders, which shows that no one else sent it.
 const PASSED_ON: &str = "x-hallow-passed-on";
 const FORWARDED_HOST: &str = "x-forwarded-host";
 const FORWARDED_PROTO: &str = "x-forwarded-proto";
@@ -2673,9 +2679,10 @@ async fn answer_leader_req(
     peer_cert_der: Option<&[u8]>,
     conn: Conn,
 ) -> Response<ControlBody> {
-    let key = req.headers().get(PASSED_ON);
-    let key = key.zip(fleet.ha.as_ref());
-    let by_leader = key.is_some_and(|(key, ha)| ha.is_own_key(key.as_bytes()));
+    let by_leader = req.headers().get(PASSED_ON).is_some_and(|shown| {
+        let key = fleet.ha.as_ref().map(|ha| ha.leader_key());
+        key.is_some_and(|key| !key.is_empty() && shown.as_bytes() == key.as_bytes())
+    });
     if by_leader && let Some(host) = req.headers_mut().remove(FORWARDED_HOST) {
         req.headers_mut().insert(HOST, host);
     }

@@ -1039,7 +1039,7 @@ async fn company_login_gives_roles_and_refuses_everyone_else() {
             rule("everyone", Role::Viewer),
             CompanyRole {
                 claim: "hd".to_owned(),
-                ..rule("example.com", Role::Viewer)
+                ..rule("example.com", Role::Operator)
             },
         ],
         allow_http: true,

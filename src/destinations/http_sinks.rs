@@ -3097,15 +3097,14 @@ fn own_key_header(cfg: &DestinationConfig) -> Option<(HeaderName, &'static str)>
     }
 }
 
-/// The console and the other destinations call the key of `PagerDuty` a token. With an `auth_mode`
-/// of its own, such as `bearer`, the token is for a proxy and the key is in `index`.
+/// The console and the other destinations call the key of `PagerDuty` a token. Who has the key in
+/// `index`, or an `auth_mode` such as `bearer`, has a token for a proxy.
 fn token_is_in_body(cfg: &DestinationConfig) -> bool {
     let has_index = !matches!(cfg.index.trim(), "" | "hallow-logs");
+    let mode = cfg.auth_mode.trim().to_ascii_lowercase();
     cfg.kind == DestinationKind::Pagerduty
-        && match cfg.auth_mode.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" | "none" => !has_index,
-            mode => mode == "api_key",
-        }
+        && !has_index
+        && matches!(mode.as_str(), "" | "auto" | "none" | "api_key")
 }
 
 fn apply_dest_auth(
@@ -3263,8 +3262,8 @@ mod tests {
         for (index, auth_mode, token, wanted, header) in [
             ("in-index", "auto", "", "in-index", None),
             (&*usual, "auto", "in-token", "in-token", None),
-            // (the console does not show `index`, so a new token has to count)
-            ("in-index", "api_key", "in-token", "in-token", None),
+            (&*usual, "api_key", "in-token", "in-token", None),
+            ("in-index", "api_key", "proxy", "in-index", None),
             (
                 "in-index",
                 "bearer",

@@ -1203,7 +1203,7 @@ pub fn spawn_host_metrics_source(
                     if let Some((payload, count)) =
                         encode_host_metrics_to_otlp(&snapshot, &cfg.service)
                     {
-                        if sink.send_metrics(payload) {
+                        if sink.send_metrics_once(payload) {
                             metrics
                                 .host_metrics_datapoints
                                 .fetch_add(count as u64, Ordering::Relaxed);

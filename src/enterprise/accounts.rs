@@ -565,6 +565,10 @@ impl Accounts {
         if wait > 0 {
             return Err(SignInError::Wait(wait));
         }
+        // (that is no guess, and would be a cheap way to push others out of the list of them)
+        if password.len() > MAX_PASSWORD {
+            return Err(SignInError::Wrong);
+        }
         let user = self
             .state
             .read()
@@ -576,11 +580,8 @@ impl Accounts {
         let hash = user
             .as_ref()
             .map_or_else(|| nobody_hash().to_owned(), |u| u.password.clone());
-        let fits = password.len() <= MAX_PASSWORD
-            && self
-                .fits(password.to_owned(), hash)
-                .await
-                .map_err(SignInError::Failed)?;
+        let fits = self.fits(password.to_owned(), hash).await;
+        let fits = fits.map_err(SignInError::Failed)?;
         let ok = user.filter(|u| fits && !u.disabled);
         self.count_try(who, ok.is_some());
         ok.map_or(Err(SignInError::Wrong), |u| Ok((name, u.must_change)))

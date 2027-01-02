@@ -160,7 +160,8 @@ pub struct HaLeaseRecord {
     pub advertise_url: String,
     pub epoch: u64,
     pub expires_unix_ms: u64,
-    /// What a standby leader shows when it passes a request on. (empty before 0.31.2)
+    /// What a standby leader shows when it passes a request on. All leaders keep the same one.
+    /// (empty before 0.31.2)
     pub key: String,
 }
 
@@ -311,8 +312,6 @@ pub struct HaCoordinator {
     prefix: String,
     node_id: String,
     advertise_url: String,
-    /// Only who can read the lease knows it.
-    key: String,
     lease_ttl_ms: u64,
     renew_interval_ms: u64,
     lease_path: ObjPath,
@@ -360,7 +359,6 @@ impl HaCoordinator {
             prefix: clean_prefix,
             node_id: cfg.resolve_node_id(),
             advertise_url: cfg.resolve_advertise_url(),
-            key: new_secret().unwrap_or_default(),
             lease_ttl_ms: cfg.effective_lease_ttl_ms(),
             renew_interval_ms: cfg.effective_renew_interval_ms(),
             lease_path,
@@ -402,7 +400,7 @@ impl HaCoordinator {
             advertise_url: self.advertise_url.clone(),
             epoch,
             expires_unix_ms,
-            key: self.key.clone(),
+            key: self.leader_key(),
         }
     }
 
@@ -468,15 +466,11 @@ impl HaCoordinator {
         Some(url.to_owned())
     }
 
-    /// The key of the active leader, for a request that is passed on to it.
-    pub fn active_leader_key(&self) -> String {
+    /// The key in the lease, which only the leaders know. It shows that one of them passed a request
+    /// on.
+    pub fn leader_key(&self) -> String {
         let state = self.state.read();
         state.map_or_else(|_| String::new(), |state| state.leader_key.clone())
-    }
-
-    /// Whether another leader passed a request with this key on.
-    pub fn is_own_key(&self, key: &[u8]) -> bool {
-        !self.key.is_empty() && key == self.key.as_bytes()
     }
 
     /// Spawn the background lease election & renewal task.
@@ -571,7 +565,10 @@ impl HaCoordinator {
             }
         };
         let most = Duration::from_millis(self.lease_ttl_ms * 2);
-        let _ = tokio::time::timeout(most, is_active).await;
+        if tokio::time::timeout(most, is_active).await.is_err() {
+            // (one that takes over just now may need longer to read everything)
+            drop(self.lease_op_lock.lock().await);
+        }
     }
 
     /// Gracefully release the Active lease by setting `expires_unix_ms = 0` via atomic CAS
@@ -659,7 +656,10 @@ impl HaCoordinator {
         let (now_ms, asked_ms) = (unix_now_ms(), self.running_ms());
         match self.store.get(&self.lease_path).await {
             Err(StoreError::NotFound { .. }) => {
-                let rec = self.lease(1, now_ms.saturating_add(self.lease_ttl_ms));
+                let rec = HaLeaseRecord {
+                    key: new_secret().unwrap_or_default(),
+                    ..self.lease(1, now_ms.saturating_add(self.lease_ttl_ms))
+                };
                 let payload = PutPayload::from(Bytes::from(rec.to_json()));
                 match self
                     .store
@@ -693,7 +693,10 @@ impl HaCoordinator {
                     return false;
                 }
                 let expires_ms = now_ms.saturating_add(self.lease_ttl_ms);
-                let new_rec = self.lease(old.epoch.saturating_add(1), expires_ms);
+                let mut new_rec = self.lease(old.epoch.saturating_add(1), expires_ms);
+                if new_rec.key.is_empty() {
+                    new_rec.key = new_secret().unwrap_or_default();
+                }
                 match self.cas_update_lease(&meta_ver, &old, &new_rec).await {
                     Ok(put_res) => {
                         self.promote_after_win(asked_ms, new_rec, put_res, on_promote)
@@ -1421,6 +1424,7 @@ mod tests {
         // The next one need not wait for the end of the lease.
         let second = ha("second");
         assert!(second.step_election().await);
+        let key = second.leader_key();
         second.release_lease().await;
         // Also when it has everything just as it stops.
         let (stop, stopped) = watch::channel(false);
@@ -1434,7 +1438,10 @@ mod tests {
         });
         task.await.unwrap();
         assert!(!third.is_active());
-        assert!(ha("fourth").step_election().await);
+        // All of them know the same key, also after a restart.
+        let fourth = ha("fourth");
+        assert!(fourth.step_election().await);
+        assert!(!key.is_empty() && fourth.leader_key() == key);
         let _ = fs::remove_dir_all(&dir);
     }
 

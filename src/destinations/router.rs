@@ -1307,6 +1307,18 @@ impl DestWorkerHandle {
         self.try_enqueue_payload(signal, BatchPayload::Otlp(payload.clone()), batch_uid)
     }
 
+    /// [`Self::try_enqueue`] for a batch that nobody else gets instead. It counts as dropped when the
+    /// disk queue is full. (all other losses are counted there)
+    fn enqueue_or_drop(&self, signal: DestSignal, payload: &Bytes) {
+        let is_full = self.rt.would_reject_wal_full(signal, payload.len(), 0);
+        if !self.try_enqueue(signal, payload) && is_full {
+            let drops = &self.rt.metrics.backpressure_drops;
+            drops.fetch_add(1, Ordering::Relaxed);
+            let events = count_otlp_batch_events(signal, payload);
+            record_dropped_events(&self.rt, signal, events, "disk_queue_full");
+        }
+    }
+
     fn try_enqueue_payload(
         &self,
         signal: DestSignal,
@@ -2073,7 +2085,7 @@ impl DestinationRouter {
             // Default fan-out to every enabled destination accepting `signal`.
             for w in &self.workers {
                 if w.rt.cfg.accepts_signal(signal) {
-                    let _ = w.try_enqueue(signal, payload);
+                    w.enqueue_or_drop(signal, payload);
                     done.is_taken = true;
                 }
             }
@@ -2098,7 +2110,7 @@ impl DestinationRouter {
                 RoutePoolMode::Fanout => {
                     for &idx in &route.targets {
                         if sent.insert(idx) {
-                            let _ = self.workers[idx].try_enqueue(signal, payload);
+                            self.workers[idx].enqueue_or_drop(signal, payload);
                         }
                     }
                 }
@@ -2106,7 +2118,7 @@ impl DestinationRouter {
                     if let Some(idx) = self.weighted_target(route, signal)
                         && sent.insert(idx)
                     {
-                        let _ = self.workers[idx].try_enqueue(signal, payload);
+                        self.workers[idx].enqueue_or_drop(signal, payload);
                     }
                 }
                 RoutePoolMode::Failover => {

@@ -6,12 +6,12 @@ All notable changes to **Hallow** are documented in this file.
 
 ### Security
 - **A damaged MMDB file cannot stop Hallow,** and a list of bad addresses also finds `::ffff:192.0.2.1`, which is the address 192.0.2.1.
-- **Company login (OIDC):** When an earlier rule asks for a claim that the ID token does not have, Hallow now asks the sign-in service for it, and without an answer nobody gets in. Before, a later rule could give somebody the wrong role.
+- **Company login (OIDC):** When an earlier rule asks for a claim that the ID token does not have, Hallow now asks the sign-in service for it, and nobody gets more rights when it does not answer. Before, a later rule could give somebody the wrong role. An empty claim is no value for a rule with `*`.
 - **The limit for guessing passwords** counts all addresses of an IPv6 network as one.
 - **A new password also ends the links to sign in** that were made before, on every leader.
 
 ### Fixed
-- **`[hot_export]` sends nothing twice to other destinations:** When its queue was full, they got a batch already, and the sender sent it again. Now a batch that a destination has is taken, and `[hot_export]` counts it as dropped. What waits on the disk also goes out while new data comes all the time.
+- **`[hot_export]` sends nothing twice to other destinations:** When its queue was full, they got a batch already, and the sender sent it again. Now nobody gets it then, until there is room for it. Metrics and traces no longer wait for the default endpoint when nothing runs there. What waits on the disk also goes out while new data comes all the time.
 - **The full copy keeps a stored file that cannot be read for a moment,** for example when too many files are open. Before, it was deleted.
 - **Traces:** A span with a very large resource was lost without a word.
 - **PagerDuty from the console works:** Its key was sent at the wrong place. `token` and `token_env` count now, next to `index`.

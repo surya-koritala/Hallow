@@ -4778,7 +4778,7 @@ impl LogArchive {
                 return self.drop_logs(count, "queue_saturated");
             }
         }
-        let (mut job, synced) = self.job(batch, count, permit);
+        let (job, synced) = self.job(batch, count, permit);
         if let Some(synced) = synced {
             synced.wait().await;
         }
@@ -4786,18 +4786,9 @@ impl LogArchive {
             place.send(job);
             return;
         }
-        let is_kept = job.kept.is_some();
-        while let Some(tx) = self.tx.upgrade() {
-            match tx.try_send(job) {
-                Ok(()) => return,
-                Err(mpsc::error::TrySendError::Full(back)) if waits => job = back,
-                Err(_) => break,
-            }
-            drop(tx);
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
         // (what is on disk is stored after the next start)
-        if !is_kept {
+        let is_kept = job.kept.is_some();
+        if !hand_over(self.tx.clone(), job).await && !is_kept {
             self.drop_logs(count, "queue_saturated");
         }
     }
@@ -4809,22 +4800,15 @@ impl LogArchive {
         if let Some(synced) = synced {
             synced.wait().await;
         }
-        let is_kept = job.kept.is_some();
-        let sent = self
-            .tx
-            .upgrade()
-            .map(|queue| async move { queue.send(job).await.is_ok() });
-        match sent {
-            // (the archive does not stop before it has it)
-            Some(sent) if is_kept => drop(tokio::spawn(sent)),
-            Some(sent) => {
-                let sent = tokio::time::timeout(Duration::from_secs(1), sent).await;
-                if sent != Ok(true) {
-                    self.drop_logs(count, "shutdown");
-                }
-            }
-            None if is_kept => {}
-            None => self.drop_logs(count, "shutdown"),
+        let queue = self.tx.clone();
+        if job.kept.is_some() {
+            // (otherwise it would only be stored after the next start)
+            tokio::spawn(hand_over(queue, job));
+            return;
+        }
+        let sent = tokio::time::timeout(Duration::from_secs(1), hand_over(queue, job)).await;
+        if sent != Ok(true) {
+            self.drop_logs(count, "shutdown");
         }
     }
 
@@ -5476,11 +5460,7 @@ async fn drain_spool_once(
     proof: &ArchiveProof,
 ) {
     let (mut from, mut sent) = (0, 0);
-    // (those that cannot be read do not hold up the others)
-    for _ in 0..256 {
-        if sent == 8 {
-            return;
-        }
+    while sent < 8 {
         let next = {
             let Ok(sp) = spool_mu.lock() else { return };
             sp.oldest_from(from)
@@ -5499,7 +5479,11 @@ async fn drain_spool_once(
                     "cold_spool_not_read",
                     &[("path", &path), ("error", &error)],
                 );
-                from = meta.id.saturating_add(1);
+                // (it does not hold up the others)
+                let Some(next) = meta.id.checked_add(1) else {
+                    return;
+                };
+                from = next;
                 continue;
             }
             Err(err) => {
@@ -5560,6 +5544,21 @@ async fn drain_spool_once(
     }
 }
 
+/// Wait for a place in the queue, and return whether there was one before the archive stopped. It
+/// stops when nobody has the queue any more, so this does not keep it while it waits.
+async fn hand_over(queue: mpsc::WeakSender<ColdBatchJob>, mut job: ColdBatchJob) -> bool {
+    while let Some(tx) = queue.upgrade() {
+        match tx.try_send(job) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Full(back)) => job = back,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+        drop(tx);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    false
+}
+
 /// Hand over what the last run left on disk, a little at a time.
 async fn take_up(
     left: Vec<KeptIn>,
@@ -5575,9 +5574,6 @@ async fn take_up(
             let cost = batch.payload.len().clamp(1, max_queue_bytes);
             let cost = u32::try_from(cost).unwrap_or(u32::MAX);
             let room = Arc::clone(&byte_budget).acquire_many_owned(cost).await;
-            let Some(tx) = tx.upgrade() else {
-                return;
-            };
             let job = ColdBatchJob {
                 kind: match batch.kind {
                     ExportKind::Traces => ColdSignalKind::Traces,
@@ -5591,7 +5587,9 @@ async fn take_up(
                 is_left: true,
                 _permit: room.ok(),
             };
-            let _ = tx.send(job).await;
+            if !hand_over(tx.clone(), job).await {
+                return;
+            }
         }
     }
 }

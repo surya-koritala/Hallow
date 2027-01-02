@@ -3,9 +3,10 @@
 //!
 //! The protocol itself (discovery, PKCE, signatures, nonce) is done by the `openidconnect` crate.
 
-use crate::config::ClientTlsConfig;
+use crate::config::{ClientTlsConfig, LogLevel};
 use crate::control::base64url_decode;
 use crate::enterprise::auth::Role;
+use crate::obslog::log_event;
 use crate::sources::resolve_secret;
 use crate::tls::{HallowHttpClient, build_http_client, full_error};
 use bytes::Bytes;
@@ -150,18 +151,39 @@ fn role_for<'a>(roles: &'a [CompanyRole], claims: &Value) -> Option<&'a CompanyR
         let want = rule.value.trim_start_matches('/');
         values(claims, &rule.claim)
             .iter()
-            .any(|v| want == "*" || v.trim_start_matches('/') == want)
+            .any(|v| !v.is_empty() && (want == "*" || v.trim_start_matches('/') == want))
     })
 }
 
 /// Whether the claims do not say yet which rule is the first that fits: none does, or one before it
 /// asks for a claim that is not there.
 fn lacks_claims(roles: &[CompanyRole], claims: &Value) -> bool {
-    let Some(fits) = role_for(roles, claims) else {
-        return true;
+    role_for(roles, claims).is_none() || !open_rules(roles, claims).is_empty()
+}
+
+/// The rules before the one that fits which ask for a claim that is not there.
+fn open_rules<'a>(roles: &'a [CompanyRole], claims: &Value) -> Vec<&'a CompanyRole> {
+    let fits = role_for(roles, claims);
+    let is_fit = |rule: &CompanyRole| fits.is_some_and(|fits| std::ptr::eq(rule, fits));
+    let before = roles.iter().take_while(|rule| !is_fit(rule));
+    before
+        .filter(|rule| values(claims, &rule.claim).iter().all(|v| v.is_empty()))
+        .collect()
+}
+
+/// Whether the claims alone give a role, and none of the rules that are still open gives less.
+fn is_least(roles: &[CompanyRole], claims: &Value) -> bool {
+    let has_all = |rule: &CompanyRole| {
+        let mut groups = rule.groups.iter().map(|group| group.trim());
+        rule.groups.is_empty() || groups.any(|group| group == "*")
     };
-    let mut before = roles.iter().take_while(|rule| !std::ptr::eq(*rule, fits));
-    before.any(|rule| values(claims, &rule.claim).iter().all(|v| v.is_empty()))
+    role_for(roles, claims).is_some_and(|fits| {
+        open_rules(roles, claims).iter().all(|open| {
+            let in_open = |group: &String| open.groups.contains(group);
+            let has_groups = has_all(open) || (!has_all(fits) && fits.groups.iter().all(in_open));
+            fits.role <= open.role && has_groups
+        })
+    })
 }
 
 /// The person with the role that the rules give, or a message when no rule fits.
@@ -376,9 +398,14 @@ impl CompanyLogin {
         if lacks_claims(&self.cfg.roles, &claims)
             && let Some(url) = userinfo_url
         {
-            // (a later rule could give the wrong role, so nobody gets in without it)
-            let more = self.userinfo(&url, answer.access_token().secret()).await?;
-            merge_userinfo(&mut claims, more, &subject)?;
+            match self.userinfo(&url, answer.access_token().secret()).await {
+                Ok(more) => merge_userinfo(&mut claims, more, &subject)?,
+                // (an open rule would not give less)
+                Err(error) if is_least(&self.cfg.roles, &claims) => {
+                    log_event(LogLevel::Warn, "userinfo_not_read", &[("error", &error)]);
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.person(&claims, &subject)
     }
@@ -613,6 +640,36 @@ mod tests {
             &roles,
             &json!({"sub": "42", "groups": ["sales"]})
         ));
+
+        // Without the details, only a rule counts that gives no more than those that are open.
+        let claims = json!({"sub": "42", "hd": "example.com"});
+        assert!(is_least(&roles, &claims));
+        let of = |role, groups: &[&str]| CompanyRole {
+            groups: groups.iter().map(|group| (*group).to_owned()).collect(),
+            ..rule("groups", "x", role)
+        };
+        let last = |role, groups: &[&str]| CompanyRole {
+            groups: groups.iter().map(|group| (*group).to_owned()).collect(),
+            ..rule("hd", "example.com", role)
+        };
+        for (open, fits, wanted) in [
+            (of(Role::Viewer, &[]), last(Role::Admin, &[]), false),
+            (of(Role::Viewer, &["a"]), last(Role::Viewer, &[]), false),
+            (of(Role::Viewer, &["a"]), last(Role::Viewer, &["b"]), false),
+            (
+                of(Role::Editor, &["a", "b"]),
+                last(Role::Viewer, &["b"]),
+                true,
+            ),
+            (of(Role::Viewer, &["*"]), last(Role::Viewer, &["b"]), true),
+        ] {
+            assert_eq!(is_least(&[open, fits], &claims), wanted);
+        }
+        assert!(!is_least(&roles, &json!({"sub": "42"})));
+        // An empty claim is no value.
+        let any = [rule("team", "*", Role::Viewer)];
+        assert!(role_for(&any, &json!({"team": ["", null]})).is_none());
+        assert!(role_for(&any, &json!({"team": ["ops"]})).is_some());
     }
 
     #[test]

@@ -779,7 +779,7 @@ fn deliver_metric_batch(
     metrics: &Arc<SourceMetrics>,
     counter: &std::sync::atomic::AtomicU64,
 ) {
-    if sink.send_metrics(payload) {
+    if sink.send_metrics_once(payload) {
         counter.fetch_add(n as u64, Ordering::Relaxed);
     } else {
         metrics.record_backpressure_drop("statsd_udp", n as u64, "udp_backpressure");
@@ -1026,8 +1026,13 @@ impl TcpStreamHandler for StatsdTcpStreamHandler {
 
     fn on_shutdown_drop(&mut self) {
         let mut dropped = 0u64;
-        while let Some((_, count)) = self.pending.pop_front() {
-            dropped = dropped.saturating_add(count as u64);
+        while let Some((payload, count)) = self.pending.pop_front() {
+            if self.sink.send_metrics_once(payload) {
+                let sent = &self.metrics.statsd_metrics;
+                sent.fetch_add(count as u64, Ordering::Relaxed);
+            } else {
+                dropped = dropped.saturating_add(count as u64);
+            }
         }
         if dropped > 0 {
             self.metrics
@@ -1656,16 +1661,15 @@ pub fn read_fluent_message(
 
     let mut out = FluentMessage::default();
     let mut compressed_gzip = false;
-    // All logs in one value. A time can be a text as well, and then it begins with a digit.
+    // All logs in one value. A time can be a text as well, and packed logs are never one.
     let packed = match parts[1].first() {
         Some(0xA0..=0xBF | 0xC4..=0xC6 | 0xD9..=0xDB) if len <= 3 => match value_of(parts[1])? {
-            MsgPackVal::Str(text) => Some(text.into_bytes()),
             MsgPackVal::Bin(bytes) => Some(bytes),
+            MsgPackVal::Str(text) if len == 2 => Some(text.into_bytes()),
             _ => None,
         },
         _ => None,
     };
-    let packed = packed.filter(|all| !all.first().is_some_and(u8::is_ascii_digit));
     // The options come after all logs, or after one log with its time.
     let has_all = packed.is_some() || msgpack_array(parts[1]).is_some();
     let options = parts[if has_all { 2 } else { 3 }];
@@ -3015,8 +3019,12 @@ mod tests {
         let read = read_fluent_message(&message, "d", 1024).unwrap();
         assert_eq!((read.ack.as_deref(), read.logs.unwrap().1), (Some("c1"), 1));
         message[0] = 0x93;
-        let read = read_fluent_message(&message, "d", 1024).unwrap();
-        assert_eq!((read.ack, read.logs.unwrap().1, read.bad), (None, 1, 0));
+        for time in ["1700000000", "Mon, 04 Jan 2027 00:00:00 GMT", ""] {
+            let end = 6 + usize::from(message[5] & 0x1F);
+            message.splice(5..end, short_text(time));
+            let read = read_fluent_message(&message, "d", 1024).unwrap();
+            assert_eq!((read.ack, read.logs.unwrap().1, read.bad), (None, 1, 0));
+        }
     }
 
     /// An IPFIX packet with sets, each with its number.

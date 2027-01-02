@@ -134,6 +134,9 @@ export function edited(entry: TomlTable, before: TomlTable, after: TomlTable): T
     if (key === 'token_env') delete out.token;
     if (key === 'password_env') delete out.password;
   }
+  // The form does not show an old key in `index`, which would count and not the new one.
+  const isNew = !entry.token && !entry.token_env && (out.token || out.token_env);
+  if (entry.kind === 'pagerduty' && isNew) delete out.index;
   return out;
 }
 
