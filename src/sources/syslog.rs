@@ -709,8 +709,7 @@ impl NetSyslog {
         if self.ctx.state_rx.has_changed().unwrap_or(false) {
             self.flush();
             self.state = Arc::clone(&*self.ctx.state_rx.borrow_and_update());
-            let pool = Arc::clone(&self.ctx.pools.output_pool);
-            self.session = self.state.take_session(Some(pool));
+            self.session = self.ctx.session(&self.state);
         }
         if self.calls.is_multiple_of(256) && self.since.elapsed() >= self.flush_dur {
             self.since = std::time::Instant::now();
@@ -1516,7 +1515,7 @@ fn spawn_tcp_loop(
         let started = hnet::Net::start(config, |_, _| {
             let state = Arc::clone(&*ctx.state_rx.borrow());
             NetSource(Some(NetSyslog {
-                session: state.take_session(Some(Arc::clone(&ctx.pools.output_pool))),
+                session: ctx.session(&state),
                 state,
                 ctx: ctx.clone(),
                 ready: Vec::new(),
@@ -1690,12 +1689,10 @@ async fn read_syslog_stream<S>(
     let mut direct_state: Option<Arc<DirectLogState>> = direct_ctx
         .as_mut()
         .map(|ctx| Arc::clone(&*ctx.state_rx.borrow_and_update()));
-    let output_pool = direct_ctx
+    let mut direct_session: Option<Box<DirectBatchSession>> = direct_ctx
         .as_ref()
-        .map(|ctx| Arc::clone(&ctx.pools.output_pool));
-    let mut direct_session: Option<Box<DirectBatchSession>> = direct_state
-        .as_deref()
-        .map(|st| st.take_session(output_pool.clone()));
+        .zip(direct_state.as_deref())
+        .map(|(ctx, state)| ctx.session(state));
     let mut pending_direct: Vec<ReadyDirectBatch> = Vec::with_capacity(8);
     // Runs only while something is buffered: with thousands of quiet connections, one timer for each
     // would keep a core busy.
@@ -1736,7 +1733,7 @@ async fn read_syslog_stream<S>(
                     .await;
                 }
                 let next = Arc::clone(&*ctx.state_rx.borrow());
-                direct_session = Some(next.take_session(output_pool.clone()));
+                direct_session = Some(ctx.session(&next));
                 direct_state = Some(next);
             }
             () = &mut is_due, if waits => {

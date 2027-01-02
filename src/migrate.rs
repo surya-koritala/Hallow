@@ -575,6 +575,8 @@ struct MigratedConfig {
     prometheus_scrape: Option<MigratedPromScrape>,
     /// Sections with nothing special about them, with their values as TOML.
     sections: Vec<(&'static str, Vec<(&'static str, String)>)>,
+    /// Sources of a kind that is there already, with their names. Only their sources count.
+    more: Vec<(String, MigratedConfig)>,
     pipe_routes: Vec<MigratedPipeRoute>,
     pipelines: Vec<MigratedPipeline>,
     destinations: Vec<MigratedDest>,
@@ -624,6 +626,7 @@ impl MigratedConfig {
             s3_sqs: None,
             prometheus_scrape: None,
             sections: Vec::new(),
+            more: Vec::new(),
             pipe_routes: Vec::new(),
             pipelines: Vec::new(),
             destinations: Vec::new(),
@@ -636,6 +639,131 @@ impl MigratedConfig {
             mapped_destinations: 0,
             mapped_transforms: 0,
         }
+    }
+
+    /// Read a source with `read`. When it cannot share the settings of those of its kind that are
+    /// there, it gets its own ones under a name, which comes back too.
+    fn with_own_place<T>(
+        &mut self,
+        id: &str,
+        read: impl Fn(&mut Self, &mut flows::Graph) -> T,
+        graph: &mut flows::Graph,
+    ) -> (T, Option<String>) {
+        let mut trial = Self::new(self.source);
+        read(&mut trial, &mut flows::Graph::default());
+        if !self.clashes(&trial) {
+            return (read(self, graph), None);
+        }
+        let at = self.more.iter().position(|(_, own)| own.takes(&trial));
+        let at = at.unwrap_or_else(|| {
+            self.more
+                .push((self.place_name(id), Self::new(self.source)));
+            self.more.len() - 1
+        });
+        let mut own = std::mem::replace(&mut self.more[at].1, trial);
+        self.swap_sources(&mut own);
+        let out = read(self, graph);
+        self.swap_sources(&mut own);
+        self.more[at].1 = own;
+        (out, Some(self.more[at].0.clone()))
+    }
+
+    /// A name for the settings of one more source that is free.
+    fn place_name(&self, id: &str) -> String {
+        let fits = |c: char| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        };
+        let plain: String = id.chars().map(fits).take(56).collect();
+        let plain = plain.trim_matches('-');
+        let plain = if plain.is_empty() { "more" } else { plain };
+        let is_free = |name: &String| self.more.iter().all(|(known, _)| known != name);
+        let others = (2..).map(|n| format!("{plain}-{n}"));
+        let mut names = std::iter::once(plain.to_owned()).chain(others);
+        names.find(is_free).unwrap_or_default()
+    }
+
+    /// Whether `new` is a source of a kind that is here, with the same address.
+    fn takes(&self, new: &Self) -> bool {
+        let same = |a: &str, b: &str| !a.is_empty() && a == b;
+        let both = |a: bool, b: bool| a && b;
+        let syslog = self.syslog.as_ref().zip(new.syslog.as_ref());
+        let statsd = self.statsd.as_ref().zip(new.statsd.as_ref());
+        let is_there = syslog
+            .is_some_and(|(a, b)| same(&a.udp_addr, &b.udp_addr) || same(&a.tcp_addr, &b.tcp_addr))
+            || statsd.is_some_and(|(a, b)| {
+                same(&a.udp_addr, &b.udp_addr) || same(&a.tcp_addr, &b.tcp_addr)
+            })
+            || both(self.http.is_some(), new.http.is_some())
+            || both(self.kafka.is_some(), new.kafka.is_some())
+            || both(self.fluent.is_some(), new.fluent.is_some())
+            || both(self.nats.is_some(), new.nats.is_some())
+            || both(self.s3_sqs.is_some(), new.s3_sqs.is_some())
+            || new
+                .sections
+                .iter()
+                .any(|(name, _)| self.sections.iter().any(|(known, _)| known == name));
+        is_there && !self.clashes(new)
+    }
+
+    fn swap_sources(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.syslog, &mut other.syslog);
+        std::mem::swap(&mut self.http, &mut other.http);
+        std::mem::swap(&mut self.kafka, &mut other.kafka);
+        std::mem::swap(&mut self.files, &mut other.files);
+        std::mem::swap(&mut self.statsd, &mut other.statsd);
+        std::mem::swap(&mut self.fluent, &mut other.fluent);
+        std::mem::swap(&mut self.nats, &mut other.nats);
+        std::mem::swap(&mut self.s3_sqs, &mut other.s3_sqs);
+        std::mem::swap(&mut self.prometheus_scrape, &mut other.prometheus_scrape);
+        std::mem::swap(&mut self.sections, &mut other.sections);
+    }
+
+    /// Whether a source of `new` has another address than the one of its kind here, or reads
+    /// something else.
+    fn clashes(&self, new: &Self) -> bool {
+        /// What a machine has only once.
+        const ONCE: [&str; 3] = [
+            "sources.host_metrics",
+            "sources.journald",
+            "sources.k8s_events",
+        ];
+        let other = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && a != b;
+        let syslog = self.syslog.as_ref().zip(new.syslog.as_ref());
+        let http = self.http.as_ref().zip(new.http.as_ref());
+        let kafka = self.kafka.as_ref().zip(new.kafka.as_ref());
+        let statsd = self.statsd.as_ref().zip(new.statsd.as_ref());
+        let fluent = self.fluent.as_ref().zip(new.fluent.as_ref());
+        let nats = self.nats.as_ref().zip(new.nats.as_ref());
+        let s3_sqs = self.s3_sqs.as_ref().zip(new.s3_sqs.as_ref());
+        let sections = new.sections.iter().any(|(name, settings)| {
+            let known = self.sections.iter().find(|(known, _)| known == name);
+            let value = |key: &str| {
+                let mut known = known.iter().flat_map(|(_, settings)| settings);
+                known.find(|(known, _)| *known == key).map(|(_, v)| v)
+            };
+            let is_other = |(key, now): &(&str, String)| value(key).is_some_and(|v| v != now);
+            !ONCE.contains(name) && settings.iter().any(is_other)
+        });
+        syslog.is_some_and(|(a, b)| {
+            other(&a.udp_addr, &b.udp_addr) || other(&a.tcp_addr, &b.tcp_addr)
+        }) || http.is_some_and(|(a, b)| other(&a.addr, &b.addr))
+            || kafka.is_some_and(|(a, b)| {
+                // (one without brokers is only a reminder)
+                let is_whole = !a.brokers.is_empty() && !b.brokers.is_empty();
+                let differs = a.brokers != b.brokers || a.consumer_group != b.consumer_group;
+                is_whole && (differs || a.more != b.more)
+            })
+            || statsd.is_some_and(|(a, b)| {
+                other(&a.udp_addr, &b.udp_addr) || other(&a.tcp_addr, &b.tcp_addr)
+            })
+            || fluent.is_some_and(|(a, b)| other(&a.addr, &b.addr))
+            || nats.is_some_and(|(a, b)| other(&a.addr, &b.addr))
+            || s3_sqs.is_some_and(|(a, b)| other(&a.sqs_queue_url, &b.sqs_queue_url))
+            || sections
     }
 
     /// What is in the file with a program that a step names.
@@ -784,24 +912,18 @@ impl MigratedConfig {
         files.enabled = !files.paths.is_empty();
     }
 
-    fn add_kafka(&mut self, id: &str, new: MigratedKafka) {
+    fn add_kafka(&mut self, new: MigratedKafka) {
         let Some(known) = self.kafka.as_mut() else {
             self.kafka = Some(new);
             return;
         };
-        if known.brokers != new.brokers {
-            self.warnings.push(format!(
-                "'{id}': Hallow reads from one Kafka cluster ({}); for {} run a second one",
-                known.brokers.join(","),
-                new.brokers.join(",")
-            ));
+        // (one without brokers is only a reminder)
+        if known.brokers.is_empty() {
+            *known = new;
             return;
         }
-        if known.consumer_group != new.consumer_group {
-            self.warnings.push(format!(
-                "'{id}': its topics are read with the group '{}' too, not '{}'",
-                known.consumer_group, new.consumer_group
-            ));
+        if new.brokers.is_empty() {
+            return;
         }
         for topic in new.topics {
             if !known.topics.contains(&topic) {
@@ -1071,6 +1193,11 @@ impl MigratedConfig {
                 let _ = writeln!(out, "{key} = {value}");
             }
             out.push('\n');
+        }
+        for (name, more) in &self.more {
+            let mut text = String::new();
+            more.render_sources(&mut text);
+            out.push_str(&text.replace("[sources.", &format!("[sources.more.{name}.")));
         }
     }
 

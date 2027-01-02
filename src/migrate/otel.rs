@@ -5,7 +5,7 @@ use super::looks::with_times;
 use super::tree::{Opts, Val};
 use super::vrl::{Condition, Names};
 use super::{
-    MigratedConfig, MigratedDest, MigratedFluent, MigratedHttp, MigratedKafka, MigratedPromScrape,
+    MigratedConfig, MigratedDest, MigratedFluent, MigratedKafka, MigratedPromScrape,
     MigratedStatsd, MigratedStep, MigratedSyslog, ensure_http_scheme, files_rule,
     is_valid_human_duration, keep_share, normalize_compression, parse_named_groups, toml_quote,
     toml_str_array, unquote_single_js_literal,
@@ -91,7 +91,11 @@ pub(super) fn migrate(root: &Val, ir: &mut MigratedConfig) -> Result<(), String>
     let mut graph = Graph::default();
     for (id, val) in part("receivers") {
         if receivers.contains(id) {
-            receiver(id, &Opts::new(val), &mut graph, ir);
+            let (opts, before) = (Opts::new(val), graph.ids());
+            let read = |ir: &mut MigratedConfig, graph: &mut Graph| receiver(id, &opts, graph, ir);
+            if let ((), Some(name)) = ir.with_own_place(id, read, &mut graph) {
+                graph.set_place(&before, &name);
+            }
         }
     }
     let mut dests: Vec<(&String, String)> = Vec::new();
@@ -328,15 +332,7 @@ fn receiver(id: &str, opts: &Opts<'_>, graph: &mut Graph, ir: &mut MigratedConfi
         }
         "splunk_hec" | "loki" | "datadog" => {
             let addr = endpoint("0.0.0.0:8088");
-            let slot = ir.http.get_or_insert_with(MigratedHttp::default);
-            if slot.addr.is_empty() {
-                slot.addr = addr;
-            } else if slot.addr != addr {
-                let known = slot.addr.clone();
-                ir.warnings.push(format!(
-                    "OTel receiver '{id}': Hallow takes all of this on {known}, so nothing listens on {addr}"
-                ));
-            }
+            ir.http.get_or_insert_default().addr = addr;
             match kind.as_str() {
                 "loki" => "loki",
                 "datadog" => "datadog_logs",
@@ -416,19 +412,16 @@ fn receiver(id: &str, opts: &Opts<'_>, graph: &mut Graph, ir: &mut MigratedConfi
                 topics.extend(opts.list(&format!("{signal}.topic")));
             }
             let start = opts.text("initial_offset");
-            ir.add_kafka(
-                id,
-                MigratedKafka {
-                    enabled: !brokers.is_empty() && !topics.is_empty(),
-                    brokers,
-                    topics: topics.clone(),
-                    consumer_group: opts
-                        .text("group_id")
-                        .unwrap_or_else(|| "hallow-consumer".to_owned()),
-                    start_offset: start.unwrap_or_else(|| "latest".to_owned()),
-                    more: Vec::new(),
-                },
-            );
+            ir.add_kafka(MigratedKafka {
+                enabled: !brokers.is_empty() && !topics.is_empty(),
+                brokers,
+                topics: topics.clone(),
+                consumer_group: opts
+                    .text("group_id")
+                    .unwrap_or_else(|| "hallow-consumer".to_owned()),
+                start_offset: start.unwrap_or_else(|| "latest".to_owned()),
+                more: Vec::new(),
+            });
             if !topics.is_empty() {
                 only = Only::Values("kafka.topic", topics);
             }

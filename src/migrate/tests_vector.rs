@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
 
+use super::tests::{names, sent};
 use super::*;
 use crate::destinations::DestinationKind;
 
@@ -112,6 +113,9 @@ encoding.codec = "json"
             "[sources.syslog]",
             "0.0.0.0:5140",
             "0.0.0.0:6000",
+            "[sources.more.udp_two.syslog]",
+            "0.0.0.0:5999",
+            "0.0.0.0:8081",
             "[sources.unix_socket]",
             "path = \"/run/logs.sock\"",
             "mode = \"dgram\"",
@@ -140,10 +144,8 @@ encoding.codec = "json"
     has_all(
         &warnings,
         &[
-            "'udp_two': Hallow listens for syslog on one UDP and one TCP address, so 0.0.0.0:5999 is missing",
             "'lines' is a socket for lines",
             "'web': senders must use the path /ingest/NAME",
-            "Hallow takes all of this on 0.0.0.0:80",
             "'pods': logs have the names of their pod",
             "'dock': Hallow reads the log files of Docker",
             "'own' (type='internal_metrics') is about Vector itself",
@@ -193,12 +195,11 @@ table = "logs"
             "ca_path = \"/etc/ca.pem\"",
             "logs.*.app.>",
             "n1:4222",
+            "[sources.more.n_two.nats]",
+            "n2:4222",
         ],
     );
-    has_all(
-        &warnings,
-        &["one NATS server (n1:4222), so n2:4222 is missing"],
-    );
+    assert!(!warnings.contains("is missing"), "{warnings}");
 
     let (_, warnings) = moved(
         r#"
@@ -696,4 +697,36 @@ fn a_share_of_the_logs_is_one_of_so_many() {
     has_all(&warnings, &["keeps 75% of the logs", "so it keeps 100%"]);
     let (toml, _) = moved_with("0.0");
     has_all(&toml, &["drop_event"]);
+}
+
+#[test]
+fn logs_of_two_sources_of_one_kind_go_their_own_ways() {
+    let text = r#"
+[sources.office]
+type = "syslog"
+address = "0.0.0.0:5140"
+[sources."zone.1"]
+type = "syslog"
+address = "0.0.0.0:5141"
+[sinks.a]
+type = "http"
+inputs = ["office"]
+uri = "http://127.0.0.1:1/a"
+encoding.codec = "json"
+[sinks.b]
+type = "http"
+inputs = ["zone.1"]
+uri = "http://127.0.0.1:1/b"
+encoding.codec = "json"
+"#;
+    let (toml, _) = moved(text);
+    let cfg = HallowConfig::from_toml_str(&toml).unwrap();
+    assert_eq!(cfg.sources.more["zone-1"].syslog.udp_addr, "0.0.0.0:5141");
+    let first = [("hallow.source", "syslog")];
+    let more = [
+        ("hallow.source", "syslog"),
+        ("hallow.source_name", "zone-1"),
+    ];
+    assert_eq!(names(&sent(&cfg, &first, "x")), ["a"], "{toml}");
+    assert_eq!(names(&sent(&cfg, &more, "x")), ["b"], "{toml}");
 }

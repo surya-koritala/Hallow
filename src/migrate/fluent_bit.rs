@@ -3,7 +3,7 @@
 //! An input gives its logs a tag, and filters and outputs say which tags they take. The filters run
 //! in the order of the file.
 
-use super::flows::{Flows, LogOrigin, Only, Origin, Way};
+use super::flows::{Flows, Graph, LogOrigin, Only, Origin, Way};
 use super::looks::{place, template};
 use super::tree::{Opts, Val};
 use super::vrl::{Names, parts_in};
@@ -561,9 +561,14 @@ impl Reader<'_> {
             let opts = Opts::new(val);
             let (kind, id) = kind_and_id(&opts, idx);
             let tag = opts.text("tag").unwrap_or_else(|| format!("{kind}.{idx}"));
-            let Some(origin) = input(&id, &kind, &opts, ir) else {
+            let read = |ir: &mut MigratedConfig, _: &mut Graph| input(&id, &kind, &opts, ir);
+            let (origin, place) = ir.with_own_place(&id, read, &mut Graph::default());
+            let Some(mut origin) = origin else {
                 continue;
             };
+            if let Origin::Logs(logs) = &mut origin {
+                logs.place = place;
+            }
             let mut names = names_of_input(&kind, &opts);
             let mut steps = Vec::new();
             if kind == "http" {

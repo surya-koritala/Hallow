@@ -1108,10 +1108,7 @@ impl Worker {
         let output = match (state, &shared.direct) {
             (Some(state), Some(ctx)) => Output::Direct {
                 state: Arc::clone(state),
-                session: Box::new(DirectBatchSession::new_with_pool(
-                    state,
-                    Some(Arc::clone(&ctx.pools.output_pool)),
-                )),
+                session: ctx.session(state),
                 ready: Vec::new(),
                 attributes: EncodedAttributes::default(),
             },

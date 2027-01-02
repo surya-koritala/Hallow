@@ -625,7 +625,20 @@ impl EventTape {
         }
     }
 
-    /// Say where an event came from.
+    /// The kind or the name of the source of `event`, when `field` is for one of them and it is known.
+    pub(crate) fn source_part(&self, event: &TapeEvent, field: &[u8]) -> Option<&[u8]> {
+        if event.source.is_empty() || !field.starts_with(b"hallow.source") {
+            return None;
+        }
+        let (kind, name) = crate::sources::split_source(self.slice(event.source));
+        match field {
+            crate::pipeline::SOURCE_FIELD => Some(kind),
+            crate::pipeline::SOURCE_NAME_FIELD => name,
+            _ => None,
+        }
+    }
+
+    /// Say where an event came from: the kind of the source, and its name after a dot if it has one.
     pub fn set_source(&mut self, event_idx: usize, source: &[u8]) {
         let source = self.push_bytes(source);
         if let Some(event) = self.events.get_mut(event_idx) {

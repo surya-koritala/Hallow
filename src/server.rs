@@ -52,7 +52,9 @@ use crate::pipeline::{MAX_OUTPUTS, PipelineEngine, PipelineVmState};
 use crate::red::{RedAggregator, RedStats};
 use crate::replay::{RuledLogs, SendStored, StoredSender};
 use crate::sources::records::append_json_as_any;
-use crate::sources::{SourceAddresses, SourceMetrics, SourceSink, SourceSupervisor, source_of};
+use crate::sources::{
+    SourceAddresses, SourceMetrics, SourceSink, SourceSupervisor, full_source_of,
+};
 use crate::stateful::Ending;
 use crate::tape::{EventKind, EventTape, FieldValue};
 use crate::tls::ReloadableServerTls;
@@ -3006,6 +3008,7 @@ async fn start_parts(
         pools: Arc::clone(&direct_pools),
         ingest_budget: Arc::clone(&log_ingest_tx.byte_budget),
         max_ingest_bytes: log_ingest_tx.max_ingest_bytes,
+        scopes: None,
     };
     let sources = Arc::new(SourceSupervisor::spawn_with_direct(
         &cfg.sources,
@@ -4177,7 +4180,9 @@ fn process_log_shard_batch(
             &body,
         );
         if reads_source {
-            tx_ctx.tape.set_source(ev_idx, source_of(log.raw_scope));
+            tx_ctx
+                .tape
+                .set_source(ev_idx, full_source_of(log.raw_scope));
         }
         load_otlp_log_attrs_into_tape(
             log.raw_log_record,

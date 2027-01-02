@@ -412,6 +412,17 @@ fn spawn_event_hubs_slot(
     }
 }
 
+/// The direct path for the sources with this name.
+fn named_context(
+    direct: Option<&crate::direct_path::DirectLogContext>,
+    name: &str,
+) -> Option<crate::direct_path::DirectLogContext> {
+    direct.map(|direct| crate::direct_path::DirectLogContext {
+        scopes: Some(crate::direct_path::NamedScopes::of(name)),
+        ..direct.clone()
+    })
+}
+
 struct SupervisorInner {
     addrs: SourceAddresses,
     syslog: SourceSlot<SyslogSourceConfig, SyslogSourceHandle>,
@@ -722,12 +733,15 @@ impl SourceSupervisor {
         for (name, more) in &cfg.more {
             let more = Self::spawn_with_direct(
                 more,
-                std::sync::Arc::clone(s),
-                std::sync::Arc::clone(m),
+                std::sync::Arc::new(NamedSink {
+                    name: name.clone(),
+                    sink: std::sync::Arc::clone(s),
+                }),
+                m.named(name),
                 io_uring,
                 u_metrics.clone(),
                 k8s_cb.clone(),
-                d_ctx.clone(),
+                named_context(d_ctx.as_ref(), name),
             )
             .map_err(|e| std::io::Error::new(e.kind(), format!("sources.more.{name}: {e}")))?;
             inner.more.insert(name.clone(), more);
@@ -1008,12 +1022,15 @@ impl SourceSupervisor {
             }
             let more = Self::spawn_with_direct(
                 more,
-                std::sync::Arc::clone(s),
-                std::sync::Arc::clone(m),
+                std::sync::Arc::new(NamedSink {
+                    name: name.clone(),
+                    sink: std::sync::Arc::clone(s),
+                }),
+                m.named(name),
                 u_cfg,
                 u_metrics.clone(),
                 k8s_cb.clone(),
-                d_ctx.clone(),
+                named_context(d_ctx.as_ref(), name),
             );
             let more = more.map_err(|e| failed(e.to_string()))?;
             g.more.insert(name.clone(), more);
@@ -1205,6 +1222,8 @@ pub struct SourceMetrics {
     pub prometheus_scrape: std::sync::Arc<PrometheusScrapeMetrics>,
     pub edge: std::sync::Arc<EdgeSourcesMetrics>,
     pub cloud_logs: std::sync::Arc<CloudLogsSourceMetrics>,
+    /// The same for each name under `[sources.more]`.
+    pub more: std::sync::Mutex<BTreeMap<String, std::sync::Arc<SourceMetrics>>>,
 }
 
 static SOURCE_DROP_LOG: crate::obslog::RateLimitedLog = crate::obslog::RateLimitedLog::new();
@@ -1520,7 +1539,91 @@ impl SourceMetrics {
         self.prometheus_scrape.render_prometheus(out);
         self.edge.render_prometheus(out);
         self.cloud_logs.render_prometheus(out);
+        let more = self.more.lock();
+        let more = more.unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (name, metrics) in &*more {
+            let mut lines = String::new();
+            metrics.render_prometheus(&mut lines);
+            // (those of other kinds stay at 0)
+            for line in lines.lines().filter(|line| !line.starts_with('#')) {
+                let Some((series, value)) = line.rsplit_once(' ').filter(|(_, v)| *v != "0") else {
+                    continue;
+                };
+                let _ = match series.strip_suffix('}') {
+                    Some(series) => writeln!(out, "{series},name=\"{name}\"}} {value}"),
+                    None => writeln!(out, "{series}{{name=\"{name}\"}} {value}"),
+                };
+            }
+        }
     }
+
+    /// The counters of the sources with this name. They go on when it comes back.
+    fn named(&self, name: &str) -> std::sync::Arc<Self> {
+        let more = self.more.lock();
+        let mut more = more.unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(more.entry(name.to_owned()).or_default())
+    }
+}
+
+/// Adds the name of the source to what it sends.
+struct NamedSink {
+    name: String,
+    sink: std::sync::Arc<dyn SourceSink>,
+}
+
+impl SourceSink for NamedSink {
+    fn send_logs(&self, logs: Bytes) -> bool {
+        self.sink.send_logs(with_source_name(&logs, &self.name))
+    }
+
+    fn send_metrics(&self, metrics: Bytes) -> bool {
+        self.sink
+            .send_metrics(with_source_name(&metrics, &self.name))
+    }
+
+    fn send_metrics_once(&self, metrics: Bytes) -> bool {
+        self.sink
+            .send_metrics_once(with_source_name(&metrics, &self.name))
+    }
+}
+
+/// Put `name` after the kind in each scope of a batch: `hallow.source.syslog.dmz`. Logs and metrics
+/// have their scopes in the same place. What cannot be read stays as it is.
+fn with_source_name(batch: &Bytes, name: &str) -> Bytes {
+    type Change<'a> = &'a mut dyn FnMut(&[u8], &mut Vec<u8>) -> Option<()>;
+    fn each(raw: &[u8], wanted: u32, out: &mut Vec<u8>, change: Change<'_>) -> Option<()> {
+        let mut pos = 0;
+        while pos < raw.len() {
+            let start = pos;
+            let (field, kind) = crate::wire::read_tag(raw, &mut pos).ok()?;
+            if field == wanted && kind == 2 {
+                let part = crate::wire::read_len_delimited(raw, &mut pos).ok()?;
+                let mut changed = Vec::with_capacity(part.len() + 80);
+                change(part, &mut changed)?;
+                append_len_field(field, &changed, out);
+            } else {
+                crate::wire::skip_field(raw, &mut pos, kind).ok()?;
+                out.extend_from_slice(&raw[start..pos]);
+            }
+        }
+        Some(())
+    }
+    let mut out = Vec::with_capacity(batch.len() + 128);
+    let done = each(batch, 1, &mut out, &mut |resource, out| {
+        each(resource, 2, out, &mut |logs, out| {
+            each(logs, 1, out, &mut |scope, out| {
+                each(scope, 1, out, &mut |kind, out| {
+                    out.extend_from_slice(kind);
+                    if kind.starts_with(b"hallow.source.") {
+                        out.push(b'.');
+                        out.extend_from_slice(name.as_bytes());
+                    }
+                    Some(())
+                })
+            })
+        })
+    });
+    done.map_or_else(|| batch.clone(), |()| Bytes::from(out))
 }
 
 // ============================================================================
@@ -1552,6 +1655,19 @@ pub struct OtlpLogBatchEncoder {
 /// Where a log came from, by the scope that each source gives its logs: `syslog`, `files`, `kafka`.
 /// It is `otlp` for one that came with the scope of an application.
 pub(crate) fn source_of(raw_scope: &[u8]) -> &[u8] {
+    split_source(full_source_of(raw_scope)).0
+}
+
+/// The kind of a source, and its name if it has one.
+pub(crate) fn split_source(source: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match memchr::memchr(b'.', source) {
+        Some(at) => (&source[..at], Some(&source[at + 1..])),
+        None => (source, None),
+    }
+}
+
+/// [`source_of`] with the name after it when it has one: `syslog.dmz`.
+pub(crate) fn full_source_of(raw_scope: &[u8]) -> &[u8] {
     let name = match raw_scope {
         [0x0a, len, rest @ ..] => rest.get(..usize::from(*len)),
         _ => None,
@@ -2692,7 +2808,8 @@ mod tests {
         }
         let kept = std::sync::Arc::new(Kept::default());
         let sink: std::sync::Arc<dyn SourceSink> = kept.clone();
-        let sup = SourceSupervisor::spawn(&cfg, sink, std::sync::Arc::default()).unwrap();
+        let metrics = std::sync::Arc::new(SourceMetrics::default());
+        let sup = SourceSupervisor::spawn(&cfg, sink, std::sync::Arc::clone(&metrics)).unwrap();
         let send = async |to: SocketAddr, text: &str| {
             use tokio::io::AsyncWriteExt;
             let mut stream = tokio::net::TcpStream::connect(to).await.unwrap();
@@ -2717,6 +2834,16 @@ mod tests {
         for text in ["from the office", "from the dmz", "from the lab"] {
             assert!(arrived(text).await, "{text}");
         }
+        assert!(arrived("hallow.source.syslog.dmz").await);
+        let mut counts = String::new();
+        metrics.render_prometheus(&mut counts);
+        for (series, count) in [
+            ("{source=\"syslog\"}", 1),
+            ("{source=\"syslog\",name=\"dmz\"}", 1),
+        ] {
+            let line = format!("hallow_source_events_total{series} {count}\n");
+            assert!(counts.contains(&line), "{counts}");
+        }
 
         // One goes and one comes, and the others keep their port.
         cfg.more.remove("lab");
@@ -2734,6 +2861,39 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_batch_gets_the_name_of_its_source() {
+        let mut logs = OtlpLogBatchEncoder::new("hallow.source.beats");
+        for (service, body) in [(b"a", b"first"), (b"b", b"other"), (b"b", b"third")] {
+            logs.push_record(service, 1, 9, b"INFO", body, &[(b"k", b"v")]);
+        }
+        let (logs, _) = logs.finish().unwrap();
+        let read = |batch: &[u8]| {
+            let mut found = Vec::new();
+            crate::wire::scan_export_logs_request(batch, |log| {
+                let (kind, name) = split_source(full_source_of(log.raw_scope));
+                let text = |raw: &[u8]| String::from_utf8_lossy(raw).into_owned();
+                found.push((
+                    text(kind),
+                    name.map(text),
+                    text(log.body),
+                    text(log.raw_log_record),
+                ));
+            })
+            .unwrap();
+            found
+        };
+        let (before, after) = (read(&logs), read(&with_source_name(&logs, "dmz")));
+        assert_eq!((before.len(), after.len()), (3, 3));
+        for (before, after) in before.iter().zip(&after) {
+            assert_eq!((&*before.0, &before.1), ("beats", &None));
+            assert_eq!((&*after.0, after.1.as_deref()), ("beats", Some("dmz")));
+            assert_eq!((&before.2, &before.3), (&after.2, &after.3));
+        }
+        let broken = Bytes::from_static(b"\x0a\xffnot one");
+        assert_eq!(with_source_name(&broken, "dmz"), broken);
     }
 
     #[test]

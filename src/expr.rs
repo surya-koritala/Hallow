@@ -592,7 +592,11 @@ impl Ast {
                 }
                 if !matches!(
                     path.as_str(),
-                    "service" | "severity" | "timestamp_ns" | "hallow.source"
+                    "service"
+                        | "severity"
+                        | "timestamp_ns"
+                        | "hallow.source"
+                        | "hallow.source_name"
                 ) {
                     f("body");
                 }
@@ -3135,8 +3139,8 @@ fn resolve_field_path(tape: &EventTape, event_idx: usize, path: &str) -> ExprVal
     let Some(ev) = tape.event(event_idx) else {
         return ExprValue::Null;
     };
-    if path == "hallow.source" && !ev.source.is_empty() {
-        return ExprValue::Str(String::from_utf8_lossy(tape.slice(ev.source)).into_owned());
+    if let Some(source) = tape.source_part(ev, path.as_bytes()) {
+        return ExprValue::Str(String::from_utf8_lossy(source).into_owned());
     }
     if let Some(fv) = tape.get_field(event_idx, path.as_bytes()) {
         return field_value_to_expr(tape, fv);

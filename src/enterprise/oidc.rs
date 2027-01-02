@@ -155,10 +155,13 @@ fn role_for<'a>(roles: &'a [CompanyRole], claims: &Value) -> Option<&'a CompanyR
     })
 }
 
-/// Whether the claims do not say yet which rule is the first that fits: none does, or one before it
-/// asks for a claim that is not there.
+/// Whether the claims do not say yet which rule is the first that fits: none does, one before it asks
+/// for a claim that is not there, or nobody says whether the e-mail address is checked.
 fn lacks_claims(roles: &[CompanyRole], claims: &Value) -> bool {
-    role_for(roles, claims).is_none() || !open_rules(roles, claims).is_empty()
+    role_for(roles, claims).is_none_or(|fits| {
+        let by_mail = fits.claim == "email" && claims.get("email_verified").is_none();
+        by_mail || !open_rules(roles, claims).is_empty()
+    })
 }
 
 /// The rules before the one that fits which ask for a claim that is not there.
@@ -403,8 +406,13 @@ impl CompanyLogin {
         {
             match self.userinfo(&url, answer.access_token().secret()).await {
                 Ok(more) => merge_userinfo(&mut claims, more, &subject)?,
-                // (an open rule would not give less)
-                Err(error) if is_least(&self.cfg.roles, &claims) => {
+                // (an open rule would not give less, or there is none and only the check of the
+                // e-mail address is not known, which many services never say)
+                Err(error)
+                    if is_least(&self.cfg.roles, &claims)
+                        || (role_for(&self.cfg.roles, &claims).is_some()
+                            && open_rules(&self.cfg.roles, &claims).is_empty()) =>
+                {
                     log_event(LogLevel::Warn, "userinfo_not_read", &[("error", &error)]);
                 }
                 Err(error) => return Err(error),
@@ -677,6 +685,14 @@ mod tests {
         assert!(!is_least(&by_mail, &claims));
         claims["email_verified"] = json!(true);
         assert!(is_least(&by_mail, &claims));
+        // Somebody has to be asked whether the address is checked.
+        let only_mail = [rule("email", "a@example.com", Role::Admin)];
+        let mut claims = json!({"sub": "42", "email": "a@example.com"});
+        assert!(lacks_claims(&only_mail, &claims));
+        add_claims(&mut claims, json!({"email_verified": false}));
+        assert!(role_for(&only_mail, &claims).is_none());
+        claims["email_verified"] = json!(true);
+        assert!(!lacks_claims(&only_mail, &claims));
         // An empty claim is no value.
         let any = [rule("team", "*", Role::Viewer)];
         assert!(role_for(&any, &json!({"team": ["", null]})).is_none());

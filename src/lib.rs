@@ -1,5 +1,4 @@
-//! Hallow: ultra-fast router and collector for logs, metrics, traces and security. Cuts log bills by
-//! up to 96.6%.
+//! Hallow: ultra-fast router for logs, metrics, traces and security. Cuts bills up to 96.6%
 
 #![forbid(unsafe_code)]
 
@@ -85,7 +84,7 @@ pub fn version_banner() -> String {
 #[command(
     name = "hallow",
     version = VERSION,
-    about = "Ultra-fast router and collector for logs, metrics, traces and security. Cuts log bills by up to 96.6%."
+    about = "Ultra-fast router for logs, metrics, traces and security. Cuts bills up to 96.6%"
 )]
 struct Cli {
     #[command(subcommand)]

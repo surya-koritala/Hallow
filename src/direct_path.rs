@@ -123,7 +123,7 @@ use crate::sources::elastic::service_of_index;
 use crate::sources::records::{Attributes, is_severity};
 use crate::sources::syslog::MAX_SYSLOG_TEXTS;
 use crate::sources::{
-    decompress_http_body, mini_json, severity_text_to_otlp, source_of, unix_now_ns,
+    decompress_http_body, full_source_of, mini_json, severity_text_to_otlp, unix_now_ns,
 };
 use crate::stateful::encode_ch_string;
 use crate::tape::{
@@ -1153,7 +1153,7 @@ impl PipelineRun {
             if uses.reads_body() { body } else { b"" },
         );
         if engine.reads_source() {
-            tape.set_source(event, source_of(fields.scope));
+            tape.set_source(event, full_source_of(fields.scope));
         }
         let mut whole = None;
         if let Some(event) = tape.event_mut(event) {
@@ -1293,10 +1293,7 @@ impl DirectLogState {
     const MAX_IDLE_SESSIONS: usize = 64;
 
     /// Take a reusable session for this state, or build a new one.
-    pub(crate) fn take_session(
-        &self,
-        output_pool: Option<Arc<BufferPool>>,
-    ) -> Box<DirectBatchSession> {
+    fn take_session(&self, output_pool: Option<Arc<BufferPool>>) -> Box<DirectBatchSession> {
         let idle = self
             .sessions
             .lock()
@@ -1463,12 +1460,21 @@ pub struct DirectLogContext {
     /// (`ingress.max_ingest_queue_bytes`), together with the standard path.
     pub ingest_budget: Arc<Semaphore>,
     pub max_ingest_bytes: usize,
+    /// For sources under `[sources.more]`.
+    pub scopes: Option<&'static NamedScopes>,
 }
 
 /// How long a request waits for its logs to reach their destinations before it is answered.
 const MAX_REQUEST_WAIT: Duration = Duration::from_secs(1);
 
 impl DirectLogContext {
+    /// A session for the logs of this source.
+    pub(crate) fn session(&self, state: &DirectLogState) -> Box<DirectBatchSession> {
+        let mut session = state.take_session(Some(Arc::clone(&self.pools.output_pool)));
+        session.scopes = self.scopes;
+        session
+    }
+
     fn waiting_bytes(&self) -> usize {
         self.max_ingest_bytes
             .saturating_sub(self.ingest_budget.available_permits())
@@ -1508,7 +1514,7 @@ impl DirectLogContext {
             self.count_request(false);
             return HecDirectOutcome::Backpressure;
         };
-        let mut session = state.take_session(Some(Arc::clone(&self.pools.output_pool)));
+        let mut session = self.session(state);
         session.refusable = true;
         session.expect(size);
         let mut ready = Vec::with_capacity(4);
@@ -5251,6 +5257,53 @@ impl OtlpGroups {
 }
 
 /// The OTLP scopes of the sources, encoded.
+/// The scopes of a source with a name of its own, such as `hallow.source.syslog.dmz`.
+#[derive(Debug)]
+pub struct NamedScopes {
+    name: String,
+    files: Vec<u8>,
+    syslog: Vec<u8>,
+    hec: Vec<u8>,
+}
+
+impl NamedScopes {
+    /// The scopes for `name`. They stay for as long as Hallow runs, because a log only points to them,
+    /// and there is one for each name.
+    pub(crate) fn of(name: &str) -> &'static Self {
+        static KNOWN: Mutex<Vec<&'static NamedScopes>> = Mutex::new(Vec::new());
+        let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(scopes) = known.iter().find(|scopes| scopes.name == name) {
+            return scopes;
+        }
+        let with_name = |scope: &[u8]| {
+            let mut out = Vec::new();
+            append_len_field(1, &[&scope[2..], b".", name.as_bytes()].concat(), &mut out);
+            out
+        };
+        let scopes: &'static Self = Box::leak(Box::new(Self {
+            name: name.to_owned(),
+            files: with_name(FILES_SCOPE),
+            syslog: with_name(SYSLOG_SCOPE),
+            hec: with_name(HEC_SCOPE),
+        }));
+        known.push(scopes);
+        scopes
+    }
+
+    /// The scope with the name instead of the `scope` of its kind.
+    fn instead_of<'a>(&'static self, scope: &'a [u8]) -> &'a [u8] {
+        if scope == SYSLOG_SCOPE {
+            &self.syslog
+        } else if scope == FILES_SCOPE {
+            &self.files
+        } else if scope == HEC_SCOPE {
+            &self.hec
+        } else {
+            scope
+        }
+    }
+}
+
 pub(crate) const FILES_SCOPE: &[u8] = b"\x0a\x13hallow.source.files";
 pub(crate) const SYSLOG_SCOPE: &[u8] = b"\x0a\x14hallow.source.syslog";
 pub(crate) const HEC_SCOPE: &[u8] = b"\x0a\x18hallow.source.splunk_hec";
@@ -6850,6 +6903,7 @@ struct FastArchiveHeader {
     attrs: Vec<u8>,
     /// Masked `service.name` used to group records in `OtlpGroups`.
     service: Vec<u8>,
+    scope: &'static [u8],
     group: usize,
     otlp_gen: u64,
 }
@@ -6877,7 +6931,7 @@ impl FastArchiveHeader {
         pii_cache: &mut PiiCache,
     ) {
         let fields = LogFields {
-            scope: SYSLOG_SCOPE,
+            scope: self.scope,
             ..Default::default()
         };
         let group = pii_cache.uncounted(|cache| {
@@ -7399,6 +7453,8 @@ pub struct DirectBatchSession {
     is_export_skipped: bool,
     watchers: Watchers,
     fast_header: FastSyslogHeader,
+    /// For logs of a source with a name.
+    scopes: Option<&'static NamedScopes>,
     /// Reusable buffer for Splunk HEC `"host"` value on the direct type-output path.
     splunk_host: Vec<u8>,
     /// Private switch for tests to compare direct type output against the tape path.
@@ -7457,6 +7513,7 @@ impl DirectBatchSession {
             is_export_skipped: false,
             watchers: Watchers::default(),
             fast_header: FastSyslogHeader::default(),
+            scopes: None,
             splunk_host: Vec::new(),
             #[cfg(test)]
             disable_direct_type_output: false,
@@ -7535,6 +7592,7 @@ impl DirectBatchSession {
         self.day_cache = DayCache::default();
         self.watchers = Watchers::default();
         self.fast_header = FastSyslogHeader::default();
+        self.scopes = None;
         self.outputs = 0;
         self.counts = LogCounts::default();
         self.run = None;
@@ -7998,9 +8056,12 @@ impl DirectBatchSession {
         ah.service.clear();
         if let Some((archive_idx, archive_target)) = fast.archive {
             let abuf = &mut self.buffers[archive_idx];
+            ah.scope = self
+                .scopes
+                .map_or(SYSLOG_SCOPE, |scopes| scopes.syslog.as_slice());
             let archive_fields = LogFields {
                 syslog: Some(&header),
-                scope: SYSLOG_SCOPE,
+                scope: ah.scope,
                 ..Default::default()
             };
             let active_pii = Some(pii).filter(|p| p.is_enabled());
@@ -8193,6 +8254,11 @@ impl DirectBatchSession {
         let Some(plan) = &state.plan else {
             return;
         };
+        let named = self.scopes.map(|scopes| LogFields {
+            scope: scopes.instead_of(fields.scope),
+            ..*fields
+        });
+        let fields = named.as_ref().unwrap_or(fields);
         self.counts.received += 1;
         if let Some(live) = &state.taps.live
             && live.is_active()
@@ -13439,6 +13505,7 @@ final_route = true
                 pools: Arc::default(),
                 ingest_budget: Arc::new(Semaphore::new(1024 * 1024)),
                 max_ingest_bytes: 1024 * 1024,
+                scopes: None,
             };
             router.shutdown().await;
             let body = Bytes::from_static(br#"{"time":1776000020,"event":"hello"}"#);
@@ -13474,6 +13541,7 @@ final_route = true
             pools: Arc::new(DirectBufferPools::default()),
             ingest_budget: Arc::new(Semaphore::new(4 * 1024 * 1024)),
             max_ingest_bytes: 4 * 1024 * 1024,
+            scopes: None,
         };
 
         // 1. Valid request completes inline (queue has room) and returns session to pool.

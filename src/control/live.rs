@@ -8,7 +8,7 @@ use crate::destinations::fields::{LogFields, Value, for_each_attribute};
 use crate::destinations::push_json_str;
 use crate::pii::{PiiCache, PiiFirewall, RedactOutcome};
 use crate::pipeline::text_regex;
-use crate::sources::{source_of, unix_now_ns};
+use crate::sources::{full_source_of, split_source, unix_now_ns};
 use crate::wire::{SpanView, scan_export_logs_request, scan_export_trace_request};
 use regex_automata::meta::Regex;
 use std::borrow::Cow;
@@ -560,7 +560,11 @@ pub(crate) fn log_event(
         resource: &resource,
         ..*fields
     };
-    let mut attributes = vec![("hallow.source".to_owned(), cut(source_of(fields.scope)))];
+    let (kind, name) = split_source(full_source_of(fields.scope));
+    let mut attributes = vec![("hallow.source".to_owned(), cut(kind))];
+    if let Some(name) = name {
+        attributes.push(("hallow.source_name".to_owned(), cut(name)));
+    }
     if !severity_text.is_empty() {
         let text = pii.mask_severity(severity_text, cache);
         attributes.push(("severity_text".to_owned(), cut(&text)));

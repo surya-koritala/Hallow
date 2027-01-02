@@ -24,7 +24,7 @@ use crate::pii::{PiiCache, PiiFirewall};
 use crate::red::DURATION_BOUNDS_MS;
 use crate::sources::cloud_streams::decode_base64;
 use crate::sources::records::{SEVERITIES, TEXTS};
-use crate::sources::{severity_named, severity_of_level, source_of};
+use crate::sources::{full_source_of, severity_named, severity_of_level, source_of, split_source};
 use crate::stateful::{
     AfterStep, CorrelateSpec, DEFAULT_MAX_GROUPS, DEFAULT_MAX_SAMPLES_PER_GROUP, Ending,
     SessionCorrelator, WindowAggregateSpec, WindowAggregator,
@@ -1137,7 +1137,9 @@ fn resolve_event_value<'a>(
     match field {
         b"service" | b"_service" => Some(ResolvedVal::Str(tape.slice(ev.service))),
         b"body" | b"_raw" => Some(ResolvedVal::Str(tape.slice(ev.body))),
-        SOURCE_FIELD if !ev.source.is_empty() => Some(ResolvedVal::Str(tape.slice(ev.source))),
+        _ if tape.source_part(ev, field).is_some() => {
+            tape.source_part(ev, field).map(ResolvedVal::Str)
+        }
         b"severity" => Some(ResolvedVal::Int(i64::from(ev.severity))),
         b"timestamp_ns" => Some(ResolvedVal::Int(
             i64::try_from(ev.timestamp_ns).unwrap_or(i64::MAX),
@@ -1374,7 +1376,7 @@ impl AlwaysSendFilters {
             log.text,
         );
         if self.reads_source {
-            tape.set_source(ev, source_of(log.fields.scope));
+            tape.set_source(ev, full_source_of(log.fields.scope));
         }
         load_log_fields_into_tape(log.fields, tape, ev);
         self.matches_tape(tape, ev, caches)
@@ -1384,7 +1386,7 @@ impl AlwaysSendFilters {
 fn note_always_send_field(field: &[u8], reads_fields: &mut bool, reads_source: &mut bool) {
     match field {
         b"service" | b"_service" | b"body" | b"_raw" | b"severity" | b"timestamp_ns" => {}
-        _ if field == SOURCE_FIELD => *reads_source = true,
+        _ if [SOURCE_FIELD, SOURCE_NAME_FIELD].contains(&field) => *reads_source = true,
         _ => *reads_fields = true,
     }
 }
@@ -1495,6 +1497,12 @@ fn resolve_log_value<'a>(log: &LogOf<'a>, field: &[u8]) -> Option<ResolvedLogVal
         SOURCE_FIELD => {
             let source = source_of(log.fields.scope);
             return (!source.is_empty()).then_some(ResolvedLogVal::Str(Cow::Borrowed(source)));
+        }
+        SOURCE_NAME_FIELD => {
+            let (_, name) = split_source(full_source_of(log.fields.scope));
+            if let Some(name) = name {
+                return Some(ResolvedLogVal::Str(Cow::Borrowed(name)));
+            }
         }
         b"severity" => return Some(ResolvedLogVal::Int(i64::from(log.severity))),
         b"timestamp_ns" => {
@@ -2261,7 +2269,8 @@ impl PipelineEngine {
 
     /// Whether a rule asks where a log came from.
     pub(crate) fn reads_source(&self) -> bool {
-        self.uses.fields.iter().any(|used| used == SOURCE_FIELD)
+        let is_source = |used: &[u8]| [SOURCE_FIELD, SOURCE_NAME_FIELD].contains(&used);
+        self.uses.fields.iter().any(|used| is_source(used))
     }
 
     /// Compile declarative TOML routes and pipelines into flat bytecode.
@@ -4153,6 +4162,8 @@ fn is_of_event(name: &[u8]) -> bool {
 
 /// The field that tells where a log came from, such as `syslog`.
 pub(crate) const SOURCE_FIELD: &[u8] = b"hallow.source";
+/// The field with the name of the source, for those under `[sources.more]`, such as `dmz`.
+pub(crate) const SOURCE_NAME_FIELD: &[u8] = b"hallow.source_name";
 
 /// How many events `unwind` steps and routes with `copy` can make of one, which bounds one after
 /// another.
@@ -4354,11 +4365,9 @@ fn copy_source_bytes(tape: &EventTape, event_idx: usize, source: &[u8], dst: &mu
     } else if source == b"service" || source == b"_service" {
         tape.event(event_idx).map(|e| tape.slice(e.service))
     } else {
-        let came_from = tape.event(event_idx).map(|e| tape.slice(e.source));
-        match came_from.filter(|name| source == SOURCE_FIELD && !name.is_empty()) {
-            None => tape.get_str(event_idx, source),
-            name => name,
-        }
+        let came_from = tape.event(event_idx);
+        let came_from = came_from.and_then(|event| tape.source_part(event, source));
+        came_from.or_else(|| tape.get_str(event_idx, source))
     };
     if let Some(text) = slice {
         dst.extend_from_slice(text);
