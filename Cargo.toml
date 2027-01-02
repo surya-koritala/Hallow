@@ -4,7 +4,7 @@ exclude = ["fuzz", "examples"]
 
 [package]
 name = "hallow"
-version = "0.31.1"
+version = "0.31.2"
 edition = "2024"
 rust-version = "1.97"
 license-file = "LICENSING.md"
