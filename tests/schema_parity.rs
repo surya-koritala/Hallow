@@ -629,19 +629,22 @@ fn schema_metadata_and_all_top_level_hallow_config_keys_match_bidirectionally() 
         "cloudwatch_logs",
         "unix_socket",
         "collectors",
+        "more",
     ]
     .into_iter()
     .collect();
     let schema_sources: BTreeSet<&str> = source_props.keys().map(String::as_str).collect();
     assert_eq!(
         schema_sources, expected_sources,
-        "JSON Schema [sources.*] keys must match all 26 SourcesConfig fields"
+        "JSON Schema [sources.*] keys must match all 27 SourcesConfig fields"
     );
 
     let mut sources_toml = String::new();
     for key in &schema_sources {
         if *key == "collectors" {
             sources_toml.push_str("[[sources.collectors]]\nenabled = false\n");
+        } else if *key == "more" {
+            sources_toml.push_str("[sources.more.dmz.syslog]\nenabled = false\n");
         } else {
             let _ = writeln!(sources_toml, "[sources.{key}]\nenabled = false");
         }

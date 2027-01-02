@@ -26,9 +26,14 @@ export interface ActiveSource {
   group: string;
   /** Collector `name` in `[[sources.collectors]]`, when `section === 'collectors'` */
   collectorName?: string;
+  /** Its name under `[sources.more]`, when it is not the first of its kind */
+  more?: string;
   /** Raw settings table for opening in the form */
   raw: TomlTable;
 }
+
+/** Where a source is in the settings */
+type Target = Pick<ActiveSource, 'section' | 'collectorName' | 'more'>;
 
 /** Whether the full copy is switched on and where it writes. */
 export interface FullCopyInfo {
@@ -224,22 +229,26 @@ export function sourcesIn(from: Settings, groupName = ''): ActiveSource[] {
   }
 
   const sources = isTable(root.sources) ? root.sources : {};
-  for (const [section, value] of Object.entries(sources)) {
-    if (section === 'collectors') continue;
-    if (!isTable(value) || value.enabled !== true) continue;
-    const meta =
-      section === 'http'
-        ? httpSourceKind(value)
-        : (SECTIONS[section] ?? { id: `src_${section}`, name: section.replaceAll('_', ' ') });
-    found.push({
-      key: `${prefix}${section}`,
-      connectorId: meta.id,
-      section,
-      name: meta.name,
-      address: sourceAddress(section, value),
-      group: groupName,
-      raw: value,
-    });
+  const named = Object.entries(isTable(sources.more) ? sources.more : {});
+  for (const [more, table] of [[undefined, sources] as const, ...named]) {
+    for (const [section, value] of Object.entries(isTable(table) ? table : {})) {
+      if (section === 'collectors' || section === 'more') continue;
+      if (!isTable(value) || value.enabled !== true) continue;
+      const meta =
+        section === 'http'
+          ? httpSourceKind(value)
+          : (SECTIONS[section] ?? { id: `src_${section}`, name: section.replaceAll('_', ' ') });
+      found.push({
+        key: `${prefix}${section}${more === undefined ? '' : `.${more}`}`,
+        connectorId: meta.id,
+        section,
+        name: more === undefined ? meta.name : `${meta.name} ${more}`,
+        address: sourceAddress(section, value),
+        group: groupName,
+        ...(more === undefined ? {} : { more }),
+        raw: value,
+      });
+    }
   }
 
   for (const [idx, col] of tablesIn(sources.collectors).entries()) {
@@ -276,10 +285,62 @@ export function fullCopyIn(from: Settings): FullCopyInfo {
   }
 }
 
+/** Kinds that a machine has only once */
+const ONLY_ONE = ['ingress', 'collectors', 'host_metrics', 'journald', 'k8s_events'];
+/** Addresses with a usual value, which the first source of the kind may have */
+const ADDRESSES: Record<string, string[]> = {
+  syslog: ['udp_addr', 'tcp_addr'],
+  statsd: ['udp_addr', 'tcp_addr'],
+  gelf: ['udp_addr', 'tcp_addr', 'http_addr'],
+  metrics_line: ['http_addr', 'graphite_tcp_addr'],
+};
+
+/** Adds one more source of a kind under a name. `null` when it is the first and needs none. */
+export function withOneMore(
+  now: Settings,
+  section: string,
+  name: string,
+  entry: TomlTable,
+): Change | null {
+  const settings = readToml(now.config_toml);
+  const sources = isTable(settings.sources) ? { ...settings.sources } : {};
+  const first = sources[section];
+  if (ONLY_ONE.includes(section) || !isTable(first) || first.enabled !== true) return null;
+  // Splunk and Datadog can share one port.
+  if (section === 'http' && str(first.addr) === str(entry.addr)) return null;
+  const more = isTable(sources.more) ? { ...sources.more } : {};
+  const plain = name.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 56) || section;
+  let free = plain;
+  for (let n = 2; isTable(more[free]) && section in (more[free] as TomlTable); n += 1) {
+    free = `${plain}-${n}`;
+  }
+  const closed = (ADDRESSES[section] ?? []).filter((key) => !(key in entry));
+  const own: TomlTable = { ...entry, ...Object.fromEntries(closed.map((key) => [key, ''])) };
+  const place = str(own.checkpoint_path);
+  if (place) own.checkpoint_path = place.replace(/(\.[^./\\]+)?$/, `-${free}$1`);
+  const others = more[free];
+  more[free] = { ...(isTable(others) ? others : {}), [section]: own };
+  settings.sources = { ...sources, more };
+  return { mode: 'replace', config_toml: writeToml(now.config_toml, settings) };
+}
+
+/** The table with the source, and what puts a changed one back */
+function tableOf(sources: TomlTable, more?: string): [TomlTable, (table: TomlTable) => void] {
+  if (more === undefined) return [sources, (table) => Object.assign(sources, table)];
+  const all = isTable(sources.more) ? sources.more : {};
+  const table = isTable(all[more]) ? { ...all[more] } : {};
+  return [
+    table,
+    (next) => {
+      sources.more = { ...all, [more]: next };
+    },
+  ];
+}
+
 /** Switches an active source on or off in `now`, keeping its other settings. */
 export function sourceSwitched(
   now: Settings,
-  target: Pick<ActiveSource, 'section' | 'collectorName'>,
+  target: Target,
   on: boolean,
 ): Change {
   const settings = readToml(now.config_toml);
@@ -290,8 +351,9 @@ export function sourceSwitched(
     );
     sources.collectors = list;
   } else {
-    const current = isTable(sources[target.section]) ? sources[target.section] : {};
-    sources[target.section] = { ...(current as TomlTable), enabled: on };
+    const [table, put] = tableOf(sources, target.more);
+    const current = isTable(table[target.section]) ? table[target.section] : {};
+    put({ ...table, [target.section]: { ...(current as TomlTable), enabled: on } });
   }
   settings.sources = sources;
   return { mode: 'replace', config_toml: writeToml(now.config_toml, settings) };
@@ -300,7 +362,7 @@ export function sourceSwitched(
 /** Saves an edited source or collector table into `now`, preserving unknown keys and comments. */
 export function withSource(
   now: Settings,
-  target: Pick<ActiveSource, 'section' | 'collectorName'>,
+  target: Target,
   before: TomlTable,
   after: TomlTable,
 ): Change {
@@ -316,8 +378,9 @@ export function withSource(
         : [...list, after];
     sources.collectors = nextList;
   } else {
-    const existing = isTable(sources[target.section]) ? (sources[target.section] as TomlTable) : {};
-    sources[target.section] = edited(existing, before, after);
+    const [table, put] = tableOf(sources, target.more);
+    const existing = isTable(table[target.section]) ? (table[target.section] as TomlTable) : {};
+    put({ ...table, [target.section]: edited(existing, before, after) });
   }
   settings.sources = sources;
   return { mode: 'replace', config_toml: writeToml(now.config_toml, settings) };

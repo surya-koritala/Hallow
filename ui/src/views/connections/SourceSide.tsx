@@ -33,7 +33,7 @@ import {
   type SourceTab,
 } from '../../connectionForm';
 import { can, needs } from '../../session';
-import { sourceSwitched, withSource, type ActiveSource } from '../../sources';
+import { sourceSwitched, withOneMore, withSource, type ActiveSource } from '../../sources';
 import type { TomlTable } from '../../toml';
 
 interface Props {
@@ -172,7 +172,8 @@ export default function SourceSide(props: Props) {
             : [beforeTable, afterTable];
         return withSource(now, src, was, next);
       }
-      return { config_toml: text, mode: 'add' };
+      const name = form().connName.trim();
+      return withOneMore(now, section, name, afterTable) ?? { config_toml: text, mode: 'add' };
     };
     const label = src?.name ?? props.info.name;
     askChange({

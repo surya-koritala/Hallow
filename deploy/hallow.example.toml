@@ -246,6 +246,13 @@ tcp_addr = "0.0.0.0:6514"
 max_line_bytes = 1048576
 default_service = "syslog"
 
+# One more source of the same kind gets a name of its own, here "dmz". It needs its own port.
+[sources.more.dmz.syslog]
+enabled = false
+udp_addr = "0.0.0.0:5141"
+tcp_addr = "0.0.0.0:6515"
+default_service = "dmz"
+
 [sources.http]
 enabled = false
 addr = "0.0.0.0:8088"

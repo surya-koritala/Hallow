@@ -2,6 +2,11 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Several sources of one kind,** for example two syslog ports or two Kafka clusters. Each one more gets a name, such as `[sources.more.dmz.syslog]`, and starts, changes and stops by itself. Two that would share a port or a position file are refused with a clear message. Update the machines before the leader gives them such settings, because older ones refuse them.
+
 ## [0.31.2] - 2027-01-02
 
 ### Security

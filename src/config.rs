@@ -1167,20 +1167,22 @@ impl HallowConfig {
         self.validate_logs(&mut errors);
         self.validate_cluster(&mut errors);
         self.validate_transforms(&mut errors);
-        self.validate_sources(&mut errors);
+        validate_sources(&self.sources, &mut errors);
+        for (name, more) in &self.sources.more {
+            let mut found = Vec::new();
+            validate_sources(more, &mut found);
+            let place = format!("sources.more.{name}.");
+            errors.extend(found.into_iter().map(|error| {
+                if error.contains("sources.") {
+                    error.replace("sources.", &place)
+                } else {
+                    format!("{place} {error}")
+                }
+            }));
+        }
+        errors.extend(self.sources.clashes());
         self.validate_destinations(&mut errors);
         self.validate_control_plane(&mut errors);
-        if self.sources.files.tail_workers > 16 {
-            errors.push(format!(
-                "sources.files.tail_workers ({}) must be within 0..=16",
-                self.sources.files.tail_workers
-            ));
-        }
-        if let Err(err) =
-            crate::kafka_auth::SaslMechanism::parse(&self.sources.kafka.sasl_mechanism)
-        {
-            errors.push(format!("sources.kafka.sasl_mechanism: {err}"));
-        }
         if let Err(err) = self.io_uring.validate() {
             errors.push(err);
         }
@@ -1839,158 +1841,6 @@ impl HallowConfig {
         }
     }
 
-    fn validate_kafka_source(&self, errors: &mut Vec<String>) {
-        let k = &self.sources.kafka;
-        if k.enabled && (k.brokers.is_empty() || k.topics.is_empty()) {
-            errors.push(
-                "sources.kafka requires non-empty brokers and topics when enabled".to_owned(),
-            );
-        }
-        if k.enabled
-            && k.value_format.trim().eq_ignore_ascii_case("avro")
-            && !is_valid_http_endpoint(&k.schema_registry_url)
-        {
-            errors.push(
-                "sources.kafka.schema_registry_url must be a valid http:// or https:// URL when value_format = \"avro\""
-                    .to_owned(),
-            );
-        }
-        let kafka_oauth_url = k.oauth_token_url.trim();
-        if !kafka_oauth_url.is_empty() && !is_valid_http_endpoint(kafka_oauth_url) {
-            errors.push(format!(
-                "sources.kafka.oauth_token_url ('{kafka_oauth_url}') must be a valid http:// or https:// URL"
-            ));
-        }
-        if let Ok(mech) = crate::kafka_auth::SaslMechanism::parse(&k.sasl_mechanism) {
-            if k.enabled && mech == crate::kafka_auth::SaslMechanism::OAuthBearer {
-                let has_static = !k.oauth_token_env.trim().is_empty()
-                    || !k.sasl_password_env.trim().is_empty()
-                    || !k.sasl_password.trim().is_empty();
-                let has_oauth_url = !kafka_oauth_url.is_empty();
-                if has_oauth_url
-                    && (k.oauth_client_id.trim().is_empty()
-                        || k.oauth_client_secret_env.trim().is_empty())
-                {
-                    errors.push(
-                        "sources.kafka OAUTHBEARER with oauth_token_url requires non-empty oauth_client_id and oauth_client_secret_env"
-                            .to_owned(),
-                    );
-                }
-                if !has_static && !has_oauth_url {
-                    errors.push(
-                        "sources.kafka OAUTHBEARER requires a static token (oauth_token_env / sasl_password_env / sasl_password) or oauth_token_url"
-                            .to_owned(),
-                    );
-                }
-            }
-            if mech == crate::kafka_auth::SaslMechanism::AwsMskIam {
-                if k.aws_region
-                    .trim()
-                    .bytes()
-                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-                {
-                    errors.push(format!(
-                        "sources.kafka.aws_region ('{}') must not contain whitespace",
-                        k.aws_region
-                    ));
-                }
-                if k.aws_role_arn
-                    .trim()
-                    .bytes()
-                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-                {
-                    errors.push(format!(
-                        "sources.kafka.aws_role_arn ('{}') must not contain whitespace",
-                        k.aws_role_arn
-                    ));
-                }
-            }
-        }
-    }
-
-    fn validate_sources(&self, errors: &mut Vec<String>) {
-        let s = &self.sources;
-        self.validate_kafka_source(errors);
-        if s.nats.enabled && (s.nats.addr.trim().is_empty() || s.nats.subjects.is_empty()) {
-            errors
-                .push("sources.nats requires non-empty addr and subjects when enabled".to_owned());
-        }
-        if s.metrics_line.enabled
-            && s.metrics_line.http_addr.trim().is_empty()
-            && s.metrics_line.graphite_tcp_addr.trim().is_empty()
-        {
-            errors.push(
-                "sources.metrics_line requires http_addr or graphite_tcp_addr when enabled"
-                    .to_owned(),
-            );
-        }
-        if s.gelf.enabled
-            && s.gelf.udp_addr.trim().is_empty()
-            && s.gelf.tcp_addr.trim().is_empty()
-            && s.gelf.http_addr.trim().is_empty()
-        {
-            errors.push(
-                "sources.gelf requires udp_addr, tcp_addr, or http_addr when enabled".to_owned(),
-            );
-        }
-        if s.snmp.enabled && s.snmp.udp_addr.trim().is_empty() {
-            errors.push("sources.snmp.udp_addr must be non-empty when enabled".to_owned());
-        }
-        if s.s3_sqs.enabled && s.s3_sqs.sqs_queue_url.trim().is_empty() {
-            errors.push("sources.s3_sqs.sqs_queue_url must be non-empty when enabled".to_owned());
-        }
-        if s.kinesis.enabled && s.kinesis.stream_name.trim().is_empty() {
-            errors.push("sources.kinesis.stream_name must be non-empty when enabled".to_owned());
-        }
-        if s.pubsub.enabled && s.pubsub.subscription.trim().is_empty() {
-            errors.push("sources.pubsub.subscription must be non-empty when enabled".to_owned());
-        }
-        if s.event_hubs.enabled
-            && s.event_hubs.connection_string.trim().is_empty()
-            && s.event_hubs.connection_string_env.trim().is_empty()
-            && (s.event_hubs.namespace.trim().is_empty()
-                || s.event_hubs.event_hub.trim().is_empty())
-        {
-            errors.push(
-                "sources.event_hubs requires connection_string/connection_string_env or non-empty namespace and event_hub when enabled"
-                    .to_owned(),
-            );
-        }
-        if s.files.enabled && s.files.paths.is_empty() {
-            errors.push("sources.files.paths must be non-empty when enabled".to_owned());
-        }
-        let paths = s.files.paths.iter().filter(|_| s.files.enabled);
-        errors.extend(paths.filter_map(|path| crate::sources::tail::pattern_error(path)));
-        if let Err(err) = s.windows_events.validate() {
-            errors.push(err);
-        }
-        if let Err(err) = s.prometheus_scrape.validate() {
-            errors.push(err);
-        }
-        if let Err(err) = s.host_metrics.validate() {
-            errors.push(err);
-        }
-        if let Err(err) = s.journald.validate() {
-            errors.push(err);
-        }
-        if let Err(err) = s.k8s_events.validate() {
-            errors.push(err);
-        }
-        if let Err(err) = s.cloudwatch_logs.validate() {
-            errors.push(err);
-        }
-        if let Err(err) = s.unix_socket.validate() {
-            errors.push(err);
-        }
-        for c in &s.collectors {
-            if c.enabled && (c.name.trim().is_empty() || c.url.trim().is_empty()) {
-                errors.push(
-                    "enabled sources.collectors entries require non-empty name and url".to_owned(),
-                );
-            }
-        }
-    }
-
     #[allow(clippy::too_many_lines)]
     fn validate_destinations(&self, errors: &mut Vec<String>) {
         let d = &self.destinations;
@@ -2369,6 +2219,160 @@ fn addrs_collide(a: SocketAddr, b: SocketAddr) -> bool {
         return false;
     }
     a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified()
+}
+
+fn validate_kafka_source(k: &crate::sources::KafkaSourceConfig, errors: &mut Vec<String>) {
+    if k.enabled && (k.brokers.is_empty() || k.topics.is_empty()) {
+        errors.push("sources.kafka requires non-empty brokers and topics when enabled".to_owned());
+    }
+    if k.enabled
+        && k.value_format.trim().eq_ignore_ascii_case("avro")
+        && !is_valid_http_endpoint(&k.schema_registry_url)
+    {
+        errors.push(
+            "sources.kafka.schema_registry_url must be a valid http:// or https:// URL when value_format = \"avro\""
+                .to_owned(),
+        );
+    }
+    let kafka_oauth_url = k.oauth_token_url.trim();
+    if !kafka_oauth_url.is_empty() && !is_valid_http_endpoint(kafka_oauth_url) {
+        errors.push(format!(
+            "sources.kafka.oauth_token_url ('{kafka_oauth_url}') must be a valid http:// or https:// URL"
+        ));
+    }
+    if let Ok(mech) = crate::kafka_auth::SaslMechanism::parse(&k.sasl_mechanism) {
+        if k.enabled && mech == crate::kafka_auth::SaslMechanism::OAuthBearer {
+            let has_static = !k.oauth_token_env.trim().is_empty()
+                || !k.sasl_password_env.trim().is_empty()
+                || !k.sasl_password.trim().is_empty();
+            let has_oauth_url = !kafka_oauth_url.is_empty();
+            if has_oauth_url
+                && (k.oauth_client_id.trim().is_empty()
+                    || k.oauth_client_secret_env.trim().is_empty())
+            {
+                errors.push(
+                    "sources.kafka OAUTHBEARER with oauth_token_url requires non-empty oauth_client_id and oauth_client_secret_env"
+                        .to_owned(),
+                );
+            }
+            if !has_static && !has_oauth_url {
+                errors.push(
+                    "sources.kafka OAUTHBEARER requires a static token (oauth_token_env / sasl_password_env / sasl_password) or oauth_token_url"
+                        .to_owned(),
+                );
+            }
+        }
+        if mech == crate::kafka_auth::SaslMechanism::AwsMskIam {
+            if k.aws_region
+                .trim()
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                errors.push(format!(
+                    "sources.kafka.aws_region ('{}') must not contain whitespace",
+                    k.aws_region
+                ));
+            }
+            if k.aws_role_arn
+                .trim()
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                errors.push(format!(
+                    "sources.kafka.aws_role_arn ('{}') must not contain whitespace",
+                    k.aws_role_arn
+                ));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_sources(s: &crate::sources::SourcesConfig, errors: &mut Vec<String>) {
+    if s.files.tail_workers > 16 {
+        errors.push(format!(
+            "sources.files.tail_workers ({}) must be within 0..=16",
+            s.files.tail_workers
+        ));
+    }
+    if let Err(err) = crate::kafka_auth::SaslMechanism::parse(&s.kafka.sasl_mechanism) {
+        errors.push(format!("sources.kafka.sasl_mechanism: {err}"));
+    }
+    validate_kafka_source(&s.kafka, errors);
+    if s.nats.enabled && (s.nats.addr.trim().is_empty() || s.nats.subjects.is_empty()) {
+        errors.push("sources.nats requires non-empty addr and subjects when enabled".to_owned());
+    }
+    if s.metrics_line.enabled
+        && s.metrics_line.http_addr.trim().is_empty()
+        && s.metrics_line.graphite_tcp_addr.trim().is_empty()
+    {
+        errors.push(
+            "sources.metrics_line requires http_addr or graphite_tcp_addr when enabled".to_owned(),
+        );
+    }
+    if s.gelf.enabled
+        && s.gelf.udp_addr.trim().is_empty()
+        && s.gelf.tcp_addr.trim().is_empty()
+        && s.gelf.http_addr.trim().is_empty()
+    {
+        errors
+            .push("sources.gelf requires udp_addr, tcp_addr, or http_addr when enabled".to_owned());
+    }
+    if s.snmp.enabled && s.snmp.udp_addr.trim().is_empty() {
+        errors.push("sources.snmp.udp_addr must be non-empty when enabled".to_owned());
+    }
+    if s.s3_sqs.enabled && s.s3_sqs.sqs_queue_url.trim().is_empty() {
+        errors.push("sources.s3_sqs.sqs_queue_url must be non-empty when enabled".to_owned());
+    }
+    if s.kinesis.enabled && s.kinesis.stream_name.trim().is_empty() {
+        errors.push("sources.kinesis.stream_name must be non-empty when enabled".to_owned());
+    }
+    if s.pubsub.enabled && s.pubsub.subscription.trim().is_empty() {
+        errors.push("sources.pubsub.subscription must be non-empty when enabled".to_owned());
+    }
+    if s.event_hubs.enabled
+        && s.event_hubs.connection_string.trim().is_empty()
+        && s.event_hubs.connection_string_env.trim().is_empty()
+        && (s.event_hubs.namespace.trim().is_empty() || s.event_hubs.event_hub.trim().is_empty())
+    {
+        errors.push(
+            "sources.event_hubs requires connection_string/connection_string_env or non-empty namespace and event_hub when enabled"
+                .to_owned(),
+        );
+    }
+    if s.files.enabled && s.files.paths.is_empty() {
+        errors.push("sources.files.paths must be non-empty when enabled".to_owned());
+    }
+    let paths = s.files.paths.iter().filter(|_| s.files.enabled);
+    errors.extend(paths.filter_map(|path| crate::sources::tail::pattern_error(path)));
+    if let Err(err) = s.windows_events.validate() {
+        errors.push(err);
+    }
+    if let Err(err) = s.prometheus_scrape.validate() {
+        errors.push(err);
+    }
+    if let Err(err) = s.host_metrics.validate() {
+        errors.push(err);
+    }
+    if let Err(err) = s.journald.validate() {
+        errors.push(err);
+    }
+    if let Err(err) = s.k8s_events.validate() {
+        errors.push(err);
+    }
+    if let Err(err) = s.cloudwatch_logs.validate() {
+        errors.push(err);
+    }
+    if let Err(err) = s.unix_socket.validate() {
+        errors.push(err);
+    }
+    for c in &s.collectors {
+        if c.enabled && (c.name.trim().is_empty() || c.url.trim().is_empty()) {
+            errors.push(
+                "enabled sources.collectors entries require non-empty name and url".to_owned(),
+            );
+        }
+    }
 }
 
 fn is_valid_http_endpoint(raw: &str) -> bool {

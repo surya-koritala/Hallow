@@ -32,6 +32,7 @@ use bytes::Bytes;
 use flate2::read::MultiGzDecoder;
 use serde::Deserialize;
 use socket2::{Domain, Protocol, SockAddr, Socket, TcpKeepalive, Type};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -131,6 +132,200 @@ pub struct SourcesConfig {
     pub cloudwatch_logs: CloudWatchLogsSourceConfig,
     pub unix_socket: UnixSocketSourceConfig,
     pub collectors: Vec<RestCollectorConfig>,
+    /// More sources of a kind that is there already, each set under a name of its own, such as
+    /// `[sources.more.dmz.syslog]`.
+    pub more: BTreeMap<String, SourcesConfig>,
+}
+
+impl SourcesConfig {
+    /// The addresses where sources that are on wait for data: the setting, whether it is UDP, and
+    /// the address.
+    fn listeners(&self) -> Vec<(&'static str, bool, &str)> {
+        let all = [
+            (
+                self.syslog.enabled,
+                "syslog.udp_addr",
+                true,
+                &self.syslog.udp_addr,
+            ),
+            (
+                self.syslog.enabled,
+                "syslog.tcp_addr",
+                false,
+                &self.syslog.tcp_addr,
+            ),
+            (self.http.enabled, "http.addr", false, &self.http.addr),
+            (
+                self.statsd.enabled,
+                "statsd.udp_addr",
+                true,
+                &self.statsd.udp_addr,
+            ),
+            (
+                self.statsd.enabled,
+                "statsd.tcp_addr",
+                false,
+                &self.statsd.tcp_addr,
+            ),
+            (self.fluent.enabled, "fluent.addr", false, &self.fluent.addr),
+            (
+                self.splunk_s2s.enabled,
+                "splunk_s2s.addr",
+                false,
+                &self.splunk_s2s.addr,
+            ),
+            (
+                self.netflow.enabled,
+                "netflow.udp_addr",
+                true,
+                &self.netflow.udp_addr,
+            ),
+            (self.beats.enabled, "beats.addr", false, &self.beats.addr),
+            (
+                self.metrics_line.enabled,
+                "metrics_line.http_addr",
+                false,
+                &self.metrics_line.http_addr,
+            ),
+            (
+                self.metrics_line.enabled,
+                "metrics_line.graphite_tcp_addr",
+                false,
+                &self.metrics_line.graphite_tcp_addr,
+            ),
+            (
+                self.gelf.enabled,
+                "gelf.udp_addr",
+                true,
+                &self.gelf.udp_addr,
+            ),
+            (
+                self.gelf.enabled,
+                "gelf.tcp_addr",
+                false,
+                &self.gelf.tcp_addr,
+            ),
+            (
+                self.gelf.enabled,
+                "gelf.http_addr",
+                false,
+                &self.gelf.http_addr,
+            ),
+            (
+                self.snmp.enabled,
+                "snmp.udp_addr",
+                true,
+                &self.snmp.udp_addr,
+            ),
+        ];
+        all.into_iter()
+            .filter(|(is_on, ..)| *is_on)
+            .map(|(_, field, is_udp, addr)| (field, is_udp, addr.trim()))
+            .filter(|(.., addr)| !addr.is_empty())
+            .collect()
+    }
+
+    /// The files of sources that are on which only one of them can have: where they remember how far
+    /// they are, and sockets.
+    fn own_files(&self) -> Vec<(&'static str, &str)> {
+        let all = [
+            (
+                self.files.enabled,
+                "files.checkpoint_path",
+                &self.files.checkpoint_path,
+            ),
+            (
+                self.kinesis.enabled,
+                "kinesis.checkpoint_path",
+                &self.kinesis.checkpoint_path,
+            ),
+            (
+                self.windows_events.enabled,
+                "windows_events.checkpoint_path",
+                &self.windows_events.checkpoint_path,
+            ),
+            (
+                self.journald.enabled,
+                "journald.checkpoint_path",
+                &self.journald.checkpoint_path,
+            ),
+            (
+                self.k8s_events.enabled,
+                "k8s_events.checkpoint_path",
+                &self.k8s_events.checkpoint_path,
+            ),
+            (
+                self.cloudwatch_logs.enabled,
+                "cloudwatch_logs.checkpoint_path",
+                &self.cloudwatch_logs.checkpoint_path,
+            ),
+            (
+                self.unix_socket.enabled,
+                "unix_socket.path",
+                &self.unix_socket.path,
+            ),
+        ];
+        all.into_iter()
+            .filter(|(is_on, ..)| *is_on)
+            .map(|(_, field, path)| (field, path.trim()))
+            .filter(|(_, path)| !path.is_empty())
+            .collect()
+    }
+
+    /// What is wrong with the names under `more`, and what two of the sources cannot share.
+    pub(crate) fn clashes(&self) -> Vec<String> {
+        if self.more.is_empty() {
+            return Vec::new();
+        }
+        let mut errors = Vec::new();
+        for (name, more) in &self.more {
+            let fits = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+            if name.is_empty() || name.len() > 64 || !name.chars().all(fits) {
+                errors.push(format!(
+                    "sources.more: the name '{name}' can only have letters, numbers, - and _"
+                ));
+            }
+            if !more.more.is_empty() {
+                errors.push(format!(
+                    "sources.more.{name} cannot have a 'more' of its own"
+                ));
+            }
+        }
+        let own = (String::from("sources"), self);
+        let named = self.more.iter();
+        let named = named.map(|(name, more)| (format!("sources.more.{name}"), more));
+        let all: Vec<_> = std::iter::once(own).chain(named).collect();
+        let mut ports: Vec<(String, bool, &str)> = Vec::new();
+        let mut files: Vec<(String, &str)> = Vec::new();
+        for (place, sources) in &all {
+            for (field, is_udp, addr) in sources.listeners() {
+                let field = format!("{place}.{field}");
+                let same =
+                    |other: &&(String, bool, &str)| other.1 == is_udp && overlap(other.2, addr);
+                if let Some((other, ..)) = ports.iter().find(same) {
+                    errors.push(format!("{field} and {other} cannot both use {addr}"));
+                }
+                ports.push((field, is_udp, addr));
+            }
+            for (field, path) in sources.own_files() {
+                let field = format!("{place}.{field}");
+                if let Some((other, _)) = files.iter().find(|(_, known)| *known == path) {
+                    errors.push(format!("{field} and {other} cannot both use {path}"));
+                }
+                files.push((field, path));
+            }
+        }
+        errors
+    }
+}
+
+/// Whether two listeners would get the same connections. (port 0 is any free one)
+fn overlap(a: &str, b: &str) -> bool {
+    let (Some((a, a_port)), Some((b, b_port))) = (a.rsplit_once(':'), b.rsplit_once(':')) else {
+        return false;
+    };
+    let is_any = |host: &str| matches!(host, "" | "0.0.0.0" | "[::]" | "*");
+    a_port == b_port && a_port != "0" && (a == b || is_any(a) || is_any(b))
 }
 
 /// Bound network addresses for every enabled push/network source listener.
@@ -151,6 +346,8 @@ pub struct SourceAddresses {
     pub gelf_tcp: Option<SocketAddr>,
     pub gelf_http: Option<SocketAddr>,
     pub snmp_udp: Option<SocketAddr>,
+    /// The same for each name under `[sources.more]`.
+    pub more: BTreeMap<String, SourceAddresses>,
 }
 
 struct SourceSlot<C, H> {
@@ -243,6 +440,7 @@ struct SupervisorInner {
     cloudwatch_logs: SourceSlot<CloudWatchLogsSourceConfig, CloudWatchLogsSourceHandle>,
     unix_socket: SourceSlot<UnixSocketSourceConfig, UnixSocketSourceHandle>,
     collectors: SourceSlot<Vec<RestCollectorConfig>, CollectorsHandle>,
+    more: BTreeMap<String, SourceSupervisor>,
 }
 
 impl SupervisorInner {
@@ -267,6 +465,11 @@ impl SupervisorInner {
             gelf_tcp: self.gelf.handle.as_ref().and_then(|h| h.tcp_addr),
             gelf_http: self.gelf.handle.as_ref().and_then(|h| h.http_addr),
             snmp_udp: self.snmp.handle.as_ref().and_then(|h| h.udp_addr),
+            more: self
+                .more
+                .iter()
+                .map(|(name, more)| (name.clone(), more.addrs()))
+                .collect(),
         };
         self.addrs.clone()
     }
@@ -514,7 +717,21 @@ impl SourceSupervisor {
             collectors: SourceSlot::spawn(&cfg.collectors, |c, rx| {
                 spawn_rest_collectors(c, s, m, &rx)
             })?,
+            more: BTreeMap::new(),
         };
+        for (name, more) in &cfg.more {
+            let more = Self::spawn_with_direct(
+                more,
+                std::sync::Arc::clone(s),
+                std::sync::Arc::clone(m),
+                io_uring,
+                u_metrics.clone(),
+                k8s_cb.clone(),
+                d_ctx.clone(),
+            )
+            .map_err(|e| std::io::Error::new(e.kind(), format!("sources.more.{name}: {e}")))?;
+            inner.more.insert(name.clone(), more);
+        }
         inner.recompute_addrs();
         Ok(Self {
             sink,
@@ -783,12 +1000,44 @@ impl SourceSupervisor {
             |c, rx| spawn_rest_collectors(c, s, m, &rx),
             CollectorsHandle::join,
         )?;
+        for (name, more) in &next.more {
+            let failed = |e: String| format!("sources.more.{name}: {e}");
+            if let Some(now) = g.more.get(name) {
+                now.swap(more).map_err(failed)?;
+                continue;
+            }
+            let more = Self::spawn_with_direct(
+                more,
+                std::sync::Arc::clone(s),
+                std::sync::Arc::clone(m),
+                u_cfg,
+                u_metrics.clone(),
+                k8s_cb.clone(),
+                d_ctx.clone(),
+            );
+            let more = more.map_err(|e| failed(e.to_string()))?;
+            g.more.insert(name.clone(), more);
+        }
+        let (kept, gone) = std::mem::take(&mut g.more)
+            .into_iter()
+            .partition(|(name, _)| next.more.contains_key(name));
+        g.more = kept;
+        for (_, old) in gone {
+            tokio::spawn(async move { old.shutdown().await });
+        }
         Ok(g.recompute_addrs())
     }
 
     /// Gracefully signal and await shutdown of every live source handle.
     #[allow(clippy::too_many_lines)]
     pub async fn shutdown(&self) {
+        let more = {
+            let mut g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut g.more)
+        };
         let handles = {
             let mut g = self
                 .inner
@@ -900,6 +1149,9 @@ impl SourceSupervisor {
         }
         if let Some(h) = handles.25 {
             h.join().await;
+        }
+        for more in more.values() {
+            Box::pin(more.shutdown()).await;
         }
     }
 }
@@ -2409,5 +2661,116 @@ mod tests {
         let cleared = sup.reload(&SourcesConfig::default()).unwrap();
         assert_eq!(cleared, SourceAddresses::default());
         sup.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sources_of_one_kind_work_next_to_each_other() {
+        #[derive(Default)]
+        struct Kept(std::sync::Mutex<Vec<u8>>);
+        impl SourceSink for Kept {
+            fn send_logs(&self, logs: Bytes) -> bool {
+                self.0.lock().unwrap().extend_from_slice(&logs);
+                true
+            }
+            fn send_metrics(&self, _: Bytes) -> bool {
+                true
+            }
+        }
+        let syslog = |service: &str| SourcesConfig {
+            syslog: SyslogSourceConfig {
+                enabled: true,
+                udp_addr: String::new(),
+                tcp_addr: "127.0.0.1:0".to_owned(),
+                default_service: service.to_owned(),
+                ..SyslogSourceConfig::default()
+            },
+            ..SourcesConfig::default()
+        };
+        let mut cfg = syslog("office");
+        for name in ["dmz", "lab"] {
+            cfg.more.insert(name.to_owned(), syslog(name));
+        }
+        let kept = std::sync::Arc::new(Kept::default());
+        let sink: std::sync::Arc<dyn SourceSink> = kept.clone();
+        let sup = SourceSupervisor::spawn(&cfg, sink, std::sync::Arc::default()).unwrap();
+        let send = async |to: SocketAddr, text: &str| {
+            use tokio::io::AsyncWriteExt;
+            let mut stream = tokio::net::TcpStream::connect(to).await.unwrap();
+            let line = format!("<14>1 - - - - - - {text}\n");
+            stream.write_all(line.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let arrived = async |text: &str| {
+            for _ in 0..300 {
+                if memchr::memmem::find(&kept.0.lock().unwrap(), text.as_bytes()).is_some() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let first = sup.addrs();
+        let port = |all: &SourceAddresses, name: &str| all.more[name].syslog_tcp.unwrap();
+        send(first.syslog_tcp.unwrap(), "from the office").await;
+        send(port(&first, "dmz"), "from the dmz").await;
+        send(port(&first, "lab"), "from the lab").await;
+        for text in ["from the office", "from the dmz", "from the lab"] {
+            assert!(arrived(text).await, "{text}");
+        }
+
+        // One goes and one comes, and the others keep their port.
+        cfg.more.remove("lab");
+        cfg.more.insert("new".to_owned(), syslog("new"));
+        let next = sup.reload(&cfg).unwrap();
+        assert_eq!(next.more.keys().collect::<Vec<_>>(), ["dmz", "new"]);
+        assert_eq!(next.syslog_tcp, first.syslog_tcp);
+        assert_eq!(port(&next, "dmz"), port(&first, "dmz"));
+        send(port(&next, "dmz"), "again from the dmz").await;
+        send(port(&next, "new"), "from the new one").await;
+        assert!(arrived("again from the dmz").await && arrived("from the new one").await);
+        sup.shutdown().await;
+        assert!(
+            tokio::net::TcpStream::connect(port(&next, "dmz"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sources_that_cannot_share_something_are_named() {
+        let errors = |more: &str| {
+            let text = format!(
+                "[sources.syslog]\nenabled = true\n[sources.files]\nenabled = true\n\
+                 paths = ['/a']\ncheckpoint_path = '/p'\n{more}"
+            );
+            let read = crate::config::HallowConfig::from_toml_str(&text);
+            read.and_then(|cfg| cfg.validate())
+                .map_or_else(|e| e.to_string(), |()| String::new())
+        };
+        let other = "[sources.more.dmz.syslog]\nenabled = true\n";
+        let both = errors(other);
+        assert!(both.contains(
+            "sources.more.dmz.syslog.udp_addr and sources.syslog.udp_addr cannot both use 0.0.0.0:5140"
+        ));
+        assert!(
+            errors(&format!(
+                "{other}udp_addr = '10.0.0.1:5140'\ntcp_addr = ''\n"
+            ))
+            .contains("5140")
+        );
+        assert_eq!(
+            errors(&format!("{other}udp_addr = ':5141'\ntcp_addr = ''\n")),
+            ""
+        );
+        // (one that is off needs no port)
+        assert_eq!(errors("[sources.more.dmz.syslog]\nenabled = false\n"), "");
+        let files = "[sources.more.b.files]\nenabled = true\npaths = ['/b']\n";
+        assert!(errors(&format!("{files}checkpoint_path = '/p'\n")).contains("cannot both use /p"));
+        assert!(errors("[sources.more.'a b'.syslog]\n").contains("'a b'"));
+        assert!(errors("[sources.more.a.more.b.syslog]\n").contains("of its own"));
+        assert!(
+            errors("[sources.more.c.kafka]\nenabled = true\n")
+                .contains("sources.more.c.kafka requires non-empty brokers")
+        );
     }
 }
