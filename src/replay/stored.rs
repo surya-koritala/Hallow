@@ -130,11 +130,20 @@ pub(crate) struct RuledLogs {
 /// again gets what is new since then and nothing twice.
 #[derive(Debug, Default)]
 pub struct StoredSender {
-    /// How many logs of a file are done for each subject, [`ALL`] when it was sent to its end.
-    sent: tokio::sync::Mutex<BTreeMap<String, BTreeMap<ObjPath, usize>>>,
+    /// What was sent of the files for each subject.
+    sent: tokio::sync::Mutex<BTreeMap<String, BTreeMap<ObjPath, Sent>>>,
 }
 
-const ALL: usize = usize::MAX;
+/// What was sent of a file.
+#[derive(Debug, Clone, Copy)]
+enum Sent {
+    All,
+    /// So many of the logs since this time.
+    First {
+        logs: usize,
+        from_ns: u64,
+    },
+}
 
 impl StoredSender {
     const MAX_SUBJECTS: usize = 256;
@@ -159,13 +168,16 @@ impl StoredSender {
         let now_ns = crate::sources::unix_now_ns();
         let last_ns = u64::try_from(ask.last.as_nanos()).unwrap_or(u64::MAX);
         let from_ns = now_ns.saturating_sub(last_ns);
-        let filter = CompiledFilter::from_req(&ReplayRequest {
-            from_ns: Some(from_ns),
-            service: ask.service.clone(),
-            min_severity: ask.min_severity,
-            body_regex: ask.text.clone(),
-            ..ReplayRequest::default()
-        })?;
+        let since = |from_ns: u64| {
+            CompiledFilter::from_req(&ReplayRequest {
+                from_ns: Some(from_ns),
+                service: ask.service.clone(),
+                min_severity: ask.min_severity,
+                body_regex: ask.text.clone(),
+                ..ReplayRequest::default()
+            })
+        };
+        let filter = since(from_ns)?;
         let (store, prefix) = build_object_store(tap).map_err(|e| e.to_string())?;
 
         let mut subjects = self.sent.lock().await;
@@ -193,10 +205,14 @@ impl StoredSender {
             report: StoredReport::default(),
         };
         for file in files {
-            let done = sent.get(&file).copied().unwrap_or_default();
-            if done == ALL && !ask.all {
-                continue;
-            }
+            let before = sent.get(&file).copied();
+            // Where an earlier time had to stop, counted in the logs that it wanted.
+            let (done, from_ns) = match before {
+                _ if ask.all => (0, from_ns),
+                Some(Sent::All) => continue,
+                Some(Sent::First { logs, from_ns }) => (logs, from_ns),
+                None => (0, from_ns),
+            };
             if sending.report.sent >= ask.limit {
                 sending.report.limit_reached = true;
                 break;
@@ -206,8 +222,8 @@ impl StoredSender {
                 continue;
             };
             sending.arrived = Arrived::read(&raw);
-            let batches = extract_parquet_log_batches(raw, &filter, BATCH, &mut scan);
-            sending.done = if ask.all { 0 } else { done };
+            let batches = extract_parquet_log_batches(raw, &since(from_ns)?, BATCH, &mut scan);
+            sending.done = done;
             sending.at = 0;
             let mut is_all = true;
             'file: for (logs, _) in batches {
@@ -218,11 +234,15 @@ impl StoredSender {
                     }
                 }
             }
-            // (the next time goes on where this one had to stop)
-            sent.insert(file, if is_all { ALL } else { done.max(sending.done) });
-            if !is_all {
-                break;
+            if is_all {
+                sent.insert(file, Sent::All);
+                continue;
             }
+            // (the next time goes on where this one had to stop)
+            let logs = sending.done;
+            let now = Sent::First { logs, from_ns };
+            sent.insert(file, before.filter(|_| ask.all).unwrap_or(now));
+            break;
         }
         sending.report.unreadable = scan.failures;
         Ok(sending.report)

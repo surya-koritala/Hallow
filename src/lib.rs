@@ -558,7 +558,7 @@ fn sign_in_link_from_storage(
                 accounts.replace(&raw)?;
             }
             let key = accounts.add_sign_in_link(name, 24)?;
-            ha.save_state(enterprise::fleet::ACCOUNTS_FILE, accounts.to_json()?)
+            ha.save_state_from_outside(enterprise::fleet::ACCOUNTS_FILE, accounts.to_json()?)
                 .await?;
             Ok(key)
         })

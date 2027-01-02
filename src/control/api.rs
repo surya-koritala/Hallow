@@ -130,9 +130,10 @@ impl SavedQueryStore {
     /// Take the searches of another leader, in the form of [`Self::list_json`].
     ///
     /// # Errors
-    /// Returns a message if they cannot be saved.
+    /// Returns a message if `raw` is damaged or cannot be saved here.
     #[cfg(feature = "enterprise")]
     pub(crate) fn replace(&self, raw: &str) -> Result<(), String> {
+        serde_json::from_str::<serde::de::IgnoredAny>(raw).map_err(|e| e.to_string())?;
         let items = Self::parse(raw);
         let mut now = self
             .items

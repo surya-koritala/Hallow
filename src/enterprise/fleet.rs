@@ -432,6 +432,18 @@ const COLD_ALERTS_FILE: &str = "cold_alerts.json";
 /// The audit log in the shared storage.
 const AUDIT_FOLDER: &str = "audit";
 
+/// When a shared file could not be `taken`, keep a copy of it, because this leader saves its own.
+pub(super) async fn keep_damaged(
+    ha: &HaCoordinator,
+    name: &str,
+    taken: Result<(), String>,
+) -> Result<(), String> {
+    let Err(error) = taken else { return Ok(()) };
+    let fields = [("file", name), ("error", &error)];
+    log_event(LogLevel::Warn, "shared_file_not_read", &fields);
+    ha.set_aside(name).await
+}
+
 impl FleetManager {
     /// Initialize a [`FleetManager`], reloading any persisted worker groups & audit trail.
     ///
@@ -586,12 +598,14 @@ impl FleetManager {
     }
 
     async fn records_from_ha(&self, ha: &HaCoordinator) -> Result<(), String> {
-        self.audit.take_over(&ha.load_states(AUDIT_FOLDER).await?)?;
+        let records = ha.load_states(AUDIT_FOLDER).await?;
+        keep_damaged(ha, AUDIT_FOLDER, self.audit.take_over(&records)).await?;
         if let Some(searches) = ha.load_state(SAVED_QUERIES_FILE).await? {
-            self.saved_queries.replace(&searches)?;
+            let taken = self.saved_queries.replace(&searches);
+            keep_damaged(ha, SAVED_QUERIES_FILE, taken).await?;
         }
         if let Some(alerts) = ha.load_state(COLD_ALERTS_FILE).await? {
-            self.cold_alerts.replace(&alerts)?;
+            keep_damaged(ha, COLD_ALERTS_FILE, self.cold_alerts.replace(&alerts)).await?;
         }
         Ok(())
     }
@@ -725,9 +739,7 @@ impl FleetManager {
         let eval_ns = unix_now_ns();
         let now_ms = eval_ns / 1_000_000;
         let due_ids = self.cold_alerts.due_rule_ids(now_ms);
-        if !due_ids.is_empty() {
-            self.audit.note_change();
-        }
+        let changes = !due_ids.is_empty();
         for rule_id in due_ids {
             let Some(rule) = self.cold_alerts.get_rule(&rule_id) else {
                 continue;
@@ -737,6 +749,10 @@ impl FleetManager {
                 .cold_alerts
                 .evaluate_rule_with_report(&rule_id, report_res, &self.http_client, now_ms, false)
                 .await;
+        }
+        // (the other leaders get what the alerts found)
+        if changes {
+            self.audit.note_change();
         }
     }
 
@@ -917,19 +933,17 @@ impl FleetManager {
             return Ok(0);
         };
         match ha.load_state(ACCOUNTS_FILE).await? {
-            Some(accounts) => self.auth.accounts.replace(&accounts)?,
+            Some(accounts) => {
+                keep_damaged(ha, ACCOUNTS_FILE, self.auth.accounts.replace(&accounts)).await?;
+            }
             // This leader ran alone before: from now on its people are for all leaders.
             None if self.auth.accounts.has_people() && ha.is_active() => {
                 self.share_accounts().await?;
             }
             None => {}
         }
-        if let Err(error) = self.health_from_ha().await {
-            log_event(LogLevel::Warn, "alerts_not_shared", &[("error", &error)]);
-        }
-        if let Err(error) = self.records_from_ha(ha).await {
-            log_event(LogLevel::Warn, "records_not_shared", &[("error", &error)]);
-        }
+        self.health_from_ha().await?;
+        self.records_from_ha(ha).await?;
         // (what only this leader has)
         self.audit.note_change();
         let remote = ha.load_remote_groups().await?;
@@ -2286,16 +2300,14 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
             ha.step_election_with_hook(move || async move {
-                let _ = init_fleet.reload_from_ha().await;
+                init_fleet.reload_from_ha().await.map(|_| ())
             }),
         )
         .await;
         let promote_fleet = Arc::clone(&fleet);
         Some(Arc::clone(ha).spawn_loop(shutdown_rx.clone(), move || {
             let f = Arc::clone(&promote_fleet);
-            async move {
-                let _ = f.reload_from_ha().await;
-            }
+            async move { f.reload_from_ha().await.map(|_| ()) }
         }))
     } else {
         None

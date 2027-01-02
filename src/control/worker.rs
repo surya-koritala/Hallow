@@ -141,10 +141,6 @@ impl KeptSettings {
             );
         }
     }
-
-    pub(crate) fn forget() {
-        let _ = std::fs::remove_file(Self::path());
-    }
 }
 
 /// Per-destination telemetry summary reported by a worker in its heartbeat.

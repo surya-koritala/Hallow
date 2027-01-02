@@ -34,6 +34,7 @@ async fn call(
         .method(method)
         .uri(format!("http://{addr}{path}"))
         .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
         .body(Full::new(Bytes::from(match body {
             Value::String(text) => text,
             body => body.to_string(),
@@ -282,6 +283,36 @@ async fn the_logs_that_were_held_back_come_when_asked() {
             .map(|text| text.replace("amy@example.com", "[REDACTED:EMAIL]")),
     );
     expected.sort_unstable();
+    assert_eq!(texts(&got), expected);
+
+    // What is left of a file comes the next time, also when its first logs are too old by then.
+    // (an hour has files of its own, so they are only older when that is in the same hour)
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+    let age = if now.as_secs() % 3_600 > 100 { 90 } else { 0 };
+    let record = |number: u64| {
+        let age = if number < 3 { age * 1_000_000_000 } else { 0 };
+        json!({
+            "timeUnixNano": (now.as_nanos() - age).to_string(),
+            "body": { "stringValue": format!("late order {number}") },
+        })
+    };
+    let records: Vec<Value> = (0..6).map(record).collect();
+    let logs = json!({ "resourceLogs": [{
+        "resource": { "attributes": [
+            { "key": "service.name", "value": { "stringValue": "shop" } },
+        ] },
+        "scopeLogs": [{ "logRecords": records }],
+    }] });
+    let sent = call(machine.http_addr, Method::POST, "/v1/logs", "", logs).await;
+    assert!(sent.0 < 300, "{}", sent.1);
+    tool.take(1).await;
+    let mut got = Vec::new();
+    for (query, count) in [("last=1h&limit=2", 2), ("last=45s", 4), ("last=45s", 0)] {
+        let (_, done) = ask(&format!("?destination=tool&text=late&{query}")).await;
+        assert_eq!(done["sent"], count, "{query}: {done}");
+        got.extend(tool.take(count).await);
+    }
+    let expected: Vec<String> = (0..6).map(|n| format!("late order {n}")).collect();
     assert_eq!(texts(&got), expected);
 
     for (query, what) in [

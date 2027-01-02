@@ -844,11 +844,19 @@ impl EventTape {
                 None => members[place].1.value = Some(*value),
             }
         }
+        // (a name with a value of its own can have nothing in it, unless that was empty before)
+        let is_empty = |value: &FieldValue| matches!(value, FieldValue::Json(r) if r.len == 2);
+        let own_value = |member: &Member<'_>| {
+            member
+                .value
+                .filter(|v| member.inner.is_empty() || !is_empty(v))
+        };
         let mut number = [0u8; 32];
         let is_list = !is_top
-            && (0i64..)
-                .zip(&members)
-                .all(|(at, (name, _))| *name == fmt_i64_buf(at, &mut number));
+            && (0i64..).zip(&members).all(|(at, (name, member))| {
+                let has_both = own_value(member).is_some() && !member.inner.is_empty();
+                *name == fmt_i64_buf(at, &mut number) && !has_both
+            });
         out.push(if is_list { b'[' } else { b'{' });
         let mut is_first = true;
         let mut start = |name: &[&[u8]], out: &mut Vec<u8>| {
@@ -861,12 +869,7 @@ impl EventTape {
             }
         };
         for (name, member) in &members {
-            // (a name with a value of its own can have nothing in it, unless that was empty before)
-            let is_empty = |value: &FieldValue| matches!(value, FieldValue::Json(r) if r.len == 2);
-            let value = member
-                .value
-                .filter(|v| member.inner.is_empty() || !is_empty(v));
-            if let Some(value) = value {
+            if let Some(value) = own_value(member) {
                 start(&[name], out);
                 self.write_json_value(value, out);
                 for (inner, value) in &member.inner {
@@ -3187,6 +3190,17 @@ mod tests {
         assert_eq!(tape.get_field(ev, b"err"), Some(FieldValue::Null));
         let msg = std::str::from_utf8(tape.get_str(ev, b"msg").unwrap()).unwrap();
         assert!(msg.contains("line1\n\"quoted\"\tA"));
+
+        // A list whose first item has a name of its own in it keeps all names.
+        let mixed = tape.push_event(EventKind::Log, 0, 9, b"svc", b"");
+        let raw = br#"{"list": ["x", "z"], "list.0.b": "y", "plain": ["v"]}"#;
+        parse_json_into(&mut tape, mixed, raw).unwrap();
+        let mut out = Vec::new();
+        tape.serialize_nested_json_into(mixed, &mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            r#"{"list":{"0":"x","0.b":"y","1":"z"},"plain":["v"]}"#
+        );
 
         // Depth bomb must return DepthExceeded without panicking
         let mut deep = Vec::new();

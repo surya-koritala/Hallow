@@ -234,6 +234,8 @@ pub async fn handle(
 /// What the sign-in page needs to know before anyone signed in.
 fn options(req: &Request<Incoming>, fleet: &FleetManager) -> Answer {
     let session = fleet.auth.session_details(req.headers());
+    let own = fleet.auth.own_session(req.headers());
+    let own = own.as_ref().map(|(person, _, _)| person.subject.as_str());
     let accounts = &fleet.auth.accounts;
     let oidc = fleet.company.as_ref().map(|c| (c.name(), OIDC_LOGIN));
     let saml = fleet.saml.as_ref().map(|c| (c.name(), SAML_LOGIN));
@@ -251,8 +253,8 @@ fn options(req: &Request<Incoming>, fleet: &FleetManager) -> Answer {
         "signed_in": signed_in,
         "must_change": session.as_ref().is_some_and(|(_, must_change, _)| *must_change),
         "via_link": session.as_ref().is_some_and(|(_, _, via_link)| *via_link),
-        "has_passkey": signed_in.is_some_and(|name| accounts.user_has_passkey(name)),
-        "has_password": signed_in.is_some_and(|name| accounts.has_password(name)),
+        "has_passkey": own.is_some_and(|name| accounts.user_has_passkey(name)),
+        "has_password": own.is_some_and(|name| accounts.has_password(name)),
     }))
 }
 
@@ -512,11 +514,7 @@ async fn password(
         return Ok(auth_err_resp(&e));
     }
     let accounts = &fleet.auth.accounts;
-    let Some((mut person, _, via_link)) = fleet
-        .auth
-        .session_details(req.headers())
-        .filter(|(p, _, _)| accounts.is_local_user(&p.subject))
-    else {
+    let Some((mut person, _, via_link)) = fleet.auth.own_session(req.headers()) else {
         return Ok(error(
             StatusCode::UNAUTHORIZED,
             "sign in with your account first",
@@ -565,10 +563,9 @@ fn list_passkeys(
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let session = fleet.auth.session_details(req.headers());
+    let session = fleet.auth.own_session(req.headers());
     let target = if asked.is_empty() {
-        let Some((person, _, _)) = session.filter(|(p, _, _)| accounts.is_local_user(&p.subject))
-        else {
+        let Some((person, _, _)) = session else {
             return error(StatusCode::UNAUTHORIZED, "sign in first");
         };
         person.subject
@@ -605,11 +602,7 @@ async fn passkey_register_start(
         return auth_err_resp(&e);
     }
     let accounts = &fleet.auth.accounts;
-    let Some((person, _, _)) = fleet
-        .auth
-        .session_details(req.headers())
-        .filter(|(p, _, _)| accounts.is_local_user(&p.subject))
-    else {
+    let Some((person, _, _)) = fleet.auth.own_session(req.headers()) else {
         return error(StatusCode::UNAUTHORIZED, "sign in first");
     };
     let rp = match Rp::from_request(
@@ -646,11 +639,7 @@ async fn passkey_register_finish(
         return Ok(auth_err_resp(&e));
     }
     let accounts = &fleet.auth.accounts;
-    let Some((person, _, _)) = fleet
-        .auth
-        .session_details(req.headers())
-        .filter(|(p, _, _)| accounts.is_local_user(&p.subject))
-    else {
+    let Some((person, _, _)) = fleet.auth.own_session(req.headers()) else {
         return Ok(error(StatusCode::UNAUTHORIZED, "sign in first"));
     };
     let rp = match Rp::from_request(
@@ -773,10 +762,8 @@ async fn remove_passkey(
         .trim()
         .to_ascii_lowercase();
     let accounts = &fleet.auth.accounts;
-    let session = fleet.auth.session_details(req.headers());
-    let is_own = |(p, _, _): &(Principal, bool, bool)| {
-        accounts.is_local_user(&p.subject) && (asked.is_empty() || p.subject == asked)
-    };
+    let session = fleet.auth.own_session(req.headers());
+    let is_own = |(p, _, _): &(Principal, bool, bool)| asked.is_empty() || p.subject == asked;
     let (actor, target) = if let Some((person, must_change, _)) = session.filter(is_own) {
         if must_change {
             return error(StatusCode::FORBIDDEN, "choose your own password first");

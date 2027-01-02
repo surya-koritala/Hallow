@@ -1271,6 +1271,57 @@ fn first_link_key(leader: &RunningLeader) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_with_the_name_of_a_person_cannot_change_how_they_sign_in() {
+    let dir = temp_dir("same-name");
+    let mut cfg = config(&dir);
+    cfg.auth.public_url = "https://hallow.example.com".to_owned();
+    let leader = start_leader(cfg.clone()).await.unwrap();
+    let password = first_password(&leader);
+    cfg.auth.tokens = vec![TokenRule {
+        subject: "admin".to_owned(),
+        token: "only-to-look".to_owned(),
+        role: Role::Viewer,
+        ..TokenRule::default()
+    }];
+    leader.fleet.auth.reload(&cfg.auth);
+
+    let mut browser = Caller::new(leader.addr);
+    let login = json!({"token": "only-to-look"});
+    let answer = browser.post("/api/v1/auth/login", login).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    let options = browser.get("/api/v1/auth/options").await.body;
+    assert_eq!(
+        (&options["signed_in"], &options["has_password"]),
+        (&json!("admin"), &json!(false))
+    );
+    for path in ["passkeys/register/start", "passkeys/register/finish"] {
+        let answer = browser
+            .post(&format!("/api/v1/auth/{path}"), Value::Null)
+            .await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    for query in ["", "?name=admin"] {
+        let path = format!("/api/v1/auth/passkeys{query}");
+        let answer = browser.get(&path).await;
+        assert!(answer.status.is_client_error(), "{}", answer.body);
+        let answer = browser.ask(Method::DELETE, &path, Value::Null).await;
+        assert!(answer.status.is_client_error(), "{}", answer.body);
+    }
+    let change = json!({"current": password, "new": NEW_PASSWORD});
+    let answer = browser.post("/api/v1/auth/password", change.clone()).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+
+    // The person can.
+    let mut admin = Caller::new(leader.addr);
+    let signed_in = admin.sign_in("admin", &password).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    let answer = admin.post("/api/v1/auth/password", change).await;
+    assert!(answer.status.is_success(), "{}", answer.body);
+    leader.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn one_time_links_invites_and_passkeys_end_to_end() {
     let dir = temp_dir("passkeys");

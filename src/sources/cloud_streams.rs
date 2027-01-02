@@ -537,13 +537,14 @@ async fn kinesis_rpc_post(
         .map_or(RpcOutcome::Error, RpcOutcome::Ok)
 }
 
+/// The shards of the stream, and whether those are all of them.
 async fn kinesis_list_shards(
     client: &HallowHttpClient,
     endpoint: &str,
     cfg: &KinesisSourceConfig,
     creds: Option<&AwsCreds>,
     metrics: &SourceMetrics,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let mut shard_ids = Vec::new();
     let mut next_token: Option<String> = None;
 
@@ -571,9 +572,9 @@ async fn kinesis_list_shards(
             RpcOutcome::Ok(b) => b,
             RpcOutcome::AuthError => {
                 metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
-                return shard_ids;
+                return (shard_ids, false);
             }
-            RpcOutcome::Error => return shard_ids,
+            RpcOutcome::Error => return (shard_ids, false),
         };
 
         let mut page_next: Option<String> = None;
@@ -601,11 +602,11 @@ async fn kinesis_list_shards(
 
         match page_next {
             Some(tok) => next_token = Some(tok),
-            None => break,
+            None => return (shard_ids, true),
         }
     }
 
-    shard_ids
+    (shard_ids, false)
 }
 
 async fn kinesis_get_shard_iterator(
@@ -793,7 +794,7 @@ impl KinesisPoller {
         shutdown_rx: &watch::Receiver<bool>,
     ) {
         self.next_look = Instant::now() + LOOK_FOR_SHARDS_EVERY;
-        let shards = kinesis_list_shards(
+        let (shards, is_complete) = kinesis_list_shards(
             &self.client,
             &self.endpoint,
             &self.cfg,
@@ -801,10 +802,12 @@ impl KinesisPoller {
             &self.metrics,
         )
         .await;
-        if self.first_shards.is_none() && !shards.is_empty() {
-            self.first_shards = Some(shards.iter().cloned().collect());
+        if is_complete {
+            if self.first_shards.is_none() && !shards.is_empty() {
+                self.first_shards = Some(shards.iter().cloned().collect());
+            }
+            self.finished.retain(|shard_id| shards.contains(shard_id));
         }
-        self.finished.retain(|shard_id| shards.contains(shard_id));
         for shard_id in shards {
             if *shutdown_rx.borrow() {
                 return;
@@ -1966,6 +1969,14 @@ mod tests {
             ),
             (200, r#"{"ShardIterator":"new-3"}"#.to_owned()),
             record("three", "\"new-4\""),
+            // When nobody says which shards there are, the old one is still read to its end.
+            (500, String::new()),
+            record("four", "\"new-5\""),
+            (
+                200,
+                r#"{"Shards":[{"ShardId":"old"},{"ShardId":"new"}]}"#.to_owned(),
+            ),
+            record("five", "\"new-6\""),
         ])
         .await;
         let sink = Arc::new(CaptureSink::default());
@@ -1994,9 +2005,13 @@ mod tests {
         for _ in 0..4 {
             poller.poll_once(&stopped).await;
         }
+        for _ in 0..2 {
+            poller.next_look = Instant::now();
+            poller.poll_once(&stopped).await;
+        }
         let logs = sink.logs.lock().unwrap().concat();
         let logs = String::from_utf8_lossy(&logs).into_owned();
-        for text in ["one", "two", "three"] {
+        for text in ["one", "two", "three", "four", "five"] {
             assert!(logs.contains(text), "{text}");
         }
         let positions: Vec<String> = requests

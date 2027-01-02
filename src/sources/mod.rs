@@ -93,9 +93,8 @@ pub use windows_events::{
 pub use wire_protocols::{
     FluentSourceConfig, FluentSourceHandle, NetflowSourceConfig, NetflowSourceHandle,
     SplunkS2sSourceConfig, SplunkS2sSourceHandle, StatsdSourceConfig, StatsdSourceHandle,
-    decode_prom_remote_write, spawn_fluent_source, spawn_netflow_source,
-    spawn_netflow_source_with_transport, spawn_splunk_s2s_source, spawn_statsd_source,
-    spawn_statsd_source_with_transport,
+    decode_prom_remote_write, spawn_fluent_source, spawn_netflow_source, spawn_splunk_s2s_source,
+    spawn_statsd_source, spawn_statsd_source_with_transport,
 };
 
 const WIRE_VARINT: u8 = 0;
@@ -409,14 +408,7 @@ impl SourceSupervisor {
                 spawn_splunk_s2s_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
             })?,
             netflow: SourceSlot::spawn(&cfg.netflow, |c, rx| {
-                spawn_netflow_source_with_transport(
-                    c,
-                    std::sync::Arc::clone(s),
-                    std::sync::Arc::clone(m),
-                    rx,
-                    io_uring,
-                    u_metrics.clone(),
-                )
+                spawn_netflow_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
             })?,
             beats: SourceSlot::spawn(&cfg.beats, |c, rx| {
                 spawn_beats_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
@@ -620,16 +612,7 @@ impl SourceSupervisor {
         )?;
         g.netflow.reload(
             &next.netflow,
-            |c, rx| {
-                spawn_netflow_source_with_transport(
-                    c,
-                    std::sync::Arc::clone(s),
-                    std::sync::Arc::clone(m),
-                    rx,
-                    u_cfg,
-                    u_metrics.clone(),
-                )
-            },
+            |c, rx| spawn_netflow_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
             NetflowSourceHandle::join,
         )?;
         g.beats.reload(

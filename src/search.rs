@@ -3928,11 +3928,13 @@ fn builtin_cond_col(
         ParquetSchemaKind::Logs => match low.as_str() {
             "severity_number" => Some(BuiltinCondCol::SeverityNumber),
             "severity" => {
-                if matches!(
-                    op,
-                    CompareOp::Gt | CompareOp::Ge | CompareOp::Lt | CompareOp::Le
-                ) || val.trim().parse::<u8>().is_ok()
-                {
+                // A name such as `error` stands for its numbers, however the log spelled it.
+                let by_number = match op {
+                    CompareOp::Regex | CompareOp::NotRegex => false,
+                    CompareOp::Gt | CompareOp::Ge | CompareOp::Lt | CompareOp::Le => true,
+                    CompareOp::Eq | CompareOp::Ne => parse_severity_threshold(val).is_ok(),
+                };
+                if by_number {
                     Some(BuiltinCondCol::SeverityNumber)
                 } else {
                     Some(BuiltinCondCol::SeverityText)
@@ -4117,7 +4119,8 @@ impl CompiledFieldCondition {
             return self.matches(Some(&SearchFieldValue::Int(i64::from(sev_num))));
         };
         // (each name stands for four numbers)
-        let last = first + if self.int_val.is_some() { 0 } else { 3 };
+        let is_number = self.value.trim().parse::<u8>().is_ok();
+        let last = first.saturating_add(if is_number { 0 } else { 3 });
         let ord = if (first..=last).contains(&sev_num) {
             std::cmp::Ordering::Equal
         } else {
@@ -7396,22 +7399,20 @@ fn row_group_pruned_by_cond(
             let Some(col) = find_leaf_col(rg, "severity_number") else {
                 return false;
             };
-            let Some(rhs) = cond.severity_val else {
+            let Some(Statistics::Int32(s)) = col.statistics() else {
                 return false;
             };
-            if let Some(Statistics::Int32(s)) = col.statistics()
-                && let (Some(&min_v), Some(&max_v)) = (s.min_opt(), s.max_opt())
-            {
-                return row_group_pruned_by_i64_range(
-                    cond.op,
-                    i64::from(min_v),
-                    i64::from(max_v),
-                    s.null_count_opt(),
-                    Some(i64::from(rhs)),
-                    None,
-                );
-            }
-            false
+            let (Some(Ok(least)), Some(Ok(most))) = (
+                s.min_opt().map(|n| u8::try_from(*n)),
+                s.max_opt().map(|n| u8::try_from(*n)),
+            ) else {
+                return false;
+            };
+            // (a log without a number counts as 0)
+            let may_be_missing = s.null_count_opt() != Some(0);
+            let may_match = (may_be_missing && cond.matches_severity_num(0))
+                || (least..=most).any(|number| cond.matches_severity_num(number));
+            !may_match
         }
         _ => false,
     }
@@ -18675,6 +18676,84 @@ mod tests {
         assert!(finds("body=user*failed", "the user ann failed"));
         assert!(!finds(r#"body="user*failed""#, "the user ann failed"));
         assert!(finds(r#"body~"a[0-9]""#, "a7") && finds(r#"regex="a[0-9]""#, "a7"));
+    }
+
+    #[tokio::test]
+    async fn a_severity_name_finds_its_logs_however_they_spelled_it() {
+        let logs: [(u8, &[u8]); 8] = [
+            (9, b"info"),
+            (10, b"INFO2"),
+            (12, b"notice"),
+            (13, b"WARNING"),
+            (14, b"WARN2"),
+            (17, b"ERROR"),
+            (17, b"err"),
+            (21, b"fatal"),
+        ];
+        let write = |path: &Path, logs: &[(u8, &[u8])]| {
+            let ts = 1_736_935_201_000_000_000u64;
+            let mut batch = LogArrowBatcher::new(64, 65_536, Duration::from_secs(10));
+            for (number, text) in logs {
+                let wire = build_otlp_log_wire_with_trace(
+                    b"shop",
+                    ts,
+                    *number,
+                    text,
+                    b"something happened",
+                    &[0x11; 16],
+                    &[0x22; 8],
+                    &[],
+                );
+                let _ = crate::wire::scan_export_logs_request(&wire, |l| {
+                    batch.push_log(&l, Instant::now());
+                });
+            }
+            let batch = batch.finish_batch(ts).unwrap().unwrap().batch;
+            std::fs::write(path, crate::cold::encode_parquet_zstd(&batch, 1).unwrap()).unwrap();
+        };
+        // All in one file, and one file for each, which can be left out by its range.
+        let together = fresh_temp_dir("severity-together");
+        write(&together.join("all.parquet"), &logs);
+        let apart = fresh_temp_dir("severity-apart");
+        for (i, log) in logs.iter().enumerate() {
+            write(
+                &apart.join(format!("{i}.parquet")),
+                std::slice::from_ref(log),
+            );
+        }
+
+        for (query, matches) in [
+            ("severity=error", 2),
+            ("severity=ERROR", 2),
+            ("severity=warn", 2),
+            ("severity=WARNING", 2),
+            ("severity=info", 3),
+            ("severity=14", 1),
+            (r#"severity="14""#, 1),
+            ("severity!=info", 5),
+            ("severity!=error", 6),
+            ("severity>=warn", 5),
+            ("severity>info", 5),
+            ("severity<=warn", 5),
+            ("severity<warn", 3),
+            ("min_severity=warn", 5),
+            ("severity_number=17", 2),
+            ("severity_text=err", 1),
+            ("severity~^WARN", 2),
+        ] {
+            for dir in [&together, &apart] {
+                let request = SearchRequest {
+                    source: format!("file://{}", dir.display()),
+                    signal: "logs".to_owned(),
+                    query: query.to_owned(),
+                    ..Default::default()
+                };
+                let found = execute_search(&request).await.unwrap();
+                assert_eq!(found.rows_matched, matches, "{query} in {}", dir.display());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&together);
+        let _ = std::fs::remove_dir_all(&apart);
     }
 
     #[test]

@@ -321,9 +321,10 @@ impl ColdAlertStore {
     /// Take the alerts of another leader, in the form of [`Self::stored_json`].
     ///
     /// # Errors
-    /// Returns a message if they cannot be saved.
+    /// Returns a message if `raw` is damaged or cannot be saved here.
     #[cfg(feature = "enterprise")]
     pub(crate) fn replace(&self, raw: &str) -> Result<(), String> {
+        serde_json::from_str::<serde::de::IgnoredAny>(raw).map_err(|e| e.to_string())?;
         let next = Self::parse(raw);
         let mut rules = self
             .rules
