@@ -764,23 +764,24 @@ fn check_tls_certificates(cfg: &HallowConfig, env: &HostEnvironment) -> DoctorCh
     collect_client_tls("cluster.tls", &cfg.cluster.tls, &mut paths);
     collect_client_tls("control_plane.tls", &cfg.control_plane.tls, &mut paths);
 
-    collect_server_tls("sources.syslog.tls", &cfg.sources.syslog.tls, &mut paths);
-    collect_server_tls("sources.http.tls", &cfg.sources.http.tls, &mut paths);
-    collect_server_tls("sources.fluent.tls", &cfg.sources.fluent.tls, &mut paths);
-    collect_server_tls(
-        "sources.splunk_s2s.tls",
-        &cfg.sources.splunk_s2s.tls,
-        &mut paths,
-    );
-    collect_server_tls("sources.beats.tls", &cfg.sources.beats.tls, &mut paths);
-    collect_server_tls("sources.gelf.tls", &cfg.sources.gelf.tls, &mut paths);
-    collect_server_tls(
-        "sources.metrics_line.tls",
-        &cfg.sources.metrics_line.tls,
-        &mut paths,
-    );
-    collect_client_tls("sources.kafka.tls", &cfg.sources.kafka.tls, &mut paths);
-    collect_client_tls("sources.nats.tls", &cfg.sources.nats.tls, &mut paths);
+    let named = cfg.sources.more.iter();
+    let named = named.map(|(name, more)| (format!("sources.more.{name}"), more));
+    for (place, sources) in std::iter::once(("sources".to_owned(), &cfg.sources)).chain(named) {
+        for (name, tls) in [
+            ("syslog", &sources.syslog.tls),
+            ("http", &sources.http.tls),
+            ("fluent", &sources.fluent.tls),
+            ("splunk_s2s", &sources.splunk_s2s.tls),
+            ("beats", &sources.beats.tls),
+            ("gelf", &sources.gelf.tls),
+            ("metrics_line", &sources.metrics_line.tls),
+        ] {
+            collect_server_tls(&format!("{place}.{name}.tls"), tls, &mut paths);
+        }
+        for (name, tls) in [("kafka", &sources.kafka.tls), ("nats", &sources.nats.tls)] {
+            collect_client_tls(&format!("{place}.{name}.tls"), tls, &mut paths);
+        }
+    }
 
     if cfg.destinations.enabled {
         for d in &cfg.destinations.destinations {

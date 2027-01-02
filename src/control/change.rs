@@ -939,8 +939,19 @@ fn compare_section(
         compare_entries(label, &before, &after, changes);
     }
     if section == "sources" {
+        let more = |v: Option<&Value>| v.and_then(|v| v.get("more")).cloned();
+        let (old_more, new_more) = (more(old), more(new));
+        for name in keys(old_more.as_ref(), new_more.as_ref()) {
+            let of = |v: &Option<Value>| v.as_ref().and_then(|v| v.get(&name)).cloned();
+            let (a, b) = (of(&old_more), of(&new_more));
+            for source in keys(a.as_ref(), b.as_ref()) {
+                let of = |v: &Option<Value>| v.as_ref().and_then(|v| v.get(&source)).cloned();
+                let what = format!("Source {source} {name}");
+                push_change(&what, of(&a).as_ref(), of(&b).as_ref(), changes);
+            }
+        }
         for source in keys(old, new) {
-            if !listed.contains(&source.as_str()) {
+            if source != "more" && !listed.contains(&source.as_str()) {
                 let (a, b) = (
                     old.and_then(|v| v.get(&source)),
                     new.and_then(|v| v.get(&source)),
@@ -1256,8 +1267,12 @@ fn left_out(settings: &Value) -> Vec<String> {
 /// Sources that wait for logs on a port, with the port.
 fn listening(settings: &Value) -> BTreeSet<(String, String)> {
     let sources = settings.get("sources").and_then(Value::as_table);
+    let more = sources.and_then(|sources| sources.get("more")?.as_table());
+    let more = more.into_iter().flatten();
+    let more = more.filter_map(|(_, more)| more.as_table());
     sources
         .into_iter()
+        .chain(more)
         .flatten()
         .filter(|(_, source)| is_on(source, false))
         .flat_map(|(name, source)| {

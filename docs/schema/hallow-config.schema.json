@@ -4384,6 +4384,14 @@
           },
           "default": [],
           "description": "Scheduled SaaS and cloud REST API collectors."
+        },
+        "more": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SourcesConfig"
+          },
+          "default": {},
+          "description": "More sources of a kind that is there already, each set under a name of its own, such as [sources.more.dmz.syslog]."
         }
       }
     },

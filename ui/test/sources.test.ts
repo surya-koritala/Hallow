@@ -11,6 +11,7 @@ import {
   ratesFrom,
   sourcesIn,
   sourceSwitched,
+  withOneMore,
   withSource,
 } from '../src/sources.ts';
 
@@ -126,6 +127,47 @@ url = "https://acme.okta.com/api/v1/logs"
     false,
   ).config_toml!;
   assert.equal(sourcesIn(settings(colOff)).some((s) => s.section === 'collectors'), false);
+});
+
+test('one more source of a kind gets a name and its own place', () => {
+  const first = `# Office
+[sources.syslog]
+enabled = true
+tcp_addr = "0.0.0.0:5514"
+
+[sources.files]
+enabled = true
+paths = ["/a"]
+checkpoint_path = "/var/lib/hallow/files.json"
+`;
+  const entry = { enabled: true, tcp_addr: '0.0.0.0:5515' };
+  assert.equal(withOneMore(settings(''), 'syslog', 'x', entry), null);
+  assert.equal(withOneMore(settings(first), 'journald', 'x', { enabled: true }), null);
+  const two = withOneMore(settings(first), 'syslog', 'DMZ firewalls', entry)!.config_toml!;
+  assert.match(two, /# Office/);
+  const added = sourcesIn(settings(two)).find((s) => s.more)!;
+  assert.deepEqual(
+    [added.more, added.key, added.name, added.address, added.raw.udp_addr],
+    ['DMZ-firewalls', 'syslog.DMZ-firewalls', 'Syslog DMZ-firewalls', 'port 5515', ''],
+  );
+  const three = withOneMore(settings(two), 'syslog', 'DMZ firewalls', entry)!.config_toml!;
+  assert.ok(sourcesIn(settings(three)).some((s) => s.more === 'DMZ-firewalls-2'));
+
+  const files = withOneMore(settings(two), 'files', 'b', {
+    enabled: true,
+    paths: ['/b'],
+    checkpoint_path: '/var/lib/hallow/files.json',
+  })!.config_toml!;
+  const b = sourcesIn(settings(files)).find((s) => s.more === 'b')!;
+  assert.equal(b.raw.checkpoint_path, '/var/lib/hallow/files-b.json');
+
+  const moved = withSource(settings(two), added, entry, { ...entry, tcp_addr: '0.0.0.0:5516' });
+  const off = sourceSwitched(settings(moved.config_toml!), added, false).config_toml!;
+  assert.match(off, /5516/);
+  assert.deepEqual(
+    sourcesIn(settings(off)).map((s) => s.key),
+    ['syslog', 'files'],
+  );
 });
 
 test('rates are calculated from two refreshes and handle restarts', () => {

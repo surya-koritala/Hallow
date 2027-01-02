@@ -1600,9 +1600,15 @@ fn take_live(
         into.metric_transforms = new.metric_transforms;
     }
     let mut sources = toml::Table::new();
+    let mut more = toml::Table::new();
     for text in [old_text, new_text] {
         let table = text.get("sources").and_then(toml::Value::as_table);
+        let named = table.and_then(|table| table.get("more")?.as_table());
+        more.extend(named.cloned().into_iter().flatten());
         sources.extend(table.cloned().into_iter().flatten());
+    }
+    if !more.is_empty() {
+        sources.insert("more".to_owned(), toml::Value::Table(more));
     }
     merge_sources_partial(&mut into.sources, &new.sources, &sources);
     if has("destinations") {
@@ -1691,6 +1697,15 @@ fn merge_sources_partial(
     src: &crate::sources::SourcesConfig,
     src_table: &toml::Table,
 ) {
+    // (each name for itself, so those of the machine stay)
+    let named = src_table.get("more").and_then(toml::Value::as_table);
+    for name in named.into_iter().flat_map(toml::Table::keys) {
+        if let Some(more) = src.more.get(name) {
+            dst.more.insert(name.clone(), more.clone());
+        } else {
+            dst.more.remove(name);
+        }
+    }
     if src_table.contains_key("syslog") {
         dst.syslog = src.syslog.clone();
     }
@@ -6418,10 +6433,18 @@ default_service = "s17"
 service_name = "s18"
 [[sources.collectors]]
 name = "c1"
+[sources.more.dmz.syslog]
+default_service = "s19"
 "#;
-        let tbl: toml::Table = toml::from_str(raw).unwrap();
+        let mut tbl: toml::Table = toml::from_str(raw).unwrap();
+        let more = tbl["sources"]["more"].as_table_mut().unwrap();
+        more.insert("gone".to_owned(), toml::Value::Table(toml::Table::new()));
         let parsed = HallowConfig::from_toml_str(raw).unwrap();
         let mut dst = crate::sources::SourcesConfig::default();
+        for name in ["gone", "own"] {
+            dst.more
+                .insert(name.to_owned(), parsed.sources.more["dmz"].clone());
+        }
         merge_sources_partial(
             &mut dst,
             &parsed.sources,
@@ -6432,6 +6455,8 @@ name = "c1"
         assert_eq!(dst.files.default_service, "s17");
         assert_eq!(dst.windows_events.service_name, "s18");
         assert_eq!(dst.collectors.len(), 1);
+        assert_eq!(dst.more["dmz"].syslog.default_service, "s19");
+        assert_eq!(dst.more.keys().collect::<Vec<_>>(), ["dmz", "own"]);
     }
 
     #[test]
