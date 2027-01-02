@@ -2,7 +2,7 @@
 
 All notable changes to **Hallow** are documented in this file.
 
-## [Unreleased]
+## [0.31.2] - 2027-01-02
 
 ### Security
 - **A damaged MMDB file cannot stop Hallow,** and a list of bad addresses also finds `::ffff:192.0.2.1`, which is the address 192.0.2.1.
