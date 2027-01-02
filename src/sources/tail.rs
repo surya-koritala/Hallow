@@ -962,7 +962,7 @@ impl Lines<'_> {
             counts,
         } = self;
         let mut from = range.start;
-        // Where the first line is that has only a part of a log.
+        // Where the first line is with a part of a log that still waits for its end.
         let mut first_part = None;
         while from < range.end {
             let start = from;
@@ -972,9 +972,7 @@ impl Lines<'_> {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let whole = LogText::marked(text, from..from + line.len(), marks);
             from = end + 1;
-            let mut is_part = true;
             let in_envelope = cri.push_line_ref(line, format, |ts_ns, stream, message, parts| {
-                is_part = false;
                 counts.unwrapped += 1;
                 counts.joined += u64::from(parts > 0);
                 if keep_empty || !message.is_empty() {
@@ -986,7 +984,9 @@ impl Lines<'_> {
                 if keep_empty || !line.is_empty() {
                     emit(start, 0, "", whole);
                 }
-            } else if is_part {
+            } else if cri.is_empty() {
+                first_part = None;
+            } else {
                 first_part.get_or_insert(start);
             }
         }
@@ -1986,6 +1986,42 @@ mod tests {
         let logs = read_all(&mut reader, &cfg);
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].len(), "parts.log: ".len() + 40 * 16_000 + 3);
+    }
+
+    #[test]
+    fn a_log_in_parts_begins_where_its_own_first_part_is() {
+        let lines = [
+            ("stdout P", "a"),
+            ("stdout F", "b"),
+            ("stdout F", "whole"),
+            ("stdout P", "c"),
+            ("stderr P", "x"),
+            ("stdout F", "d"),
+            ("stderr F", "y"),
+            ("stdout F", "last"),
+        ]
+        .map(|(kind, text)| format!("2026-12-25T10:15:30.1Z {kind} {text}\n"));
+        let start_of = |line: usize| lines[..line].concat().len();
+        let text = lines.concat();
+        let mut marks = ByteMarks::default();
+        marks.keep(0);
+        let mut found = Vec::new();
+        Lines {
+            text: text.as_bytes(),
+            range: 0..text.len(),
+            marks: &mut marks,
+            cri: &mut CriPartialAssembler::default(),
+            format: ContainerLogFormat::Auto,
+            keep_empty: false,
+            counts: &mut LineCounts::default(),
+        }
+        .for_each(|at, _, _, body| {
+            found.push((at, String::from_utf8_lossy(body.text()).into_owned()));
+        });
+        // (a log that began before another one ended goes on counting from there)
+        let expected = [(0, "ab"), (2, "whole"), (3, "cd"), (3, "xy"), (7, "last")]
+            .map(|(line, text)| (start_of(line), text.to_owned()));
+        assert_eq!(found, expected);
     }
 
     #[test]

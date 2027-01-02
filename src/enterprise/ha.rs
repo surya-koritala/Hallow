@@ -5,8 +5,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::config::ColdTapConfig;
+use crate::config::{ColdTapConfig, LogLevel};
 use crate::destinations::push_json_str;
+use crate::obslog::log_event;
 use crate::sources::{mini_json, unix_now_ns};
 use bytes::Bytes;
 use object_store::path::Path as ObjPath;
@@ -450,7 +451,7 @@ impl HaCoordinator {
     ) -> JoinHandle<()>
     where
         F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
     {
         let period = Duration::from_millis(self.renew_interval_ms);
         tokio::spawn(async move {
@@ -476,15 +477,16 @@ impl HaCoordinator {
     /// Execute one election or renewal cycle without a custom promotion hook.
     /// Returns `true` iff this call promoted this replica from Standby to Active.
     pub async fn step_election(&self) -> bool {
-        self.step_election_with_hook(|| async {}).await
+        self.step_election_with_hook(|| async { Ok(()) }).await
     }
 
     /// Execute one election or renewal cycle, running `on_promote` after winning the lease
     /// and before setting `is_active() = true` so promoted state is immediately consistent.
+    /// When it fails, this replica gives the lease back and stays on standby.
     pub async fn step_election_with_hook<F, Fut>(&self, on_promote: F) -> bool
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = ()>,
+        Fut: Future<Output = Result<(), String>>,
     {
         let _op = self.lease_op_lock.lock().await;
         if let Ok(mut g) = self.state.write() {
@@ -600,7 +602,7 @@ impl HaCoordinator {
     async fn try_acquire_lease<F, Fut>(&self, on_promote: F) -> bool
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = ()>,
+        Fut: Future<Output = Result<(), String>>,
     {
         let (now_ms, asked_ms) = (unix_now_ms(), self.running_ms());
         match self.store.get(&self.lease_path).await {
@@ -619,8 +621,7 @@ impl HaCoordinator {
                 {
                     Ok(put_res) => {
                         self.promote_after_win(asked_ms, rec, put_res, on_promote)
-                            .await;
-                        true
+                            .await
                     }
                     Err(StoreError::AlreadyExists { .. } | StoreError::Precondition { .. }) => {
                         self.refresh_peer_status().await;
@@ -653,8 +654,7 @@ impl HaCoordinator {
                 match self.cas_update_lease(&meta_ver, &old, &new_rec).await {
                     Ok(put_res) => {
                         self.promote_after_win(asked_ms, new_rec, put_res, on_promote)
-                            .await;
-                        true
+                            .await
                     }
                     Err(StoreError::Precondition { .. } | StoreError::AlreadyExists { .. }) => {
                         self.refresh_peer_status().await;
@@ -673,12 +673,26 @@ impl HaCoordinator {
         rec: HaLeaseRecord,
         put_res: PutResult,
         on_promote: F,
-    ) where
+    ) -> bool
+    where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = ()>,
+        Fut: Future<Output = Result<(), String>>,
     {
-        // Reload remote groups/bundles BEFORE exposing `is_active() == true`!
-        on_promote().await;
+        let held_version = UpdateVersion {
+            e_tag: put_res.e_tag,
+            version: put_res.version,
+        };
+        // Reload remote groups/bundles BEFORE exposing `is_active() == true`! Without them, this
+        // replica would save what it has over what the others know.
+        if let Err(error) = on_promote().await {
+            log_event(LogLevel::Warn, "cannot_take_over", &[("error", &error)]);
+            let released = HaLeaseRecord {
+                expires_unix_ms: 0,
+                ..rec.clone()
+            };
+            let _ = self.cas_update_lease(&held_version, &rec, &released).await;
+            return false;
+        }
         self.rely_on_lease(asked_ms);
         if let Ok(mut g) = self.state.write() {
             g.role = HaRole::Active;
@@ -686,12 +700,10 @@ impl HaCoordinator {
             g.leader_url = rec.advertise_url;
             g.epoch = rec.epoch;
             g.lease_expires_ms = rec.expires_unix_ms;
-            g.held_version = Some(UpdateVersion {
-                e_tag: put_res.e_tag,
-                version: put_res.version,
-            });
+            g.held_version = Some(held_version);
         }
         self.active.store(true, Ordering::Release);
+        true
     }
 
     fn demote_to_standby(&self) {
@@ -907,8 +919,18 @@ impl HaCoordinator {
     /// Save a file next to the groups, such as the people and keys.
     ///
     /// # Errors
-    /// Returns a message if the shared storage cannot be written.
+    /// Returns a message if the shared storage cannot be written, or if another leader may have
+    /// taken over.
     pub async fn save_state(&self, name: &str, json: String) -> Result<(), String> {
+        self.check_active()?;
+        self.save_state_from_outside(name, json).await
+    }
+
+    /// Like [`Self::save_state`], for a command that is no leader itself.
+    ///
+    /// # Errors
+    /// Returns a message if the shared storage cannot be written.
+    pub async fn save_state_from_outside(&self, name: &str, json: String) -> Result<(), String> {
         let path = join_prefixed_path(&self.prefix, &format!("state/{name}"));
         self.store
             .put(&path, PutPayload::from(Bytes::from(json)))
@@ -929,9 +951,34 @@ impl HaCoordinator {
             Err(StoreError::NotFound { .. }) => return Ok(None),
             Err(e) => return Err(failed(e)),
         };
-        String::from_utf8(raw.to_vec())
-            .map(Some)
-            .map_err(|e| format!("{name} in the shared storage is damaged: {e}"))
+        Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+    }
+
+    /// Keep a copy of a damaged file, or of a folder of files, before the leader saves its own.
+    ///
+    /// # Errors
+    /// Returns a message if the shared storage cannot be read or written.
+    pub async fn set_aside(&self, name: &str) -> Result<(), String> {
+        let path = join_prefixed_path(&self.prefix, &format!("state/{name}"));
+        let aside = format!("state/damaged/{}/{name}", unix_now_ms());
+        let listed = self.store.list_with_delimiter(Some(&path)).await;
+        let in_folder = listed.map_or_else(|_| Vec::new(), |listed| listed.objects);
+        let mut copies: Vec<(ObjPath, String)> = in_folder
+            .into_iter()
+            .filter_map(|of| {
+                let to = format!("{aside}/{}", of.location.filename()?);
+                Some((of.location, to))
+            })
+            .collect();
+        if copies.is_empty() {
+            copies.push((path, aside));
+        }
+        for (from, to) in copies {
+            let to = join_prefixed_path(&self.prefix, &to);
+            let done = self.store.copy(&from, &to).await;
+            done.map_err(|e| format!("cannot keep a copy of {name}: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Read all files that were saved with [`Self::save_state`] in the folder `name`, by their names.
@@ -1017,8 +1064,7 @@ impl HaCoordinator {
                 .bytes()
                 .await
                 .map_err(|e| format!("failed buffering HA group meta '{group_name}': {e}"))?;
-            let meta_json = String::from_utf8(meta_bytes.to_vec())
-                .map_err(|e| format!("invalid UTF-8 in HA group meta '{group_name}': {e}"))?;
+            let meta_json = String::from_utf8_lossy(&meta_bytes).into_owned();
 
             let mut bundles = Vec::with_capacity(bundle_paths.len());
             for (ver, bpath) in bundle_paths {
@@ -1032,10 +1078,7 @@ impl HaCoordinator {
                     .map_err(|e| {
                         format!("failed buffering HA bundle '{group_name}:v{ver}': {e}")
                     })?;
-                let bundle_json = String::from_utf8(raw.to_vec()).map_err(|e| {
-                    format!("invalid UTF-8 in HA bundle '{group_name}:v{ver}': {e}")
-                })?;
-                bundles.push(bundle_json);
+                bundles.push(String::from_utf8_lossy(&raw).into_owned());
             }
             results.push((group_name, meta_json, bundles));
         }
@@ -1206,6 +1249,42 @@ mod tests {
         assert!(disabled.contains("\"enabled\":false"));
         assert!(disabled.contains("\"role\":\"active\""));
         assert!(disabled.contains("\"node_id\":\"solo-node\""));
+    }
+
+    #[tokio::test]
+    async fn a_leader_that_cannot_read_what_the_others_know_does_not_take_over() {
+        let dir = temp_ha_dir("cannot-read");
+        let ha = HaCoordinator::new(&LeaderHaConfig {
+            enabled: true,
+            store_uri: format!("file://{}", dir.display()),
+            node_id: "one".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let unreadable = || async { Err("no answer".to_owned()) };
+        assert!(!ha.step_election_with_hook(unreadable).await);
+        assert!(!ha.is_active());
+        assert!(ha.save_state("people.json", "1".to_owned()).await.is_err());
+
+        // It gave the lease back, so the next one need not wait for its end.
+        assert!(ha.step_election().await);
+        ha.save_state("people.json", "2".to_owned()).await.unwrap();
+        ha.save_state("log/1.jsonl", "3".to_owned()).await.unwrap();
+        for name in ["people.json", "log"] {
+            ha.set_aside(name).await.unwrap();
+        }
+        let mut kept: Vec<&str> = Vec::new();
+        for at in fs::read_dir(dir.join("state/damaged")).unwrap() {
+            let at = at.unwrap().path();
+            for (name, text) in [("people.json", "2"), ("log/1.jsonl", "3")] {
+                if fs::read_to_string(at.join(name)).is_ok_and(|found| found == text) {
+                    kept.push(name);
+                }
+            }
+        }
+        kept.sort_unstable();
+        assert_eq!(kept, ["log/1.jsonl", "people.json"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

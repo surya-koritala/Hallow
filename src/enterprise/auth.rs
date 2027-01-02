@@ -881,6 +881,14 @@ impl AuthManager {
         }
     }
 
+    /// Like [`Self::session_details`], but only for a person with an account on this leader who
+    /// signed in to it. An access token or a company login may carry the same name.
+    pub fn own_session(&self, headers: &HeaderMap) -> Option<(Principal, bool, bool)> {
+        let info = self.accounts.session_info(session_cookie(headers)?)?;
+        let is_own = matches!(info.who, Who::User(name) if self.accounts.is_local_user(&name));
+        is_own.then(|| self.session_details(headers)).flatten()
+    }
+
     /// Who an access token belongs to, for a session in the browser.
     ///
     /// # Errors

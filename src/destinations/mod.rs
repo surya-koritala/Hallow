@@ -1936,10 +1936,15 @@ impl<'a> ProtoValue<'a> {
         }
     }
 
-    /// Numbers of 8 bytes one after the other.
+    /// Numbers of 8 bytes one after the other, or the one number of a field that is repeated.
     fn numbers(self) -> impl Iterator<Item = u64> + 'a {
+        let one = match self {
+            ProtoValue::Number(number) => Some(number),
+            ProtoValue::Bytes(_) => None,
+        };
         let parts = self.bytes().as_chunks::<8>().0.iter();
-        parts.map(|part| u64::from_le_bytes(*part))
+        one.into_iter()
+            .chain(parts.map(|part| u64::from_le_bytes(*part)))
     }
 }
 
@@ -3911,5 +3916,27 @@ circuit_breaker_cooldown_ms = 2500
         // A batch that was too large is cut in two, and its counters stay what they are.
         let again = extract_otlp_metrics(&encode_extracted_metrics_otlp(&found));
         assert!(again.iter().map(text).eq(found.iter().map(text)));
+
+        // Some programs send each of the numbers as a field of its own.
+        let point = message(&[
+            (4, Number(6)),
+            (6, Number(3)),
+            (6, Number(2)),
+            (6, Number(1)),
+            (7, float(0.5)),
+            (7, float(1.0)),
+        ]);
+        let took = message(&[
+            (1, Bytes(b"took")),
+            (9, Bytes(&message(&[(1, Bytes(&point))]))),
+        ]);
+        let scope = message(&[(2, Bytes(&took))]);
+        let batch = message(&[(1, Bytes(&message(&[(2, Bytes(&scope))])))]);
+        let found = extract_otlp_metrics(&batch);
+        let buckets = found.iter().filter(|m| m.name == "took_bucket");
+        assert_eq!(
+            buckets.map(|m| m.value).collect::<Vec<_>>(),
+            [3.0, 5.0, 6.0]
+        );
     }
 }

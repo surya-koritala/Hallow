@@ -18,6 +18,7 @@ All notable changes to **Hallow** are documented in this file.
 ### Security
 - **A filter with many brackets no longer stops Hallow:** 0.31.0 set a limit for expressions, but not for the filters of routes. More than 64 brackets around each other, or 1,000 times `&&` and `||`, are refused now.
 - **A token without an end is refused,** and so is one with a role that does not exist, which was read as `viewer` before. An empty list of groups now means no group, and not all of them.
+- **An access token with the name of a person is not that person:** With such a token, somebody could add a passkey for the person, and remove theirs.
 - **The limit for guessing passwords cannot be got around:** Who tried very many names could make Hallow forget the count for a name. It is kept for 15 minutes now.
 - **More secrets are hidden:** In the changes that others see, headers of destinations and the secret addresses of Discord and Microsoft Teams were shown in full. So was the address that stored alerts are sent to.
 - **Files with secrets can only be read by Hallow,** also those of alerts, savings, saved searches and bundles of the leader.
@@ -83,12 +84,12 @@ All notable changes to **Hallow** are documented in this file.
 - **Syslog output** keeps the time, the host and the facility of the log.
 - **NetFlow:** The templates of two devices are no longer mixed up, and fields with a length of their own are read.
 - **Collectors** put the next page of a `POST` into its body, as Wiz needs it, and two collectors no longer share the file with their place.
-- **Search:** `severity=WARN` finds only warnings, and brackets in `body="a[0]"` are text.
+- **Search:** `severity=warn` finds only warnings, whether a log says `WARN`, `warning` or `WARN2`, and brackets in `body="a[0]"` are text.
 - **`aws_role_arn` works for all AWS destinations:** Kinesis, Firehose, SQS, CloudWatch Logs, OpenSearch and S3. Before, only Kafka used it. Keys of a destination are no longer sent with the session of the machine.
 - **`tls.proxy_url` works for all destinations but UDP,** and `tls.ca_path` also for buckets. What a destination cannot use is named at the start.
 
 ### Fixed (Leader and Console)
-- **A second leader takes over everything:** The audit log, alerts, saved searches and the numbers of the last day were gone before. Two leaders can no longer be active at the same moment.
+- **A second leader takes over everything:** The audit log, alerts, saved searches and the numbers of the last day were gone before. Two leaders can no longer be active at the same moment, and one that cannot read what the others know does not take over.
 - **Git:** New files on GitLab can be written, and passwords are not.
 - **Kubernetes operator:** It finds the leader that is active, and deploys nothing again when it restarts.
 - **Kubernetes names:** The API server answers from memory. With `own_node_only = true` under `[lookups.k8s]`, each Hallow asks only for the pods of its node.

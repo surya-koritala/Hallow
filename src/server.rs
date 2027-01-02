@@ -2820,7 +2820,7 @@ async fn start_with_config_path_inner(
                 return Ok(server);
             }
             Err(error) => {
-                KeptSettings::forget();
+                // (they stay for the next start, because a busy port can be free by then)
                 let fields = [("source", "state folder"), ("error", error.as_str())];
                 obslog::log_event(LogLevel::Error, "leader_settings_failed", &fields);
             }

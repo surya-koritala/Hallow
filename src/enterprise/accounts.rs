@@ -495,6 +495,12 @@ impl Accounts {
             let is_recent = |t: &Tries| now.saturating_sub(t.last_ns) < REMEMBER_TRIES_NS;
             tries.retain(|_, t| t.count > 1 && is_recent(t));
         }
+        if tries.len() >= MOST_TRIES {
+            let mut counts: Vec<u32> = tries.values().map(|t| t.count).collect();
+            let (_, middle, _) = counts.select_nth_unstable(MOST_TRIES / 2);
+            let middle = *middle;
+            tries.retain(|_, t| t.count > middle);
+        }
         let t = tries.entry(who).or_default();
         t.last_ns = now;
         t.count = t.count.saturating_add(1);
@@ -1313,6 +1319,13 @@ mod tests {
         }
         for n in 0..MOST_TRIES + 10 {
             accounts.count_try((format!("nobody{n}"), HERE), false);
+        }
+        assert!(accounts.tries.lock().unwrap().len() <= MOST_TRIES);
+        // Not with two guesses each either, which also take no more memory.
+        for n in 0..MOST_TRIES + 10 {
+            for _ in 0..2 {
+                accounts.count_try((format!("somebody{n}"), HERE), false);
+            }
         }
         assert!(accounts.tries.lock().unwrap().len() <= MOST_TRIES);
         assert_eq!(accounts.seconds_to_wait(&admin), 0);

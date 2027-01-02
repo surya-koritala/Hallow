@@ -8,7 +8,7 @@ use crate::control::worker::{WorkerDestSnapshot, WorkerHeartbeat};
 use crate::control::{ControlBody, json_error, parse_query_params};
 use crate::enterprise::alerts::{ALERTS_FILE, Alert, Found, Problem};
 use crate::enterprise::auth::{Action, AuthError, Principal};
-use crate::enterprise::fleet::{FleetManager, WorkerRecord, auth_err_resp};
+use crate::enterprise::fleet::{FleetManager, WorkerRecord, auth_err_resp, keep_damaged};
 use crate::enterprise::history::{Of, day_of, grown};
 use crate::enterprise::prices::{self, PRICES_FILE, PRICES_PATH};
 use crate::enterprise::savings::{self, DESTINATION_PRICES_FILE};
@@ -423,6 +423,18 @@ impl FleetManager {
         }
     }
 
+    fn take_machines(&self, machines: BTreeMap<String, WorkerRecord>) {
+        let Ok(mut fleet) = self.inner.write() else {
+            return;
+        };
+        for (id, record) in machines {
+            let known = fleet.workers.get(&id).map_or(0, |known| known.last_seen_ns);
+            if record.last_seen_ns > known {
+                fleet.workers.insert(id, record);
+            }
+        }
+    }
+
     /// Take over what the active leader knew.
     pub(super) async fn health_from_ha(&self) -> Result<(), String> {
         let Some(ref ha) = self.ha else {
@@ -432,33 +444,38 @@ impl FleetManager {
             .listens_since_ms
             .store(now_ms(), Ordering::Relaxed);
         if let Some(alerts) = ha.load_state(ALERTS_FILE).await? {
-            self.alerts.replace(&alerts)?;
+            keep_damaged(ha, ALERTS_FILE, self.alerts.replace(&alerts)).await?;
         }
         if let Some(upgrades) = ha.load_state(UPGRADES_FILE).await? {
-            self.upgrades.take_over(&upgrades)?;
+            keep_damaged(ha, UPGRADES_FILE, self.upgrades.take_over(&upgrades)).await?;
         }
         if let Some(prices) = ha.load_state(PRICES_FILE).await? {
-            let prices = prices::read_prices(prices.as_bytes())?;
-            self.history.set_prices(prices);
+            let prices = prices::read_prices(prices.as_bytes());
+            let taken = prices.map(|prices| self.history.set_prices(prices));
+            keep_damaged(ha, PRICES_FILE, taken).await?;
         }
         if let Some(prices) = ha.load_state(DESTINATION_PRICES_FILE).await? {
-            self.destination_prices.replace(prices.as_bytes())?;
+            let taken = self.destination_prices.replace(prices.as_bytes());
+            keep_damaged(ha, DESTINATION_PRICES_FILE, taken).await?;
         }
         if let Some(machines) = ha.load_state(MACHINES_FILE).await? {
-            let machines = read_machines(machines.as_bytes())?;
-            if let Ok(mut fleet) = self.inner.write() {
-                for (id, record) in machines {
-                    let known = fleet.workers.get(&id).map_or(0, |known| known.last_seen_ns);
-                    if record.last_seen_ns > known {
-                        fleet.workers.insert(id, record);
-                    }
-                }
+            let machines = read_machines(machines.as_bytes());
+            let taken = machines.map(|machines| self.take_machines(machines));
+            keep_damaged(ha, MACHINES_FILE, taken).await?;
+        }
+        // The last two days get more here, so they are needed before this one saves them. The
+        // days before only take time.
+        let today = day_of(now_ms());
+        let yesterday = today.saturating_sub(1);
+        for day in yesterday..=today {
+            let name = format!("history/{day}.json");
+            if let Some(raw) = ha.load_state(&name).await? {
+                keep_damaged(ha, &name, self.history.add_day(&raw)).await?;
             }
         }
         let (ha, history) = (Arc::clone(ha), Arc::clone(&self.history));
         tokio::spawn(async move {
-            let today = day_of(now_ms());
-            for day in today.saturating_sub(DAYS_KEPT)..=today {
+            for day in today.saturating_sub(DAYS_KEPT)..yesterday {
                 let loaded = ha.load_state(&format!("history/{day}.json")).await;
                 let added = loaded.and_then(|raw| raw.map_or(Ok(()), |raw| history.add_day(&raw)));
                 if let Err(error) = added {
@@ -881,6 +898,24 @@ mod tests {
         second.health_from_ha().await.unwrap();
         assert_eq!(second.group_of("web-1").as_deref(), Some("web"));
         assert_eq!(second.alerts.count(None), 1);
+
+        // What is damaged is kept aside, and does not take the rest away.
+        let shared = first.ha.as_ref().unwrap();
+        for name in [ALERTS_FILE, "saved_queries.json", "cold_alerts.json"] {
+            shared.save_state(name, "[{".to_owned()).await.unwrap();
+        }
+        second.reload_from_ha().await.unwrap();
+        assert_eq!(second.alerts.count(None), 1);
+        let mut kept = Vec::new();
+        for at in std::fs::read_dir(dir.join("shared/state/damaged")).unwrap() {
+            let files = std::fs::read_dir(at.unwrap().path()).unwrap();
+            kept.extend(files.map(|file| file.unwrap().file_name()));
+        }
+        kept.sort();
+        assert_eq!(
+            kept,
+            [ALERTS_FILE, "cold_alerts.json", "saved_queries.json"]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

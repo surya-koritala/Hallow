@@ -942,7 +942,12 @@ impl HallowOperator {
                 continue;
             };
             let text = |name: &str| active[name].as_str().unwrap_or_default();
-            if text("description").starts_with(&self.scope()) {
+            let from = text("description");
+            // (the operator of 0.31.0 did not say for which namespaces it was)
+            let is_of_0_31_0 = self.cfg.namespace.trim().is_empty()
+                && from.starts_with("reconciled from ")
+                && from.ends_with(" K8s CRDs");
+            if is_of_0_31_0 || from.starts_with(&self.scope()) {
                 let state = SyncedGroupState {
                     sha256: text("sha256").to_owned(),
                     bundle_version: active["version"].as_u64().unwrap_or_default(),
@@ -1438,7 +1443,7 @@ pub fn format_rfc3339_utc(unix_secs: u64) -> String {
 #[cfg(feature = "enterprise")]
 mod tests {
     use super::*;
-    use crate::enterprise::auth::{Role, TokenRule};
+    use crate::enterprise::auth::{Principal, Role, TokenRule};
     use crate::enterprise::fleet::{LeaderConfig, start_leader};
     use hyper::body::Incoming;
     use hyper::service::service_fn;
@@ -2381,6 +2386,24 @@ udp_addr = "0.0.0.0:5140"
         }
         let cleared = leader.fleet.get_bundle("default", 4).unwrap();
         assert_eq!(cleared.config_toml, NOTHING_LEFT);
+        // So are those of the operator of 0.31.0, which said less about them.
+        let admin = Principal::local_admin();
+        let (toml, old) = ("[pii]\nenabled = true\n", "reconciled from 2 K8s CRDs");
+        let fleet = &leader.fleet;
+        fleet.create_group(&admin, "older", "").unwrap();
+        let made = fleet.upload_bundle(&admin, "older", toml, old).unwrap();
+        fleet
+            .deploy_bundle(&admin, "older", made.version, 100)
+            .unwrap();
+        for (namespace, deployed) in [("payments", 0), ("", 1)] {
+            let mut next = HallowOperator::new(OperatorConfig {
+                namespace: namespace.to_owned(),
+                ..again.config().clone()
+            })
+            .unwrap();
+            let done = next.reconcile_once().await.unwrap();
+            assert_eq!(done.bundles_deployed, deployed, "{namespace}");
+        }
         mock_k8s.state.lock().unwrap().pipelines_json = pipelines;
 
         // Already-shut-down receiver exits immediately.

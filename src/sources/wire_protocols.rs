@@ -2559,29 +2559,16 @@ fn read_be_uint(b: &[u8]) -> u64 {
 
 /// Bind and spawn the `NetFlow` v5/v9 & `IPFIX` UDP listener.
 ///
+/// It does not use `io_uring`: each device has templates of its own, so it has to know which one
+/// sent a packet.
+///
 /// # Errors
 /// Returns `std::io::Error` on invalid bind address or socket bind failure.
 pub fn spawn_netflow_source(
     cfg: &NetflowSourceConfig,
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
-    shutdown_rx: watch::Receiver<bool>,
-) -> std::io::Result<NetflowSourceHandle> {
-    spawn_netflow_source_with_transport(cfg, sink, metrics, shutdown_rx, None, None)
-}
-
-/// Bind and spawn the `NetFlow` v5/v9 & `IPFIX` UDP listener, dispatching through
-/// `io_uring_transport` when `io_uring` resolves to [`TransportBackend::IoUring`].
-///
-/// # Errors
-/// Returns `std::io::Error` on invalid bind address, transport config, or socket bind failure.
-pub fn spawn_netflow_source_with_transport(
-    cfg: &NetflowSourceConfig,
-    sink: Arc<dyn SourceSink>,
-    metrics: Arc<SourceMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
-    io_uring: Option<&IoUringConfig>,
-    io_uring_metrics: Option<Arc<IoUringMetrics>>,
 ) -> std::io::Result<NetflowSourceHandle> {
     if !cfg.enabled {
         return Ok(NetflowSourceHandle {
@@ -2596,24 +2583,6 @@ pub fn spawn_netflow_source_with_transport(
         )
     })?;
     let svc: Arc<str> = Arc::from(cfg.default_service.as_str());
-    if let Some(ucfg) = io_uring.filter(|u| u.effective_backend() == TransportBackend::IoUring) {
-        let uring_metrics = io_uring_metrics.unwrap_or_else(|| Arc::new(IoUringMetrics::default()));
-        let (bound, task) = spawn_netflow_udp_transport(
-            addr,
-            cfg.reuse_port,
-            ucfg,
-            uring_metrics,
-            svc,
-            sink,
-            metrics,
-            shutdown_rx,
-        )?;
-        return Ok(NetflowSourceHandle {
-            udp_addr: Some(bound),
-            task: Some(task),
-        });
-    }
-
     let sock = bind_source_udp(addr, cfg.reuse_port)?;
     let bound = sock.local_addr()?;
 
@@ -2640,50 +2609,6 @@ pub fn spawn_netflow_source_with_transport(
         udp_addr: Some(bound),
         task: Some(task),
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_netflow_udp_transport(
-    addr: SocketAddr,
-    reuse_port: bool,
-    uring_cfg: &IoUringConfig,
-    uring_metrics: Arc<IoUringMetrics>,
-    svc: Arc<str>,
-    sink: Arc<dyn SourceSink>,
-    metrics: Arc<SourceMetrics>,
-    shutdown_rx: watch::Receiver<bool>,
-) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
-    let transport = spawn_udp_per_worker_ingress(
-        addr,
-        reuse_port,
-        uring_cfg,
-        uring_metrics,
-        Duration::ZERO,
-        shutdown_rx,
-        move || {
-            let mut cache = NetflowTemplateCache::default();
-            let mut enc = OtlpLogBatchEncoder::new("hallow.source.netflow");
-            let w_svc = Arc::clone(&svc);
-            let w_sink = Arc::clone(&sink);
-            let w_metrics = Arc::clone(&metrics);
-            move |ev: UdpWorkerEvent<'_>| match ev {
-                UdpWorkerEvent::Datagram(pkt) => {
-                    let count = decode_netflow_packet(pkt, None, &w_svc, &mut cache, &mut enc);
-                    if count > 0 {
-                        flush_log_enc(&mut enc, &w_sink, &w_metrics, &w_metrics.netflow_records);
-                    }
-                }
-                UdpWorkerEvent::Flush => {
-                    flush_log_enc(&mut enc, &w_sink, &w_metrics, &w_metrics.netflow_records);
-                }
-            }
-        },
-    )?;
-    let local_addr = transport.local_addr();
-    let task = tokio::spawn(async move {
-        let _ = transport.join().await;
-    });
-    Ok((local_addr, task))
 }
 
 #[cfg(test)]
@@ -3558,7 +3483,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn statsd_and_netflow_transport_ingress_match_tokio_semantics() {
+    async fn statsd_transport_ingress_matches_tokio_semantics() {
         let sink = Arc::new(TestSink::default());
         let metrics = Arc::new(SourceMetrics::default());
         let uring_metrics = Arc::new(IoUringMetrics::default());
@@ -3581,19 +3506,6 @@ mod tests {
             },
             Arc::clone(&sink) as Arc<dyn SourceSink>,
             Arc::clone(&metrics),
-            api_rx.clone(),
-            Some(&uring_cfg),
-            Some(Arc::clone(&uring_metrics)),
-        )
-        .unwrap();
-        let nf_api = spawn_netflow_source_with_transport(
-            &NetflowSourceConfig {
-                enabled: true,
-                udp_addr: "127.0.0.1:0".to_owned(),
-                ..Default::default()
-            },
-            Arc::clone(&sink) as Arc<dyn SourceSink>,
-            Arc::clone(&metrics),
             api_rx,
             Some(&uring_cfg),
             Some(Arc::clone(&uring_metrics)),
@@ -3603,22 +3515,13 @@ mod tests {
         udp.send_to(b"api.req:1|c", sd_api.udp_addr.unwrap())
             .await
             .unwrap();
-        let mut v5 = vec![0u8; 72];
-        v5[0..2].copy_from_slice(&5u16.to_be_bytes());
-        v5[2..4].copy_from_slice(&1u16.to_be_bytes());
-        v5[8..12].copy_from_slice(&1_700_000_000u32.to_be_bytes());
-        v5[24..28].copy_from_slice(&[10, 0, 0, 1]);
-        v5[28..32].copy_from_slice(&[198, 51, 100, 9]);
-        udp.send_to(&v5, nf_api.udp_addr.unwrap()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let _ = api_tx.send(true);
         sd_api.join().await;
-        nf_api.join().await;
 
         assert_eq!(metrics.statsd_metrics.load(Ordering::Relaxed), 1);
-        assert_eq!(metrics.netflow_records.load(Ordering::Relaxed), 1);
 
-        // 2. Direct transport helpers for StatsD UDP/TCP + NetFlow UDP
+        // 2. Direct transport helpers for StatsD UDP/TCP
         let (tx, rx) = watch::channel(false);
         let (sd_udp_addr, sd_udp_task) = spawn_statsd_udp_transport(
             "127.0.0.1:0".parse().unwrap(),
@@ -3646,18 +3549,6 @@ mod tests {
             rx.clone(),
         )
         .unwrap();
-        let (nf_udp_addr, nf_udp_task) = spawn_netflow_udp_transport(
-            "127.0.0.1:0".parse().unwrap(),
-            true,
-            &uring_cfg,
-            Arc::clone(&uring_metrics),
-            Arc::from("netflow"),
-            Arc::clone(&sink) as Arc<dyn SourceSink>,
-            Arc::clone(&metrics),
-            rx,
-        )
-        .unwrap();
-
         udp.send_to(b"u.one:2|c|@0.5|#env:prod\nu.two:9|g\n", sd_udp_addr)
             .await
             .unwrap();
@@ -3669,8 +3560,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(15)).await;
         tcp.write_all(b"o:8|g\nt.eof:1|h").await.unwrap();
         tcp.shutdown().await.unwrap();
-
-        udp.send_to(&v5, nf_udp_addr).await.unwrap();
 
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(metrics.statsd_metrics.load(Ordering::Relaxed), 7);
@@ -3698,13 +3587,11 @@ mod tests {
         let _ = tx.send(true);
         let _ = sd_udp_task.await;
         let _ = sd_tcp_task.await;
-        let _ = nf_udp_task.await;
 
         assert_eq!(metrics.statsd_metrics.load(Ordering::Relaxed), 9);
         assert!(metrics.backpressure_drops.load(Ordering::Relaxed) >= 1);
         assert!(metrics.backpressure_dropped_events.load(Ordering::Relaxed) >= 1);
-        assert_eq!(metrics.netflow_records.load(Ordering::Relaxed), 2);
-        assert!(uring_metrics.udp_datagrams.load(Ordering::Relaxed) >= 3);
+        assert!(uring_metrics.udp_datagrams.load(Ordering::Relaxed) >= 2);
         assert!(uring_metrics.tcp_connections.load(Ordering::Relaxed) >= 3);
     }
 }
